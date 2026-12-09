@@ -3,6 +3,7 @@ package com.linkmind.agent;
 import com.linkmind.action.RoomTools;
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.ConversationStore;
+import com.linkmind.conversation.WorkTools;
 import com.linkmind.conversation.ConversationStore.NativeUse;
 import com.linkmind.conversation.ConversationStore.Proposal;
 import com.linkmind.conversation.ConversationStore.Step;
@@ -66,11 +67,12 @@ public class ConversationExecutor {
     private final ConversationStore store;
     private final ModelClient model;
     private final RoomTools tools;
+    private final WorkTools workTools;
     private final ObjectMapper json;
     private final Set<String> owners;
 
     public ConversationExecutor(ConversationSchema schema, ConversationStore store, ModelClient model,
-                                RoomTools tools, ObjectMapper json, LocalAccess access, ContextWindow context,
+                                RoomTools tools, WorkTools workTools, ObjectMapper json, LocalAccess access, ContextWindow context,
                                 @Value("${linkmind.events.merge-millis}") int mergeMillis,
                                 @Value("${linkmind.events.merge-bytes}") int mergeBytes,
                                 @Value("${linkmind.events.cleanup}") boolean cleanup,
@@ -87,6 +89,7 @@ public class ConversationExecutor {
         this.store = store;
         this.model = model;
         this.tools = tools;
+        this.workTools = workTools;
         this.json = json;
         this.owners = access.owners();
     }
@@ -99,7 +102,8 @@ public class ConversationExecutor {
         while (slots.tryAcquire()) {
             Optional<Work> job;
             try {
-                job = store.claim(owners, worker);
+                // Keep the final execution slot available for foreground chat.
+                job = store.claim(owners, worker, slots.availablePermits() > 0);
             } catch (RuntimeException failure) {
                 slots.release();
                 log.debug("Conversation queue temporarily unavailable ({})", failure.getClass().getSimpleName());
@@ -140,6 +144,7 @@ public class ConversationExecutor {
         if (owners.isEmpty() || !schema.isReady()) return;
         for (Work work : active.values()) {
             if (!store.renew(work, worker)) model.cancel(work.turnId());
+            else model.steer(work.turnId(), store.steerThrough(work.turnId()));
         }
         for (int batch = 0; batch < 10 && store.interruptOrphan(owners); batch++) {
             // Each orphan is reconciled in its own transaction.
@@ -186,7 +191,12 @@ public class ConversationExecutor {
             continuingTools = "TOOL_CALLS".equals(result.reason());
             if (continuingTools) {
                 List<ParsedCall> calls = result.calls().stream().map(this::parse).toList();
-                if (!store.saveProposals(work, step, result, calls.stream().map(ParsedCall::proposal).toList())) return;
+                var admission = store.saveProposals(work, step, result, calls.stream().map(ParsedCall::proposal).toList());
+                if (admission == ConversationStore.ProposalAdmission.STOP) return;
+                if (admission == ConversationStore.ProposalAdmission.STEERED) {
+                    continuingTools = false;
+                    continue;
+                }
                 String stop = budget.stopped();
                 if (stop == null && decision == work.settings().maxSteps()) stop = "TURN_STEP_LIMIT";
                 var toolResults = executeBatch(work, step, calls, budget, stop);
@@ -200,8 +210,9 @@ public class ConversationExecutor {
                         toolResults.stream().map(ToolProgress::operationId).toList()));
                 continue;
             }
-            if (!store.finish(work, step, result.reason(), result.usage())) return;
-            if (!result.nativeOutput().isEmpty()) {
+            var finished = store.finish(work, step, result.reason(), result.usage());
+            if (finished == ConversationStore.StepFinish.STOP) return;
+            if (finished == ConversationStore.StepFinish.FOLLOW_UP && !result.nativeOutput().isEmpty()) {
                 exchanges.put(replyId, new Input(null, null, result.nativeOutput()));
                 uses.put(replyId, new NativeUse(step.accessVersion(), false, List.of()));
             }
@@ -223,6 +234,8 @@ public class ConversationExecutor {
 
     private Attempt decision(Work work, Step step, Map<UUID, Input> exchanges, String purpose, int decision, ExecutionBudget budget) {
         var base = new ArrayList<Input>();
+        String role = store.workContext(work);
+        if (!role.isEmpty()) base.add(new Input("system", role));
         if (work.resumedFrom() != null) {
             base.add(new Input("system", "The user explicitly resumed interrupted turn " + work.resumedFrom()
                     + ". Continue the interrupted work using current corrections and verified receipts. "
@@ -238,14 +251,17 @@ public class ConversationExecutor {
             }
             base.add(new Input("system", instructions));
         }
+        var steeredReplies = store.steeredReplies(work);
         var entries = new ArrayList<Entry>();
         for (var message : step.context()) {
             if (step.nativeReplies().contains(message.id())) {
                 entries.add(new Entry(message, exchanges.get(message.id())));
             } else if (!message.text().isEmpty()) {
-                String content = message.text();
+                String content = "user".equals(message.role()) ? store.withQuote(message) : message.text();
                 if ("assistant".equals(message.role()) && step.interruptedTurns().contains(message.turnId())) {
                     content += "\n[LinkMind: this earlier turn ended without a completed reply.]";
+                } else if (steeredReplies.contains(message.id())) {
+                    content += "\n[LinkMind: generation of this partial reply was stopped for the following user correction.]";
                 }
                 entries.add(new Entry(message, new Input(message.role(), content)));
             }
@@ -267,7 +283,7 @@ public class ConversationExecutor {
             Result result;
             boolean emitted;
             try {
-                result = generate(work, plan.inputs(), plan.definitions(), plan.output(), budget,
+                result = generate(work, call, plan.inputs(), plan.definitions(), plan.output(), budget,
                         () -> store.accepted(work, call), text::accept, false);
             } finally {
                 emitted = text.finish();
@@ -290,7 +306,7 @@ public class ConversationExecutor {
         if (admitted.isEmpty()) throw new ModelFailure("CONTEXT_CHANGED");
         Step call = admitted.get();
         var text = new StringBuilder();
-        Result result = generate(work, inputs, List.of(), output, budget, () -> store.acceptSummary(work, call), chunk -> {
+        Result result = generate(work, call, inputs, List.of(), output, budget, () -> store.acceptSummary(work, call), chunk -> {
             text.append(chunk);
             return text.length() <= 100_000;
         }, true);
@@ -299,12 +315,13 @@ public class ConversationExecutor {
         return new SummaryResult(call.number(), result.reason().equals("STOP") ? text.toString() : "");
     }
 
-    private Result generate(Work work, List<Input> inputs, List<ModelClient.Definition> definitions, int output,
+    private Result generate(Work work, Step call, List<Input> inputs, List<ModelClient.Definition> definitions, int output,
                             ExecutionBudget budget, java.util.function.BooleanSupplier accepted,
                             java.util.function.Predicate<String> delta, boolean summary) {
         try {
             var settings = summary ? work.settings().forSummary() : work.settings();
-            return model.generate(work.turnId(), work.choice(), settings, inputs, definitions, output,
+            model.steer(work.turnId(), store.steerThrough(work.turnId()));
+            return model.generate(work.turnId(), call.cutoff(), work.choice(), settings, inputs, definitions, output,
                     remaining(budget.deadline), accepted, delta);
         } catch (ModelFailure failure) {
             return Result.failure(failure.getMessage(), null);
@@ -393,11 +410,14 @@ public class ConversationExecutor {
                 : call.arguments();
         String sourceRef = call.name().equals(ConversationStore.SOURCE_TOOL) && arguments.isObject() && arguments.size() == 1
                 ? arguments.path("messageId").asString(null) : null;
-        return new ParsedCall(new Proposal(call.id(), call.name(), sha256(fingerprint)), tools.arguments(arguments), sourceRef);
+        return new ParsedCall(new Proposal(call.id(), call.name(), sha256(fingerprint)), tools.arguments(arguments), sourceRef, arguments);
     }
 
     private ToolProgress execute(Work work, Step step, ParsedCall call, ExecutionBudget budget, String stop) {
         String id = call.proposal().id();
+        if (workTools.contains(call.proposal().name())) {
+            return store.executeWorkTool(work, step, id, call.raw(), stop == null ? budget.stopped() : stop);
+        }
         boolean source = call.proposal().name().equals(ConversationStore.SOURCE_TOOL);
         Optional<UUID> sourceId = source ? store.resolveSource(step, call.sourceRef()) : Optional.empty();
         boolean valid = source ? sourceId.isPresent() : call.arguments().isPresent();
@@ -438,7 +458,7 @@ public class ConversationExecutor {
         }
     }
 
-    private record ParsedCall(Proposal proposal, Optional<RoomTools.RoomRequest> arguments, String sourceRef) {}
+    private record ParsedCall(Proposal proposal, Optional<RoomTools.RoomRequest> arguments, String sourceRef, JsonNode raw) {}
 
     @PreDestroy
     void stop() {

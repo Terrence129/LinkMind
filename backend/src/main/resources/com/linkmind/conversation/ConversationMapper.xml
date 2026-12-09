@@ -52,6 +52,7 @@
             <arg column="provider" javaType="string"/>
             <arg column="model" javaType="string"/>
             <arg column="required_tool_result" javaType="java.util.UUID"/>
+            <arg column="delivery_fingerprint" javaType="string"/>
         </constructor>
     </resultMap>
 
@@ -91,7 +92,7 @@
     </resultMap>
 
     <select id="listConversations" resultMap="conversation">
-        SELECT id, entry, title, updated_at FROM conversation WHERE owner_id = #{owner}
+        SELECT id, entry, title, updated_at FROM conversation_available WHERE owner_id = #{owner} AND entry &lt;&gt; 'WORKER' AND NOT archived
         ORDER BY updated_at DESC, id
     </select>
 
@@ -110,18 +111,22 @@
     </select>
 
     <select id="findOwnedConversation" resultMap="conversation">
-        SELECT id, entry, title, updated_at FROM conversation WHERE id = #{id} AND owner_id = #{owner}
+        SELECT id, entry, title, updated_at FROM conversation WHERE id = #{id} AND owner_id = #{owner} AND entry &lt;&gt; 'WORKER'
+          AND EXISTS (SELECT 1 FROM conversation_available v WHERE v.id = #{id})
         <if test="lock">FOR UPDATE</if>
     </select>
 
     <select id="listMessages" resultMap="message">
-        SELECT id, turn_id, sequence, role, text, model_step, client_message_id
-        FROM conversation_message WHERE conversation_id = #{conversationId} ORDER BY sequence
+        SELECT m.id, m.turn_id, m.sequence, m.role, m.text, m.model_step, m.client_message_id
+        FROM conversation_message m JOIN conversation_turn t ON t.id = m.turn_id
+        WHERE m.conversation_id = #{conversationId} AND t.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN'
+        ORDER BY m.sequence
     </select>
 
     <select id="listTurns" resultMap="snapshot">
         SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from
-        FROM conversation_turn WHERE conversation_id = #{conversationId} ORDER BY first_sequence
+        FROM conversation_turn WHERE conversation_id = #{conversationId}
+          AND reason IS DISTINCT FROM 'QUEUE_WITHDRAWN' ORDER BY first_sequence
     </select>
 
     <select id="listReplies" resultMap="message">
@@ -132,7 +137,8 @@
     <select id="findOwnedTurn" resultMap="snapshot">
         SELECT t.id, t.conversation_id, t.provider, t.model, t.state, t.reason, t.event_sequence, t.events_pruned_through, t.resumed_from
         FROM conversation_turn t JOIN conversation c ON c.id = t.conversation_id
-        WHERE t.id = #{turnId} AND c.owner_id = #{owner}
+        WHERE t.id = #{turnId} AND c.owner_id = #{owner} AND c.entry &lt;&gt; 'WORKER'
+          AND EXISTS (SELECT 1 FROM conversation_available v WHERE v.id = c.id)
     </select>
 
     <select id="listEvents" resultMap="event">
@@ -141,14 +147,32 @@
     </select>
 
     <select id="findSubmittedMessage" resultMap="existingMessage">
-        SELECT m.id, m.turn_id, m.text, t.provider, t.model, m.required_tool_result
+        SELECT m.id, m.turn_id, m.text, t.provider, t.model, m.required_tool_result, m.delivery_fingerprint
         FROM conversation_message m JOIN conversation_turn t ON t.id = m.turn_id
         WHERE m.conversation_id = #{conversationId} AND m.client_message_id = #{clientId}
     </select>
 
+    <select id="findRunning" resultMap="snapshot">
+        SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from
+        FROM conversation_turn WHERE conversation_id = #{conversationId} AND state = 'RUNNING'
+    </select>
+
+    <select id="findScopedTurn" resultMap="snapshot">
+        SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from
+        FROM conversation_turn WHERE conversation_id = #{conversationId} AND id = #{turnId}
+    </select>
+
+    <update id="prioritizeTurn">
+        UPDATE conversation_turn SET queue_position = (
+            SELECT min(coalesce(q.queue_position, q.first_sequence)) - 1 FROM conversation_turn q
+            WHERE q.conversation_id = #{conversationId} AND q.state = 'QUEUED')
+        WHERE id = #{turnId} AND conversation_id = #{conversationId} AND state = 'QUEUED'
+    </update>
+
     <select id="findPendingTail" resultMap="snapshot">
         SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from
         FROM conversation_turn WHERE conversation_id = #{conversationId} AND state IN ('QUEUED', 'RUNNING')
+          AND (state = 'RUNNING' OR NOT deferred)
         ORDER BY first_sequence DESC LIMIT 1
     </select>
 
@@ -167,9 +191,12 @@
         <foreach collection="owners" item="owner" open="(" separator="," close=")">
             #{owner}
         </foreach>
+          AND (c.entry &lt;&gt; 'WORKER' OR (#{workerSlot} AND EXISTS (
+                SELECT 1 FROM delegated_work w WHERE w.worker_id = c.id AND w.state = 'ACTIVE')))
           AND t.state = 'QUEUED'
-          AND NOT EXISTS (SELECT 1 FROM conversation_turn r WHERE r.conversation_id = c.id AND r.state = 'RUNNING')
-        ORDER BY t.created_at, t.first_sequence, t.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
+          AND NOT EXISTS (SELECT 1 FROM conversation_turn r WHERE r.conversation_id = c.id
+              AND (r.state = 'RUNNING' OR r.worker_until > now()))
+        ORDER BY (c.entry = 'WORKER'), t.created_at, t.first_sequence, t.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
     </select>
 
     <select id="claimNextTurn" resultMap="claimedTurn" affectData="true" flushCache="true">
@@ -177,11 +204,73 @@
             worker_until = now() + make_interval(secs => #{seconds})
         WHERE id = (SELECT t.id FROM conversation_turn t
             WHERE t.conversation_id = #{conversationId} AND t.state = 'QUEUED'
+              AND (t.entry &lt;&gt; 'WORKER' OR EXISTS (SELECT 1 FROM delegated_work w
+                    WHERE w.worker_id = t.conversation_id AND w.state = 'ACTIVE'))
               AND NOT EXISTS (SELECT 1 FROM conversation_turn r
-                              WHERE r.conversation_id = #{conversationId} AND r.state = 'RUNNING')
-            ORDER BY t.first_sequence LIMIT 1)
+                              WHERE r.conversation_id = #{conversationId}
+                                AND (r.state = 'RUNNING' OR r.worker_until > now()))
+            ORDER BY coalesce(t.queue_position, t.first_sequence) LIMIT 1)
         RETURNING id, provider, model, configuration, resumed_from,
             (SELECT c.owner_id FROM conversation c WHERE c.id = conversation_turn.conversation_id) AS owner_id
+    </select>
+
+    <select id="deferredExecutionSequence" resultType="long">
+        SELECT CASE WHEN deferred THEN coalesce(execution_sequence, 0) ELSE 0 END
+        FROM conversation_turn WHERE id = #{turnId}
+    </select>
+
+    <update id="setExecutionSequence">
+        UPDATE conversation_turn SET execution_sequence = #{sequence} WHERE id = #{turnId}
+    </update>
+
+    <resultMap id="queueItem" type="com.linkmind.conversation.ConversationMapper$QueueItem">
+        <constructor>
+            <idArg column="message_id" javaType="java.util.UUID"/>
+            <arg column="turn_id" javaType="java.util.UUID"/>
+            <arg column="position" javaType="_long"/>
+            <arg column="queue_version" javaType="_long"/>
+            <arg column="text" javaType="string"/>
+            <arg column="provider" javaType="string"/>
+            <arg column="model" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <select id="listQueue" resultMap="queueItem">
+        SELECT m.id AS message_id, t.id AS turn_id, coalesce(t.queue_position, t.first_sequence) AS position,
+               t.queue_version, m.text, t.provider, t.model
+        FROM conversation_turn t JOIN conversation_message m ON m.turn_id = t.id
+        WHERE t.conversation_id = #{conversationId} AND t.state = 'QUEUED' AND t.deferred AND m.role = 'user'
+        ORDER BY position
+    </select>
+
+    <update id="setDeferred">
+        UPDATE conversation_turn SET deferred = true WHERE id = #{turnId}
+    </update>
+
+    <update id="updateQueuePosition">
+        UPDATE conversation_turn SET queue_position = #{position}, queue_version = queue_version + 1 WHERE id = #{turnId}
+    </update>
+
+    <update id="editQueuedMessage">
+        UPDATE conversation_message SET text = #{text} WHERE id = #{messageId}
+    </update>
+
+    <update id="recordDelivery">
+        UPDATE conversation_message SET delivery_fingerprint = #{fingerprint} WHERE id = #{messageId}
+    </update>
+
+    <update id="markSteer">
+        UPDATE conversation_turn SET steer_through = #{sequence} WHERE id = #{turnId}
+    </update>
+
+    <select id="steerThrough" resultType="long">
+        SELECT steer_through FROM conversation_turn WHERE id = #{turnId}
+    </select>
+
+    <select id="listSteeredReplies" resultType="java.util.UUID">
+        SELECT mc.assistant_message_id FROM conversation_model_call mc
+        JOIN conversation_turn t ON t.id = mc.turn_id
+        WHERE t.conversation_id = #{conversationId} AND mc.reason = 'STEERED' AND mc.assistant_message_id IS NOT NULL
     </select>
 
     <select id="lastMessageSequence" resultType="long">
@@ -211,9 +300,11 @@
         WHERE m.conversation_id = #{conversationId} AND m.sequence &lt;= #{cutoff}
           AND (m.text &lt;&gt; '' OR t.id = #{turnId})
           AND NOT EXISTS (SELECT 1 FROM excluded_message e WHERE e.id = m.id)
-          AND (t.id = #{turnId} OR (t.first_sequence &lt; (SELECT first_sequence FROM conversation_turn WHERE id = #{turnId})
-                AND (t.state &lt;&gt; 'CANCELLED' OR m.role = 'assistant' OR m.model_step IS NOT NULL)))
-        ORDER BY t.first_sequence, m.sequence
+          AND (t.id = #{turnId} OR (t.state NOT IN ('QUEUED', 'RUNNING')
+                AND coalesce(t.execution_sequence, t.first_sequence) &lt; (
+                    SELECT coalesce(execution_sequence, first_sequence) FROM conversation_turn WHERE id = #{turnId})
+                AND (t.state &lt;&gt; 'CANCELLED' OR t.reason = 'WORK_PAUSED' OR m.role = 'assistant' OR m.model_step IS NOT NULL)))
+        ORDER BY coalesce(t.execution_sequence, t.first_sequence), m.sequence
     </select>
 
     <select id="nextCallSequence" resultType="integer" affectData="true" flushCache="true">
@@ -260,12 +351,13 @@
             JOIN conversation_turn t ON t.id = m.turn_id
             JOIN conversation_model_call mc ON mc.turn_id = #{turnId} AND mc.sequence = #{step}
             WHERE m.conversation_id = #{conversationId} AND m.role = 'user'
-              AND t.state IN ('QUEUED', 'RUNNING') AND NOT jsonb_exists(mc.message_ids, m.id::text)
+              AND (t.state = 'RUNNING' OR (t.state = 'QUEUED' AND NOT t.deferred))
+              AND NOT jsonb_exists(mc.message_ids, m.id::text)
         )
     </select>
 
     <select id="hasQueuedTurn" resultType="boolean">
-        SELECT EXISTS (SELECT 1 FROM conversation_turn WHERE conversation_id = #{conversationId} AND state = 'QUEUED')
+        SELECT EXISTS (SELECT 1 FROM conversation_turn WHERE conversation_id = #{conversationId} AND state = 'QUEUED' AND NOT deferred)
     </select>
 
     <select id="toolAccess" resultMap="toolAccess">
@@ -288,14 +380,16 @@
     <select id="hasPriorEffect" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM conversation_tool_call tc JOIN conversation_turn t ON t.id = tc.turn_id
-            WHERE t.conversation_id = #{conversationId} AND tc.operation_id &lt;&gt; #{row.operationId}
+            WHERE (t.conversation_id = #{conversationId} OR EXISTS (
+                SELECT 1 FROM conversation_fork_guard g WHERE g.child_id = #{conversationId} AND g.source_id = t.conversation_id))
+              AND tc.operation_id &lt;&gt; #{row.operationId}
               AND tc.tool = #{row.tool} AND tc.argument_hash = #{row.argumentHash}
-              AND (tc.state IN ('DISPATCHED', 'UNKNOWN') OR (tc.state = 'SUCCEEDED' AND tc.turn_id IN (
+              AND (tc.state IN ('DISPATCHED', 'UNKNOWN') OR (tc.state = 'SUCCEEDED' AND (t.conversation_id &lt;&gt; #{conversationId} OR tc.turn_id IN (
                   WITH RECURSIVE lineage(id, parent) AS (
                       SELECT id, resumed_from FROM conversation_turn WHERE id = #{row.turnId}
                       UNION ALL SELECT p.id, p.resumed_from FROM conversation_turn p JOIN lineage l ON p.id = l.parent
                   ) SELECT id FROM lineage
-              )))
+              ))))
         )
     </select>
 

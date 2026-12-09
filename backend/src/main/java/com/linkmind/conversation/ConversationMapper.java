@@ -37,13 +37,17 @@ public interface ConversationMapper {
     Optional<ExistingMessage> findSubmittedMessage(@Param("conversationId") UUID conversationId,
                                                     @Param("clientId") UUID clientId);
 
+    Optional<Snapshot> findRunning(@Param("conversationId") UUID conversationId);
+    Optional<Snapshot> findScopedTurn(@Param("conversationId") UUID conversationId, @Param("turnId") UUID turnId);
+    void prioritizeTurn(@Param("conversationId") UUID conversationId, @Param("turnId") UUID turnId);
+
     Optional<Snapshot> findPendingTail(@Param("conversationId") UUID conversationId);
 
     void updateTitle(@Param("id") UUID id, @Param("title") String title);
 
     void cancelUnfinishedCalls(@Param("turnId") UUID turnId, @Param("reason") String reason);
 
-    Optional<UUID> lockNextQueuedConversation(@Param("owners") Set<String> owners);
+    Optional<UUID> lockNextQueuedConversation(@Param("owners") Set<String> owners, @Param("workerSlot") boolean workerSlot);
 
     Optional<ClaimedTurn> claimNextTurn(@Param("conversationId") UUID conversationId, @Param("worker") UUID worker,
                                         @Param("seconds") int seconds);
@@ -77,6 +81,26 @@ public interface ConversationMapper {
     record Orphan(UUID id, UUID conversationId, String state) {}
     record SummaryRow(UUID id, UUID conversationId, UUID turnId, int callSequence, String sourceIds,
                       String sourceFingerprint, long firstSequence, long lastSequence, long accessVersion, String text) {}
+
+    long deferredExecutionSequence(@Param("turnId") UUID turnId);
+
+    void setExecutionSequence(@Param("turnId") UUID turnId, @Param("sequence") long sequence);
+
+    List<QueueItem> listQueue(@Param("conversationId") UUID conversationId);
+
+    void setDeferred(@Param("turnId") UUID turnId);
+
+    void updateQueuePosition(@Param("turnId") UUID turnId, @Param("position") long position);
+
+    void editQueuedMessage(@Param("messageId") UUID messageId, @Param("text") String text);
+
+    void recordDelivery(@Param("messageId") UUID messageId, @Param("fingerprint") String fingerprint);
+
+    void markSteer(@Param("turnId") UUID turnId, @Param("sequence") long sequence);
+
+    long steerThrough(@Param("turnId") UUID turnId);
+
+    List<UUID> listSteeredReplies(@Param("conversationId") UUID conversationId);
 
     long lastMessageSequence(@Param("conversationId") UUID conversationId);
 
@@ -154,7 +178,9 @@ public interface ConversationMapper {
                      @Param("payload") String payload);
 
     record EventRow(long sequence, String kind, String payload) {}
-    record ExistingMessage(UUID messageId, UUID turnId, String text, String provider, String model, UUID requiredToolResult) {}
+    record ExistingMessage(UUID messageId, UUID turnId, String text, String provider, String model,
+                           UUID requiredToolResult, String deliveryFingerprint) {}
+    record QueueItem(UUID messageId, UUID turnId, long position, long version, String text, String provider, String model) {}
     record ClaimedTurn(UUID id, String provider, String model, String configuration, String owner, UUID resumedFrom) {}
     record ToolAccess(boolean allowed, long version) {}
     record ToolRow(UUID operationId, UUID turnId, int step, int batchIndex, String callId, String tool,

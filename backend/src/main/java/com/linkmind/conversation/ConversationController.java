@@ -34,9 +34,12 @@ public class ConversationController {
     private final ObjectMapper json;
     private final RuntimeSettings runtime;
     private final ModelClient modelClient;
+    private final String fixtureKey;
 
     public ConversationController(ConversationStore store, ConversationSchema schema, LocalAccess access,
-                                  ModelCatalog models, ObjectMapper json, RuntimeSettings runtime, ModelClient modelClient) {
+                                  ModelCatalog models, ObjectMapper json, RuntimeSettings runtime, ModelClient modelClient,
+                                  org.springframework.core.env.Environment environment,
+                                  @org.springframework.beans.factory.annotation.Value("${linkmind.replay.tool-key}") String fixtureKey) {
         this.store = store;
         this.schema = schema;
         this.access = access;
@@ -44,6 +47,7 @@ public class ConversationController {
         this.json = json;
         this.runtime = runtime;
         this.modelClient = modelClient;
+        this.fixtureKey = environment.matchesProfiles("replay", "model-integration") ? fixtureKey : "";
     }
 
     /** Lists the configured provider and model choices for a signed-in user. */
@@ -78,15 +82,24 @@ public class ConversationController {
         return store.history(owner(request), id);
     }
 
-    /**
-     * Stores a user message for background processing and returns its message and turn IDs with HTTP 202.
-     * The message can join the latest unfinished turn if it uses the same provider and model.
-     * Retrying with the same client message ID, text, and model choice returns the original receipt.
-     */
+    /** Stores the user's delivery choice and returns the durable message and turn IDs. */
     @PostMapping(value = "/conversations/{id}/turns", consumes = MediaType.APPLICATION_JSON_VALUE)
     @ResponseStatus(HttpStatus.ACCEPTED)
     Receipt submit(HttpServletRequest request, @PathVariable UUID id, @RequestBody Submission input) {
-        return store.submit(owner(request), id, input);
+        Receipt receipt = store.submit(owner(request), id, input);
+        if (input.delivery() == Delivery.INTERRUPT_AND_SEND) {
+            modelClient.cancel(input.targetTurnId());
+        } else if (input.delivery() == Delivery.STEER && receipt.turnId().equals(input.targetTurnId())) {
+            modelClient.steer(receipt.turnId(), store.steerThrough(receipt.turnId()));
+        }
+        return receipt;
+    }
+
+    @PostMapping("/conversations/{id}/queue/{messageId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void changeQueue(HttpServletRequest request, @PathVariable UUID id, @PathVariable UUID messageId,
+                     @RequestBody QueueChange change) {
+        store.changeQueue(owner(request), id, messageId, change);
     }
 
     /** Returns the turn's current state and its saved assistant replies, including partial output. */
@@ -112,6 +125,75 @@ public class ConversationController {
     Map<String, UUID> resume(HttpServletRequest request, @PathVariable UUID id, @RequestBody Recovery input) {
         return Map.of("turnId", store.recover(owner(request), id, input.operationId()));
     }
+
+    @PostMapping("/conversations/{id}/fork")
+    @ResponseStatus(HttpStatus.CREATED)
+    ForkReceipt fork(HttpServletRequest request, @PathVariable UUID id, @RequestBody ForkRequest input) {
+        return store.fork(owner(request), id, input);
+    }
+
+    @GetMapping("/conversations/search")
+    SearchPage search(HttpServletRequest request, @RequestParam String q,
+                      @RequestParam(required = false) java.time.OffsetDateTime before,
+                      @RequestParam(required = false) UUID beforeId) {
+        return store.search(owner(request), q, before, beforeId);
+    }
+
+    @PostMapping("/conversations/{id}/organize")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void organize(HttpServletRequest request, @PathVariable UUID id, @RequestBody Organize input) {
+        store.changeHistory(owner(request), id, input.action());
+    }
+
+    record Organize(String action) {}
+
+    @GetMapping("/conversations/{id}/work")
+    List<WorkView> work(HttpServletRequest request, @PathVariable UUID id) {
+        return store.workItems(owner(request), id);
+    }
+
+    @GetMapping("/work/{id}")
+    WorkView workItem(HttpServletRequest request, @PathVariable UUID id) {
+        return store.viewWork(owner(request), id);
+    }
+
+    @PostMapping("/work/{id}/reply")
+    WorkView reply(HttpServletRequest request, @PathVariable UUID id, @RequestBody WorkReply input) {
+        return store.replyWork(owner(request), id, input);
+    }
+
+    @PostMapping("/work/{id}/control")
+    WorkView controlWork(HttpServletRequest request, @PathVariable UUID id, @RequestBody WorkCommand input) {
+        return store.controlWork(owner(request), id, input);
+    }
+
+    @PostMapping("/work/{id}/queue/{messageId}")
+    WorkView changeWorkQueue(HttpServletRequest request, @PathVariable UUID id, @PathVariable UUID messageId,
+                             @RequestBody QueueChange input) {
+        return store.changeWorkQueue(owner(request), id, messageId, input);
+    }
+
+    @PostMapping("/work/{id}/withdraw")
+    WorkView withdraw(HttpServletRequest request, @PathVariable UUID id, @RequestBody WorkVersion input) {
+        return store.withdrawWork(owner(request), id, input.version());
+    }
+
+    @PostMapping("/work/{id}/resume")
+    WorkView continueWork(HttpServletRequest request, @PathVariable UUID id, @RequestBody WorkVersion input) {
+        return store.resumeWork(owner(request), id, input.version());
+    }
+
+    @PostMapping("/replay/work/{id}/event")
+    WorkView event(HttpServletRequest request, @PathVariable UUID id, @RequestBody WorkEvent input,
+                   @RequestHeader(value = "X-LinkMind-Replay-Key", defaultValue = "") String key) {
+        if (fixtureKey.isBlank() || !java.security.MessageDigest.isEqual(fixtureKey.getBytes(StandardCharsets.UTF_8),
+                key.getBytes(StandardCharsets.UTF_8))) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        }
+        return store.workEvent(owner(request), id, input);
+    }
+
+    record WorkVersion(long version) {}
 
     @GetMapping("/conversation-settings")
     RuntimeSettings.View readSettings(HttpServletRequest request, @RequestParam String provider, @RequestParam String model) {

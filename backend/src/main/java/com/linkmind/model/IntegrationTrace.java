@@ -18,10 +18,14 @@ import java.nio.file.attribute.PosixFilePermissions;
 final class IntegrationTrace {
     private final ObjectMapper json;
     private final Path file;
+    private final String cutMarker;
+    private final java.util.Set<String> cutModels = new java.util.HashSet<>();
 
     IntegrationTrace(ObjectMapper json, Environment environment,
-                     @Value("${linkmind.model.integration-trace:}") String path) throws IOException {
+                     @Value("${linkmind.model.integration-trace:}") String path,
+                     @Value("${linkmind.replay.cut-model-stream:}") String cutMarker) throws IOException {
         this.json = json;
+        this.cutMarker = cutMarker;
         if (path.isBlank() || !environment.matchesProfiles("model-integration")) {
             this.file = null;
             return;
@@ -30,13 +34,22 @@ final class IntegrationTrace {
         Files.createFile(file, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
     }
 
-    synchronized void request(byte[] body) throws IOException {
-        if (file == null) {
-            return;
-        }
+    synchronized boolean request(byte[] body) throws IOException {
+        if (file == null) return false;
         JsonNode request = json.readTree(body);
         redact(request);
-        Files.writeString(file, json.writeValueAsString(request) + "\n", StandardOpenOption.APPEND);
+        String saved = json.writeValueAsString(request);
+        Files.writeString(file, saved + "\n", StandardOpenOption.APPEND);
+        if (cutMarker.isBlank() || !saved.contains(cutMarker)) return false;
+        // Isolated acceptance only. Let the real model receive a tool result before cutting its reply.
+        JsonNode input = request.has("input") ? request.path("input") : request.path("messages");
+        for (JsonNode item : input) {
+            if ("function_call_output".equals(item.path("type").asString(""))
+                    || "tool".equals(item.path("role").asString(""))) {
+                return cutModels.add(request.path("model").asString());
+            }
+        }
+        return false;
     }
 
     private static void redact(JsonNode node) {
@@ -46,7 +59,7 @@ final class IntegrationTrace {
                     object.put(key, "[present]");
                 }
             }
-            if ("reasoning".equals(object.path("type").asString()) && object.has("summary")) {
+            if (object.path("type").isString() && "reasoning".equals(object.path("type").asString()) && object.has("summary")) {
                 object.remove("summary");
             }
         }

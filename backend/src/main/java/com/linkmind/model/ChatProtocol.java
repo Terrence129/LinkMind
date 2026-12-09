@@ -33,6 +33,14 @@ final class ChatProtocol implements ModelClient.Protocol {
                 messages.addAll(input.nativeItems());
             }
         }
+        if (settings.protocol() == ModelCatalog.Protocol.DEEPSEEK_CHAT && !messages.isEmpty()) {
+            var tail = messages.getLast();
+            // A saved partial answer is historical context. Request a fresh assistant message on the standard endpoint.
+            if ("assistant".equals(tail.path("role").asString("")) && !tail.has("tool_calls")) {
+                messages.add(json.valueToTree(Map.of("role", "user",
+                        "content", "Please continue the current request, using any already verified results.")));
+            }
+        }
         var request = new LinkedHashMap<String, Object>();
         request.put("model", model);
         request.put("messages", messages);
