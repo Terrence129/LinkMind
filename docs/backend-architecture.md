@@ -63,11 +63,11 @@ personal-agent/
 
 ## 前后端接口草图
 
-- 提交：POST /api/conversations/{id}/turns，携带客户端消息 ID 和当轮模型选项，返回 turnId。同一个客户端消息 ID 重试不得生成第二轮。
+- 提交使用 `POST /api/conversations/{id}/turns`，返回消息 ID 与轮次 ID。客户端消息 ID 用于重试去重。显式当轮改向和打断后发送绑定目标轮次，排队发送分配独立轮次。
 
 - 读取：GET /api/conversations/{id}/messages；GET /api/turns/{id} 读最终状态；GET /api/turns/{id}/events 流式输出。首版只需要文本增量、工具状态和结束事件；断线先查状态，不重提消息。
 
-- 控制：POST /api/turns/{id}/cancel 停止仍在生成的轮次；撤回待发动作另按当前委托校验。“停止输出”不等于“已经发送的东西撤回”。
+- `POST /api/turns/{id}/cancel` 单独停止指定轮次。`POST /api/conversations/{id}/queue/{messageId}` 按版本编辑、移动或撤回未领取消息。打断后发送在一个事务内停止原轮、保存渲染前缀并登记新消息。已派发的外部动作继续保存实际回执。
 
 - 本机：前端可独立起服务，后端默认只监听回环地址。开发用固定来源的前端代理；若浏览器直连后端，则白名单限定来源并校验本机会话，不能把 localhost 或 CORS 当认证。页面拿不到模型密钥。
 
@@ -88,6 +88,8 @@ OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-ca
 ## 持续助手与事项 Worker
 
 私人主会话与每个事项独立的内部 Worker 会话使用同一 Java 执行器和 PostgreSQL 事务。主助手负责对话、接单和无明确归属的输入，Worker 在事项授权内执行。保存委托与首轮排队后才确认接单。等待状态在事项上持久化，定向回复和已绑定事项的授权事件直接投递。后台输出从事项的可见交付读取，内部会话排除在普通历史、搜索和轮次接口之外。会话仍各自串行，多个会话按当前执行槽并行。[设计与验收](demo/02-conversation-models.md#41-用户怎样接手修正和找回工作)
+
+`POST /api/work/{id}/control` 接收版本、用户操作 ID 和动作。主助手的结构化工具使用同一事项控制逻辑。界面发起打断时还绑定已看到的 Worker 轮次。提交在主会话及 Worker 的事务锁内校验授权和归属，用事项内操作 ID 去重。暂停保存原状态并阻止该 Worker 领取后继，继续时复核授权和未决问题，再使用其原会话启动。未派发的提议随旧轮停止，已派发动作继续保留独立回执。事项卡片通过授权后的可见投影读取进展。`POST /api/work/{id}/queue/{messageId}` 按消息版本调整待发项。 [源码与 Dots 对照](demo/02-conversation-models.md#dots-行为与事项控制)
 
 # 记忆设计优先
 
@@ -146,3 +148,7 @@ OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-ca
 **2026-12-09** 实施按渲染游标停止、按租约识别中断、幂等恢复、流式合并与清理，以及带来源的长对话压缩。
 
 **2026-12-09** 确认私人主助手与事项 Worker 共用执行内核，独立保存会话及授权范围。
+
+**2026-12-09** 增加在途消息投递和 V8 迁移。改向中止旧模型请求，队列领取与编辑共用会话锁，打断和后继登记共同提交。 [三种发送契约](demo/02-conversation-models.md#本期落地与回放)
+
+**2026-12-09** V9 为独立事项增加定向改向、排队、暂停和原事项接续，控制入口与 Worker 共用授权、事务和输入记录。

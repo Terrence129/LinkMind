@@ -16,9 +16,13 @@
 
 - [总览](#总览)
   - [双入口怎样复用同一套 Java 执行核心](#双入口怎样复用同一套-java-执行核心)
-    - [LinkMind 当前 Runtime 与 DeepSeek Superagent 对比](#linkmind-当前-runtime-与-deepseek-superagent-对比)
+    - [LinkMind 第 1–6 步 Runtime 与 DeepSeek Superagent 对比](#linkmind-当前-runtime-与-deepseek-superagent-对比)
 - [1 一条消息归入哪次执行](#1-一条消息归入哪次执行)
   - [1.1 上一轮还在执行，用户又发来一句怎么办](#11-上一轮还在执行用户又发来一句怎么办)
+    - [在途消息的产品目标](#在途消息的产品目标)
+    - [现有投递契约](#现有投递契约)
+    - [参考源码与移植建议](#参考源码与移植建议)
+    - [Dots 行为与事项控制](#dots-行为与事项控制)
 - [2 谁决定下一步做什么](#2-谁决定下一步做什么)
   - [2.1 执行可以持续多久，预算用完怎么办](#21-执行可以持续多久预算用完怎么办)
 - [3 双模型如何共用历史并完成工具往返](#3-双模型如何共用历史并完成工具往返)
@@ -74,7 +78,7 @@ flowchart TD
 
 普通聊天支持新建、历史列表、切换、重开后续聊和停止。列表和读写按本人身份过滤。A 正在生成时切到 B 只改变页面订阅，切回 A 按原 turnId 恢复。持续助手拥有固定主会话，日常问答同样直接结束本轮。模型根据对话提出持续委托，由后端确定用户、触发范围和授权，保存成功后才确认接单。普通聊天默认只使用当前会话材料，不自动创建持续事项。
 
-#### LinkMind 当前 Runtime 与 DeepSeek Superagent 对比
+#### LinkMind 第 1–6 步 Runtime 与 DeepSeek Superagent 对比
 
 ```mermaid
 flowchart LR
@@ -120,7 +124,7 @@ flowchart LR
     class lmRun,dsEngine control
 ```
 
-左侧是 LinkMind 第 1–6 步已实现的架构，两个对话入口共用 Java 轮次执行器。右侧是 DeepSeek Superagent 公开原型，主会话按事件评估，Worker 在独立会话里执行事项。LinkMind 的持续委托、等待和唤醒属于第 7 步设计。[LinkMind 第 7 步](02-conversation-implementation.md#7-让持续助手接单等待唤醒并交付) · [Superagent 架构](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/docs/007-architecture.md#L197-L215)
+左侧是 LinkMind 第 1–6 步已实现的架构，两个对话入口共用 Java 轮次执行器。右侧是 DeepSeek Superagent 公开原型，主会话按事件评估，Worker 在独立会话里执行事项。第 7 步在该基线上增加每事项独立 Worker，以及持续委托、等待和唤醒。[LinkMind 第 7 步](02-conversation-implementation.md#7-让持续助手接单等待唤醒并交付) · [Superagent 架构](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/docs/007-architecture.md#L197-L215)
 
 | Java 要移植的逻辑 | 已核查的上游动作 | LinkMind 负责的边界 |
 | --- | --- | --- |
@@ -150,15 +154,65 @@ flowchart LR
 
 ### 1.1 上一轮还在执行，用户又发来一句怎么办
 
+#### 在途消息的产品目标
+
+普通聊天和持续助手在生成回复或调用工具时，用户应能决定新消息何时生效。同一条新消息可以是对当前工作的纠正、当前任务完成后的下一项工作，或停止旧轮后立即开始的新要求。页面应明确告诉用户新消息已收到、正在等待当轮接收、已进入后续队列，或正在确认停止和发送。
+
+| 用户选择 | 要解决的问题 | 可观察结果 |
+| --- | --- | --- |
+| 当轮改向（Steer） | 报告写到一半，读者变了。当前报告应尽快按新读者调整。 | 新要求进入当前执行，沿用相关上下文和已经取得的进展。页面区分收到消息和新要求已进入模型请求。 |
+| 排队发送（Queue） | 当前报告照常写完，再补一份英文摘要。 | 当前执行照常完成，英文摘要作为后续执行启动。用户可看到待发顺序，并在开始前编辑、调整或取消。 |
+| 打断后发送（Interrupt and send） | 报告用错了数据。先停下旧输出，换数据后继续。 | 同一次操作先停止指定执行，再提交新要求开启新轮。保留已显示的正文和可核验回执；结果未知的外部动作继续按原回执核对。 |
+
+用户选择的是送达时机。模型继续判断新要求的含义、如何调整回复和是否需要调用工具。以上是经确认的产品目标。下文描述现有投递契约及源码移植建议。 [Codex 提示指南](https://learn.chatgpt.com/docs/prompting#steering-and-queuing) · [Codex 的打断后提交实现](https://github.com/openai/codex/blob/main/codex-rs/tui/src/chatwidget/input_restore.rs)
+
+#### 现有投递契约
+
 用户在“三点开会”的回复生成中发来“改四点”。Superagent 的 worker 会逐一取出待交付输入，投递前重读任务并核对当前执行者。它支持两种明确时机：`steer` 给正在工作的 Agent 下一步处理，`queue` 交给后续轮次。二者都不能修改已经发给模型的请求。Delivery.send 从 requestId 生成消息 ID，检查已读历史及 nextTurn、nextStep 两个队列。首次投递时，steer 调用 agent.steer，queue 调用 agent.followup。随后调用 accepted 回调，等待 sessionPersistence.flush 完成才返回；收到消息和模型已经读到消息是两个时点。[执行者取件与交付](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/executor/dsh.ts#L287-L343) · [投递入口](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/delivery.ts#L65-L85)
 
 Superagent 对已归属事项的人工跟进有明确路径：由该事项的 worker 处理授权范围内的追问与修改；超出范围或属于其他事项时交回评估。运行中的 worker 收到跟进实际使用 `steer`。执行文档给出分工；实现中 followupOwners 从 fanout 排除仅供上下文参考以及已经交回的事项，handBack 记录原因，再检查是否还有其他负责事项。最后一个负责事项交回后才重新送评。[归属筛选](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/core/model.ts#L75-L87) · [交回条件](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/core/part.ts#L37-L48) [跟进归属](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/docs/003-execution.md#L108-L114) · [在途投递](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/executor/dsh.ts#L325-L343)
 
-**LinkMind 已定行为。** 正在查询时，用户可以继续提问或改变要求。消息提交后页面显示“已收到”；只有实际发出的模型请求包含该消息，才能标为已纳入对应步骤。执行器记录每一步纳入的消息 ID 和输入截止序号，模型根据上下文理解意图。已发出的请求保持原样。新输入的接收与当前轮的正常结束在同一会话内有确定的提交顺序：跟进先提交，执行器再走一步；正常完成先提交，消息进入新轮。刷新或重试均返回原归属。
+**普通发送兼容行为。** 正在查询时，用户可以继续提问或改变要求。消息提交后页面显示“已收到”；只有实际发出的模型请求包含该消息，才能标为已纳入对应步骤。执行器记录每一步纳入的消息 ID 和输入截止序号，模型根据上下文理解意图。已发出的请求保持原样。新输入的接收与当前轮的正常结束在同一会话内有确定的提交顺序：跟进先提交，执行器再走一步；正常完成先提交，消息进入新轮。刷新或重试均返回原归属。
 
 **收尾的源码依据。** DeepSeek Harness 在模型步骤返回结束原因后检查 nextStep 队列，等待 turn-stopping 钩子，再次检查队列为空才退出。LinkMind 借鉴第二次检查，用同一会话的事务保证检查和终态提交之间无法插入一条无人处理的跟进。[步骤结束与二次检查](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/agent-loop/src/agent.ts#L373-L384)
 
 **完成标准。** 在第一条工具查询已发起、其结果尚未回填时，连续提交“改四点”和“只要草稿”。重复提交其中一条。核对已发请求保持原样，下一次模型请求按序包含两条跟进且各出现一次，最终草稿采用四点。再让第一轮恰在跟进到达前结束，核对新轮只消费一次。投递和已读分开记录；如果先前的外部操作已经发起，按第 4 题核对回执。上游测试先投递，再分别在消费前和消费后重发同一 ID，断言目标方法总共只调用一次；最后用已有消息重建测试环境，再次发送时两个投递方法的调用次数均为零。[投递去重测试](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/tests/delivery.spec.ts#L36-L55)
+
+#### 参考源码与移植建议
+
+以下机制来自 `../reference` 的固定检出。[本期落地与回放](#本期落地与回放)记录 LinkMind 的传输选择、队列契约和验收。
+
+**当轮改向（Steer）。** FreeHand 先把用户输入留在本地收件箱。在支持实时改向的会话中，`send_ws` 才在同一条 Responses WebSocket 上发送 `response.steer`，用 `previous_response_id` 指向当前模型响应。消息先到、响应 ID 尚未取得时，暂存到响应创建为止。上游确认 `response.steer.accepted` 后仍等待后继的 `response.created`；后继出现时才把对应输入写入回答链、从本地待处理输入中结算。测试断言客户端只发送一次初始 `response.create`，历史顺序是旧半段、用户纠正、新回复，输入只交付一次。FreeHand 的本地结算按文本匹配，LinkMind 应使用自己的 `messageId` 关联上游改向和后继响应。 [FreeHand 收件箱](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/src/freehand/runtime/agent.py#L827-L844) · [FreeHand WebSocket 循环](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/src/freehand/runtime/providers.py#L359-L481) · [半段输出改向测试](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/tests/test_steering.py#L27-L56)
+
+LinkMind 可保留同一个 `turnId`，将模型响应 ID、改向收件和实际纳入请求分别记录。接 OpenAI 时按官方协议处理 `response.steer.pending`。如果模型在等待本地工具结果或审批，已受理的改向仍由上游持有，客户端用已保存结果补齐要求并续接一次。接入前验证模型、连接和执行模式的能力。现有 HTTP 路径可继续使用下一模型步骤消费的行为，并在页面显示生效时机。若要给 HTTP 路径提供同轮快速改向，可另验仅停止旧模型请求、保留业务轮次并用新输入重建请求的做法。OpenClaw 另外给出工具层参照：重复请求只打断一次指定工具，回填中断结果和唯一用户输入，整个运行继续。已派发的外部动作仍沿用 LinkMind 的实际回执和未知状态。 [OpenAI WebSocket 协议](https://developers.openai.com/api/reference/resources/responses/websocket-events#response-steer) · [OpenClaw 工具中断测试](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/src/gateway/server-methods/chat-steer-now-handler.test.ts#L295-L341)
+
+**排队发送（Queue）。** DeepSeek Harness 接收显式 `mode`。`steer()` 写入 `next-step`，`followup()` 写入 `next-turn`。同一轮后续步骤只取 `next-step`；开新轮时还可以从 `next-turn` 队首取一项。队列更新使用消息 ID：编辑保留 ID，删除只作用于尚未领取的条目，把排队项改为当轮投递前复核当前轮仍在运行。测试覆盖编辑保留 ID、删除、转为当轮和拒绝已失效的操作。LinkMind 可移植这个归属和领取顺序，把送达方式作为用户提交的结构化字段，同模型也按显式选择进入下一轮。保留 Superagent 的重复提交检查，按同一消息 ID 查待处理队列与已提交历史。重排属于 LinkMind 待补的队列操作，和领取共用事务边界。 [DeepSeek Harness 路由](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/agent-loop/src/agent.ts#L168-L187) · [领取队列](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/agent-loop/src/inbox.ts#L195-L206) · [队列管理和测试](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/api/session-controller/tests/commands-queue-attachment.host.spec.ts#L168-L230) · [Superagent 投递去重](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/delivery.ts#L61-L85)
+
+**打断后发送（Interrupt and send）。** DeepSeek Harness 的会话取消入口传 `keepInbox: true`。执行器识别已经触发取消、旧轮仍在收尾的窗口，将新输入送往 `next-turn`，记住需要唤醒，等旧执行回到空闲再启动下一轮。上游测试覆盖取消监听器同步提交新消息，以及取消已经返回、旧流仍延迟退出时提交新消息，均只启动一次后继。OpenClaw 的停止先核对确切的运行 ID，并在触发取消前取得部分回复，避免旧流的同步清理把前缀清空。LinkMind 可复用已有浏览器渲染游标，并用一个客户端操作 ID 把停止旧轮和登记新输入关联起来。持久提交时明确旧轮和新输入的归属，再通知执行器收尾与领取；重复点击或响应丢失时读回原结果。 [DeepSeek Harness 会话取消](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/api/session-controller/src/commands.ts#L545-L563) · [取消期间重新唤醒](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/agent-loop/src/agent.ts#L168-L199) · [临界时序测试](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/agent-loop/tests/cancel.spec.ts#L1043-L1081) · [OpenClaw 截取部分回复](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/src/gateway/chat-abort.ts#L369-L429)
+
+#### 本期落地与回放
+
+普通聊天和私人助手的主聊天使用同一套轮次发送逻辑。`POST /api/conversations/{id}/turns` 接收 `delivery`、客户端消息 ID 和模型选择。定向操作还携带原轮次 ID，打断后发送携带浏览器已渲染的游标。提交确认表示消息已经保存。模型接收状态按实际请求的消息 ID 和步骤更新。[发送与去重](../../backend/src/main/java/com/linkmind/conversation/ConversationStore.java)
+
+| 操作 | LinkMind 执行语义 |
+| --- | --- |
+| 当轮改向 | 采用文档中的 HTTP/SSE 快速改向路径。借鉴 FreeHand 的持久收件和后继响应边界，每条改向按消息 ID 保存，从原轮中止截止序号更早的模型请求。旧请求以 `STEERED` 收尾，已显示的正文留在上下文，新请求仍使用原 `turnId` 和原模型。已经派发的工具先结算，回执随新要求进入下一模型步骤。若提交前目标已结束，新消息独立排队。FreeHand 的 Responses WebSocket 原生链路保留为可选传输方案。 |
+| 排队发送 | 复用 DeepSeek Harness 的 `next-turn` 语义，每项都有独立轮次，即使继续选同一模型。待发消息可编辑、上下移动或撤回。同一会话锁裁定操作和领取的胜者，版本与相邻消息 ID 拦住过期操作。事件序号保持不变，后来启动的轮次按实际执行顺序读取之前的对话。排队内容在被领取前不会影响当前步骤的工具授权。 |
+| 打断后发送 | 沿用 OpenClaw 的精确运行目标和先保存可见前缀，以及 DeepSeek Harness 的保留收件箱和等待旧执行收尾。停止与新消息登记在同一事务提交，重试返回同一消息和轮次。已有待发项按队列顺序领取。旧轮已结束时，提交的新消息独立排队，其他正在运行的轮次继续。 |
+
+普通聊天的三种发送方式经过可控回放和两家真实模型复验。私人助手主聊天使用可控模型回放同样的三种方式。委托事项使用自己的 Worker 会话和投递入口。[回放覆盖与复现命令](02-conversation-implementation.md#在途消息发送验收)
+
+#### Dots 行为与事项控制
+
+Dots 的公开示例显示，用户可在比较场地的工作进行中补充预算，也可以继续和主助手交谈，同时从 Activity 打开某个后台任务，检查进展或直接补指令。暂停 Dot 的主任务、在 Activity 停止指定委托和停用定期任务作用于各自的对象。官方资料确认了工作进行中的调整，也将已完成动作的补救交给对应应用。原模型流的切换时点和三种发送控件的内部实现未公开。 [Dots 对话示例](https://learn.chatgpt.com/docs/dots#message-or-call-your-dot) · [任务与持续工作](https://learn.chatgpt.com/docs/dots/tasks-and-memory#assigned-work) · [停止工作](https://learn.chatgpt.com/docs/dots/controls#stop-work)
+
+| 行为 | LinkMind 实现与参考源码 |
+| --- | --- |
+| 主助手继续对话，指定事项更新要求 | 主助手通过 `manage_work` 选择事项和动作，事项卡片可以直接提交。LinkMind 在主会话及 Worker 的事务锁内验证操作者、事项归属、授权版本与操作 ID。活跃 Worker 的改向写入该轮并推进输入截止位置，旧模型请求停止，已派发工具继续结算。主会话保留自己的执行范围。Superagent 的 `deliverQueued` / `deliverInput` 按当前 Assignment 查找 Worker，临投递时复查归属和停止状态，再用稳定输入 ID 调用 `prompt(..., 'steer')`。 [LinkMind 事项投递](../../backend/src/main/java/com/linkmind/conversation/ConversationStore.java#L1020) · [事项卡片](../../frontend/src/WorkItems.tsx) · [Superagent 定向交付](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/executor/dsh.ts#L287-L343) |
+| 同一事项内安排跟进或替换当前执行 | 排队为该 Worker 保存独立后继，待发消息支持编辑、移位和撤回。旧轮在当前调用内运行，队列版本与领取共用会话锁。打断后发送原子取消指定轮并登记同一事项的后继，其他已排队输入依序保留。从卡片提交时若目标轮已变化，后端拒绝过期打断并保留草稿。DeepSeek Harness 的 `next-step`、`next-turn` 和取消期间唤醒提供对应机制。Dots 的逐条排队控件仍未核实。 [Harness 发送与取消](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/agent-loop/src/agent.ts#L168-L199) · [队列领取](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/agent-loop/src/inbox.ts#L195-L207) · [取消竞态测试](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/agent-loop/tests/cancel.spec.ts#L1043-L1081) |
+| 单独暂停、查看进展和继续指定事项 | 人工暂停保存原等待状态、已持久化的正文、队列和回执。暂停期间的定向输入和授权事件可以先入库，Worker 领取暂停。继续时复核授权，用同一 `workId` 与 Worker 会话接续。原来在等用户决定且未收到新要求时，恢复原问题。有旧执行需要收尾时后继等其释放。事项卡片显示可见正文、交付、回执和输入是否已经进入模型请求。页面在暂停请求撞上事项版本更新时重读同一事项，并使用原操作 ID 重试一次。Superagent 的 `stop` 在提交后取消指定 Worker，后继 `launch` 等待旧执行收尾再交付。 [Superagent 停止](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/executor/dsh.ts#L352-L369) · [后继执行](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/executor/dsh.ts#L439-L454) · [取消提交测试](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/tests/runtime-concurrency.spec.ts#L842-L850) |
+
+生成中的快速调整可以复用当前 OpenAI 和 DeepSeek 的 HTTP/SSE 路径，在同一业务轮次重建含最新要求的模型请求。提供方原生的实时改向另有实现依据。FreeHand 在支持的 OpenAI Responses WebSocket 上以 `previous_response_id` 发送 `response.steer`，等后继响应创建再结算输入。它的测试验证一个初始请求接续改向，以及工具回填边界。此源码证明该传输机制的可行性，Dots 是否使用它仍未披露。 [FreeHand 原生改向](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/src/freehand/runtime/providers.py#L388-L453) · [流式与工具改向测试](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/tests/test_steering.py#L27-L56) · [OpenAI 改向协议](https://developers.openai.com/api/docs/guides/steering)
 
 ## 2 谁决定下一步做什么
 
@@ -336,7 +390,7 @@ Superagent 的发件箱在同一事务中记录消息和待发送工作，交付
 | 用户问题 | 源码与复用 | LinkMind 设计与完成标准 |
 | --- | --- | --- |
 | 怎样知道已接单？ | Superagent 的 create 接收结构化 accept 结果，保存 ticket 后才发 acknowledgement 并启动 assignment。[接单顺序](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/core/tickets.ts#L34-L55) | 持续助手声明接单和管理事项的内部工具。模型提议目标和等待条件，后端用可信身份核验并按调用 ID 幂等保存，再把 workId 交回。只在持久化成功时显示接单状态。分别回放写入失败、提交响应丢失和普通聊天零工具，核对记录数为零、一、零。 |
-| 离开后去哪看结果？ | Superagent 按阶段列事项；outbox 在同一事务记录消息和交付工作，重复消息 ID 不入队。[事项视图](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/views/tickets.ts#L35-L50) · [去重交付](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/outbox.ts#L26-L50) | 本地交付可直接将结果消息与事项进度同事务写入原对话，按事项和结果事件去重，提交后通知订阅者。离线时投递同一事件两次，重开后能从事项看到唯一结果、来源回执和结束状态。 |
+| 离开后去哪看结果？ | Superagent 按阶段列事项；outbox 在同一事务记录消息和交付工作，重复消息 ID 不入队。[事项视图](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/views/tickets.ts#L35-L50) · [去重交付](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/outbox.ts#L26-L50) | 本地交付可直接将结果消息与事项进度同事务写入原对话，按事项和结果事件去重，主会话独立定期读取可见的事项投影。离线时投递同一事件两次，重开后能从事项看到唯一结果、来源回执和结束状态。 |
 | 隔天回答助手的问题还能接上吗？ | addInput 保存输入；等待人答复时暂扣自动输入，活动 assignment 则可接收跟进。[等待分支](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/core/tickets.ts#L231-L245) | 将待答问题、问题版本和 workId 一起保存。授权事件先到时记录事件。重启后用户在原对话回复“用下午四点”，复核事项和事件仍有效后只推进一次；若该时段已经失效，说明变化并重新询问。 |
 | 同时委托两件事，怎样只改其中之一？ | handBack 记录交回原因，最后一个负责事项交回后才重新送评。[归属交回](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/core/part.ts#L37-L48) | 向模型提供本人可见的活动事项及当前回复所指对象，由模型选择目标或澄清。后端校验 workId、归属和版本。并行找房间、整理聚餐名单，说“聚餐先停”后分别投递事件，仅找房间继续；去掉区分线索后说“那个先停”，澄清前两个事项均保留。 |
 
@@ -431,3 +485,11 @@ Superagent 的发件箱在同一事务中记录消息和待发送工作，交付
 **2026-12-09** 加入 LinkMind 已实现的 Runtime 与 Superagent 公开原型的 Mermaid 架构对比图。
 
 - 2026-12-09：确认第 7 步采用独立的主助手和逐事项 Worker 会话，第 8、9 步采用固定分支前缀、范围内检索和故障回放。
+
+- 2026-12-09：主助手、逐事项 Worker 和普通聊天历史已落地，真实模型、故障注入与受控事件分别留证。[第 7–9 步验收记录](02-conversation-implementation.md#第-79-步验收记录)
+- 2026-12-09：记录当轮改向、排队发送和打断后发送的产品目标。
+- 2026-12-09：核查 FreeHand、DeepSeek Harness、Superagent 和 OpenClaw 的投递与取消源码，补充协议边界、可移植机制和验收建议。
+- 2026-12-09 落地两种入口的三种在途发送方式，记录 HTTP/SSE 改向、版本化待发队列和原子停止后发送。
+- 2026-12-09 核对 Dots 的持续工作、定向跟进和停止行为，补充委托事项的源码对应关系及 LinkMind 的实际覆盖。
+
+- 2026-12-09 完成定向事项控制和 V9 状态迁移，记录暂停、输入领取及 Worker 回执的作用域。

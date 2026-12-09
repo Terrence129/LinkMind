@@ -88,6 +88,15 @@ set +a
 
 对话页的「执行设置」保存本人预算及所选模型的上下文配置。部署默认值在 [application.properties](backend/src/main/resources/application.properties) 中，新轮创建时保存当时的有效设置。费用是依据供应商用量和已配置费率得出的估算。使用未附公开规格的模型或自定义端点时，可通过 `LINKMIND_MODEL_CAPABILITIES` 提供精确模型 ID 及容量，例如 `[{"provider":"example","model":"text-a","capacity":{"window":131072,"maxOutput":16384}}]`。费用上限需要填写 `inputPerMillion` 和 `outputPerMillion`，也可选填 `maxInput` 和 `cachedInputPerMillion`。分片合并默认启用，事件删除需显式设置 `LINKMIND_EVENT_CLEANUP=true`，默认回放期限为 24 小时。升级已有后端时先停掉旧版执行进程，再启动支持租约和回放水位的版本。
 
+## 回放三种在途发送方式
+
+生成过程中可以选择「当轮改向」「排队发送」和「打断后发送」。待发队列支持编辑、重排和撤回。
+
+- `./scripts/run-conversation-replay.sh --inflight` 回放两种模型协议的暂停、队列和丢确认时序。
+- 配置两家凭据后，运行 `LINKMIND_OPENAI_MODEL=gpt-6.2-astra LINKMIND_DEEPSEEK_MODEL=deepseek-v4-pro ./scripts/run-conversation-replay.sh --inflight-live`，从普通聊天页验证两家真实模型。 [验收记录](docs/demo/02-conversation-implementation.md#在途消息发送验收)
+
+私人助手的事项卡片也可以直接补充要求、排队、暂停或继续指定事项。用 `LINKMIND_REPLAY_PART=work-controls ./scripts/run-conversation-replay.sh --delivery` 回放两个独立事项。在配置了两家模型凭据时，`--delivery-live` 可检查真实模型理解主聊天里的定向要求。 [事项控制回放](docs/demo/02-conversation-implementation.md#事项控制回放)
+
 ## 构建和检查
 
 两端可独立构建。Maven 的 `verify` 目前验证编译和打包。数据库连通性按下面的运行检查验证。
@@ -112,3 +121,10 @@ set +a
 本机从 npm 缓存执行 `npm ci`，随后执行 `npm run build`，均通过。Maven Wrapper 直接执行 `clean verify` 通过。临时 PostgreSQL 日志确认执行了 `SELECT 1`。在 Chromium 156.0.8078.4 的 390×844 视口上，验证了后端未启动时代理返回 `502`，数据库尚未启动时返回 `503`，以及数据库正常、停止、恢复时返回 `200 → 503 → 200`。页面显示了对应的连接状态。
 
 开发代理随 `npm run dev` 启用。静态构建只输出前端资源，独立部署需配置同源 `/api` 转发。上表和连接故障回放来自阶段 00。当前对话验收以本节前面的 Chromium 回放为准。
+
+### 持续委托和历史验收
+
+- 私人助手用主会话接单，每个事项独立执行。主对话中的事项卡片显示已接单、待答、结果及实际回执；从事项问题直接答复会投递给对应 Worker。
+- 普通聊天支持修改旧问题、重新生成分支、引用原文选区及按标题和正文找回。归档后仍可搜索。
+- `LINKMIND_REPLAY_RESTART=OpenAI ./scripts/run-conversation-replay.sh --delivery` 从 Web 页面回放两种模型协议，包含后端重启、重复事件、双页答复、分支、搜索和断流恢复。
+- 配置两家凭据后，运行 `LINKMIND_OPENAI_MODEL=gpt-6.2-astra LINKMIND_DEEPSEEK_MODEL=deepseek-v4-pro LINKMIND_REPLAY_EXTENDED=1 ./scripts/run-conversation-replay.sh --delivery-live`。这个模式使用真实模型和合成对话，工具及外部事件均来自本地夹具。断流由回放配置在真实模型收到工具回执后注入。
