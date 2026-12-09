@@ -1,0 +1,247 @@
+import {useEffect, useRef, useState} from 'react';
+import type {FormEvent} from 'react';
+import {api, ApiError, errorMessage, post} from './api';
+import type {QueueItem, WorkAction, WorkCommand, WorkItem} from './api';
+
+function stateLabel(item: WorkItem) {
+    if (item.state === 'COMPLETED') return '已交付';
+    if (item.state === 'PAUSED') return '已暂停';
+    if (item.state === 'WITHDRAWN') return '已撤回';
+    if (item.state === 'WAITING') return item.question ? '等你答复' : '等待后续事件';
+    if (item.turnState === 'RUNNING') return '正在处理';
+    if (item.turnState === 'QUEUED') return '已接单 · 排队中';
+    return '处理未完成';
+}
+
+const deliveryLabel = {QUESTION: '待你决定', RESULT: '交付结果', REPLY: '你的答复', HAND_BACK: '已交回主助手'};
+
+const inputLabel = {APPLIED: '已纳入模型请求', QUEUED: '排队中', NOT_APPLIED: '本轮未采用', RECEIVED: '已收到 · 等待当前事项处理'};
+
+function readCommand(key: string): WorkCommand | null {
+    try {
+        return JSON.parse(sessionStorage.getItem(key) ?? 'null');
+    } catch {
+        return null;
+    }
+}
+
+function WorkCard({item, update}: {item: WorkItem; update: (item: WorkItem) => void}) {
+    const storage = `linkmind.work.control.${item.id}`;
+    const [command, setCommand] = useState(() => readCommand(storage));
+    const [draft, setDraft] = useState(() => command?.text ?? '');
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [editing, setEditing] = useState<{item: QueueItem; text: string} | null>(null);
+    const running = useRef(false);
+    const pending = useRef<{version: number; text: string; operationId: string} | undefined>(undefined);
+    const paused = item.state === 'PAUSED';
+    const canWithdraw = ['WAITING', 'ACTIVE', 'PAUSED'].includes(item.state);
+    const canRecover = item.state === 'ACTIVE' && ['FAILED', 'INTERRUPTED', 'COMPLETED'].includes(item.turnState);
+    const disabled = busy || command !== null;
+    const hasDraft = Boolean(draft.trim());
+    const queue = item.queue ?? [];
+    const inputs = (item.inputs ?? []).filter(input => !queue.some(row => row.turnId === input.turnId));
+
+    function postWork(path: string, payload: unknown) {
+        return post<WorkItem>(`/work/${item.id}/${path}`, payload);
+    }
+
+    async function pause(input: WorkCommand): Promise<WorkItem> {
+        try {
+            return await postWork('control', input);
+        } catch (failure) {
+            if (!(failure instanceof ApiError) || failure.status !== 409) throw failure;
+            // A worker can publish a question or result between the last poll and the click.
+            const current = await api<WorkItem>(`/work/${item.id}`);
+            if (current.state === 'PAUSED') return current;
+            if (!['ACTIVE', 'WAITING'].includes(current.state)) throw failure;
+            const retry = {...input, version: current.version};
+            sessionStorage.setItem(storage, JSON.stringify(retry));
+            setCommand(retry);
+            return postWork('control', retry);
+        }
+    }
+
+    async function request(path: string, payload: unknown, onSuccess: () => void) {
+        if (running.current) return;
+        running.current = true;
+        setBusy(true);
+        setError('');
+        try {
+            const pauseInput = path === 'control' && (payload as WorkCommand).action === 'PAUSE';
+            const result = pauseInput ? await pause(payload as WorkCommand) : await postWork(path, payload);
+            update(result);
+            onSuccess();
+        } catch (failure) {
+            if (path === 'control' && failure instanceof ApiError && failure.status >= 400 && failure.status < 500) {
+                sessionStorage.removeItem(storage);
+                setCommand(null);
+            }
+            if (path.startsWith('queue/') && failure instanceof ApiError && failure.status === 409) setEditing(null);
+            setError(errorMessage(failure));
+        } finally {
+            running.current = false;
+            setBusy(false);
+        }
+    }
+
+    function control(action?: WorkAction) {
+        if (!action && !command) return;
+        if (running.current) return;
+        const input = command ?? {
+            operationId: crypto.randomUUID(), version: item.version, action: action!,
+            text: action !== 'PAUSE' && hasDraft ? draft : undefined,
+            targetTurnId: action === 'INTERRUPT_AND_SEND' ? item.activeTurnId ?? undefined : undefined,
+        };
+        sessionStorage.setItem(storage, JSON.stringify(input));
+        setCommand(input);
+        void request('control', input, () => {
+            sessionStorage.removeItem(storage);
+            setCommand(null);
+            if (input.text !== undefined) setDraft('');
+        });
+    }
+
+    function reply(event: FormEvent) {
+        event.preventDefault();
+        if (!hasDraft || disabled) return;
+        if (!item.question || paused) {
+            control(paused ? 'RESUME' : 'STEER');
+            return;
+        }
+        const input = pending.current?.text === draft ? pending.current
+            : {version: item.version, text: draft, operationId: crypto.randomUUID()};
+        pending.current = input;
+        void request('reply', input, () => {
+            pending.current = undefined;
+            setDraft('');
+        });
+    }
+
+    function changeQueue(row: QueueItem, action: 'EDIT' | 'UP' | 'DOWN' | 'REMOVE', neighborId?: string) {
+        void request(`queue/${row.messageId}`, {
+            action, version: row.version, neighborId, text: action === 'EDIT' ? editing?.text : undefined,
+        }, () => {
+            if (editing?.item.messageId === row.messageId) setEditing(null);
+        });
+    }
+
+    return <article className="work-item" data-work-id={item.id} data-work-version={item.version}>
+        <header><strong>{item.title}</strong><span className="muted" data-work-state={item.state} role="status">{stateLabel(item)}</span></header>
+        {item.deliveries.map(delivery => <div key={delivery.id} className="work-delivery" data-work-delivery={delivery.kind}
+            data-delivery-id={delivery.id}>
+            <span className="muted">{deliveryLabel[delivery.kind]}</span>
+            <div className="message-text">{delivery.text}</div>
+        </div>)}
+        {!!item.activity?.length && <details className="work-activity">
+            <summary>查看执行进展</summary>
+            {[...item.activity].reverse().map(entry => <div key={entry.id} className="message-text" data-work-activity-turn={entry.turnId}>
+                {entry.text}
+            </div>)}
+        </details>}
+        {item.receipts.filter(receipt => ['DISPATCHED', 'SUCCEEDED', 'UNKNOWN'].includes(receipt.state)).map(receipt =>
+            <p key={receipt.operationId} className="muted" data-work-operation={receipt.operationId}>
+                {receipt.state === 'DISPATCHED' ? '正在执行工具' : receipt.state === 'SUCCEEDED' ? '已取得回执' : '结果待核对'}
+                {receipt.receipt?.rooms?.map(room => ` · ${room.name}（${room.seats} 座）`).join('')}
+            </p>)}
+        {!!inputs.length && <details className="work-activity" open={inputs.some(input => input.status === 'RECEIVED') || undefined}>
+            <summary>事项指令</summary>
+            {[...inputs].reverse().map(input => <div key={input.sourceId} data-work-input={input.sourceId} data-input-status={input.status}>
+                <div className="message-text">{input.text}</div>
+                <span className="muted">{inputLabel[input.status]}</span>
+            </div>)}
+        </details>}
+        {queue.length > 0 && <section className="pending-queue" aria-label="事项待发队列">
+            <h3>事项待发队列</h3>
+            <ol>{queue.map((row, index) => <li key={row.messageId} data-work-queue={row.messageId}>
+                {editing?.item.messageId === row.messageId ? <>
+                    <textarea aria-label="编辑事项排队消息" value={editing.text} maxLength={6000} rows={2}
+                        onChange={event => setEditing({...editing, text: event.target.value})} disabled={disabled}/>
+                    <div className="queue-actions">
+                        <button type="button" disabled={disabled || !editing.text.trim()}
+                            onClick={() => changeQueue(editing.item, 'EDIT')}>保存</button>
+                        <button type="button" disabled={busy} onClick={() => setEditing(null)}>取消编辑</button>
+                    </div>
+                </> : <>
+                    <div className="message-text">{row.text}</div>
+                    <div className="queue-actions">
+                        <button type="button" disabled={disabled} onClick={() => setEditing({item: row, text: row.text})}>编辑</button>
+                        <button type="button" disabled={disabled || index === 0}
+                            onClick={() => changeQueue(row, 'UP', queue[index - 1]?.messageId)}>上移</button>
+                        <button type="button" disabled={disabled || index === queue.length - 1}
+                            onClick={() => changeQueue(row, 'DOWN', queue[index + 1]?.messageId)}>下移</button>
+                        <button type="button" disabled={disabled} onClick={() => changeQueue(row, 'REMOVE')}>撤回排队</button>
+                    </div>
+                </>}
+            </li>)}</ol>
+        </section>}
+        {item.state !== 'WITHDRAWN' && <form onSubmit={reply}>
+            <label htmlFor={`answer-${item.id}`}>{item.question && !paused ? '答复事项' : '补充事项要求'}</label>
+            <textarea id={`answer-${item.id}`} rows={2} value={draft} maxLength={6000}
+                onChange={event => setDraft(event.target.value)} disabled={disabled}/>
+            <div className="work-actions">
+                {paused
+                    ? <button type="button" disabled={disabled} onClick={() => control('RESUME')}>继续事项</button>
+                    : <button type="submit" disabled={disabled || !hasDraft}>
+                        {item.question ? '提交答复' : item.activeTurnId ? '当轮改向' : '发送要求'}
+                    </button>}
+                {canWithdraw && <button type="button" disabled={disabled || !hasDraft} onClick={() => control('QUEUE')}>排队发送</button>}
+                {item.activeTurnId && <button type="button" disabled={disabled || !hasDraft}
+                    onClick={() => control('INTERRUPT_AND_SEND')}>打断后发送</button>}
+            </div>
+        </form>}
+        {draft && item.state === 'WITHDRAWN' && <details><summary>保留的答复草稿</summary><p>{draft}</p></details>}
+        {error && <p role="alert">{error}</p>}
+        {command && <div className="work-actions" role="status">
+            {busy ? '正在确认事项操作…' : <button type="button" onClick={() => control()}>重试事项操作</button>}
+        </div>}
+        {canWithdraw && <div className="work-actions">
+            {!paused && <button type="button" disabled={disabled} onClick={() => control('PAUSE')}>暂停事项</button>}
+            {canRecover && <button type="button" disabled={disabled}
+                onClick={() => void request('resume', {version: item.version}, () => {})}>继续事项</button>}
+            <button type="button" disabled={disabled}
+                onClick={() => void request('withdraw', {version: item.version}, () => {})}>撤回事项</button>
+        </div>}
+    </article>;
+}
+
+export function WorkItems({conversationId}: {conversationId: string}) {
+    const [items, setItems] = useState<WorkItem[]>([]);
+    const [error, setError] = useState('');
+    const updateSequence = useRef(0);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        let timeout: number | undefined;
+        async function read() {
+            const version = updateSequence.current;
+            try {
+                const list = await api<WorkItem[]>(`/conversations/${conversationId}/work`, {signal: controller.signal});
+                if (!controller.signal.aborted && version === updateSequence.current) {
+                    setItems(list);
+                    setError('');
+                }
+            } catch (failure) {
+                if (!controller.signal.aborted) setError(errorMessage(failure));
+            }
+            if (!controller.signal.aborted) timeout = window.setTimeout(read, 1000);
+        }
+        void read();
+        return () => {
+            controller.abort();
+            window.clearTimeout(timeout);
+        };
+    }, [conversationId]);
+
+    function update(item: WorkItem) {
+        updateSequence.current++;
+        setItems(previous => previous.map(current => current.id === item.id && current.version <= item.version ? item : current));
+    }
+
+    if (!items.length && !error) return null;
+    return <section className="work-items" aria-label="委托事项">
+        <h2>委托事项</h2>
+        {error && <p role="status">{error}，正在重新读取事项。</p>}
+        {items.map(item => <WorkCard key={item.id} item={item} update={update}/>)}
+    </section>;
+}

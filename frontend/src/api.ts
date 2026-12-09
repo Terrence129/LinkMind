@@ -37,10 +37,15 @@ export function errorMessage(failure: unknown) {
 export type Choice = {provider: string; model: string};
 export type AvailableModel = Choice & {cloud?: boolean};
 export type Conversation = {id: string; entry: 'CHAT' | 'MAIN'; title: string};
-export type Submission = Choice & {clientMessageId: string; text: string; requiredToolResult?: string};
+export type Delivery = 'STEER' | 'QUEUE' | 'INTERRUPT_AND_SEND';
+export type Submission = Choice & {
+    clientMessageId: string; text: string; requiredToolResult?: string; quote?: Quote;
+    delivery?: Delivery; targetTurnId?: string; renderedThrough?: number;
+};
+export type QueueItem = Choice & {messageId: string; turnId: string; version: number; text: string};
 export type Message = {
     id: string; turnId: string; sequence: number; role: 'user' | 'assistant';
-    text: string; modelStep: number | null; clientMessageId: string | null;
+    text: string; revision?: string; modelStep: number | null; clientMessageId: string | null;
 };
 export type Turn = Choice & {
     id: string; conversationId: string; state: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED';
@@ -52,7 +57,8 @@ export type ToolProgress = {
     reason: string | null;
     receipt: {rooms?: {name: string; hour: number; seats: number}[]; reserved?: boolean} | null;
 };
-export type History = {conversation: Conversation; messages: Message[]; turns: Turn[]; tools?: ToolProgress[]};
+export type History = {conversation: Conversation; messages: Message[]; turns: Turn[]; tools?: ToolProgress[];
+    queue?: QueueItem[]; archived?: boolean; parent?: {conversationId: string; messageId: string; cutoff: number} | null};
 export type Transition = Pick<Turn, 'state' | 'reason'>;
 export type StreamEvent = {sequence: number} & (
     | {kind: 'message'; payload: Message}
@@ -61,3 +67,23 @@ export type StreamEvent = {sequence: number} & (
     | {kind: 'tool'; payload: ToolProgress}
     | {kind: 'state' | 'terminal'; payload: Transition}
 );
+
+export type Quote = {messageId: string; revision: string; start: number; end: number};
+
+export type WorkAction = 'STEER' | 'QUEUE' | 'INTERRUPT_AND_SEND' | 'PAUSE' | 'RESUME';
+export type WorkCommand = {operationId: string; version: number; action: WorkAction; text?: string; targetTurnId?: string};
+export type WorkItem = {
+    id: string; title: string; state: 'ACTIVE' | 'WAITING' | 'PAUSED' | 'COMPLETED' | 'WITHDRAWN';
+    version: number; question: string | null; eventKey: string | null; turnState: Turn['state']; reason: string | null;
+    activeTurnId?: string | null;
+    deliveries: {id: string; version: number; kind: 'QUESTION' | 'RESULT' | 'REPLY' | 'HAND_BACK'; text: string}[];
+    receipts: ToolProgress[];
+    activity?: {id: string; turnId: string; text: string}[];
+    inputs?: {sourceId: string; turnId: string | null; text: string; status: 'APPLIED' | 'QUEUED' | 'NOT_APPLIED' | 'RECEIVED'}[];
+    queue?: QueueItem[];
+};
+
+export type SearchHit = {
+    conversationId: string; title: string; archived: boolean; messageId: string | null; snippet: string; hitAt: string;
+};
+export type SearchPage = {hits: SearchHit[]; next: {before: string; beforeId: string} | null};

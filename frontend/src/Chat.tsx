@@ -2,7 +2,8 @@ import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {FormEvent} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
 import {RuntimeSettings} from './RuntimeSettings';
-import type {AvailableModel, History, Message, StreamEvent, Submission, ToolProgress, Turn} from './api';
+import {WorkItems} from './WorkItems';
+import type {AvailableModel, Delivery, History, Message, QueueItem, Quote, StreamEvent, Submission, ToolProgress, Turn} from './api';
 
 const reasons: Record<string, string> = {
     CANCELLED_QUEUED: '已取消排队',
@@ -147,9 +148,12 @@ function useHistory(owner: string, conversationId: string) {
                 const snapshot = await api<History>(`/conversations/${conversationId}/messages`, {signal: controller.signal});
                 if (controller.signal.aborted) return;
                 setHistory(snapshot);
-                // The first outstanding turn owns the stream. When it ends, reload to discover its successor.
-                const active = snapshot.turns.find(turn => turn.state === 'QUEUED' || turn.state === 'RUNNING');
-                if (!active) return;
+                const active = snapshot.turns.find(turn => turn.state === 'RUNNING');
+                if (!active) {
+                    // An earlier submission may have moved behind another queue item.
+                    if (snapshot.turns.some(turn => turn.state === 'QUEUED')) retry = window.setTimeout(reload, 350);
+                    return;
+                }
                 let received = active.cursor;
                 source = new EventSource(`/api/turns/${active.id}/events?after=${active.cursor}`);
                 source.onopen = () => setReconnecting(false);
@@ -238,13 +242,22 @@ function messageStatus(message: Message, turn?: Turn) {
     return '已收到 · 等待模型';
 }
 
-export function Chat({conversationId, owner, models, onActivity}: {
+export function Chat({conversationId, owner, models, onActivity, navigate, focusMessage, goHome}: {
     conversationId: string; owner: string; models: AvailableModel[]; onActivity: () => void;
+    navigate: (conversation: string, message?: string | null) => void; focusMessage: string | null; goHome: () => void;
 }) {
     const storageKey = `linkmind.pending.${owner}.${conversationId}`;
     const {history, error, reconnecting, reload, replaceTurn, changed} = useHistory(owner, conversationId);
     const [pending, setPending] = useState(() => readPending(storageKey));
     const [draft, setDraft] = useState(() => pending?.text ?? '');
+    const [quote, setQuote] = useState<{ref: Quote; preview: string} | null>(() =>
+        pending?.quote ? {ref: pending.quote, preview: ''} : null);
+    const [editing, setEditing] = useState<{message: Message; text: string} | null>(null);
+    const [selecting, setSelecting] = useState<Message | null>(null);
+    const [forking, setForking] = useState(false);
+    const forkRequest = useRef<{signature: string; operationId: string} | null>(null);
+    const selection = useRef<HTMLTextAreaElement>(null);
+    const didFocus = useRef<string | null>(null);
     const [choiceIndex, setChoiceIndex] = useState<number | null>(null);
     const [requiredToolResult, setRequiredToolResult] = useState<string | undefined>(pending?.requiredToolResult);
     const [sending, setSending] = useState(false);
@@ -253,6 +266,9 @@ export function Chat({conversationId, owner, models, onActivity}: {
         try { return JSON.parse(sessionStorage.getItem(stopKey) ?? 'null'); } catch { return null; }
     });
     const [frozen, setFrozen] = useState<Message[] | null>(null);
+    const [queueEdit, setQueueEdit] = useState<{item: QueueItem; text: string} | null>(null);
+    const [queueBusy, setQueueBusy] = useState(false);
+    const queueLock = useRef(false);
     const [stopping, setStopping] = useState(false);
     const [resuming, setResuming] = useState<string | null>(null);
     const [settingsOpen, setSettingsOpen] = useState(false);
@@ -269,19 +285,31 @@ export function Chat({conversationId, owner, models, onActivity}: {
     const sendingChoice = pending
         ? models.find(model => model.provider === pending.provider && model.model === pending.model) : choice;
     const savedMessages = history?.messages ?? [];
-    const visibleMessages = pendingStop && frozen
-        ? [...savedMessages.filter(message => message.turnId !== pendingStop.turnId || message.role !== 'assistant'), ...frozen]
+    const frozenTurn = pendingStop?.turnId ?? (pending?.delivery === 'INTERRUPT_AND_SEND' ? pending.targetTurnId : undefined);
+    const visibleMessages = frozenTurn && frozen
+        ? [...savedMessages.filter(message => message.turnId !== frozenTurn || message.role !== 'assistant'), ...frozen]
         : savedMessages;
-    const messages = visibleMessages.filter(message => message.text.length > 0).sort((a, b) => a.sequence - b.sequence);
+    const queue = (history?.queue ?? []).filter(item => history?.turns.some(turn => turn.id === item.turnId && turn.state === 'QUEUED'));
+    const queuedIds = new Set(queue.map(item => item.turnId));
+    const messages = visibleMessages.filter(message => message.text.length > 0 && !queuedIds.has(message.turnId))
+        .sort((a, b) => a.sequence - b.sequence);
     const active = history?.turns.filter(turn => turn.state === 'QUEUED' || turn.state === 'RUNNING') ?? [];
+    const running = active.find(turn => turn.state === 'RUNNING');
     const notices = history?.turns.filter(turn => turn.state === 'FAILED' || turn.state === 'CANCELLED' || turn.state === 'INTERRUPTED') ?? [];
+    const steerChoice = models.find(model => model.provider === running?.provider && model.model === running.model);
+    const canChooseDelivery = Boolean(draft.trim() && choice && !pending && !pendingStop && !sending);
+    const stoppingToSend = pending?.delivery === 'INTERRUPT_AND_SEND';
+    const sendLabel = stoppingToSend ? (sending ? '正在确认停止并发送…' : '重试打断后发送')
+        : sending ? '发送中…' : pending ? '重试发送' : '发送';
 
     useEffect(() => {
         if (pending && history?.messages.some(message => message.clientMessageId === pending.clientMessageId)) {
             sessionStorage.removeItem(storageKey);
             setPending(null);
+            if (pending.delivery === 'INTERRUPT_AND_SEND') setFrozen(null);
             setDraft('');
             setRequiredToolResult(undefined);
+            setQuote(null);
             setFeedback('');
         }
     }, [history, pending, storageKey]);
@@ -293,23 +321,101 @@ export function Chat({conversationId, owner, models, onActivity}: {
         }
     }, [history]);
 
-    async function handleSend(event: FormEvent) {
+    useLayoutEffect(() => {
+        if (!focusMessage || didFocus.current === focusMessage || !history) return;
+        const target = scroller.current?.querySelector(`[data-message-id="${CSS.escape(focusMessage)}"]`);
+        if (target instanceof HTMLElement) {
+            didFocus.current = focusMessage;
+            followTail.current = false;
+            target.scrollIntoView({block: 'center'});
+            target.focus({preventScroll: true});
+        }
+    }, [history, focusMessage]);
+
+    async function branch(message: Message, text?: string) {
+        if (!choice || !message.revision || forking) return;
+        const input = {messageId: message.id, revision: message.revision,
+            provider: choice.provider, model: choice.model, text};
+        const signature = JSON.stringify(input);
+        if (forkRequest.current?.signature !== signature) forkRequest.current = {signature, operationId: crypto.randomUUID()};
+        setForking(true);
+        setFeedback('');
+        try {
+            const result = await post<{conversationId: string}>(`/conversations/${conversationId}/fork`,
+                {...input, operationId: forkRequest.current.operationId});
+            onActivity();
+            navigate(result.conversationId);
+        } catch (failure) {
+            setFeedback(errorMessage(failure));
+        } finally {
+            setForking(false);
+        }
+    }
+
+    function chooseQuote() {
+        const element = selection.current;
+        if (!selecting?.revision || !element || element.selectionStart === element.selectionEnd) {
+            setFeedback('请先在原文中选中一段文字');
+            return;
+        }
+        const {selectionStart: start, selectionEnd: end} = element;
+        setQuote({ref: {messageId: selecting.id, revision: selecting.revision, start, end},
+            preview: selecting.text.slice(start, end)});
+        setFeedback('');
+        setSelecting(null);
+    }
+
+    async function organize(action: 'archive' | 'unarchive' | 'delete') {
+        if (action === 'delete' && !window.confirm('删除这段普通聊天？它将从历史和搜索结果中移除。')) return;
+        try {
+            await post(`/conversations/${conversationId}/organize`, {action});
+            onActivity();
+            if (action === 'delete') goHome();
+            else reload();
+        } catch (failure) {
+            setFeedback(errorMessage(failure));
+        }
+    }
+
+    function handleSend(event: FormEvent) {
         event.preventDefault();
-        if (submitLock.current || (!pending && (!draft.trim() || !choice))) return;
+        void send();
+    }
+
+    async function send(delivery?: Delivery) {
+        const model = delivery === 'STEER' ? steerChoice : choice;
+        if (submitLock.current || pendingStop || (!pending && (!draft.trim() || !model))) return;
+        if ((delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND') && !running) return;
+        const targetTurnId = delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND' ? running?.id : undefined;
+        const snapshot = rendered.current;
+        const renderedThrough = delivery === 'INTERRUPT_AND_SEND'
+            ? snapshot?.turns.find(item => item.id === targetTurnId)?.cursor ?? 0 : undefined;
         const input = pending ?? {
-            provider: choice.provider, model: choice.model, clientMessageId: crypto.randomUUID(), text: draft, requiredToolResult,
+            provider: model!.provider, model: model!.model, clientMessageId: crypto.randomUUID(), text: draft,
+            requiredToolResult, quote: quote?.ref, delivery, targetTurnId, renderedThrough,
         };
+        if (!pending && delivery === 'INTERRUPT_AND_SEND') {
+            setFrozen(snapshot?.messages.filter(message => message.turnId === targetTurnId && message.role === 'assistant') ?? []);
+        }
         submitLock.current = true;
         setPending(input);
         setSending(true);
         setFeedback('');
+        const replaces = input.delivery === 'INTERRUPT_AND_SEND';
         try {
             sessionStorage.setItem(storageKey, JSON.stringify(input));
             await post(`/conversations/${conversationId}/turns`, input);
+            if (replaces) {
+                const view = await api<{turn: Turn; replies: Message[]; tools: ToolProgress[]}>(`/turns/${input.targetTurnId}`)
+                    .catch(() => undefined);
+                if (view) replaceTurn(view);
+                setFrozen(null);
+            }
             sessionStorage.removeItem(storageKey);
             setDraft('');
             setPending(null);
             setRequiredToolResult(undefined);
+            setQuote(null);
             followTail.current = true;
             changed();
             onActivity();
@@ -317,7 +423,9 @@ export function Chat({conversationId, owner, models, onActivity}: {
             if (failure instanceof ApiError && failure.status >= 400 && failure.status < 500) {
                 sessionStorage.removeItem(storageKey);
                 setPending(null);
+                if (replaces) setFrozen(null);
                 setFeedback(errorMessage(failure));
+                reload();
             } else {
                 setFeedback('还没拿到发送回执，可以安全重试。');
                 reload();
@@ -325,6 +433,26 @@ export function Chat({conversationId, owner, models, onActivity}: {
         } finally {
             submitLock.current = false;
             setSending(false);
+        }
+    }
+
+    async function updateQueue(item: QueueItem, action: 'EDIT' | 'REMOVE' | 'UP' | 'DOWN', neighborId?: string) {
+        if (queueLock.current) return;
+        queueLock.current = true;
+        setQueueBusy(true);
+        setFeedback('');
+        try {
+            await post(`/conversations/${conversationId}/queue/${item.messageId}`,
+                {action, version: item.version, neighborId, text: action === 'EDIT' ? queueEdit?.text : undefined});
+            if (queueEdit?.item.messageId === item.messageId) setQueueEdit(null);
+            changed();
+        } catch (failure) {
+            setFeedback(errorMessage(failure));
+            if (failure instanceof ApiError && failure.status === 409) setQueueEdit(null);
+            changed();
+        } finally {
+            queueLock.current = false;
+            setQueueBusy(false);
         }
     }
 
@@ -372,7 +500,7 @@ export function Chat({conversationId, owner, models, onActivity}: {
     }, [pendingStop]);
 
     function stop(turn: Turn) {
-        if (pendingStop) return;
+        if (pendingStop || pending?.delivery === 'INTERRUPT_AND_SEND') return;
         const snapshot = rendered.current;
         const input = {turnId: turn.id, renderedThrough: snapshot?.turns.find(item => item.id === turn.id)?.cursor ?? 0};
         setFrozen(snapshot?.messages.filter(message => message.turnId === turn.id && message.role === 'assistant') ?? []);
@@ -402,7 +530,15 @@ export function Chat({conversationId, owner, models, onActivity}: {
         <>
             <div className="thread-heading">
                 <h1>{history?.conversation.title ?? '对话'}</h1>
-                {choice && <button type="button" onClick={() => setSettingsOpen(true)}>执行设置</button>}
+                <div className="thread-actions">
+                    {history?.conversation.entry === 'CHAT' && <>
+                        <button type="button" onClick={() => void organize(history.archived ? 'unarchive' : 'archive')}>
+                            {history.archived ? '取消归档' : '归档'}
+                        </button>
+                        <button type="button" onClick={() => void organize('delete')}>删除对话</button>
+                    </>}
+                    {choice && <button type="button" onClick={() => setSettingsOpen(true)}>执行设置</button>}
+                </div>
             </div>
             {settingsOpen && choice && <RuntimeSettings choice={choice} onClose={() => setSettingsOpen(false)}/>}
             <div className="thread-scroll" ref={scroller} onScroll={event => {
@@ -410,6 +546,8 @@ export function Chat({conversationId, owner, models, onActivity}: {
                 followTail.current = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
             }}>
                 <section className="thread" aria-label="对话记录">
+                    {history?.parent && <button type="button" className="branch-origin"
+                        onClick={() => navigate(history.parent!.conversationId, history.parent!.messageId)}>查看原对话</button>}
                     {error && <div className="notice" role="alert">{error} <button onClick={reload}>重新加载</button></div>}
                     {!history && !error && <p className="empty" role="status">正在打开对话…</p>}
                     {history && !messages.length && !active.length && !notices.length &&
@@ -417,16 +555,41 @@ export function Chat({conversationId, owner, models, onActivity}: {
                     {messages.map((message, index) => {
                         const turn = history?.turns.find(item => item.id === message.turnId);
                         const closesTurn = !messages.slice(index + 1).some(item => item.turnId === message.turnId);
+                        const settled = turn && !['RUNNING', 'QUEUED'].includes(turn.state);
+                        const regular = history?.conversation.entry === 'CHAT';
                         return <div key={message.id}>
-                            <article className={`message ${message.role}`} data-message-id={message.id}>
+                            <article className={`message ${message.role}`} data-message-id={message.id} tabIndex={-1}>
                                 <div className="speaker">{message.role === 'user' ? '你' : 'LinkMind'}</div>
                                 <div className="message-text">{message.text}</div>
                                 {message.role === 'user' && <div className="message-status">{messageStatus(message, turn)}</div>}
+                                {settled && regular && message.revision && <div className="message-actions">
+                                    {message.role === 'user' && <button type="button" disabled={forking}
+                                        onClick={() => setEditing({message, text: message.text})}>修改消息</button>}
+                                    {message.role === 'assistant' && turn.reason !== 'FORK_SEED' && <button type="button" disabled={forking}
+                                        onClick={() => void branch(message)}>重新生成</button>}
+                                    <button type="button" disabled={pending !== null}
+                                        onClick={() => setSelecting(message)}>引用选区</button>
+                                </div>}
+                                {editing?.message.id === message.id && <div className="message-editor">
+                                    <label htmlFor="edit-message">修改内容</label>
+                                    <textarea id="edit-message" value={editing.text} rows={4} maxLength={20000}
+                                        onChange={event => setEditing({...editing, text: event.target.value})}/>
+                                    <button disabled={forking || !editing.text.trim()} onClick={() => void branch(message, editing.text)}>
+                                        从修改处继续
+                                    </button>
+                                    <button onClick={() => setEditing(null)}>取消修改</button>
+                                </div>}
+                                {selecting?.id === message.id && <div className="message-editor">
+                                    <label htmlFor="quote-original">选择原文</label>
+                                    <textarea id="quote-original" readOnly ref={selection} rows={5} value={message.text}/>
+                                    <button onClick={chooseQuote}>引用所选文字</button>
+                                    <button onClick={() => setSelecting(null)}>取消引用</button>
+                                </div>}
                             </article>
                             {closesTurn && history?.tools?.filter(tool => tool.turnId === message.turnId)
                                 .map(tool => <div key={tool.operationId} className="tool-status" data-operation-id={tool.operationId}>
                                     <span role="status">{toolStatus(tool)}</span>
-                                    {tool.state === 'SUCCEEDED' && tool.tool !== 'read_conversation_source' && <button type="button" disabled={pending !== null}
+                                    {tool.state === 'SUCCEEDED' && ['lookup_rooms', 'reserve_room'].includes(tool.tool) && <button type="button" disabled={pending !== null}
                                         aria-pressed={requiredToolResult === tool.operationId}
                                         onClick={() => setRequiredToolResult(tool.operationId)}>带入这条回执</button>}
                                 </div>)}
@@ -441,7 +604,7 @@ export function Chat({conversationId, owner, models, onActivity}: {
                     })}
                     {notices.filter(turn => turn.state === 'INTERRUPTED').map(turn => <div key={turn.id} className="active-turn">
                         <span role="status">{history?.turns.some(item => item.resumedFrom === turn.id)
-                            ? '已创建恢复轮次' : reasons.WORKER_INTERRUPTED}</span>
+                            ? '已创建恢复轮次' : reasons[turn.reason ?? 'WORKER_INTERRUPTED']}</span>
                         {!history?.turns.some(item => item.resumedFrom === turn.id) &&
                             <button type="button" disabled={resuming !== null} onClick={() => void resume(turn)}>
                                 {resuming === turn.id ? '正在恢复…' : '恢复本轮'}
@@ -454,14 +617,44 @@ export function Chat({conversationId, owner, models, onActivity}: {
                         <button type="button" disabled={stopping} onClick={() => void confirmStop(pendingStop)}>重试停止</button>
                     </div>}
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
+                    {history?.conversation.entry === 'MAIN' && <WorkItems conversationId={conversationId}/>}
                     <div className="active-turns">
-                        {active.map(turn => <div key={turn.id} className="active-turn" data-turn-id={turn.id}>
+                        {active.filter(turn => !queuedIds.has(turn.id)).map(turn => <div key={turn.id} className="active-turn" data-turn-id={turn.id}>
                             <span role="status">{turn.state === 'RUNNING' ? '正在生成' : '排队中'} · {turn.model}</span>
-                            <button type="button" disabled={pendingStop !== null} onClick={() => stop(turn)}>
+                            <button type="button" disabled={pendingStop !== null || pending?.delivery === 'INTERRUPT_AND_SEND'} onClick={() => stop(turn)}>
                                 {turn.state === 'QUEUED' ? '取消排队' : '停止生成'}
                             </button>
                         </div>)}
                     </div>
+                    {queue.length > 0 && <section aria-label="待发送队列" className="pending-queue">
+                        <h2>待发送队列</h2>
+                        <ol>
+                            {queue.map((item, index) => <li key={item.messageId} data-queue-message-id={item.messageId}>
+                                {queueEdit?.item.messageId === item.messageId ? <>
+                                    <textarea aria-label="编辑排队消息" value={queueEdit.text} rows={2} maxLength={20000}
+                                        onChange={event => setQueueEdit({...queueEdit, text: event.target.value})}/>
+                                    <div className="queue-actions">
+                                        <button type="button" disabled={queueBusy || !queueEdit.text.trim()}
+                                            onClick={() => void updateQueue(queueEdit.item, 'EDIT')}>保存</button>
+                                        <button type="button" onClick={() => setQueueEdit(null)}>取消编辑</button>
+                                    </div>
+                                </> : <>
+                                    <div className="message-text">{item.text}</div>
+                                    <div className="queue-actions">
+                                        <span className="muted">{item.model}</span>
+                                        <button type="button" disabled={queueBusy}
+                                            onClick={() => setQueueEdit({item, text: item.text})}>编辑</button>
+                                        <button type="button" disabled={queueBusy || index === 0}
+                                            onClick={() => void updateQueue(item, 'UP', queue[index - 1]?.messageId)}>上移</button>
+                                        <button type="button" disabled={queueBusy || index === queue.length - 1}
+                                            onClick={() => void updateQueue(item, 'DOWN', queue[index + 1]?.messageId)}>下移</button>
+                                        <button type="button" disabled={queueBusy}
+                                            onClick={() => void updateQueue(item, 'REMOVE')}>撤回</button>
+                                    </div>
+                                </>}
+                            </li>)}
+                        </ol>
+                    </section>}
                 </section>
             </div>
             <form className="composer" onSubmit={handleSend}>
@@ -469,6 +662,10 @@ export function Chat({conversationId, owner, models, onActivity}: {
                 <textarea id="message" placeholder="输入消息…" value={draft} maxLength={20000} rows={3}
                     onChange={event => setDraft(event.target.value)} disabled={pending !== null}/>
                 {feedback && <p className="form-error" role="alert">{feedback}</p>}
+                {quote && <div className="tool-status">
+                    <span>已引用选区{quote.preview ? ` · ${quote.preview.slice(0, 120)}` : ''}</span>
+                    <button type="button" disabled={pending !== null} onClick={() => setQuote(null)}>移除引用</button>
+                </div>}
                 {!models.length && <p className="muted">请在后端配置至少一个文本模型。</p>}
                 {sendingChoice?.cloud &&
                     <p className="muted" id="model-disclosure">本轮会将允许使用的对话内容发送给所选云模型。</p>}
@@ -487,10 +684,17 @@ export function Chat({conversationId, owner, models, onActivity}: {
                             {models.map((model, index) => <option key={index} value={index}>{model.provider} · {model.model}</option>)}
                         </select>
                     </label>
-                    <button className="primary" type="submit" disabled={sending || (!pending && (!choice || !draft.trim()))}>
-                        {sending ? '发送中…' : pending ? '重试发送' : '发送'}
+                    <button className="primary" type="submit" disabled={sending || pendingStop !== null || (!pending && (!choice || !draft.trim()))}>
+                        {sendLabel}
                     </button>
                 </div>
+                {active.length > 0 && !pending && <div role="group" aria-label="在途消息发送方式" className="delivery-actions">
+                    {running && <button type="button" disabled={!canChooseDelivery || !steerChoice}
+                        title={steerChoice ? `继续使用 ${steerChoice.model}` : undefined} onClick={() => void send('STEER')}>当轮改向</button>}
+                    <button type="button" disabled={!canChooseDelivery} onClick={() => void send('QUEUE')}>排队发送</button>
+                    {running && <button type="button" disabled={!canChooseDelivery}
+                        onClick={() => void send('INTERRUPT_AND_SEND')}>打断后发送</button>}
+                </div>}
             </form>
         </>
     );

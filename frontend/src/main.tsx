@@ -4,6 +4,7 @@ import {createRoot} from 'react-dom/client';
 import {api, ApiError, errorMessage, post} from './api';
 import type {AvailableModel, Conversation} from './api';
 import {Chat} from './Chat';
+import {HistorySearch} from './HistorySearch';
 import './styles.css';
 
 type Session = {owner: string};
@@ -95,6 +96,7 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
     const [conversations, setConversations] = useState<Conversation[]>([]);
     const [models, setModels] = useState<AvailableModel[]>([]);
     const [selected, setSelected] = useState(locationChat);
+    const [focusMessage, setFocusMessage] = useState(() => new URLSearchParams(location.search).get('message'));
     const [revision, setRevision] = useState(0);
     const [error, setError] = useState('');
     const [creating, setCreating] = useState(false);
@@ -109,7 +111,10 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
                 setMain(assistant);
                 setModels(choices);
             }).catch(failure => { if (!signal.aborted) setError(errorMessage(failure)); });
-        const pop = () => setSelected(locationChat());
+        const pop = () => {
+            setSelected(locationChat());
+            setFocusMessage(new URLSearchParams(location.search).get('message'));
+        };
         window.addEventListener('popstate', pop);
         return () => {
             window.removeEventListener('popstate', pop);
@@ -125,11 +130,14 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
         return () => controller.abort();
     }, [revision]);
 
-    function navigate(id: string) {
+    function navigate(id: string, message?: string | null) {
         const url = new URL(location.href);
         url.searchParams.set('chat', id);
-        if (locationChat() !== id) history.pushState(null, '', url);
+        if (message) url.searchParams.set('message', message);
+        else url.searchParams.delete('message');
+        if (url.href !== location.href) history.pushState(null, '', url);
         setSelected(id);
+        setFocusMessage(message ?? null);
         setSidebar(false);
     }
 
@@ -171,6 +179,7 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
         <aside id="workspace-sidebar" className={sidebar ? 'sidebar open' : 'sidebar'}>
             <div className="brand">LinkMind</div>
             <button className="new-chat" onClick={create} disabled={creating}>{creating ? '正在新建…' : '＋ 新建对话'}</button>
+            <HistorySearch open={navigate} revision={revision}/>
             <nav aria-label="会话列表">
                 {main && <button aria-current={current === main.id ? 'page' : undefined}
                     onClick={() => navigate(main.id)}>{main.title}</button>}
@@ -188,7 +197,8 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
         <main className="workspace-main">
             {error && <div className="workspace-error" role="alert">{error}</div>}
             {current && <Chat key={current} conversationId={current} owner={owner} models={models}
-                onActivity={() => setRevision(value => value + 1)}/>}
+                onActivity={() => setRevision(value => value + 1)} navigate={navigate} focusMessage={focusMessage}
+                goHome={() => {if (main) navigate(main.id);}}/>}
         </main>
     </div>;
 }
