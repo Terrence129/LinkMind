@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 root=$(pwd)
 mode=${1:---text}
 case "$mode" in
-    --text|--tools|--live|--catalog|--runtime|--compact-live) ;;
-    *) printf 'Usage: %s [--text|--tools|--live|--catalog|--runtime|--compact-live]\n' "$0" >&2; exit 2 ;;
+    --text|--tools|--live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live) ;;
+    *) printf 'Usage: %s [--text|--tools|--live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live]\n' "$0" >&2; exit 2 ;;
 esac
 if ! node scripts/replay-conversations.mjs --check-browser; then
     printf 'Replay requires Playwright and Chromium. From any directory, run:\n' >&2
@@ -83,7 +83,8 @@ start() {
     pids="$pids $last_pid"
 }
 
-jar="$root/backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar"
+jar="$logs/linkmind-backend.jar"
+cp "$root/backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar" "$jar"
 export LINKMIND_MODEL_URL="$LINKMIND_REPLAY_FIXTURE/v1/chat/completions"
 export LINKMIND_MODEL_PROTOCOL=compatible-text
 export LINKMIND_MODEL_PROVIDER=fixture
@@ -97,7 +98,7 @@ export LINKMIND_ALT_MODEL_KEY="$LINKMIND_MODEL_KEY"
 export LINKMIND_STREAM_IDLE_SECONDS=18
 export LINKMIND_TOOL_FIXTURE_ORIGIN=''
 profile=replay
-if [ "$mode" = --tools ] || [ "$mode" = --live ] || [ "$mode" = --runtime ] || [ "$mode" = --compact-live ]; then
+if [ "$mode" = --tools ] || [ "$mode" = --live ] || [ "$mode" = --runtime ] || [ "$mode" = --compact-live ] || [ "$mode" = --delivery ] || [ "$mode" = --delivery-live ] || [ "$mode" = --inflight ] || [ "$mode" = --inflight-live ]; then
     export LINKMIND_TOOL_FIXTURE_ORIGIN="$LINKMIND_REPLAY_FIXTURE"
     export LINKMIND_MODEL_PROTOCOL=openai-responses
     export LINKMIND_MODEL_URL="$LINKMIND_REPLAY_FIXTURE/v1/responses"
@@ -107,7 +108,10 @@ if [ "$mode" = --tools ] || [ "$mode" = --live ] || [ "$mode" = --runtime ] || [
     export LINKMIND_MAX_STEPS=8
     export LINKMIND_TURN_TIMEOUT_SECONDS=12
 fi
-if [ "$mode" = --live ] || [ "$mode" = --compact-live ]; then
+if [ "$mode" = --delivery ] && [ "${LINKMIND_REPLAY_PART:-}" = work-controls ]; then
+    export LINKMIND_TURN_TIMEOUT_SECONDS=75 LINKMIND_STREAM_IDLE_SECONDS=75
+fi
+if [ "$mode" = --live ] || [ "$mode" = --compact-live ] || [ "$mode" = --delivery-live ] || [ "$mode" = --inflight-live ]; then
     : "${OPENAI_API_KEY:?Set OPENAI_API_KEY}"
     : "${DEEPSEEK_API_KEY:?Set DEEPSEEK_API_KEY}"
     : "${LINKMIND_OPENAI_MODEL:?Set LINKMIND_OPENAI_MODEL}"
@@ -122,6 +126,10 @@ if [ "$mode" = --live ] || [ "$mode" = --compact-live ]; then
     export LINKMIND_STREAM_IDLE_SECONDS=90
     export LINKMIND_TURN_TIMEOUT_SECONDS=300
     export LINKMIND_MODEL_TRACE="$logs/model-requests.ndjson"
+fi
+
+if [ "$mode" = --delivery-live ]; then
+    export LINKMIND_REPLAY_EOF_MARKER="接续-$(openssl rand -hex 10)"
 fi
 
 if [ "$mode" = --runtime ]; then
@@ -197,6 +205,8 @@ if [ "$mode" = --runtime ]; then
 fi
 case "$mode" in
     --runtime|--compact-live) node scripts/replay-runtime.mjs "$mode" ;;
+    --inflight|--inflight-live) node scripts/replay-inflight.mjs "$mode" ;;
+    --delivery|--delivery-live) node scripts/replay-delivery.mjs "$mode" ;;
     --text) node scripts/replay-conversations.mjs ;;
     --catalog) node scripts/replay-model-catalog.mjs ;;
     *) node scripts/replay-model-tools.mjs "$mode" ;;

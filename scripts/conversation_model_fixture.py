@@ -16,6 +16,7 @@ class Replay:
         self.key = key
         self.condition = Condition()
         self.plans = defaultdict(deque)
+        self.rules = defaultdict(list)
         self.tools = deque()
         self.reservations = deque()
         self.gates = set()
@@ -98,6 +99,8 @@ class Handler(BaseHTTPRequestHandler):
             match body["action"]:
                 case "plan":
                     self.replay.plans[body["model"]].append(body["actions"])
+                case "match":
+                    self.replay.rules[body["model"]].append(body)
                 case "tool":
                     self.replay.tools.append(body)
                 case "reservation":
@@ -114,7 +117,14 @@ class Handler(BaseHTTPRequestHandler):
             item = self.replay.record("model", body)
             item["path"] = self.path
             plans = self.replay.plans[body["model"]]
-            actions = plans.popleft() if plans else (self.responses_default(body) if self.path == "/v1/responses" else [
+            rules = self.replay.rules[body["model"]]
+            serialized = json.dumps(body, ensure_ascii=False)
+            rule = next((rule for rule in rules
+                         if all(term in serialized for term in rule["include"])
+                         and not any(term in serialized for term in rule.get("exclude", []))), None)
+            if rule:
+                rules.remove(rule)
+            actions = rule["actions"] if rule else plans.popleft() if plans else (self.responses_default(body) if self.path == "/v1/responses" else [
                 {"text": "本机回放收到："}, {"delay": 0.9},
                 {"text": body["messages"][-1]["content"]},
                 {"finish": "stop"}, {"usage": {"prompt_tokens": 4, "completion_tokens": 3}}, {"done": True},
