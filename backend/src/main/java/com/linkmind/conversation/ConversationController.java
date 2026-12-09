@@ -1,0 +1,163 @@
+package com.linkmind.conversation;
+
+import com.linkmind.conversation.ConversationStore.*;
+import com.linkmind.local.LocalAccess;
+import com.linkmind.model.ModelCatalog;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.dao.DataAccessException;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
+import tools.jackson.databind.ObjectMapper;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/api")
+public class ConversationController {
+    private final ConversationStore store;
+    private final ConversationSchema schema;
+    private final LocalAccess access;
+    private final ModelCatalog models;
+    private final ObjectMapper json;
+
+    public ConversationController(ConversationStore store, ConversationSchema schema, LocalAccess access,
+                                  ModelCatalog models, ObjectMapper json) {
+        this.store = store;
+        this.schema = schema;
+        this.access = access;
+        this.models = models;
+        this.json = json;
+    }
+
+    @GetMapping("/models")
+    List<ModelCatalog.Choice> models(HttpServletRequest request) {
+        access.requireOwner(request);
+        return models.choices();
+    }
+
+    @GetMapping("/conversations")
+    List<Conversation> conversations(HttpServletRequest request) {
+        return store.list(owner(request));
+    }
+
+    @PostMapping("/conversations")
+    @ResponseStatus(HttpStatus.CREATED)
+    Conversation create(HttpServletRequest request) {
+        return store.create(owner(request));
+    }
+
+    @PostMapping("/conversations/main")
+    Conversation main(HttpServletRequest request) {
+        return store.main(owner(request));
+    }
+
+    @GetMapping("/conversations/{id}/messages")
+    History history(HttpServletRequest request, @PathVariable UUID id) {
+        return store.history(owner(request), id);
+    }
+
+    @PostMapping(value = "/conversations/{id}/turns", consumes = MediaType.APPLICATION_JSON_VALUE)
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    Receipt submit(HttpServletRequest request, @PathVariable UUID id, @RequestBody Submission input) {
+        return store.submit(owner(request), id, input);
+    }
+
+    @GetMapping("/turns/{id}")
+    TurnView turn(HttpServletRequest request, @PathVariable UUID id) {
+        return store.view(owner(request), id);
+    }
+
+    @PostMapping("/turns/{id}/cancel")
+    Snapshot cancel(HttpServletRequest request, @PathVariable UUID id) {
+        return store.cancel(owner(request), id);
+    }
+
+    @GetMapping(value = "/turns/{id}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    ResponseEntity<StreamingResponseBody> subscribe(HttpServletRequest request, HttpServletResponse response,
+                                                    @PathVariable UUID id, @RequestParam(defaultValue = "0") long after,
+                                                    @RequestHeader(value = "Last-Event-ID", required = false) Long resumed) {
+        String owner = owner(request);
+        Snapshot snapshot = store.ownedTurn(owner, id);
+        long cursor = resumed == null ? after : resumed;
+        if (cursor < 0 || cursor > snapshot.cursor()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "事件游标无效");
+        }
+        if (cursor == snapshot.cursor() && snapshot.terminal()) {
+            return ResponseEntity.noContent().build();
+        }
+
+        var session = request.getSession(false);
+        return ResponseEntity.ok().header("X-Accel-Buffering", "no")
+                .contentType(MediaType.TEXT_EVENT_STREAM)
+                .body(output -> {
+                    try {
+                        send(output, response, "retry: 700\n\n");
+                        long lastSeen = cursor;
+                        long streamEnd = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+                        long heartbeat = System.nanoTime();
+                        while (System.nanoTime() < streamEnd && owner.equals(access.owner(session))) {
+                            List<Event> batch = store.events(id, lastSeen);
+                            for (Event event : batch) {
+                                send(output, response, "id: " + event.sequence() + "\ndata: " + json.writeValueAsString(event) + "\n\n");
+                                lastSeen = event.sequence();
+                                if (event.kind().equals("terminal")) {
+                                    return;
+                                }
+                            }
+                            if (batch.isEmpty()) {
+                                if (System.nanoTime() >= heartbeat) {
+                                    send(output, response, ": keepalive\n\n");
+                                    heartbeat = System.nanoTime() + Duration.ofSeconds(4).toNanos();
+                                }
+                                Thread.sleep(125);
+                            }
+                        }
+                    } catch (InterruptedException shutdown) {
+                        Thread.currentThread().interrupt();
+                    } catch (IOException | DataAccessException disconnected) {
+                        // The next connection resumes from the last event the browser received.
+                    }
+                });
+    }
+
+    private String owner(HttpServletRequest request) {
+        String owner = access.requireOwner(request);
+        try {
+            schema.ensureReady();
+        } catch (org.flywaydb.core.api.FlywayException unavailable) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "对话数据库暂不可用");
+        }
+        return owner;
+    }
+
+    private static void send(OutputStream output, HttpServletResponse response, String value) throws IOException {
+        output.write(value.getBytes(StandardCharsets.UTF_8));
+        // Spring MVC can wrap the body in a non-flushing stream. Commit each SSE frame at the servlet.
+        response.flushBuffer();
+    }
+
+    @RestControllerAdvice(basePackages = "com.linkmind")
+    static class ApiErrors {
+        @ExceptionHandler(ResponseStatusException.class)
+        ResponseEntity<Map<String, String>> expected(ResponseStatusException error) {
+            String message = error.getReason() == null ? "请求失败" : error.getReason();
+            return ResponseEntity.status(error.getStatusCode()).contentType(MediaType.APPLICATION_JSON).body(Map.of("message", message));
+        }
+
+        @ExceptionHandler(DataAccessException.class)
+        ResponseEntity<Map<String, String>> unavailable() {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).contentType(MediaType.APPLICATION_JSON).body(Map.of("message", "对话数据库暂不可用"));
+        }
+    }
+}

@@ -1,0 +1,240 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.linkmind.conversation.ConversationMapper">
+    <resultMap id="conversation" type="com.linkmind.conversation.ConversationStore$Conversation">
+        <constructor>
+            <idArg column="id" javaType="java.util.UUID"/>
+            <arg column="entry" javaType="string"/>
+            <arg column="title" javaType="string"/>
+            <arg column="updated_at" javaType="java.time.OffsetDateTime"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="message" type="com.linkmind.conversation.ConversationStore$Message">
+        <constructor>
+            <idArg column="id" javaType="java.util.UUID"/>
+            <arg column="turn_id" javaType="java.util.UUID"/>
+            <arg column="sequence" javaType="_long"/>
+            <arg column="role" javaType="string"/>
+            <arg column="text" javaType="string"/>
+            <arg column="model_step" javaType="integer"/>
+            <arg column="client_message_id" javaType="java.util.UUID"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="snapshot" type="com.linkmind.conversation.ConversationStore$Snapshot">
+        <constructor>
+            <idArg column="id" javaType="java.util.UUID"/>
+            <arg column="conversation_id" javaType="java.util.UUID"/>
+            <arg column="provider" javaType="string"/>
+            <arg column="model" javaType="string"/>
+            <arg column="state" javaType="string"/>
+            <arg column="reason" javaType="string"/>
+            <arg column="event_sequence" javaType="_long"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="event" type="com.linkmind.conversation.ConversationMapper$EventRow">
+        <constructor>
+            <arg column="sequence" javaType="_long"/>
+            <arg column="kind" javaType="string"/>
+            <arg column="payload" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="existingMessage" type="com.linkmind.conversation.ConversationMapper$ExistingMessage">
+        <constructor>
+            <idArg column="id" javaType="java.util.UUID"/>
+            <arg column="turn_id" javaType="java.util.UUID"/>
+            <arg column="text" javaType="string"/>
+            <arg column="provider" javaType="string"/>
+            <arg column="model" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="claimedTurn" type="com.linkmind.conversation.ConversationMapper$ClaimedTurn">
+        <constructor>
+            <idArg column="id" javaType="java.util.UUID"/>
+            <arg column="provider" javaType="string"/>
+            <arg column="model" javaType="string"/>
+            <arg column="configuration" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <select id="listConversations" resultMap="conversation">
+        SELECT id, entry, title, updated_at FROM conversation WHERE owner_id = #{owner}
+        ORDER BY updated_at DESC, id
+    </select>
+
+    <select id="insertChat" resultMap="conversation" affectData="true" flushCache="true">
+        INSERT INTO conversation (id, owner_id, entry, title) VALUES (#{id}, #{owner}, 'CHAT', '新对话')
+        RETURNING id, entry, title, updated_at
+    </select>
+
+    <insert id="insertMainIfMissing">
+        INSERT INTO conversation (id, owner_id, entry, title) VALUES (#{id}, #{owner}, 'MAIN', '私人助手')
+        ON CONFLICT (owner_id) WHERE entry = 'MAIN' DO NOTHING
+    </insert>
+
+    <select id="findMain" resultMap="conversation">
+        SELECT id, entry, title, updated_at FROM conversation WHERE owner_id = #{owner} AND entry = 'MAIN'
+    </select>
+
+    <select id="findOwnedConversation" resultMap="conversation">
+        SELECT id, entry, title, updated_at FROM conversation WHERE id = #{id} AND owner_id = #{owner}
+        <if test="lock">FOR UPDATE</if>
+    </select>
+
+    <select id="listMessages" resultMap="message">
+        SELECT id, turn_id, sequence, role, text, model_step, client_message_id
+        FROM conversation_message WHERE conversation_id = #{conversationId} ORDER BY sequence
+    </select>
+
+    <select id="listTurns" resultMap="snapshot">
+        SELECT id, conversation_id, provider, model, state, reason, event_sequence
+        FROM conversation_turn WHERE conversation_id = #{conversationId} ORDER BY first_sequence
+    </select>
+
+    <select id="listReplies" resultMap="message">
+        SELECT id, turn_id, sequence, role, text, model_step, client_message_id
+        FROM conversation_message WHERE turn_id = #{turnId} AND role = 'assistant' ORDER BY sequence
+    </select>
+
+    <select id="findOwnedTurn" resultMap="snapshot">
+        SELECT t.id, t.conversation_id, t.provider, t.model, t.state, t.reason, t.event_sequence
+        FROM conversation_turn t JOIN conversation c ON c.id = t.conversation_id
+        WHERE t.id = #{turnId} AND c.owner_id = #{owner}
+    </select>
+
+    <select id="listEvents" resultMap="event">
+        SELECT sequence, kind, payload FROM conversation_event
+        WHERE turn_id = #{turnId} AND sequence &gt; #{after} ORDER BY sequence LIMIT 100
+    </select>
+
+    <select id="findSubmittedMessage" resultMap="existingMessage">
+        SELECT m.id, m.turn_id, m.text, t.provider, t.model
+        FROM conversation_message m JOIN conversation_turn t ON t.id = m.turn_id
+        WHERE m.conversation_id = #{conversationId} AND m.client_message_id = #{clientId}
+    </select>
+
+    <select id="findPendingTail" resultMap="snapshot">
+        SELECT id, conversation_id, provider, model, state, reason, event_sequence
+        FROM conversation_turn WHERE conversation_id = #{conversationId} AND state IN ('QUEUED', 'RUNNING')
+        ORDER BY first_sequence DESC LIMIT 1
+    </select>
+
+    <update id="updateTitle">
+        UPDATE conversation SET title = #{title} WHERE id = #{id}
+    </update>
+
+    <update id="cancelUnfinishedCalls">
+        UPDATE conversation_model_call SET reason = #{reason}, finished_at = now()
+        WHERE turn_id = #{turnId} AND finished_at IS NULL
+    </update>
+
+    <select id="lockNextQueuedConversation" resultType="java.util.UUID">
+        SELECT c.id FROM conversation c JOIN conversation_turn t ON t.conversation_id = c.id
+        WHERE c.owner_id IN
+        <foreach collection="owners" item="owner" open="(" separator="," close=")">
+            #{owner}
+        </foreach>
+          AND t.state = 'QUEUED'
+          AND NOT EXISTS (SELECT 1 FROM conversation_turn r WHERE r.conversation_id = c.id AND r.state = 'RUNNING')
+        ORDER BY t.created_at, t.first_sequence, t.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
+    </select>
+
+    <select id="claimNextTurn" resultMap="claimedTurn" affectData="true" flushCache="true">
+        UPDATE conversation_turn SET state = 'RUNNING'
+        WHERE id = (SELECT t.id FROM conversation_turn t
+            WHERE t.conversation_id = #{conversationId} AND t.state = 'QUEUED'
+              AND NOT EXISTS (SELECT 1 FROM conversation_turn r
+                              WHERE r.conversation_id = #{conversationId} AND r.state = 'RUNNING')
+            ORDER BY t.first_sequence LIMIT 1)
+        RETURNING id, provider, model, configuration
+    </select>
+
+    <select id="lastMessageSequence" resultType="long">
+        SELECT last_sequence FROM conversation WHERE id = #{conversationId}
+    </select>
+
+    <select id="listModelContext" resultMap="message">
+        SELECT m.id, m.turn_id, m.sequence, m.role, m.text, m.model_step, m.client_message_id
+        FROM conversation_message m JOIN conversation_turn t ON t.id = m.turn_id
+        WHERE m.conversation_id = #{conversationId} AND m.sequence &lt;= #{cutoff} AND m.text &lt;&gt; ''
+          AND (t.id = #{turnId} OR (t.first_sequence &lt; (SELECT first_sequence FROM conversation_turn WHERE id = #{turnId})
+                AND (t.state &lt;&gt; 'CANCELLED' OR m.role = 'assistant' OR m.model_step IS NOT NULL)))
+        ORDER BY t.first_sequence, m.sequence
+    </select>
+
+    <select id="nextCallSequence" resultType="integer" affectData="true" flushCache="true">
+        UPDATE conversation_turn SET call_sequence = call_sequence + 1 WHERE id = #{turnId} RETURNING call_sequence
+    </select>
+
+    <insert id="insertModelCall">
+        INSERT INTO conversation_model_call (turn_id, sequence, purpose, input_cutoff, message_ids, assistant_message_id)
+        VALUES (#{turnId}, #{sequence}, #{purpose}, #{cutoff}, CAST(#{messageIds} AS jsonb), #{assistantId})
+    </insert>
+
+    <update id="markCallAccepted">
+        UPDATE conversation_model_call SET accepted_at = now() WHERE turn_id = #{turnId} AND sequence = #{step}
+    </update>
+
+    <select id="markUserMessagesConsumed" resultType="java.util.UUID" affectData="true" flushCache="true">
+        UPDATE conversation_message SET model_step = #{step}
+        WHERE turn_id = #{turnId} AND role = 'user' AND sequence &lt;= #{cutoff} AND model_step IS NULL
+        RETURNING id
+    </select>
+
+    <update id="appendMessageText">
+        UPDATE conversation_message SET text = text || #{text} WHERE id = #{id}
+    </update>
+
+    <update id="finishCall">
+        UPDATE conversation_model_call
+        SET reason = #{reason}, usage = CAST(#{usage,jdbcType=VARCHAR} AS jsonb), finished_at = now()
+        WHERE turn_id = #{turnId} AND sequence = #{step}
+    </update>
+
+    <select id="hasFollowUp" resultType="boolean">
+        SELECT EXISTS (SELECT 1 FROM conversation_message
+                       WHERE turn_id = #{turnId} AND role = 'user' AND sequence &gt; #{cutoff})
+    </select>
+
+    <insert id="insertTurn">
+        INSERT INTO conversation_turn (id, conversation_id, entry, first_sequence, provider, model, configuration, state)
+        VALUES (#{id}, #{conversationId}, #{entry}, #{sequence}, #{provider}, #{model},
+                CAST(#{configuration} AS jsonb), 'QUEUED')
+    </insert>
+
+    <select id="lockConversation" resultType="java.util.UUID">
+        SELECT id FROM conversation WHERE id = #{id} FOR UPDATE
+    </select>
+
+    <select id="nextMessageSequence" resultType="long" affectData="true" flushCache="true">
+        UPDATE conversation SET last_sequence = last_sequence + 1, updated_at = now()
+        WHERE id = #{conversationId} RETURNING last_sequence
+    </select>
+
+    <select id="insertMessage" resultMap="message" affectData="true" flushCache="true">
+        INSERT INTO conversation_message (id, conversation_id, turn_id, sequence, role, client_message_id, text)
+        VALUES (#{id}, #{conversationId}, #{turnId}, #{sequence}, #{role}, #{clientId,jdbcType=OTHER}, #{text})
+        RETURNING id, turn_id, sequence, role, text, model_step, client_message_id
+    </select>
+
+    <select id="isRunning" resultType="boolean">
+        SELECT state = 'RUNNING' FROM conversation_turn WHERE id = #{turnId}
+    </select>
+
+    <update id="endTurn">
+        UPDATE conversation_turn SET state = #{state}, reason = #{reason} WHERE id = #{turnId}
+    </update>
+
+    <select id="nextEventSequence" resultType="long" affectData="true" flushCache="true">
+        UPDATE conversation_turn SET event_sequence = event_sequence + 1 WHERE id = #{turnId} RETURNING event_sequence
+    </select>
+
+    <insert id="insertEvent">
+        INSERT INTO conversation_event (turn_id, sequence, kind, payload)
+        VALUES (#{turnId}, #{sequence}, #{kind}, CAST(#{payload} AS jsonb))
+    </insert>
+</mapper>
