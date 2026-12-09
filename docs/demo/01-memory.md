@@ -1,6 +1,6 @@
 # LinkMind 记忆模块技术设计与验收
 
-[返回 Demo 总计划](README.md) · [产品决策](../product-decisions.md#记忆和身份) · [后端架构](../backend-architecture.md#记忆设计优先)
+[分步实现计划](01-memory-implementation.md) · [返回 Demo 总计划](README.md) · [产品决策](../product-decisions.md#记忆和身份) · [后端架构](../backend-architecture.md#记忆设计优先)
 
 用户在普通对话里随口提到一个偏好，下次聊到相关事情时，Agent 能自然用上，即使换了会话或模型。用户可以在对话里查看出处、纠正或忘掉这条记忆。到了群里，Agent 只用这个群获准知道的内容，群友也能继续正常协作。
 

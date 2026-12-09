@@ -4,11 +4,11 @@
 
 # 范围和技术基线
 
-**已定：** 前后端分离；一个对话主页面；Spring Boot 后端；PostgreSQL 数据库；MyBatis 系列持久层；主配置使用 application.properties；DeepSeek 和 OpenAI 首版都接、可切换；本机运行；记忆模块优先，导入格式与来源后定；普通微信群真实代回复是 Demo 必选；通用连接器先留边界。
+**已定：** 前后端分离；持续助手和普通多会话两个入口共用一套 Java Runtime；Spring Boot 后端；PostgreSQL 数据库；MyBatis 系列持久层；主配置使用 application.properties；DeepSeek 和 OpenAI 首版都接、可切换；本机运行；记忆模块优先，导入格式与来源后定；普通微信群真实代回复是 Demo 必选；通用连接器先留边界。
 
 **建议：** Java 21、Spring Boot 4.2.x、Maven Wrapper；Spring MVC + SSE；本机 PostgreSQL 18、MyBatis、Flyway 版本化 SQL。PostgreSQL 已定，具体主版本和 MyBatis 变体仍待确认。模型适配先试 Spring AI 2.1.x 的底层 ChatModel，不让它持有记忆或执行写工具。Spring 官方确认 [Spring AI 2.1 与 Spring Boot 4.2 的配对](https://spring.io/blog/2026/11/20/spring-ai-2-1-0-GA-available-now/)。开工后在目标 Mac 上验证数据库连接、依赖组合和模型流式工具行为，再锁版本。前端框架未定。
 
-PostgreSQL 是 Demo 唯一目标库。记忆的来源、修订、可见范围和证据关系使用常规关系表；只有形状会变的平台附加字段考虑 [JSONB](https://www.postgresql.org/docs/18/datatype-json.html)。MyBatis Mapper 放在各业务包内，记忆检索的范围条件由记忆模块统一约束。集成测试跑同一主版本的 PostgreSQL，不用 H2 替代。数据库事务保持简短，模型和微信网络调用不放进事务。首版不引入 JPA、消息队列、Redis、向量库或微服务。
+PostgreSQL 是 Demo 唯一目标库。记忆的来源、修订、可见范围和证据关系使用常规关系表；只有形状会变的平台附加字段考虑 [JSONB](https://www.postgresql.org/docs/18/datatype-json.html)。MyBatis Mapper 放在各业务包内，记忆检索的范围条件由记忆模块统一约束。 对话持久化通过 `ConversationMapper` 及其 XML 执行，应用层继续管理提交、领取、取消和事件写入的事务。本地开发、联调和集成测试共用现有的 PostgreSQL 数据库 `linkmind_demo`。数据库事务保持简短，模型和微信网络调用不放进事务。首版不引入 JPA、消息队列、Redis、向量库或微服务。
 
 # 后端边界
 
@@ -71,6 +71,8 @@ personal-agent/
 
 - 本机：前端可独立起服务，后端默认只监听回环地址。开发用固定来源的前端代理；若浏览器直连后端，则白名单限定来源并校验本机会话，不能把 localhost 或 CORS 当认证。页面拿不到模型密钥。
 
+- 本机快捷入口由 `GET /api/session/options` 告知页面，点击后通过 `POST /api/session/local` 建立固定 `local` 身份的会话。默认仅在回环配置且未设密码时开启。后端校验写请求来源、回环监听和代理转发的连接来源。回放身份继续分别用密码登录。
+
 # 两家模型并行接入与切换
 
 **并行接入，不是并行执行。** 每轮明确只选一家模型，记下提供方、模型 ID、用量和耗时。切换默认从下一轮生效；新模型读取同一份产品维护的对话与记忆，不拿另一家的 response ID 或内部推理字段接续。一次工具往返期间固定提供方；首版不自动跨厂商接管失败轮次，尤其不能在群回复状态不明时重跑。
@@ -120,3 +122,11 @@ OpenAI 走 [Responses](https://docs.spring.io/spring-ai/reference/api/chat/opena
 **2026-12-08** 同步个人记忆写入和 Dreaming 的设计摘要。来源明确的日常偏好可自动供本人私聊使用，对话回放覆盖自然学习和跨会话使用。
 
 **2026-12-08** 对齐对话中的按需检索与记忆整体验收条件。
+
+**2026-12-09** 确认在 Spring Boot 内移植 DSH、Superagent 和 FreeHand 的相关逻辑与断言。各入口、上游函数及本地职责见[双入口设计](demo/02-conversation-models.md#双入口怎样复用同一套-java-执行核心)。
+
+**2026-12-09** 确认现有本地开发库同时用于测试与验收。
+
+**2026-12-09** 加入默认本机账号快捷入口和正常会话的来源检查，保留回放身份的独立密码认证。
+
+**2026-12-09** 对话持久化统一迁入 MyBatis Mapper，复用现有 PostgreSQL 表结构与 Spring 事务。

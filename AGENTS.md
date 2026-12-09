@@ -2,24 +2,23 @@
 
 ## Scope
 
-- Keep the frontend and Spring Boot backend independently buildable. Do not create nested Git repositories.
-- Work only on the requested scope. Do not add frameworks, generic connector infrastructure, or placeholder packages without a concrete need.
-- Keep secrets, private exports, databases, and chat transcripts out of Git. Commit only safe defaults and environment-variable placeholders.
+- Keep the frontend and Spring Boot backend independently buildable in one Git repository.
+- Stay within the request. Add frameworks, connector infrastructure, or packages only for a concrete need.
+- Keep secrets, private exports, databases, and transcripts out of Git. Commit safe defaults and environment-variable placeholders.
 
 ## Do not hardcode agent behavior
 
-- Let the model interpret user intent and choose whether to reply, ask for clarification, or propose an action based on the conversation. Do not use keyword or regex routing, rigid prompt decision trees, or special cases for demo examples.
-- Enforce identity, visibility, authorization scope, and execution rules in the backend using trusted context and structured state. Apply the user's effective authorization to memory updates. If the existing authorization covers an update, it remains usable within that scope. A model proposal cannot expand it.
-- Treat demo examples as acceptance cases. Verify equivalent wording produces equivalent behavior when the context and authorization are the same.
+- Let the model interpret the conversation and decide whether to answer, clarify, or propose an action. Avoid keyword or regex routing, prompt decision trees, and demo-specific branches.
+- Enforce identity, visibility, authorization, and execution rules in the backend using trusted context and structured state. Honor existing grants for in-scope memory updates. Model proposals cannot expand a grant.
+- Use demos as acceptance cases. With the same context and authorization, equivalent wording should produce equivalent behavior.
 
-## Research and reuse before designing
+## Research and reuse
 
-- Start with the projects the user named. When no project is named, look for established open-source implementations or primary public sources that address the same problem. Check official documentation and relevant source code before proposing a design. Verify which behavior exists in the open implementation and which belongs to a hosted feature or example.
-- Prefer reusing compatible code, libraries, or supported APIs. Where direct reuse does not fit, adapt the verified design to LinkMind's concrete requirements and explain the gap. Label unverified assumptions and proposed changes. Design from scratch only when the user explicitly asks for it.
+- Investigate before recommending a design or asking the user. Start with named projects, otherwise consult established open-source implementations or primary sources. Check relevant code in `../reference/`.
+- Benchmark user-facing behavior against OpenAI Dots and, where relevant, other mainstream agents. Verify it through official documentation or reproducible interaction. Cite what users observe, what source code implements, and what that implies for LinkMind. Identify hosted-only features, examples, and remaining unknowns.
+- Prefer compatible code, libraries, or supported APIs. If adaptation is needed, explain the gap and label proposals and assumptions. Design from scratch only on explicit request. Ask only about unresolved choices requiring user judgment.
 
-## Read and update project decisions only as needed
+## Project decisions
 
-- `docs/product-decisions.md`: Consult it for product scope, user-facing behavior, or demo acceptance.
-- `docs/backend-architecture.md`: Consult it for backend boundaries, persistence, models, channels, or configuration.
-- Neither document is required reading for every task. Find the relevant heading with a targeted search and read only that section. Read both only when work affects both scopes.
-- Update the relevant section only when the user confirms a decision or asks for a documentation change. Keep proposals and unverified results labeled; append a short changelog entry for material changes. Do not copy the same detail into both documents.
+- Read relevant sections of `docs/product-decisions.md` for scope, behavior, and demo acceptance, or `docs/backend-architecture.md` for backend boundaries, persistence, models, channels, and configuration. Read both when the task spans both.
+- Update the owning section only on a confirmed decision or requested documentation change. Label proposals and unverified results, and add a short changelog entry for material changes.

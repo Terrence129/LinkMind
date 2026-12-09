@@ -6,7 +6,7 @@
 
 | 状态 | 本次采用的约定 |
 | --- | --- |
-| 已定 | 本机先跑，前后端独立构建，只做一个对话页，不分 Chat / Work。后端使用 Spring Boot、PostgreSQL、MyBatis 系列，主配置放在 `backend/src/main/resources/application.properties`。 |
+| 已定 | 本机先跑，前后端独立构建，首版交付持续助手与普通多会话两个入口。后端使用 Spring Boot、PostgreSQL、MyBatis 系列，主配置放在 `backend/src/main/resources/application.properties`。 |
 | 已定 | 先设计并验证记忆生命周期，导入后置。DeepSeek 和 OpenAI 都接入，可从下一轮切换，一轮只用一家。模型理解语义和选择行动，后端校验结构化的身份、范围、授权和结果。禁止关键词或正则意图路由。 |
 | 已定 | 最终验收要求独立 Agent 根据本人私下指示，在真实普通微信群内以自己的可辨识身份回复。模拟、Telegram 和企业微信均不能替代。微信只规划官方支持或明确获授权的路径。通用连接器后置。 |
 | 可逆建议 | 阶段 00 用 Java 21、Spring Boot 4.2.x、Maven Wrapper、Spring MVC、原生 MyBatis Starter 和本机 PostgreSQL，前端用 React + TypeScript + Vite。先用已安装且受支持的 PostgreSQL，空白环境优先试 18。阶段 01 有第一张业务表时再引入 Flyway。 |
@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | [00 本地骨架](00-local-skeleton.md) | 本机运行环境 | 前后端独立构建，浏览器经后端和 Mapper 验证真实 PostgreSQL。 |
 | [01 怎样让记忆自然生效](01-memory.md) | 持久化、Dreaming、对话入口与模型工具往返 | 从正常对话验证学习、按需取用、纠正、群授权及忘记，并核对模型请求和实际存储。 |
-| [02 对话和双模型](02-conversation-models.md) | 本机骨架及记忆读写接口 | 单对话页可发消息、读历史、看流和取消。两家模型分别通过同一批用例，切换可续聊。 |
+| [02 对话和双模型](02-conversation-models.md) · [实施步骤](02-conversation-implementation.md) | 本机骨架及可控模型、事件测试端 | 普通会话独立续聊；持续委托重启后可被授权事件唤醒并读回结果。两家模型分别通过同一批用例，切换可续聊。 |
 | [03 模拟群执行](03-simulated-group.md) | 02 的轮次和工具提议边界可用 | 回放授权、原群回复、撤回、去重及结果未知，留下可核验的模拟证据。 |
 | [并行查证普通微信路径](wechat-feasibility.md) | 可从 00 同时开始，仅做公开资料和书面依据查证 | 记录路径和缺口，判断能否进入经授权的受控实测。不会卡住 00–03。 |
 | [04 真实普通微信群验收](04-real-wechat-demo.md) | 03 通过，并行查证满足实测门槛且本次实测获授权 | 本机从私下指示到真实原群回复，核验独立身份、授权范围和群内可见结果。 |
