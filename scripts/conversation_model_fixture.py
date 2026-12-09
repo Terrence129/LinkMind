@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Loopback-only, explicitly launched fixture. Requests must contain synthetic data."""
+import argparse
+from collections import defaultdict, deque
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import secrets
+import time
+from threading import Condition
+
+
+class Replay:
+    def __init__(self, key):
+        self.key = key
+        self.condition = Condition()
+        self.plans = defaultdict(deque)
+        self.tools = deque()
+        self.gates = set()
+        self.records = []
+        self.room = "回放会议室-" + secrets.token_hex(4)
+
+    def record(self, kind, body):
+        item = {"id": len(self.records) + 1, "kind": kind, "request": body, "events": []}
+        self.records.append(item)
+        return item
+
+    def wait(self, gate):
+        with self.condition:
+            return self.condition.wait_for(lambda: gate in self.gates, 90)
+
+    def mark(self, item, action):
+        with self.condition:
+            item["events"].append(action)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    @property
+    def replay(self):
+        return self.server.replay
+
+    def send_json(self, value, status=200):
+        body = json.dumps(value, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def control_allowed(self):
+        expected = "Bearer " + self.replay.key
+        actual = self.headers.get("Authorization", "")
+        if hmac.compare_digest(expected.encode(), actual.encode()):
+            return True
+        self.send_json({"error": "control credential required"}, 403)
+        return False
+
+    def do_GET(self):
+        if self.path != "/control/records":
+            self.send_json({"error": "not found"}, 404)
+        elif self.control_allowed():
+            with self.replay.condition:
+                self.send_json(self.replay.records)
+
+    def do_POST(self):
+        if not self.control_allowed():
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= size <= 4_000_000:
+                self.send_json({"error": "invalid request size"}, 400)
+                return
+            body = json.loads(self.rfile.read(size) or "{}")
+            if self.path == "/v1/chat/completions":
+                self.model(body)
+            elif self.path == "/tools/rooms":
+                self.rooms(body)
+            elif self.path == "/control":
+                self.control(body)
+            else:
+                self.send_json({"error": "not found"}, 404)
+        except (ValueError, KeyError, TypeError):
+            self.send_json({"error": "invalid fixture input"}, 400)
+        except OSError:
+            self.close_connection = True
+
+    def control(self, body):
+        with self.replay.condition:
+            match body["action"]:
+                case "plan":
+                    self.replay.plans[body["model"]].append(body["actions"])
+                case "tool":
+                    self.replay.tools.append(body["gate"])
+                case "release":
+                    self.replay.gates.add(body["gate"])
+                    self.replay.condition.notify_all()
+                case _:
+                    raise ValueError("unknown action")
+        self.send_json({"ok": True})
+
+    def model(self, body):
+        with self.replay.condition:
+            item = self.replay.record("model", body)
+            plans = self.replay.plans[body["model"]]
+            actions = plans.popleft() if plans else [
+                {"text": "本机回放收到："}, {"delay": 0.9},
+                {"text": body["messages"][-1]["content"]},
+                {"finish": "stop"}, {"usage": {"prompt_tokens": 4, "completion_tokens": 3}}, {"done": True},
+            ]
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            for action in actions:
+                if "gate" in action and not self.replay.wait(action["gate"]):
+                    return
+                if "delay" in action:
+                    time.sleep(action["delay"])
+                if "eof" in action:
+                    self.replay.mark(item, {"eof": True})
+                    return
+                if "done" in action:
+                    data = "[DONE]"
+                elif "usage" in action:
+                    data = json.dumps({"choices": [], "usage": action["usage"]})
+                elif "text" in action or "finish" in action:
+                    delta = {"content": action["text"]} if "text" in action else {}
+                    data = json.dumps({"choices": [{"index": 0, "delta": delta,
+                                                    "finish_reason": action.get("finish")}]}, ensure_ascii=False)
+                else:
+                    continue
+                self.wfile.write(("data: " + data + "\n\n").encode())
+                self.wfile.flush()
+                self.replay.mark(item, action)
+        finally:
+            self.replay.mark(item, {"closed": True})
+
+    def rooms(self, body):
+        hour, capacity = body["hour"], body["capacity"]
+        if type(hour) is not int or type(capacity) is not int or not 0 <= hour <= 23 or capacity < 1:
+            raise ValueError("invalid search")
+        with self.replay.condition:
+            item = self.replay.record("room_lookup", body)
+            gate = self.replay.tools.popleft() if self.replay.tools else None
+        if gate and not self.replay.wait(gate):
+            self.send_json({"error": "fixture gate timed out"}, 504)
+            return
+        matches = [{"name": self.replay.room, "hour": hour, "seats": 8}] if hour in (15, 16) and capacity <= 8 else []
+        self.replay.mark(item, {"receipt": matches})
+        self.send_json({"rooms": matches})
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=9091)
+    args = parser.parse_args()
+    key = os.environ.get("LINKMIND_REPLAY_CONTROL_KEY")
+    if not key:
+        parser.error("set LINKMIND_REPLAY_CONTROL_KEY")
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        server.replay = Replay(key)
+        print(f"LinkMind conversation model fixture ready on 127.0.0.1:{args.port}", flush=True)
+        server.serve_forever()

@@ -7,8 +7,8 @@ export default defineConfig({
         strictPort: true,
         proxy: {
             '/api': {
+                xfwd: true,
                 target: `http://127.0.0.1:${process.env.LINKMIND_HTTP_PORT || '8080'}`,
-                timeout: 7000,
             },
         },
     },
