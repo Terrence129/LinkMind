@@ -6,6 +6,11 @@
 - Stay within the request. Add frameworks, connector infrastructure, or packages only for a concrete need.
 - Keep secrets, private exports, databases, and transcripts out of Git. Commit safe defaults and environment-variable placeholders.
 
+## Complete delivery
+
+- Describe the complete user outcome in plans, progress updates, and handoffs. Cover the end-to-end workflow, relevant edge cases, failure handling, and acceptance criteria for the agreed scope.
+- Organize implementation steps by dependency. Deliver the complete workflow within the agreed scope and verify it from the normal entry point before marking it complete.
+
 ## Do not hardcode agent behavior
 
 - Let the model interpret the conversation and decide whether to answer, clarify, or propose an action. Avoid keyword or regex routing, prompt decision trees, and demo-specific branches.
