@@ -77,7 +77,7 @@ personal-agent/
 
 **并行接入，不是并行执行。** 每轮明确只选一家模型，记下提供方、模型 ID、用量和耗时。切换默认从下一轮生效；新模型读取同一份产品维护的对话与记忆，不拿另一家的 response ID 或内部推理字段接续。一次工具往返期间固定提供方；首版不自动跨厂商接管失败轮次，尤其不能在群回复状态不明时重跑。
 
-OpenAI 走 [Responses](https://docs.spring.io/spring-ai/reference/api/chat/openai-responses-chat.html)，DeepSeek 走 [DeepSeek Chat](https://docs.spring.io/spring-ai/reference/api/chat/deepseek-chat.html)。试用 Spring AI 底层 ChatModel，不在有副作用的工具上使用自动执行循环。若适配层不保留某家需要的工具往返字段或流式行为，只替换该提供方实现，不改 Agent 或记忆。[Spring AI 工具执行边界](https://docs.spring.io/spring-ai/reference/api/tools/chatmodel-tool-calling.html)。两家都跑同一个模拟测试集，比较行为、耗时和成本，不假定任何一家能看到所有私人记忆。在将来接入云模型前，明确披露本轮片段会送往所选提供方，本机部署不等于本机推理。
+OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-calling)，DeepSeek 走 [DeepSeek Chat](https://api-docs.deepseek.com/guides/tool_calls/)。当前 Boot 4.1.2 上沿用 HTTP/SSE 传输，由各适配器解析原生工具格式，Java 轮次执行器控制回填和派发。Spring AI 仍可按字段保真与版本兼容性独立评估。常规对话页提供账号官方目录返回的全部 GPT‑6 及以后型号，以及 DeepSeek Pro 和 Flash。页面注明允许使用的对话内容会发往所选云模型。
 
 # 记忆设计优先
 
@@ -130,3 +130,5 @@ OpenAI 走 [Responses](https://docs.spring.io/spring-ai/reference/api/chat/opena
 **2026-12-09** 加入默认本机账号快捷入口和正常会话的来源检查，保留回放身份的独立密码认证。
 
 **2026-12-09** 对话持久化统一迁入 MyBatis Mapper，复用现有 PostgreSQL 表结构与 Spring 事务。
+
+**2026-12-09** 对话执行接入 OpenAI Responses 与 DeepSeek Chat。按账号目录提供 GPT‑6 及以后型号，DeepSeek 提供 Pro 和 Flash，工具派发和回执按轮次持久化。

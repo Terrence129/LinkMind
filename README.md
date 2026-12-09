@@ -1,6 +1,6 @@
 # LinkMind
 
-LinkMind 本机工作区支持固定的私人助手会话和独立的普通对话。页面通过 Vite 同源代理访问 Spring Boot，消息、轮次和可重放的流事件保存在 PostgreSQL。模型可用时，登录后即可发送文本、切换会话和刷新接续。原有 `GET /api/health` 继续用 MyBatis 检查 PostgreSQL 连通性。
+LinkMind 本机工作区支持固定的私人助手会话和独立的普通对话。页面通过 Vite 同源代理访问 Spring Boot，消息、轮次、工具回执和可重放的流事件保存在 PostgreSQL。登录后可选择模型、发送消息，在生成期间补充要求，从历史中继续对话。`GET /api/health` 继续用 MyBatis 检查 PostgreSQL 连通性。
 
 ## 本机启动
 
@@ -30,12 +30,18 @@ export JAVA_HOME=$(/usr/libexec/java_home -v 21)
 | `LINKMIND_LOCAL_PASSWORD` | 本机身份 `local` 的自设密码，默认留空 |
 | `LINKMIND_LOCAL_QUICK_LOGIN` | 默认 `auto`，仅在回环配置且未设密码时提供快捷入口。可设 `false` 关闭，或在回环配置下设 `true` 显式保留入口 |
 | `LINKMIND_WEB_ORIGIN` | `http://127.0.0.1:5173`，必须与浏览器地址匹配 |
-| `LINKMIND_MODEL_URL` / `LINKMIND_MODEL_PROVIDER` / `LINKMIND_MODEL_ID` | 文本模型的完整 Chat Completions 兼容端点、提供方显示名和模型 ID |
-| `LINKMIND_MODEL_KEY` | 文本端点的 Bearer 凭据，仅由后端读取 |
-| `LINKMIND_ALT_MODEL_URL` / `LINKMIND_ALT_MODEL_PROVIDER` / `LINKMIND_ALT_MODEL_ID` / `LINKMIND_ALT_MODEL_KEY` | 可选的第二个文本模型 |
+| `OPENAI_API_KEY` | 启用 OpenAI。对话页从该账号的官方目录加载全部可见的 GPT‑6 及以后型号，通过 Responses API 使用 |
+| `DEEPSEEK_API_KEY` | 启用 DeepSeek Pro（`deepseek-v4-pro`）与 Flash（`deepseek-flash`），在同一对话页选择 |
+| `LINKMIND_MODEL_URL` / `LINKMIND_MODEL_PROVIDER` / `LINKMIND_MODEL_ID` / `LINKMIND_MODEL_KEY` | 可选的显式端点、显示名、模型 ID 和后端凭据。第二组使用 `LINKMIND_ALT_MODEL_*` |
+| `LINKMIND_MODEL_PROTOCOL` / `LINKMIND_ALT_MODEL_PROTOCOL` | `compatible-text`（默认）、`openai-responses` 或 `deepseek-chat` |
 | `LINKMIND_STREAM_IDLE_SECONDS` | 默认 300 秒，上游连接的读取超时 |
+| `LINKMIND_MAX_STEPS` / `LINKMIND_TURN_TIMEOUT_SECONDS` | 默认 1000 步、1800 秒。模型调用与工具续接共同计入同一轮 |
 
 后端 HTTP 和 JDBC 默认使用 `127.0.0.1`。后端配置位于 [application.properties](backend/src/main/resources/application.properties)。
+
+启动后端时会自动读取仓库根目录下受 Git 忽略的 `.env.local`。使用普通的 `KEY=value` 配置，两家模型也可通过启动进程的环境变量配置。用 IntelliJ 直接运行 `LinkMindApplication` 时工作目录设为仓库根目录，`spring-boot:run` 已配置该目录。修改凭据后重启后端并刷新页面。
+
+打开或刷新对话页会读取模型目录。生成中的轮次保留原模型，选择另一模型并发送会创建排队的新轮。
 
 **3. 启动前端。**
 
@@ -56,7 +62,23 @@ npm --prefix frontend ci
 frontend/node_modules/.bin/playwright-core install chromium
 ```
 
-之后直接运行 `./scripts/run-conversation-replay.sh`。脚本会在启动服务前检查 Playwright 和 Chromium。已有其他安装时，可以通过 `LINKMIND_PLAYWRIGHT` 或 `LINKMIND_CHROMIUM` 分别指定包目录或浏览器可执行文件。脚本生成两套合成身份凭据，启动可控模型端、同库竞争领取的两个回放后端以及常规配置的文本后端。全部服务只监听回环地址。浏览器依次验证流式首段、重复提交、丢回执后的重试、刷新与订阅间隙、A/B 会话、跟进顺序、排队取消、跨身份拒绝及异常流。临时目录保存执行日志和截图，`EVIDENCE` 行列出可在 `linkmind_demo` 核查的会话和轮次 ID。脚本退出时停止自己启动的进程，保留本轮合成记录。 [实施与验收](docs/demo/02-conversation-implementation.md)
+之后运行 `./scripts/run-conversation-replay.sh --text`。脚本会在启动服务前检查 Playwright 和 Chromium。已有其他安装时，可以通过 `LINKMIND_PLAYWRIGHT` 或 `LINKMIND_CHROMIUM` 分别指定包目录或浏览器可执行文件。脚本生成两套合成身份凭据，启动可控模型端、同库竞争领取的两个回放后端以及常规配置的文本后端。全部服务只监听回环地址。浏览器依次验证流式首段、重复提交、丢回执后的重试、刷新与订阅间隙、A/B 会话、跟进顺序、排队取消、跨身份拒绝及异常流。临时目录保存执行日志和截图，`EVIDENCE` 行列出可在 `linkmind_demo` 核查的会话和轮次 ID。脚本退出时停止自己启动的进程，保留本轮合成记录。 [实施与验收](docs/demo/02-conversation-implementation.md)
+
+## 回放双模型、工具与在途纠正（第 4 步）
+
+- `./scripts/run-conversation-replay.sh --tools` 启动两种模型流夹具，验证分片、回执配对、在途纠正、派发竞争、结果未知、授权变化、换模型和超时。
+- `./scripts/run-conversation-replay.sh --catalog` 用两家 API Key，在常规对话页逐项检查 OpenAI 账号可见的 GPT‑6 及以后型号，以及 DeepSeek Pro、Flash。
+- `LINKMIND_OPENAI_MODEL=gpt-6.2-astra LINKMIND_DEEPSEEK_MODEL=deepseek-v4-pro ./scripts/run-conversation-replay.sh --live` 使用两家真实模型与本机只读会议室夹具。将 DeepSeek 型号改为 `deepseek-flash` 可回放 Flash。运行前在环境中配置两家 Key。
+
+若开发服务已占用默认端口，使用 `LINKMIND_REPLAY_WEB_PORT`、`LINKMIND_REPLAY_HTTP_PORT`、`LINKMIND_REPLAY_PEER_HTTP_PORT` 和 `LINKMIND_REPLAY_FIXTURE_PORT` 指定隔离端口。`--text` 的常规对照实例也支持 `LINKMIND_REPLAY_NORMAL_WEB_PORT` 与 `LINKMIND_REPLAY_NORMAL_HTTP_PORT`。真实回放使用合成消息及独立账号，请求证据保存在运行时打印的临时目录，内容经过推理字段处理，凭据头不进入记录。
+
+真实回放脚本也需要从自己的进程环境访问两家 Key。若保存在 `.env.local`，从仓库根目录运行以下命令后再执行 `--catalog` 或 `--live`。
+
+```sh
+set -a
+. ./.env.local
+set +a
+```
 
 ## 构建和检查
 

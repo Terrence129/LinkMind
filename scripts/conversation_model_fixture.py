@@ -17,9 +17,10 @@ class Replay:
         self.condition = Condition()
         self.plans = defaultdict(deque)
         self.tools = deque()
+        self.reservations = deque()
         self.gates = set()
         self.records = []
-        self.room = "回放会议室-" + secrets.token_hex(4)
+        self.rooms = {hour: "回放会议室-" + secrets.token_hex(4) for hour in (15, 16)}
 
     def record(self, kind, body):
         item = {"id": len(self.records) + 1, "kind": kind, "request": body, "events": []}
@@ -77,10 +78,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "invalid request size"}, 400)
                 return
             body = json.loads(self.rfile.read(size) or "{}")
-            if self.path == "/v1/chat/completions":
+            if self.path in ("/v1/chat/completions", "/v1/responses"):
                 self.model(body)
             elif self.path == "/tools/rooms":
                 self.rooms(body)
+            elif self.path == "/tools/reserve":
+                self.reserve(body)
             elif self.path == "/control":
                 self.control(body)
             else:
@@ -96,7 +99,9 @@ class Handler(BaseHTTPRequestHandler):
                 case "plan":
                     self.replay.plans[body["model"]].append(body["actions"])
                 case "tool":
-                    self.replay.tools.append(body["gate"])
+                    self.replay.tools.append(body)
+                case "reservation":
+                    self.replay.reservations.append(body)
                 case "release":
                     self.replay.gates.add(body["gate"])
                     self.replay.condition.notify_all()
@@ -107,12 +112,16 @@ class Handler(BaseHTTPRequestHandler):
     def model(self, body):
         with self.replay.condition:
             item = self.replay.record("model", body)
+            item["path"] = self.path
             plans = self.replay.plans[body["model"]]
-            actions = plans.popleft() if plans else [
+            actions = plans.popleft() if plans else (self.responses_default(body) if self.path == "/v1/responses" else [
                 {"text": "本机回放收到："}, {"delay": 0.9},
                 {"text": body["messages"][-1]["content"]},
                 {"finish": "stop"}, {"usage": {"prompt_tokens": 4, "completion_tokens": 3}}, {"done": True},
-            ]
+            ])
+        if actions and "http_status" in actions[0]:
+            self.send_json({"error": "fixture error"}, actions[0]["http_status"])
+            return
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -128,7 +137,9 @@ class Handler(BaseHTTPRequestHandler):
                 if "eof" in action:
                     self.replay.mark(item, {"eof": True})
                     return
-                if "done" in action:
+                if "event" in action:
+                    data = json.dumps(action["event"], ensure_ascii=False)
+                elif "done" in action:
                     data = "[DONE]"
                 elif "usage" in action:
                     data = json.dumps({"choices": [], "usage": action["usage"]})
@@ -144,19 +155,47 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.replay.mark(item, {"closed": True})
 
+    def responses_default(self, body):
+        text = next((message["content"] for message in reversed(body["input"]) if message.get("role") == "user"), "")
+        content = [{"type": "output_text", "text": text}]
+        return [
+            {"event": {"type": "response.output_text.delta", "delta": text}},
+            {"event": {"type": "response.completed", "response": {
+                "status": "completed", "output": [{"type": "message", "role": "assistant", "content": content}],
+                "usage": {"input_tokens": 4, "output_tokens": 3}}}},
+        ]
+
     def rooms(self, body):
         hour, capacity = body["hour"], body["capacity"]
         if type(hour) is not int or type(capacity) is not int or not 0 <= hour <= 23 or capacity < 1:
             raise ValueError("invalid search")
         with self.replay.condition:
             item = self.replay.record("room_lookup", body)
-            gate = self.replay.tools.popleft() if self.replay.tools else None
+            plan = self.replay.tools.popleft() if self.replay.tools else {}
+        gate = plan.get("gate")
         if gate and not self.replay.wait(gate):
             self.send_json({"error": "fixture gate timed out"}, 504)
             return
-        matches = [{"name": self.replay.room, "hour": hour, "seats": 8}] if hour in (15, 16) and capacity <= 8 else []
+        seats = plan.get("seats", 8)
+        matches = [{"name": self.replay.rooms[hour], "hour": hour, "seats": seats}] if hour in self.replay.rooms and capacity <= 8 else []
         self.replay.mark(item, {"receipt": matches})
         self.send_json({"rooms": matches})
+
+    def reserve(self, body):
+        operation_id = body["operationId"]
+        with self.replay.condition:
+            item = self.replay.record("room_reservation", body)
+            plan = self.replay.reservations.popleft() if self.replay.reservations else {}
+        gate = plan.get("gate")
+        if gate and not self.replay.wait(gate):
+            self.close_connection = True
+            return
+        receipt = {"reserved": True, "operationId": operation_id}
+        self.replay.mark(item, {"receipt": receipt})
+        if plan.get("drop"):
+            self.close_connection = True
+            return
+        self.send_json(receipt)
 
 
 if __name__ == "__main__":

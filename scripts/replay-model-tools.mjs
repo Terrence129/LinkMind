@@ -1,0 +1,526 @@
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {mkdir, readFile} from 'node:fs/promises';
+import {createRequire} from 'node:module';
+import {setTimeout as delay} from 'node:timers/promises';
+
+const require = createRequire(new URL('../frontend/package.json', import.meta.url));
+const {chromium} = require(process.env.LINKMIND_PLAYWRIGHT || 'playwright-core');
+const live = process.argv[2] === '--live';
+const models = [
+    {provider: 'OpenAI', model: process.env.LINKMIND_MODEL_ID, responses: true},
+    {provider: 'DeepSeek', model: process.env.LINKMIND_ALT_MODEL_ID, responses: false},
+];
+const web = process.env.LINKMIND_REPLAY_WEB;
+const fixture = process.env.LINKMIND_REPLAY_FIXTURE;
+const origin = {origin: web};
+const auth = {authorization: `Bearer ${process.env.LINKMIND_REPLAY_CONTROL_KEY}`};
+const tag = randomUUID().slice(0, 8);
+const owner = live ? 'model-check-a' : 'replay-a';
+const browser = await chromium.launch(process.env.LINKMIND_CHROMIUM ? {executablePath: process.env.LINKMIND_CHROMIUM} : {});
+const page = await browser.newPage({viewport: {width: 1100, height: 840}});
+
+async function read(response, status = 200) {
+    const data = await response.text();
+    assert.equal(response.status(), status, data);
+    return JSON.parse(data);
+}
+
+async function control(payload) {
+    const response = await fetch(fixture + '/control', {
+        method: 'POST', headers: {...auth, 'content-type': 'application/json'}, body: JSON.stringify(payload),
+    });
+    assert.equal(response.status, 200);
+}
+
+const plan = (model, actions) => control({action: 'plan', model: model.model, actions});
+const release = gate => control({action: 'release', gate});
+
+async function fixtureRecords() {
+    const result = await fetch(fixture + '/control/records', {headers: auth});
+    assert.equal(result.status, 200);
+    return result.json();
+}
+
+async function until(fn, reason, timeout = live ? 115_000 : 9000) {
+    const end = Date.now() + timeout;
+    while (Date.now() < end) {
+        const value = await fn();
+        if (value) return value;
+        await delay(110);
+    }
+    assert.fail(reason);
+}
+
+const textFor = input => typeof input.content === 'string' ? input.content : '';
+const messagesFor = request => request.input ?? request.messages;
+const hasText = (request, text) => messagesFor(request).some(input => textFor(input).includes(text));
+const users = request => messagesFor(request).filter(input => input.role === 'user').map(textFor);
+const outputFor = request => messagesFor(request).filter(input => input.type === 'function_call_output' || input.role === 'tool');
+const callId = output => output.call_id ?? output.tool_call_id;
+const payload = output => JSON.parse(output.output ?? output.content);
+
+async function allRequests() {
+    if (!live) return (await fixtureRecords()).filter(record => record.kind === 'model').map(record => record.request);
+    const source = await readFile(process.env.LINKMIND_MODEL_TRACE, 'utf8');
+    return source.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+}
+
+async function login() {
+    await page.goto(web);
+    await page.getByLabel('身份').fill(owner);
+    await page.getByLabel('密码').fill(process.env.LINKMIND_REPLAY_PASSWORD_A);
+    await page.getByRole('button', {name: '登录', exact: true}).click();
+    await page.getByRole('button', {name: '私人助手', exact: true}).waitFor();
+}
+
+async function openChat(model) {
+    const before = page.url();
+    await page.getByRole('button', {name: /新建对话/}).click();
+    await page.waitForURL(url => url.href !== before && url.searchParams.has('chat'));
+    await choose(model);
+    return new URL(page.url()).searchParams.get('chat');
+}
+
+async function choose(model) {
+    await page.getByLabel('模型', {exact: true}).selectOption({label: `${model.provider} · ${model.model}`});
+}
+
+async function send(text) {
+    await page.getByLabel('消息', {exact: true}).fill(text);
+    const pending = page.waitForResponse(response => response.url().endsWith('/turns') && response.request().method() === 'POST');
+    await page.getByRole('button', {name: '发送', exact: true}).click();
+    const response = await pending;
+    const receipt = await read(response, 202);
+    return {receipt, input: response.request().postDataJSON()};
+}
+
+async function history(chat) {
+    return read(await page.request.get(`${web}/api/conversations/${chat}/messages`));
+}
+
+async function turn(id) {
+    return read(await page.request.get(`${web}/api/turns/${id}`));
+}
+
+async function terminal(id) {
+    return until(async () => {
+        const row = await turn(id);
+        return ['COMPLETED', 'FAILED', 'CANCELLED'].includes(row.turn.state) && row;
+    }, `Turn ${id} did not finish`);
+}
+
+async function completed(id) {
+    const row = await terminal(id);
+    assert.equal(row.turn.state, 'COMPLETED', JSON.stringify({turn: row.turn, tools: row.tools}));
+    return row;
+}
+
+function textReply(model, text) {
+    if (!model.responses) return [{text}, {finish: 'stop'}, {usage: {completion_tokens: 4}}, {done: true}];
+    return [
+        {event: {type: 'response.output_text.delta', delta: text}},
+        {event: {type: 'response.completed', response: {status: 'completed', usage: {output_tokens: 4}, output: [
+            {type: 'message', role: 'assistant', content: [{type: 'output_text', text}]},
+        ]}}},
+    ];
+}
+
+function toolsReply(model, calls, {gate, truncated = false} = {}) {
+    if (model.responses) {
+        const output = calls.map(({id, name, args}) => ({
+            type: 'function_call', call_id: id, id: `fc_${id}`, name, arguments: args, status: 'completed',
+        }));
+        const fragments = output.flatMap(item => [
+            {event: {type: 'response.function_call_arguments.delta', item_id: item.id, delta: item.arguments.slice(0, 4)}},
+            {event: {type: 'response.function_call_arguments.delta', item_id: item.id, delta: item.arguments.slice(4)}},
+        ]);
+        const terminal = truncated
+            ? {type: 'response.incomplete', response: {status: 'incomplete', incomplete_details: {reason: 'max_output_tokens'}}}
+            : {type: 'response.completed', response: {status: 'completed', output, usage: {output_tokens: 8}}};
+        return [...fragments, {gate, event: terminal}].map(action => gate ? action : {event: action.event});
+    }
+    return [
+        {event: {choices: [{delta: {reasoning_content: 'Private test reasoning.'}, finish_reason: null}]}},
+        {event: {choices: [{delta: {tool_calls: calls.map(({id, name, args}, index) => ({
+            index, id, type: 'function', function: {name, arguments: args.slice(0, 4)},
+        }))}, finish_reason: null}]}},
+        {event: {choices: [{delta: {tool_calls: calls.map(({args}, index) => ({
+            index, function: {arguments: args.slice(4)},
+        }))}, finish_reason: null}]}},
+        {event: {choices: [{delta: {}, finish_reason: truncated ? 'length' : 'tool_calls'}]}},
+        ...(gate ? [{gate, done: true}] : [{done: true}]),
+    ];
+}
+
+const lookup = (id, hour) => ({id, name: 'lookup_rooms', args: JSON.stringify({hour, capacity: 8})});
+const reserve = id => ({id, name: 'reserve_room', args: '{"hour":15,"capacity":8}'});
+const statements = [
+    '请查今天下午三点有没有能坐八个人的会议室。',
+    '麻烦看看今天 15:00 有哪些会议室能容纳 8 位同事。',
+];
+// Live responses can describe the same capacity mismatch in different words.
+const noRoomForEight = /(?:没有|无(?:符合|合适|满足|可用)|未(?:能)?(?:查到|查询到|找到|发现)|没(?:有)?(?:查到|找到)|不(?:符合|满足|足|够)|坐不下|(?:仅有|仅列出|只有).{0,35}(?:6|六))/su;
+
+async function correction(primary, secondary, seats, series) {
+    const chat = await openChat(primary);
+    const initial = `[${tag}-${series}] ${statements[primary.responses ? 0 : 1]}`;
+    const correctionText = primary.responses ? '时间改成今天下午四点。' : '原定时段推迟一小时，查 16:00。';
+    const constrain = primary.responses ? '先把查询结果给我看，不需要预订。' : '只告诉我有哪些合适的，先不订。';
+    const firstGate = `${tag}-first-${series}`;
+    await control({action: 'tool', gate: firstGate});
+    await control({action: 'tool', seats});
+    if (!live) {
+        await plan(primary, toolsReply(primary, [lookup('call_three', 15), reserve('call_old')]));
+        await plan(primary, toolsReply(primary, [lookup('call_four', 16)]));
+        await plan(primary, textReply(primary, seats === 8 ? '四点有能坐八人的会议室。' : '四点没有能坐八人的会议室。'));
+    }
+    const before = (await fixtureRecords()).length;
+    const initialSend = await send(initial);
+    const {turnId} = initialSend.receipt;
+    try {
+        await until(async () => (await fixtureRecords()).slice(before).find(record => record.kind === 'room_lookup'),
+            'The initial request did not invoke the room tool');
+        await page.getByText('正在查询会议室', {exact: true}).waitFor({timeout: 5000});
+        const correctionSend = await send(correctionText);
+        const constraintSend = await send(constrain);
+        assert.equal(correctionSend.receipt.turnId, turnId);
+        assert.equal(constraintSend.receipt.turnId, turnId);
+        const repeated = await read(await page.request.post(`${web}/api/conversations/${chat}/turns`,
+            {headers: origin, data: correctionSend.input}), 202);
+        assert.deepEqual(repeated, correctionSend.receipt);
+    } finally {
+        await release(firstGate);
+    }
+    const completedRow = await completed(turnId);
+    const trace = (await allRequests()).filter(request => hasText(request, initial) && request.model === primary.model);
+    const continuation = trace.find(request => users(request).includes(constrain) && outputFor(request).length);
+    assert(continuation, 'The correction and tool output must be in the same continuation');
+    assert.deepEqual(users(continuation), [initial, correctionText, constrain]);
+    const firstReceipt = outputFor(continuation).find(output => payload(output).receipt?.rooms?.[0]?.hour === 15);
+    assert(firstReceipt && callId(firstReceipt));
+    const firstCall = messagesFor(continuation).find(input => input.type === 'function_call' && input.call_id === callId(firstReceipt))
+        ?? messagesFor(continuation).find(input => input.tool_calls?.some(call => call.id === callId(firstReceipt)));
+    assert(firstCall, 'The first native tool proposal and receipt must be paired');
+    if (!live) {
+        assert.equal(trace.length, 3);
+        assert.equal(payload(outputFor(continuation).find(output => callId(output) === 'call_old')).reason, 'NEW_INPUT');
+    }
+    if (!primary.responses) {
+        const expectedThinking = process.env.LINKMIND_ALT_MODEL_THINKING === 'false' ? 'disabled' : 'enabled';
+        assert.equal(trace[0].thinking.type, expectedThinking);
+        if (!live) assert(firstCall.reasoning_content, 'Preserve reasoning fragments returned by the provider');
+    }
+    const after = (await fixtureRecords()).slice(before);
+    assert.deepEqual(after.filter(record => record.kind === 'room_lookup').map(record => record.request.hour), [15, 16],
+        completedRow.replies.map(reply => reply.text).join('\n'));
+    assert.equal(after.filter(record => record.kind === 'room_reservation').length, 0);
+    const four = completedRow.tools.find(tool => tool.receipt?.rooms?.[0]?.hour === 16).receipt.rooms[0];
+    assert.equal(four.seats, seats);
+    if (live) {
+        const response = completedRow.replies.map(reply => reply.text).join('\n');
+        if (seats === 8) assert(response.includes(four.name), 'The response must name the verified four o’clock room');
+        else {
+            assert.match(response, noRoomForEight);
+            const earlierRoom = payload(firstReceipt).receipt.rooms[0].name;
+            for (const mention of response.matchAll(new RegExp(earlierRoom, 'gu'))) {
+                const preceding = response.slice(Math.max(0, mention.index - 90), mention.index);
+                assert.match(preceding, /(?:15[:：]00|三点|3点)/u,
+                    'Any mention of the original room must identify the original query time');
+            }
+        }
+    }
+    await page.reload();
+    await page.getByText('会议室查询已完成', {exact: true}).first().waitFor();
+    const reloaded = await history(chat);
+    assert.deepEqual(reloaded.messages.filter(message => message.role === 'user').map(message => message.text),
+        [initial, correctionText, constrain]);
+    const follow = `[${tag}-switch-${series}] 沿用刚才已核实的四点回执，用一句话告诉我结果，不用再查询。`;
+    await choose(secondary);
+    if (!live) await plan(secondary, textReply(secondary, '按已保存的四点回执回答。'));
+    const switched = (await send(follow)).receipt;
+    assert.notEqual(switched.turnId, turnId);
+    const joined = await completed(switched.turnId);
+    const swapped = (await allRequests()).find(request => hasText(request, follow));
+    assert.equal(swapped.model, secondary.model);
+    const serialized = JSON.stringify(swapped);
+    assert(serialized.includes(four.name));
+    assert(!/reasoning_content|encrypted_content|call_three|call_four|call_old|previous_response_id/u.test(serialized));
+    if (live && seats === 8) assert(joined.replies.some(reply => reply.text.includes(four.name)));
+    if (live && seats < 8) assert.match(joined.replies.map(reply => reply.text).join(' '), noRoomForEight);
+    console.log(`PASS ${primary.provider} corrected at tool boundary; switched to ${secondary.provider} chat=${chat} turn=${turnId}`);
+    return {chat, initial, roomName: four.name, secondary,
+        operationId: completedRow.tools.find(tool => tool.receipt?.rooms?.[0]?.hour === 16).operationId};
+}
+
+function fixtureSql(sql) {
+    execFileSync('psql', ['-X', '-w', '-h', '127.0.0.1', '-p', process.env.LINKMIND_DB_PORT || '5432',
+        '-U', process.env.LINKMIND_DB_USER || process.env.USER,
+        '-d', 'linkmind_demo', '-v', 'ON_ERROR_STOP=1', '-c', sql], {
+        env: {...process.env, PGPASSWORD: process.env.LINKMIND_DB_PASSWORD ?? ''}, stdio: 'pipe',
+    });
+}
+
+function changeGrant(chat) {
+    assert.match(chat, /^[a-f0-9-]{36}$/u);
+    fixtureSql(`UPDATE conversation SET fixture_tools_allowed = false, fixture_tools_version = fixture_tools_version + 1
+        WHERE id = '${chat}' AND owner_id = 'replay-a'`);
+}
+
+async function revokedAfterQueue({chat, initial, roomName, secondary, operationId}) {
+    const primary = models.find(model => model !== secondary);
+    await page.goto(`${web}/?chat=${chat}`);
+    await choose(secondary);
+    const block = `${tag}-revoke-block`;
+    const before = `[${tag}-before-revoke] 再说明刚才的结果。`;
+    const after = `[${tag}-after-revoke] 用之前结果回复。`;
+    await plan(secondary, [{gate: block, ...textReply(secondary, roomName)[0]}, ...textReply(secondary, roomName).slice(1)]);
+    const current = (await send(before)).receipt;
+    await until(async () => (await allRequests()).find(request => hasText(request, before)), 'Blocking request was not sent');
+    try {
+        await choose(primary);
+        await plan(primary, textReply(primary, '先前的查询结果已不可用。'));
+        const queued = (await send(after)).receipt;
+        assert.equal((await turn(queued.turnId)).turn.state, 'QUEUED');
+        changeGrant(chat);
+        await release(block);
+        await completed(current.turnId);
+        await completed(queued.turnId);
+        const sent = (await allRequests()).find(request => hasText(request, after));
+        assert(hasText(sent, initial));
+        assert(!JSON.stringify(sent).includes(roomName));
+        assert.equal(sent.tools, undefined);
+        const required = `[${tag}-required] 请用我选中的四点回执回复。`;
+        await page.locator(`[data-operation-id="${operationId}"]`).getByRole('button', {name: '带入这条回执'}).click();
+        const joined = await send(required);
+        assert.equal(joined.input.requiredToolResult, operationId);
+        assert.equal((await terminal(joined.receipt.turnId)).turn.reason, 'MATERIAL_UNAVAILABLE');
+        assert(!(await allRequests()).some(request => hasText(request, required)));
+        await page.getByRole('button', {name: '移除回执并编辑', exact: true}).click();
+        assert.equal(await page.getByLabel('消息', {exact: true}).inputValue(), required);
+    } finally {
+        await release(block);
+    }
+    console.log('PASS revoked queued request excluded the receipt and derived assistant output');
+}
+
+async function errorsAndDedup() {
+    for (const model of models) {
+        const chat = await openChat(model);
+        let before = (await fixtureRecords()).filter(row => row.kind === 'room_lookup').length;
+        await plan(model, toolsReply(model, [lookup('call_truncated', 15)], {truncated: true}));
+        let row = await terminal((await send(`[${tag}] ${model.provider} 截断回放`)).receipt.turnId);
+        assert.equal(row.turn.reason, 'OUTPUT_TRUNCATED');
+        assert.equal(row.tools.length, 0);
+        assert.equal((await fixtureRecords()).filter(item => item.kind === 'room_lookup').length, before);
+
+        await plan(model, toolsReply(model, [lookup('call_same', 15), lookup('call_second', 16)]));
+        await plan(model, toolsReply(model, [lookup('call_same', 15)]));
+        await plan(model, textReply(model, '同一调用使用原回执。'));
+        const repeated = `[${tag}-repeat-${model.provider}] 批量回执。`;
+        row = await completed((await send(repeated)).receipt.turnId);
+        assert.equal(row.tools.length, 2);
+        const requests = (await allRequests()).filter(request => hasText(request, repeated));
+        assert.equal(requests.length, 3);
+        assert.deepEqual(outputFor(requests[1]).map(callId), ['call_same', 'call_second']);
+        assert.equal((await fixtureRecords()).filter(item => item.kind === 'room_lookup').length, before + 2);
+
+        before += 2;
+        await plan(model, toolsReply(model, [lookup('call_conflict', 15)]));
+        await plan(model, toolsReply(model, [lookup('call_conflict', 16)]));
+        row = await terminal((await send(`[${tag}] ${model.provider} 参数冲突回放`)).receipt.turnId);
+        assert.equal(row.turn.reason, 'TOOL_CALL_CONFLICT');
+        assert.equal((await fixtureRecords()).filter(item => item.kind === 'room_lookup').length, before + 1);
+        assert.equal((await history(chat)).tools.filter(tool => tool.state === 'SUCCEEDED').length, 3);
+
+        const rejection = `[${tag}-rejection-${model.provider}] 测试拒绝回填。`;
+        await plan(model, toolsReply(model, [
+            {id: 'call_undeclared', name: 'another_tool', args: '{}'},
+            {id: 'call_bad_arg', name: 'lookup_rooms', args: '{"hour":25,"capacity":8}'},
+        ]));
+        await plan(model, textReply(model, '已收到拒绝结果。'));
+        row = await completed((await send(rejection)).receipt.turnId);
+        assert.deepEqual(row.tools.map(tool => tool.reason), ['TOOL_NOT_DECLARED', 'TOOL_ARGUMENTS']);
+        const denied = (await allRequests()).find(request => hasText(request, rejection) && outputFor(request).length);
+        assert.deepEqual(outputFor(denied).map(output => payload(output).status), ['SKIPPED', 'SKIPPED']);
+
+        const limited = `[${tag}-rate-${model.provider}] 模型限流回放。`;
+        await plan(model, [{http_status: 429}]);
+        row = await terminal((await send(limited)).receipt.turnId);
+        assert.equal(row.turn.reason, 'MODEL_RATE_LIMIT');
+        assert.deepEqual((await allRequests()).filter(request => hasText(request, limited)).map(request => request.model), [model.model]);
+    }
+    console.log('PASS both protocol parsers rejected truncated batches and conflicts, paired batches and deduplicated equal calls');
+}
+
+async function dispatchThenCorrect(model, dropped) {
+    await openChat(model);
+    const gate = `${tag}-dispatch-${dropped}`;
+    await control({action: 'reservation', gate, drop: dropped});
+    await plan(model, toolsReply(model, [reserve('call_dispatched')]));
+    if (!dropped) await plan(model, textReply(model, '已处理模拟回执和新要求。'));
+    const before = (await fixtureRecords()).length;
+    const {turnId} = (await send(`[${gate}] 模拟派发`)).receipt;
+    try {
+        await until(async () => (await fixtureRecords()).slice(before).find(record => record.kind === 'room_reservation'),
+            'The fixture never received the operation');
+        await page.getByText('模拟预订已派发，等待回执', {exact: true}).waitFor();
+        const steering = (await send('先停一下，给我看目前状态。')).receipt;
+        assert.equal(steering.turnId, turnId);
+        if (dropped) {
+            await page.getByRole('button', {name: '停止生成'}).click();
+            assert.equal((await terminal(turnId)).turn.state, 'CANCELLED');
+        }
+    } finally {
+        await release(gate);
+    }
+    const result = await until(async () => {
+        const status = await turn(turnId);
+        return status.tools.find(tool => tool.state === (dropped ? 'UNKNOWN' : 'SUCCEEDED'));
+    }, 'The in-flight tool did not settle');
+    assert(result.operationId);
+    const records = (await fixtureRecords()).slice(before);
+    assert.equal(records.filter(record => record.kind === 'room_reservation').length, 1);
+    if (dropped) {
+        await page.getByText('模拟预订结果待核对', {exact: true}).waitFor();
+        assert.equal((await turn(turnId)).turn.state, 'CANCELLED');
+        await plan(model, toolsReply(model, [reserve('call_another_id')]));
+        await plan(model, textReply(model, '旧操作正在核对。'));
+        const repeat = await completed((await send('查看刚才模拟操作的状态。')).receipt.turnId);
+        assert.equal(repeat.tools[0].reason, 'TOOL_ALREADY_DISPATCHED');
+        assert.equal((await fixtureRecords()).slice(before).filter(record => record.kind === 'room_reservation').length, 1);
+    } else {
+        await completed(turnId);
+        assert.equal(result.receipt.operationId, result.operationId);
+    }
+    console.log(`PASS dispatch before correction settled as ${result.state} with one effect`);
+}
+
+async function staleDefinition(model) {
+    await openChat(model);
+    const gate = `${tag}-definition`;
+    await control({action: 'tool', gate});
+    await plan(model, toolsReply(model, [lookup('call_current_definition', 15), reserve('call_stale_definition')]));
+    await plan(model, textReply(model, '工具定义已变化。'));
+    const before = (await fixtureRecords()).length;
+    const {turnId} = (await send(`[${gate}] 工具定义版本回放。`)).receipt;
+    assert.match(turnId, /^[a-f0-9-]{36}$/u);
+    try {
+        await until(async () => (await fixtureRecords()).slice(before).find(record => record.kind === 'room_lookup'),
+            'The first batch item must be running before simulating an obsolete tool declaration');
+        fixtureSql(`UPDATE conversation_tool_call tc SET definition_version = 0
+            FROM conversation_turn t JOIN conversation c ON c.id = t.conversation_id
+            WHERE t.id = tc.turn_id AND c.owner_id = 'replay-a' AND tc.turn_id = '${turnId}'
+              AND tc.call_id = 'call_stale_definition' AND tc.state = 'PROPOSED'`);
+    } finally {
+        await release(gate);
+    }
+    const response = await completed(turnId);
+    assert.equal(response.tools.find(tool => tool.tool === 'reserve_room').reason, 'TOOL_NOT_DECLARED');
+    assert.equal((await fixtureRecords()).slice(before).filter(record => record.kind === 'room_reservation').length, 0);
+    console.log('PASS an obsolete tool declaration cannot dispatch a later item in an approved batch');
+}
+
+async function queueFencesOldTools(model, successor) {
+    const chat = await openChat(model);
+    const pause = `${tag}-queue-race`;
+    const initial = `[${pause}] 处理三点。`;
+    await plan(model, toolsReply(model, [lookup('call_queue_read', 15)], {gate: pause}));
+    await plan(model, toolsReply(model, [reserve('call_after_queue')]));
+    await plan(model, textReply(model, '旧轮已收尾。'));
+    await plan(successor, textReply(successor, '按新的要求继续。'));
+    const before = (await fixtureRecords()).length;
+    const active = (await send(initial)).receipt;
+    await until(async () => (await allRequests()).find(request => hasText(request, initial)), 'Initial request was not sent');
+    try {
+        await choose(successor);
+        const follow = '换模型看看，不需要预订。';
+        const queued = (await send(follow)).receipt;
+        assert.notEqual(active.turnId, queued.turnId);
+        assert.equal((await turn(queued.turnId)).turn.state, 'QUEUED');
+        await release(pause);
+        await completed(queued.turnId);
+        const prior = await completed(active.turnId);
+        assert.equal(prior.tools.find(tool => tool.tool === 'reserve_room').state, 'SKIPPED');
+        assert.equal((await fixtureRecords()).slice(before).filter(record => record.kind === 'room_reservation').length, 0);
+        const oldRequests = (await allRequests()).filter(request => request.model === model.model && hasText(request, initial));
+        assert(oldRequests.every(request => !users(request).includes(follow)));
+        assert.equal((await history(chat)).messages.filter(message => message.text === follow).length, 1);
+    } finally {
+        await release(pause);
+    }
+    console.log('PASS queued switch fences the old action without duplicating or moving the new message');
+}
+
+async function budgetCase(model) {
+    await openChat(model);
+    const initial = `[${tag}-budget] 重复工具预算回放。`;
+    const before = (await fixtureRecords()).filter(record => record.kind === 'room_lookup').length;
+    for (let step = 0; step < 8; step++) {
+        await plan(model, toolsReply(model, [lookup(step === 7 ? 'call_over_budget' : 'call_budget_repeat', 15)]));
+    }
+    const result = await terminal((await send(initial)).receipt.turnId);
+    assert.equal(result.turn.reason, 'TURN_STEP_LIMIT');
+    assert.equal(result.tools[1].reason, 'TURN_STEP_LIMIT');
+    assert.equal((await fixtureRecords()).filter(record => record.kind === 'room_lookup').length, before + 1);
+    assert.equal((await allRequests()).filter(request => hasText(request, initial)).length, 8);
+    console.log('PASS a tool loop stops at its model step budget before another dispatch');
+}
+
+async function wallClockCase(model) {
+    await openChat(model);
+    const gate = `${tag}-deadline`;
+    const text = '已经收到的可见文字';
+    await plan(model, [...textReply(model, text).slice(0, 1), {gate, delay: 1}]);
+    const {turnId} = (await send(`[${gate}] 整轮超时回放。`)).receipt;
+    try {
+        const result = await until(async () => {
+            const row = await turn(turnId);
+            return row.turn.state === 'FAILED' && row;
+        }, 'The configured wall-clock timeout did not end the stalled stream', 19_000);
+        assert.equal(result.turn.reason, 'TURN_TIMEOUT');
+        assert.equal(result.replies[0].text, text);
+    } finally {
+        await release(gate);
+    }
+    console.log('PASS the wall-clock limit closes a stalled stream and keeps visible text');
+}
+
+async function noToolDecision(model) {
+    for (const wording of [
+        '请把「查一下三点有没有会议室」润色成一句更礼貌的话，只要句子。',
+        '我要做个安排，能先问我还需要提供什么信息吗？',
+    ]) {
+        await openChat(model);
+        const before = (await fixtureRecords()).filter(record => record.kind === 'room_lookup').length;
+        await completed((await send(`[${tag}] ${wording}`)).receipt.turnId);
+        assert.equal((await fixtureRecords()).filter(record => record.kind === 'room_lookup').length, before);
+    }
+    console.log(`PASS ${model.provider} can answer or clarify with fixture tools available and zero executions`);
+}
+
+try {
+    await login();
+    const first = await correction(models[0], models[1], 8, 'a');
+    await correction(models[1], models[0], 6, 'b');
+    if (live) {
+        assert.equal(await page.locator('#model-disclosure').count(), 1);
+        for (const model of models) await noToolDecision(model);
+    } else {
+        await revokedAfterQueue(first);
+        await errorsAndDedup();
+        await staleDefinition(models[0]);
+        await dispatchThenCorrect(models[0], false);
+        await dispatchThenCorrect(models[1], true);
+        await queueFencesOldTools(models[0], models[1]);
+        await budgetCase(models[0]);
+        await wallClockCase(models[0]);
+    }
+    if (process.env.LINKMIND_REPLAY_ARTIFACTS) {
+        await mkdir(process.env.LINKMIND_REPLAY_ARTIFACTS, {recursive: true});
+        await page.screenshot({path: `${process.env.LINKMIND_REPLAY_ARTIFACTS}/tool-conversation.png`});
+    }
+} finally {
+    await browser.close();
+}
