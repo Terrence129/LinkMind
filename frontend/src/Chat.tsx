@@ -1,6 +1,7 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {FormEvent} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
+import {RuntimeSettings} from './RuntimeSettings';
 import type {AvailableModel, History, Message, StreamEvent, Submission, ToolProgress, Turn} from './api';
 
 const reasons: Record<string, string> = {
@@ -23,12 +24,18 @@ const reasons: Record<string, string> = {
     TOOL_CALL_CONFLICT: '模型重复使用了有冲突的工具调用标识',
     TURN_TIMEOUT: '本轮已达到执行时限',
     TURN_STEP_LIMIT: '本轮已达到执行步数上限',
+    TURN_COST_LIMIT: '本轮已达到估算费用上限',
+    TURN_USAGE_UNKNOWN: '模型未返回完整用量，已暂停以核对费用',
+    WORKER_INTERRUPTED: '执行进程中断，已保留回复和回执',
+    CONTEXT_FULL: '本轮材料超出模型窗口。可缩短输入，或选择窗口更大的模型。',
+    CONTEXT_CHANGED: '生成期间材料授权发生变化。请核对后继续对话。',
     MATERIAL_UNAVAILABLE: '所选工具回执已不可用。可以移除回执后继续编辑这条消息。',
 };
 
 function toolStatus(tool: ToolProgress) {
     const name = tool.tool === 'lookup_rooms' ? '会议室查询'
-        : tool.tool === 'reserve_room' ? '模拟预订' : '工具调用';
+        : tool.tool === 'reserve_room' ? '模拟预订'
+            : tool.tool === 'read_conversation_source' ? '读取原文' : '工具调用';
     switch (tool.state) {
         case 'DISPATCHED': return tool.tool === 'lookup_rooms' ? '正在查询会议室' : `${name}已派发，等待回执`;
         case 'SUCCEEDED': return `${name}已完成`;
@@ -47,7 +54,11 @@ function toolStatus(tool: ToolProgress) {
 
 function mergeTools(previous: ToolProgress[], updates: ToolProgress[]) {
     const rows = new Map(previous.map(tool => [tool.operationId, tool]));
-    updates.forEach(tool => rows.set(tool.operationId, tool));
+    for (const tool of updates) {
+        const current = rows.get(tool.operationId);
+        if (tool.state === 'DISPATCHED' && current && current.state !== 'DISPATCHED') continue;
+        rows.set(tool.operationId, tool);
+    }
     return [...rows.values()];
 }
 
@@ -95,17 +106,33 @@ function mergeEvent(history: History, turnId: string, event: StreamEvent): Histo
     };
 }
 
-function useHistory(conversationId: string) {
+function useHistory(owner: string, conversationId: string) {
     const [history, setHistory] = useState<History | null>(null);
     const [error, setError] = useState('');
     const [reconnecting, setReconnecting] = useState(false);
     const [revision, setRevision] = useState(0);
+    const channel = useRef<BroadcastChannel | null>(null);
     const settlingTurns = [...new Set((history?.tools ?? []).filter(tool => tool.state === 'DISPATCHED'
         && history?.turns.some(turn => turn.id === tool.turnId && turn.state !== 'RUNNING' && turn.state !== 'QUEUED'))
         .map(tool => tool.turnId))].join(',');
 
     function reload() {
         setRevision(value => value + 1);
+    }
+
+    useEffect(() => {
+        const broadcast = new BroadcastChannel(`linkmind.conversation.${owner}.${conversationId}`);
+        broadcast.onmessage = reload;
+        channel.current = broadcast;
+        return () => {
+            channel.current = null;
+            broadcast.close();
+        };
+    }, [owner, conversationId]);
+
+    function changed() {
+        channel.current?.postMessage('changed');
+        reload();
     }
 
     useEffect(() => {
@@ -123,6 +150,7 @@ function useHistory(conversationId: string) {
                 // The first outstanding turn owns the stream. When it ends, reload to discover its successor.
                 const active = snapshot.turns.find(turn => turn.state === 'QUEUED' || turn.state === 'RUNNING');
                 if (!active) return;
+                let received = active.cursor;
                 source = new EventSource(`/api/turns/${active.id}/events?after=${active.cursor}`);
                 source.onopen = () => setReconnecting(false);
                 source.onerror = () => {
@@ -135,6 +163,13 @@ function useHistory(conversationId: string) {
                 source.onmessage = ({data}) => {
                     if (controller.signal.aborted) return;
                     const event: StreamEvent = JSON.parse(data);
+                    if (event.sequence <= received) return;
+                    if (event.sequence !== received + 1) {
+                        source?.close();
+                        reload();
+                        return;
+                    }
+                    received = event.sequence;
                     setHistory(previous => previous && mergeEvent(previous, active.id, event));
                     if (event.kind === 'terminal') {
                         source?.close();
@@ -175,7 +210,17 @@ function useHistory(conversationId: string) {
         };
     }, [conversationId, settlingTurns]);
 
-    return {history, error, reconnecting, reload};
+    function replaceTurn(view: {turn: Turn; replies: Message[]; tools: ToolProgress[]}) {
+        setHistory(previous => previous && ({
+            ...previous,
+            messages: [...previous.messages.filter(message => message.turnId !== view.turn.id || message.role !== 'assistant'),
+                ...view.replies],
+            tools: mergeTools(previous.tools ?? [], view.tools),
+            turns: previous.turns.map(turn => turn.id === view.turn.id ? view.turn : turn),
+        }));
+    }
+
+    return {history, error, reconnecting, reload, replaceTurn, changed};
 }
 
 function readPending(key: string): Submission | null {
@@ -189,7 +234,7 @@ function readPending(key: string): Submission | null {
 function messageStatus(message: Message, turn?: Turn) {
     if (message.modelStep !== null) return `模型已接收 · 第 ${message.modelStep} 步`;
     if (turn?.state === 'QUEUED') return '已收到 · 排队中';
-    if (turn?.state === 'CANCELLED' || turn?.state === 'FAILED') return '已收到 · 模型未确认接收';
+    if (turn?.state === 'CANCELLED' || turn?.state === 'FAILED' || turn?.state === 'INTERRUPTED') return '已收到 · 模型未确认接收';
     return '已收到 · 等待模型';
 }
 
@@ -197,13 +242,22 @@ export function Chat({conversationId, owner, models, onActivity}: {
     conversationId: string; owner: string; models: AvailableModel[]; onActivity: () => void;
 }) {
     const storageKey = `linkmind.pending.${owner}.${conversationId}`;
-    const {history, error, reconnecting, reload} = useHistory(conversationId);
+    const {history, error, reconnecting, reload, replaceTurn, changed} = useHistory(owner, conversationId);
     const [pending, setPending] = useState(() => readPending(storageKey));
     const [draft, setDraft] = useState(() => pending?.text ?? '');
     const [choiceIndex, setChoiceIndex] = useState<number | null>(null);
     const [requiredToolResult, setRequiredToolResult] = useState<string | undefined>(pending?.requiredToolResult);
     const [sending, setSending] = useState(false);
-    const [stopping, setStopping] = useState<string | null>(null);
+    const stopKey = `linkmind.stop.${owner}.${conversationId}`;
+    const [pendingStop, setPendingStop] = useState<{turnId: string; renderedThrough: number} | null>(() => {
+        try { return JSON.parse(sessionStorage.getItem(stopKey) ?? 'null'); } catch { return null; }
+    });
+    const [frozen, setFrozen] = useState<Message[] | null>(null);
+    const [stopping, setStopping] = useState(false);
+    const [resuming, setResuming] = useState<string | null>(null);
+    const [settingsOpen, setSettingsOpen] = useState(false);
+    const rendered = useRef<History | null>(null);
+    const stopLock = useRef(false);
     const [feedback, setFeedback] = useState('');
     const submitLock = useRef(false);
     const scroller = useRef<HTMLDivElement>(null);
@@ -214,10 +268,13 @@ export function Chat({conversationId, owner, models, onActivity}: {
     const choice = models[selected];
     const sendingChoice = pending
         ? models.find(model => model.provider === pending.provider && model.model === pending.model) : choice;
-    const messages = history?.messages.filter(message => message.text.length > 0)
-        .sort((a, b) => a.sequence - b.sequence) ?? [];
+    const savedMessages = history?.messages ?? [];
+    const visibleMessages = pendingStop && frozen
+        ? [...savedMessages.filter(message => message.turnId !== pendingStop.turnId || message.role !== 'assistant'), ...frozen]
+        : savedMessages;
+    const messages = visibleMessages.filter(message => message.text.length > 0).sort((a, b) => a.sequence - b.sequence);
     const active = history?.turns.filter(turn => turn.state === 'QUEUED' || turn.state === 'RUNNING') ?? [];
-    const notices = history?.turns.filter(turn => turn.state === 'FAILED' || turn.state === 'CANCELLED') ?? [];
+    const notices = history?.turns.filter(turn => turn.state === 'FAILED' || turn.state === 'CANCELLED' || turn.state === 'INTERRUPTED') ?? [];
 
     useEffect(() => {
         if (pending && history?.messages.some(message => message.clientMessageId === pending.clientMessageId)) {
@@ -230,6 +287,7 @@ export function Chat({conversationId, owner, models, onActivity}: {
     }, [history, pending, storageKey]);
 
     useLayoutEffect(() => {
+        rendered.current = history;
         if (followTail.current && scroller.current) {
             scroller.current.scrollTop = scroller.current.scrollHeight;
         }
@@ -253,7 +311,7 @@ export function Chat({conversationId, owner, models, onActivity}: {
             setPending(null);
             setRequiredToolResult(undefined);
             followTail.current = true;
-            reload();
+            changed();
             onActivity();
         } catch (failure) {
             if (failure instanceof ApiError && failure.status >= 400 && failure.status < 500) {
@@ -270,21 +328,83 @@ export function Chat({conversationId, owner, models, onActivity}: {
         }
     }
 
-    async function stop(turn: Turn) {
-        setStopping(turn.id);
+    async function confirmStop(input: {turnId: string; renderedThrough: number}) {
+        if (stopLock.current) return;
+        stopLock.current = true;
+        setStopping(true);
         try {
-            await post(`/turns/${turn.id}/cancel`);
-            reload();
+            await post(`/turns/${input.turnId}/cancel`, {renderedThrough: input.renderedThrough});
+            const view = await api<{turn: Turn; replies: Message[]; tools: ToolProgress[]}>(`/turns/${input.turnId}`);
+            replaceTurn(view);
+            sessionStorage.removeItem(stopKey);
+            setPendingStop(null);
+            setFrozen(null);
+            setFeedback('');
+            changed();
+        } catch (failure) {
+            if (failure instanceof ApiError && failure.status >= 400 && failure.status < 500) {
+                sessionStorage.removeItem(stopKey);
+                setPendingStop(null);
+                setFrozen(null);
+                setFeedback(errorMessage(failure));
+                reload();
+            } else {
+                setFeedback('停止尚未确认。连接恢复后会重试，也可现在重试。');
+            }
+        } finally {
+            stopLock.current = false;
+            setStopping(false);
+        }
+    }
+
+    useEffect(() => {
+        if (!pendingStop) return;
+        const retry = () => {
+            if (navigator.onLine) void confirmStop(pendingStop);
+        };
+        retry();
+        const interval = window.setInterval(retry, 4000);
+        window.addEventListener('online', retry);
+        return () => {
+            window.clearInterval(interval);
+            window.removeEventListener('online', retry);
+        };
+    }, [pendingStop]);
+
+    function stop(turn: Turn) {
+        if (pendingStop) return;
+        const snapshot = rendered.current;
+        const input = {turnId: turn.id, renderedThrough: snapshot?.turns.find(item => item.id === turn.id)?.cursor ?? 0};
+        setFrozen(snapshot?.messages.filter(message => message.turnId === turn.id && message.role === 'assistant') ?? []);
+        sessionStorage.setItem(stopKey, JSON.stringify(input));
+        setPendingStop(input);
+    }
+
+    async function resume(turn: Turn) {
+        if (resuming) return;
+        const key = `linkmind.recovery.${owner}.${turn.id}`;
+        const operationId = sessionStorage.getItem(key) ?? crypto.randomUUID();
+        sessionStorage.setItem(key, operationId);
+        setResuming(turn.id);
+        setFeedback('');
+        try {
+            await post(`/turns/${turn.id}/resume`, {operationId});
+            sessionStorage.removeItem(key);
+            changed();
         } catch (failure) {
             setFeedback(errorMessage(failure));
         } finally {
-            setStopping(null);
+            setResuming(null);
         }
     }
 
     return (
         <>
-            <div className="thread-heading"><h1>{history?.conversation.title ?? '对话'}</h1></div>
+            <div className="thread-heading">
+                <h1>{history?.conversation.title ?? '对话'}</h1>
+                {choice && <button type="button" onClick={() => setSettingsOpen(true)}>执行设置</button>}
+            </div>
+            {settingsOpen && choice && <RuntimeSettings choice={choice} onClose={() => setSettingsOpen(false)}/>}
             <div className="thread-scroll" ref={scroller} onScroll={event => {
                 const element = event.currentTarget;
                 followTail.current = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
@@ -306,11 +426,11 @@ export function Chat({conversationId, owner, models, onActivity}: {
                             {closesTurn && history?.tools?.filter(tool => tool.turnId === message.turnId)
                                 .map(tool => <div key={tool.operationId} className="tool-status" data-operation-id={tool.operationId}>
                                     <span role="status">{toolStatus(tool)}</span>
-                                    {tool.state === 'SUCCEEDED' && <button type="button" disabled={pending !== null}
+                                    {tool.state === 'SUCCEEDED' && tool.tool !== 'read_conversation_source' && <button type="button" disabled={pending !== null}
                                         aria-pressed={requiredToolResult === tool.operationId}
                                         onClick={() => setRequiredToolResult(tool.operationId)}>带入这条回执</button>}
                                 </div>)}
-                            {closesTurn && turn?.reason && turn.state !== 'COMPLETED' &&
+                            {closesTurn && turn?.reason && turn.state !== 'COMPLETED' && turn.state !== 'INTERRUPTED' &&
                                 <p className="turn-notice" role="status">{reasons[turn.reason] ?? '回复未完成'}</p>}
                             {closesTurn && turn?.reason === 'MATERIAL_UNAVAILABLE' && <button type="button"
                                 disabled={pending !== null || Boolean(draft.trim())} onClick={() => {
@@ -319,11 +439,25 @@ export function Chat({conversationId, owner, models, onActivity}: {
                                 }}>移除回执并编辑</button>}
                         </div>;
                     })}
+                    {notices.filter(turn => turn.state === 'INTERRUPTED').map(turn => <div key={turn.id} className="active-turn">
+                        <span role="status">{history?.turns.some(item => item.resumedFrom === turn.id)
+                            ? '已创建恢复轮次' : reasons.WORKER_INTERRUPTED}</span>
+                        {!history?.turns.some(item => item.resumedFrom === turn.id) &&
+                            <button type="button" disabled={resuming !== null} onClick={() => void resume(turn)}>
+                                {resuming === turn.id ? '正在恢复…' : '恢复本轮'}
+                            </button>}
+                    </div>)}
+                    {notices.filter(turn => turn.state !== 'INTERRUPTED' && !messages.some(message => message.turnId === turn.id))
+                        .map(turn => <p key={turn.id} className="turn-notice" role="status">{reasons[turn.reason ?? ''] ?? '回复未完成'}</p>)}
+                    {pendingStop && <div className="active-turn" role="status">
+                        <span>{stopping ? '正在确认停止…' : '停止尚未确认'}</span>
+                        <button type="button" disabled={stopping} onClick={() => void confirmStop(pendingStop)}>重试停止</button>
+                    </div>}
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
                     <div className="active-turns">
                         {active.map(turn => <div key={turn.id} className="active-turn" data-turn-id={turn.id}>
                             <span role="status">{turn.state === 'RUNNING' ? '正在生成' : '排队中'} · {turn.model}</span>
-                            <button type="button" disabled={stopping !== null} onClick={() => void stop(turn)}>
+                            <button type="button" disabled={pendingStop !== null} onClick={() => stop(turn)}>
                                 {turn.state === 'QUEUED' ? '取消排队' : '停止生成'}
                             </button>
                         </div>)}

@@ -3,6 +3,8 @@ package com.linkmind.conversation;
 import com.linkmind.conversation.ConversationStore.*;
 import com.linkmind.local.LocalAccess;
 import com.linkmind.model.ModelCatalog;
+import com.linkmind.model.ModelCatalog.Choice;
+import com.linkmind.model.ModelClient;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.dao.DataAccessException;
@@ -30,14 +32,18 @@ public class ConversationController {
     private final LocalAccess access;
     private final ModelCatalog models;
     private final ObjectMapper json;
+    private final RuntimeSettings runtime;
+    private final ModelClient modelClient;
 
     public ConversationController(ConversationStore store, ConversationSchema schema, LocalAccess access,
-                                  ModelCatalog models, ObjectMapper json) {
+                                  ModelCatalog models, ObjectMapper json, RuntimeSettings runtime, ModelClient modelClient) {
         this.store = store;
         this.schema = schema;
         this.access = access;
         this.models = models;
         this.json = json;
+        this.runtime = runtime;
+        this.modelClient = modelClient;
     }
 
     /** Lists the configured provider and model choices for a signed-in user. */
@@ -94,9 +100,36 @@ public class ConversationController {
      * Saved replies are retained, and a turn that has already ended keeps its state.
      */
     @PostMapping("/turns/{id}/cancel")
-    Snapshot cancel(HttpServletRequest request, @PathVariable UUID id) {
-        return store.cancel(owner(request), id);
+    Snapshot cancel(HttpServletRequest request, @PathVariable UUID id,
+                    @RequestBody(required = false) Stop input) {
+        Snapshot result = store.cancel(owner(request), id, input == null ? null : input.renderedThrough());
+        if (result.state().equals("CANCELLED")) modelClient.cancel(id);
+        return result;
     }
+
+    @PostMapping("/turns/{id}/resume")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    Map<String, UUID> resume(HttpServletRequest request, @PathVariable UUID id, @RequestBody Recovery input) {
+        return Map.of("turnId", store.recover(owner(request), id, input.operationId()));
+    }
+
+    @GetMapping("/conversation-settings")
+    RuntimeSettings.View readSettings(HttpServletRequest request, @RequestParam String provider, @RequestParam String model) {
+        String owner = owner(request);
+        Choice choice = new Choice(provider, model);
+        return runtime.view(owner, choice, models.settings(choice));
+    }
+
+    @PutMapping("/conversation-settings")
+    RuntimeSettings.View saveSettings(HttpServletRequest request, @RequestParam String provider, @RequestParam String model,
+                                      @RequestBody RuntimeSettings.Update input) {
+        String owner = owner(request);
+        Choice choice = new Choice(provider, model);
+        return runtime.save(owner, choice, models.settings(choice), input);
+    }
+
+    record Stop(Long renderedThrough) {}
+    record Recovery(UUID operationId) {}
 
     /**
      * Streams saved turn events after the requested cursor using server-sent events.
@@ -110,9 +143,7 @@ public class ConversationController {
         String owner = owner(request);
         Snapshot snapshot = store.ownedTurn(owner, id);
         long cursor = resumed == null ? after : resumed;
-        if (cursor < 0 || cursor > snapshot.cursor()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "事件游标无效");
-        }
+        store.checkCursor(snapshot, cursor);
         if (cursor == snapshot.cursor() && snapshot.terminal()) {
             return ResponseEntity.noContent().build();
         }
@@ -127,7 +158,7 @@ public class ConversationController {
                         long streamEnd = System.nanoTime() + Duration.ofSeconds(15).toNanos();
                         long heartbeat = System.nanoTime();
                         while (System.nanoTime() < streamEnd && owner.equals(access.owner(session))) {
-                            List<Event> batch = store.events(id, lastSeen);
+                            List<Event> batch = store.events(owner, id, lastSeen);
                             for (Event event : batch) {
                                 send(output, response, "id: " + event.sequence() + "\ndata: " + json.writeValueAsString(event) + "\n\n");
                                 lastSeen = event.sequence();
@@ -140,12 +171,12 @@ public class ConversationController {
                                     send(output, response, ": keepalive\n\n");
                                     heartbeat = System.nanoTime() + Duration.ofSeconds(4).toNanos();
                                 }
-                                Thread.sleep(125);
+                                Thread.sleep(50);
                             }
                         }
                     } catch (InterruptedException shutdown) {
                         Thread.currentThread().interrupt();
-                    } catch (IOException | DataAccessException disconnected) {
+                    } catch (IOException | DataAccessException | ResponseStatusException disconnected) {
                         // The next connection resumes from the last event the browser received.
                     }
                 });

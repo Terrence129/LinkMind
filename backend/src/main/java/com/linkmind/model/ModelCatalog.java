@@ -1,5 +1,10 @@
 package com.linkmind.model;
 
+import com.linkmind.conversation.RuntimeSettings.Capacity;
+import com.linkmind.conversation.RuntimeSettings.Context;
+
+import java.math.BigDecimal;
+
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
 import org.springframework.http.HttpStatus;
@@ -192,16 +197,29 @@ public class ModelCatalog {
 
     public enum Protocol { COMPATIBLE_TEXT, OPENAI_RESPONSES, DEEPSEEK_CHAT }
 
-    public record Settings(String url, int idleSeconds, Protocol protocol, boolean thinking, int maxSteps, int turnSeconds) {
+    public record Settings(String url, int idleSeconds, Protocol protocol, Boolean thinking, Integer maxSteps, Integer turnSeconds,
+                           Integer toolParallelism, BigDecimal costUsd, Context context, Capacity capacity) {
+        public Settings(String url, int idleSeconds, Protocol protocol, boolean thinking, int maxSteps, int turnSeconds) {
+            this(url, idleSeconds, protocol, thinking, maxSteps, turnSeconds, 10, BigDecimal.ZERO, null, null);
+        }
+
+        public Settings forSummary() {
+            return new Settings(url, idleSeconds, protocol, false, maxSteps, turnSeconds,
+                    toolParallelism, costUsd, context, capacity);
+        }
+
         public Settings {
             // V1 turns stored only the endpoint and the idle timeout.
+            if (toolParallelism == null || toolParallelism == 0) toolParallelism = 10;
+            if (costUsd == null) costUsd = BigDecimal.ZERO;
+            if (thinking == null) thinking = false;
             if (protocol == null) {
                 protocol = Protocol.COMPATIBLE_TEXT;
             }
-            if (maxSteps == 0) {
+            if (maxSteps == null || maxSteps == 0) {
                 maxSteps = 1000;
             }
-            if (turnSeconds == 0) {
+            if (turnSeconds == null || turnSeconds == 0) {
                 turnSeconds = 1800;
             }
         }

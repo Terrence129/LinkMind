@@ -45,7 +45,38 @@ public interface ConversationMapper {
 
     Optional<UUID> lockNextQueuedConversation(@Param("owners") Set<String> owners);
 
-    Optional<ClaimedTurn> claimNextTurn(@Param("conversationId") UUID conversationId);
+    Optional<ClaimedTurn> claimNextTurn(@Param("conversationId") UUID conversationId, @Param("worker") UUID worker,
+                                        @Param("seconds") int seconds);
+
+    Optional<Snapshot> renewWorker(@Param("turnId") UUID turnId, @Param("worker") UUID worker, @Param("seconds") int seconds);
+    void releaseWorker(@Param("turnId") UUID turnId, @Param("worker") UUID worker);
+    void clearOrphan(@Param("turnId") UUID turnId);
+    Optional<Orphan> lockOrphan(@Param("owners") Set<String> owners);
+    void truncateReplies(@Param("turnId") UUID turnId, @Param("cursor") long cursor);
+    Optional<UUID> findRecovery(@Param("source") UUID source);
+    Optional<UUID> findRecoveryOperation(@Param("conversationId") UUID conversationId, @Param("operation") UUID operation);
+    void setRecovery(@Param("turnId") UUID turnId, @Param("source") UUID source);
+    void saveRecoveryOperation(@Param("conversationId") UUID conversationId, @Param("operation") UUID operation,
+                               @Param("source") UUID source, @Param("successor") UUID successor);
+    int initializeRetention(@Param("seconds") int seconds);
+    Optional<UUID> lockExpiredEvents(@Param("scope") UUID scope);
+    int pruneEvents(@Param("turnId") UUID turnId, @Param("limit") int limit);
+    List<SettingsRow> readSettings(@Param("owner") String owner, @Param("provider") String provider, @Param("model") String model);
+    void writeSettings(@Param("owner") String owner, @Param("provider") String provider, @Param("model") String model,
+                       @Param("settings") String settings);
+    void deleteSettings(@Param("owner") String owner, @Param("provider") String provider, @Param("model") String model);
+    void recordCallInput(@Param("turnId") UUID turnId, @Param("step") int step, @Param("ids") String ids,
+                         @Param("sourceIds") String sourceIds, @Param("summary") UUID summary, @Param("tokens") int tokens);
+    void recordUsage(@Param("turnId") UUID turnId, @Param("step") int step, @Param("usage") String usage);
+    void finishOpenCall(@Param("turnId") UUID turnId, @Param("step") int step,
+                        @Param("reason") String reason, @Param("usage") String usage);
+    void recordCost(@Param("turnId") UUID turnId, @Param("step") int step, @Param("cost") java.math.BigDecimal cost);
+    List<SummaryRow> listSummaries(@Param("conversationId") UUID conversationId, @Param("cutoff") long cutoff);
+    void insertSummary(@Param("row") SummaryRow row);
+    record SettingsRow(String provider, String settings) {}
+    record Orphan(UUID id, UUID conversationId, String state) {}
+    record SummaryRow(UUID id, UUID conversationId, UUID turnId, int callSequence, String sourceIds,
+                      String sourceFingerprint, long firstSequence, long lastSequence, long accessVersion, String text) {}
 
     long lastMessageSequence(@Param("conversationId") UUID conversationId);
 
@@ -115,16 +146,16 @@ public interface ConversationMapper {
 
     boolean isRunning(@Param("turnId") UUID turnId);
 
-    void endTurn(@Param("turnId") UUID turnId, @Param("state") String state, @Param("reason") String reason);
+    void endTurn(@Param("turnId") UUID turnId, @Param("state") String state, @Param("reason") String reason, @Param("seconds") int seconds);
 
-    long nextEventSequence(@Param("turnId") UUID turnId);
+    long nextEventSequence(@Param("turnId") UUID turnId, @Param("seconds") int seconds);
 
     void insertEvent(@Param("turnId") UUID turnId, @Param("sequence") long sequence, @Param("kind") String kind,
                      @Param("payload") String payload);
 
     record EventRow(long sequence, String kind, String payload) {}
     record ExistingMessage(UUID messageId, UUID turnId, String text, String provider, String model, UUID requiredToolResult) {}
-    record ClaimedTurn(UUID id, String provider, String model, String configuration, String owner) {}
+    record ClaimedTurn(UUID id, String provider, String model, String configuration, String owner, UUID resumedFrom) {}
     record ToolAccess(boolean allowed, long version) {}
     record ToolRow(UUID operationId, UUID turnId, int step, int batchIndex, String callId, String tool,
                    Integer definitionVersion, long accessVersion, String argumentHash,

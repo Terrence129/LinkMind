@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 root=$(pwd)
 mode=${1:---text}
 case "$mode" in
-    --text|--tools|--live|--catalog) ;;
-    *) printf 'Usage: %s [--text|--tools|--live|--catalog]\n' "$0" >&2; exit 2 ;;
+    --text|--tools|--live|--catalog|--runtime|--compact-live) ;;
+    *) printf 'Usage: %s [--text|--tools|--live|--catalog|--runtime|--compact-live]\n' "$0" >&2; exit 2 ;;
 esac
 if ! node scripts/replay-conversations.mjs --check-browser; then
     printf 'Replay requires Playwright and Chromium. From any directory, run:\n' >&2
@@ -31,6 +31,8 @@ trap 'exit 143' TERM
 : "${JAVA_HOME:=$(/usr/libexec/java_home -v 21)}"
 export JAVA_HOME
 export LINKMIND_DB_NAME=linkmind_demo
+export LINKMIND_CUSTOM_CONTEXT_WINDOW=${LINKMIND_CUSTOM_CONTEXT_WINDOW:-131072}
+export LINKMIND_CUSTOM_MAX_OUTPUT=${LINKMIND_CUSTOM_MAX_OUTPUT:-16384}
 export LINKMIND_REPLAY_PASSWORD_A="$(openssl rand -hex 18)"
 export LINKMIND_REPLAY_PASSWORD_B="$(openssl rand -hex 18)"
 export LINKMIND_REPLAY_CONTROL_KEY="$(openssl rand -hex 18)"
@@ -51,10 +53,13 @@ if ! PGPASSWORD="${LINKMIND_DB_PASSWORD:-}" psql -X -w -h 127.0.0.1 -p "${LINKMI
     printf 'Cannot connect to linkmind_demo. See %s/database.log\n' "$logs" >&2
     exit 1
 fi
+peer=false
+if [ "$mode" = --text ] || [ "$mode" = --tools ] \
+    || { [ "$mode" = --runtime ] && [ "${LINKMIND_REPLAY_CASE:-}" = stream ]; }; then peer=true; fi
 ports="$web_port $http_port"
 if [ "$mode" != --catalog ]; then ports="$ports $fixture_port"; fi
-if [ "$mode" = --text ]; then ports="$ports $normal_web_port $peer_port $normal_port"; fi
-if [ "$mode" = --tools ]; then ports="$ports $peer_port"; fi
+if [ "$mode" = --text ]; then ports="$ports $normal_web_port $normal_port"; fi
+if [ "$peer" = true ]; then ports="$ports $peer_port"; fi
 for port in $ports; do
     if lsof -ti "TCP:$port" -sTCP:LISTEN >/dev/null 2>&1; then
         printf 'Port %s is already in use. Set the corresponding LINKMIND_REPLAY_*_PORT.\n' "$port" >&2
@@ -74,7 +79,8 @@ start() {
     label=$1
     shift
     "$@" > "$logs/$label.log" 2>&1 &
-    pids="$pids $!"
+    last_pid=$!
+    pids="$pids $last_pid"
 }
 
 jar="$root/backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar"
@@ -91,7 +97,7 @@ export LINKMIND_ALT_MODEL_KEY="$LINKMIND_MODEL_KEY"
 export LINKMIND_STREAM_IDLE_SECONDS=18
 export LINKMIND_TOOL_FIXTURE_ORIGIN=''
 profile=replay
-if [ "$mode" = --tools ] || [ "$mode" = --live ]; then
+if [ "$mode" = --tools ] || [ "$mode" = --live ] || [ "$mode" = --runtime ] || [ "$mode" = --compact-live ]; then
     export LINKMIND_TOOL_FIXTURE_ORIGIN="$LINKMIND_REPLAY_FIXTURE"
     export LINKMIND_MODEL_PROTOCOL=openai-responses
     export LINKMIND_MODEL_URL="$LINKMIND_REPLAY_FIXTURE/v1/responses"
@@ -101,7 +107,7 @@ if [ "$mode" = --tools ] || [ "$mode" = --live ]; then
     export LINKMIND_MAX_STEPS=8
     export LINKMIND_TURN_TIMEOUT_SECONDS=12
 fi
-if [ "$mode" = --live ]; then
+if [ "$mode" = --live ] || [ "$mode" = --compact-live ]; then
     : "${OPENAI_API_KEY:?Set OPENAI_API_KEY}"
     : "${DEEPSEEK_API_KEY:?Set DEEPSEEK_API_KEY}"
     : "${LINKMIND_OPENAI_MODEL:?Set LINKMIND_OPENAI_MODEL}"
@@ -118,6 +124,20 @@ if [ "$mode" = --live ]; then
     export LINKMIND_MODEL_TRACE="$logs/model-requests.ndjson"
 fi
 
+if [ "$mode" = --runtime ]; then
+    export LINKMIND_TURN_TIMEOUT_SECONDS=60 LINKMIND_WORKER_LEASE_SECONDS=4
+    export LINKMIND_EVENT_CLEANUP=true LINKMIND_EVENT_CLEANUP_INTERVAL_MS=200 LINKMIND_EVENT_REPLAY_SECONDS=2
+    export LINKMIND_EVENT_CLEANUP_SCOPE=$(node -e 'console.log(crypto.randomUUID())')
+    export LINKMIND_MODEL_CAPABILITIES='[{"provider":"OpenAI","model":"replay-alpha","capacity":{"window":11000,"maxOutput":4096,"inputPerMillion":100,"outputPerMillion":100}},{"provider":"DeepSeek","model":"replay-beta","capacity":{"window":11000,"maxOutput":4096,"inputPerMillion":100,"outputPerMillion":100}}]'
+
+fi
+if [ "$mode" = --compact-live ]; then
+    export LINKMIND_MODEL_CAPABILITIES=$(node -e '
+        const capacity = {window:13000,maxOutput:8192};
+        console.log(JSON.stringify([{provider:"OpenAI",model:process.env.LINKMIND_MODEL_ID,capacity},
+            {provider:"DeepSeek",model:process.env.LINKMIND_ALT_MODEL_ID,capacity}]));
+    ')
+fi
 if [ "$mode" = --catalog ]; then
     profile=default
     export LINKMIND_MODEL_URL='' LINKMIND_MODEL_PROVIDER='' LINKMIND_MODEL_ID='' LINKMIND_MODEL_KEY=''
@@ -128,7 +148,9 @@ else
 fi
 start "backend-$http_port" env SPRING_PROFILES_ACTIVE="$profile" LINKMIND_HTTP_PORT="$http_port" \
     LINKMIND_WEB_ORIGIN="$LINKMIND_REPLAY_WEB" "$JAVA_HOME/bin/java" -jar "$jar"
-if [ "$mode" = --text ] || [ "$mode" = --tools ]; then
+export LINKMIND_REPLAY_BACKEND_PID="$last_pid" LINKMIND_REPLAY_BACKEND_JAR="$jar"
+export LINKMIND_REPLAY_BACKEND_PORT="$http_port"
+if [ "$peer" = true ]; then
     start "backend-$peer_port" env SPRING_PROFILES_ACTIVE=replay LINKMIND_HTTP_PORT="$peer_port" \
         LINKMIND_WEB_ORIGIN="$LINKMIND_REPLAY_WEB" "$JAVA_HOME/bin/java" -jar "$jar"
 fi
@@ -149,7 +171,7 @@ cd "$root"
 
 printf 'Replay logs and screenshots are in %s\n' "$logs"
 checks="$web_port"
-if [ "$mode" = --text ] || [ "$mode" = --tools ]; then checks="$checks $peer_port"; fi
+if [ "$peer" = true ]; then checks="$checks $peer_port"; fi
 if [ "$mode" = --text ]; then checks="$checks $normal_web_port"; fi
 for port in $checks; do
     attempts=0
@@ -168,7 +190,13 @@ for pid in $pids; do
         exit 1
     fi
 done
+if [ "$mode" = --runtime ]; then
+    PGPASSWORD="${LINKMIND_DB_PASSWORD:-}" psql -X -w -h 127.0.0.1 -p "${LINKMIND_DB_PORT:-5432}" \
+        -U "${LINKMIND_DB_USER:-$(id -un)}" -d linkmind_demo -v ON_ERROR_STOP=1 \
+        -c "INSERT INTO conversation (id, owner_id, entry, title) VALUES ('$LINKMIND_EVENT_CLEANUP_SCOPE', 'replay-a', 'CHAT', '流式清理验收')" > "$logs/cleanup-scope.log" 2>&1
+fi
 case "$mode" in
+    --runtime|--compact-live) node scripts/replay-runtime.mjs "$mode" ;;
     --text) node scripts/replay-conversations.mjs ;;
     --catalog) node scripts/replay-model-catalog.mjs ;;
     *) node scripts/replay-model-tools.mjs "$mode" ;;

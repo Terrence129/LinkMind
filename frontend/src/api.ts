@@ -43,8 +43,8 @@ export type Message = {
     text: string; modelStep: number | null; clientMessageId: string | null;
 };
 export type Turn = Choice & {
-    id: string; conversationId: string; state: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
-    reason: string | null; cursor: number;
+    id: string; conversationId: string; state: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED';
+    reason: string | null; cursor: number; resumedFrom?: string | null;
 };
 export type ToolProgress = {
     operationId: string; turnId: string; step: number; tool: string;

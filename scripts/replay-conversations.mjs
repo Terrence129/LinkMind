@@ -126,7 +126,7 @@ function reply(page, text) {
 
 function checkContext(request, users) {
     assert.deepEqual(request.messages.filter(message => message.role === 'user').map(message => message.content), users);
-    assert.deepEqual(Object.keys(request).sort(), ['messages', 'model', 'stream', 'stream_options']);
+    assert.deepEqual(Object.keys(request).sort(), ['max_tokens', 'messages', 'model', 'stream', 'stream_options']);
     assert(request.messages.every(message => ['assistant', 'user'].includes(message.role)));
 }
 

@@ -151,9 +151,9 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
     async function signOut() {
         try {
             await post('/session/logout');
-            const prefix = `linkmind.pending.${owner}.`;
+            const prefixes = ['pending', 'stop', 'recovery'].map(name => `linkmind.${name}.${owner}.`);
             for (const key of Object.keys(sessionStorage)) {
-                if (key.startsWith(prefix)) sessionStorage.removeItem(key);
+                if (prefixes.some(prefix => key.startsWith(prefix))) sessionStorage.removeItem(key);
             }
             history.replaceState(null, '', location.pathname);
             onSignOut();

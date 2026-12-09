@@ -5,12 +5,14 @@ import com.linkmind.action.RoomTools.Outcome;
 import com.linkmind.action.RoomTools.Tool;
 import com.linkmind.conversation.ConversationMapper.ExistingMessage;
 import com.linkmind.conversation.ConversationMapper.ToolRow;
+import com.linkmind.conversation.ConversationMapper.SummaryRow;
 import com.linkmind.model.ModelCatalog;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelCatalog.Settings;
 import com.linkmind.model.ModelClient.Definition;
 import com.linkmind.model.ModelClient.Result;
 import org.springframework.http.HttpStatus;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -18,6 +20,7 @@ import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -30,14 +33,34 @@ import java.util.UUID;
 
 @Service
 public class ConversationStore {
+    public static final String SOURCE_TOOL = "read_conversation_source";
+    private final Tool source;
     private final ConversationMapper mapper;
     private final ObjectMapper json;
     private final ModelCatalog models;
     private final RoomTools tools;
+    private final int replaySeconds;
+    private final int leaseSeconds;
+    private final RuntimeSettings runtime;
 
-    public ConversationStore(ConversationMapper mapper, ObjectMapper json, ModelCatalog models, RoomTools tools) {
+    public ConversationStore(ConversationMapper mapper, ObjectMapper json, ModelCatalog models, RoomTools tools,
+                             RuntimeSettings runtime, @Value("${linkmind.events.replay-seconds}") int replaySeconds,
+                             @Value("${linkmind.runtime.lease-seconds}") int leaseSeconds) {
+        if (replaySeconds < 1 || leaseSeconds < 3) {
+            throw new IllegalArgumentException("Invalid LINKMIND_EVENT_REPLAY_SECONDS or LINKMIND_WORKER_LEASE_SECONDS");
+        }
+        this.replaySeconds = replaySeconds;
+        this.leaseSeconds = leaseSeconds;
+        this.runtime = runtime;
         this.mapper = mapper;
         this.json = json;
+        this.source = new Tool(new Definition(SOURCE_TOOL,
+                "Read one authorized original message referenced by the historical summary. "
+                + "Use the exact short reference shown in the summary, such as S12. Use for exact wording and citations.",
+                json.readTree("""
+                    {"type":"object","properties":{"messageId":{"type":"string","description":"Exact message_ref from the summary, such as S12"}},
+                     "required":["messageId"],"additionalProperties":false}
+                    """), 1), false);
         this.models = models;
         this.tools = tools;
     }
@@ -73,10 +96,21 @@ public class ConversationStore {
         return mapper.findOwnedTurn(owner, turnId).orElseThrow(ConversationStore::notFound);
     }
 
-    public List<Event> events(UUID turnId, long after) {
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public List<Event> events(String owner, UUID turnId, long after) {
+        checkCursor(ownedTurn(owner, turnId), after);
         return mapper.listEvents(turnId, after).stream()
                 .map(row -> new Event(row.sequence(), row.kind(), json.readTree(row.payload())))
                 .toList();
+    }
+
+    public void checkCursor(Snapshot turn, long after) {
+        if (after < 0 || after > turn.cursor()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "事件游标无效");
+        }
+        if (after < turn.eventsPrunedThrough()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "事件已清理，请重新读取对话");
+        }
     }
 
     /**
@@ -106,7 +140,6 @@ public class ConversationStore {
             return new Receipt(original.messageId(), original.turnId());
         }
 
-        Settings settings = models.settings(choice);
         if (input.requiredToolResult() != null && !mapper.ownsToolResult(id, input.requiredToolResult())) {
             throw notFound();
         }
@@ -114,7 +147,8 @@ public class ConversationStore {
         // Consider only the latest unfinished turn so a new message cannot jump ahead of a queued turn.
         UUID turnId = mapper.findPendingTail(id)
                 .filter(turn -> turn.provider().equals(choice.provider()) && turn.model().equals(choice.model()))
-                .map(Snapshot::id).orElseGet(() -> createTurn(conversation, sequence, choice, settings));
+                .map(Snapshot::id).orElseGet(() -> createTurn(conversation, sequence, choice,
+                        runtime.snapshot(owner, choice, models.settings(choice))));
 
         Message message = mapper.insertMessage(UUID.randomUUID(), id, turnId, sequence, "user", input.clientMessageId(), input.text());
         if (input.requiredToolResult() != null) {
@@ -130,12 +164,18 @@ public class ConversationStore {
     }
 
     @Transactional
-    public Snapshot cancel(String owner, UUID turnId) {
+    public Snapshot cancel(String owner, UUID turnId, Long renderedThrough) {
         Snapshot turn = ownedTurn(owner, turnId);
         ownedConversation(owner, turn.conversationId(), true);
         turn = ownedTurn(owner, turnId);
         if (!turn.terminal()) {
             String reason = turn.state().equals("QUEUED") ? "CANCELLED_QUEUED" : "CANCELLED_BY_USER";
+            if (renderedThrough != null) {
+                checkCursor(turn, renderedThrough);
+                if (turn.state().equals("RUNNING")) {
+                    mapper.truncateReplies(turnId, renderedThrough);
+                }
+            }
             mapper.cancelUnfinishedCalls(turnId, reason);
             skipUnstarted(turnId, reason);
             endTurn(turnId, "CANCELLED", reason);
@@ -144,21 +184,82 @@ public class ConversationStore {
     }
 
     @Transactional
-    public Optional<Work> claim(Set<String> owners) {
+    public Optional<Work> claim(Set<String> owners, UUID worker) {
         Optional<UUID> conversationId = mapper.lockNextQueuedConversation(owners);
         if (conversationId.isEmpty()) {
             return Optional.empty();
         }
         UUID id = conversationId.get();
         // Recheck in a new statement after taking the same conversation lock used by submit and cancel.
-        Optional<Work> work = mapper.claimNextTurn(id).map(turn -> new Work(turn.id(), id,
-                turn.owner(), new Choice(turn.provider(), turn.model()), json.readValue(turn.configuration(), Settings.class)));
+        Optional<Work> work = mapper.claimNextTurn(id, worker, leaseSeconds).map(turn -> new Work(turn.id(), id,
+                turn.owner(), new Choice(turn.provider(), turn.model()), json.readValue(turn.configuration(), Settings.class), turn.resumedFrom()));
         work.ifPresent(item -> appendEvent(item.turnId(), "state", new Transition("RUNNING", null)));
         return work;
     }
 
     @Transactional
-    public Optional<Step> prepare(Work work, Map<UUID, NativeUse> nativeUses, boolean continuingTools) {
+    public UUID recover(String owner, UUID source, UUID operation) {
+        if (operation == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少恢复操作标识");
+        }
+        Snapshot previous = ownedTurn(owner, source);
+        Conversation conversation = ownedConversation(owner, previous.conversationId(), true);
+        previous = ownedTurn(owner, source);
+        if (mapper.findRecoveryOperation(conversation.id(), operation).filter(id -> !id.equals(source)).isPresent()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "该恢复标识已使用");
+        }
+        Optional<UUID> existing = mapper.findRecovery(source);
+        if (existing.isPresent()) {
+            mapper.saveRecoveryOperation(conversation.id(), operation, source, existing.get());
+            return existing.get();
+        }
+        if (!previous.state().equals("INTERRUPTED")) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "本轮不处于可恢复的中断状态");
+        }
+        Choice choice = new Choice(previous.provider(), previous.model());
+        long sequence = mapper.nextMessageSequence(conversation.id());
+        UUID resumed = createTurn(conversation, sequence, choice, runtime.snapshot(owner, choice, models.settings(choice)));
+        mapper.setRecovery(resumed, source);
+        mapper.saveRecoveryOperation(conversation.id(), operation, source, resumed);
+        return resumed;
+    }
+
+    public boolean renew(Work work, UUID worker) {
+        return mapper.renewWorker(work.turnId(), worker, leaseSeconds).filter(turn -> !turn.terminal()).isPresent();
+    }
+
+    public void release(Work work, UUID worker) {
+        mapper.releaseWorker(work.turnId(), worker);
+    }
+
+    @Transactional
+    public boolean interruptOrphan(Set<String> owners) {
+        var candidate = mapper.lockOrphan(owners);
+        if (candidate.isEmpty()) {
+            return false;
+        }
+        var orphan = candidate.get();
+        if (orphan.state().equals("RUNNING")) {
+            mapper.cancelUnfinishedCalls(orphan.id(), "WORKER_INTERRUPTED");
+            skipUnstarted(orphan.id(), "WORKER_INTERRUPTED");
+            endTurn(orphan.id(), "INTERRUPTED", "WORKER_INTERRUPTED");
+        }
+        markMissingReceipts(orphan.id());
+        mapper.clearOrphan(orphan.id());
+        return true;
+    }
+
+    @Transactional
+    public int pruneEvents(UUID scope) {
+        return mapper.lockExpiredEvents(scope).map(id -> mapper.pruneEvents(id, 500)).orElse(0);
+    }
+
+    public int initializeRetention() {
+        return mapper.initializeRetention(replaySeconds);
+    }
+
+    @Transactional
+    public Optional<Step> prepare(Work work, Map<UUID, NativeUse> nativeUses) {
         lock(work.conversationId());
         if (!mapper.isRunning(work.turnId())) {
             return Optional.empty();
@@ -181,7 +282,7 @@ public class ConversationStore {
         var nativeReplies = new HashSet<UUID>();
         for (Message message : context) {
             NativeUse use = nativeUses.get(message.id());
-            if (use != null && use.accessVersion() == access.version() && (access.allowed() || !use.includesReceipt())) {
+            if (use != null && use.accessVersion() == access.version()) {
                 nativeReplies.add(message.id());
                 if (use.includesReceipt()) {
                     usedOperations.addAll(use.operations());
@@ -192,18 +293,111 @@ public class ConversationStore {
             endTurn(work.turnId(), "FAILED", "MATERIAL_UNAVAILABLE");
             return Optional.empty();
         }
-        List<UUID> messageIds = context.stream()
-                .filter(message -> !message.text().isEmpty() || nativeReplies.contains(message.id())).map(Message::id).toList();
-        int sequence = mapper.nextCallSequence(work.turnId());
+
         long replySequence = mapper.nextMessageSequence(work.conversationId());
         Message assistant = mapper.insertMessage(UUID.randomUUID(), work.conversationId(), work.turnId(),
                 replySequence, "assistant", null, "");
-        String purpose = sequence == 1 ? "INITIAL" : continuingTools ? "TOOL_CONTINUATION" : "FOLLOW_UP";
-        String savedIds = json.writeValueAsString(messageIds);
-        mapper.insertModelCall(work.turnId(), sequence, purpose, cutoff, savedIds, assistant.id(),
-                json.writeValueAsString(definitions), json.writeValueAsString(usedOperations));
-        return Optional.of(new Step(sequence, cutoff, context, assistant, savedIds, definitions, access.version(), facts,
-                Set.copyOf(nativeReplies), Set.copyOf(mapper.listInterruptedTurns(work.conversationId()))));
+        return Optional.of(new Step(0, 0, cutoff, context, assistant, "[]", definitions, access.version(), facts,
+                Set.copyOf(nativeReplies), Set.copyOf(mapper.listInterruptedTurns(work.conversationId())), List.copyOf(usedOperations), Set.of()));
+    }
+
+    @Transactional
+    public Optional<Step> startRequest(Work work, Step step, String purpose, List<UUID> ids, List<UUID> sourceIds,
+                                       UUID summary, int tokens, List<Definition> definitions, int decision) {
+        lock(work.conversationId());
+        if (!mapper.isRunning(work.turnId())) return Optional.empty();
+        if (mapper.toolAccess(work.conversationId()).version() != step.accessVersion()) return Optional.empty();
+        if (!sourceIds.isEmpty()) {
+            Set<UUID> covered = Set.copyOf(sourceIds);
+            var planned = step.context().stream().filter(message -> covered.contains(message.id())).toList();
+            var current = mapper.listModelContext(work.conversationId(), work.turnId(), step.cutoff()).stream()
+                    .filter(message -> covered.contains(message.id())).toList();
+            if (!current.equals(planned)) return Optional.empty();
+        }
+        int number = mapper.nextCallSequence(work.turnId());
+        String savedIds = json.writeValueAsString(ids);
+        boolean summarizing = purpose.equals("SUMMARY");
+        mapper.insertModelCall(work.turnId(), number, purpose, step.cutoff(), savedIds,
+                summarizing ? null : step.assistant().id(), json.writeValueAsString(definitions),
+                json.writeValueAsString(summarizing ? List.of() : step.operations()));
+        mapper.recordCallInput(work.turnId(), number, savedIds, json.writeValueAsString(sourceIds), summary, tokens);
+        return Optional.of(new Step(number, decision, step.cutoff(), step.context(), step.assistant(), savedIds,
+                definitions, step.accessVersion(), step.facts(), step.nativeReplies(), step.interruptedTurns(),
+                step.operations(), Set.copyOf(sourceIds)));
+    }
+
+    @Transactional
+    public void account(Work work, Step call, Result result, BigDecimal cost) {
+        lock(work.conversationId());
+        mapper.recordCost(work.turnId(), call.number(), cost);
+        mapper.recordUsage(work.turnId(), call.number(), usage(result));
+    }
+
+    @Transactional
+    public void closeRequest(Work work, Step call, Result result) {
+        lock(work.conversationId());
+        mapper.finishOpenCall(work.turnId(), call.number(), result.reason(), usage(result));
+    }
+
+    public List<SummaryRow> summaries(Work work, Step step) {
+        return mapper.listSummaries(work.conversationId(), step.cutoff());
+    }
+
+    @Transactional
+    public boolean publishSummary(Work work, Step step, SummaryRow row, List<Message> sources) {
+        lock(work.conversationId());
+        if (!mapper.isRunning(work.turnId()) || mapper.toolAccess(work.conversationId()).version() != step.accessVersion()) {
+            return false;
+        }
+        var current = mapper.listModelContext(work.conversationId(), work.turnId(), step.cutoff()).stream()
+                .filter(message -> !message.text().isEmpty()).limit(sources.size()).toList();
+        if (!current.equals(sources)) return false;
+        mapper.insertSummary(row);
+        return true;
+    }
+
+    public Definition sourceTool() {
+        return source.definition();
+    }
+
+    public static String messageReference(Message message) {
+        return "S" + message.sequence();
+    }
+
+    public Optional<UUID> resolveSource(Step step, String reference) {
+        if (reference == null || reference.length() > 36) return Optional.empty();
+        var matches = step.context().stream().filter(message -> step.sourceIds().contains(message.id()))
+                .filter(message -> messageReference(message).equals(reference)
+                        || message.id().toString().equalsIgnoreCase(reference)
+                        || (reference.length() == 8 && message.id().toString().regionMatches(true, 0, reference, 0, 8)))
+                .limit(2).toList();
+        return matches.size() == 1 ? Optional.of(matches.getFirst().id()) : Optional.empty();
+    }
+
+    @Transactional
+    public ToolProgress readSource(Work work, Step step, String callId, UUID messageId) {
+        lock(work.conversationId());
+        ToolRow row = mapper.findTool(work.turnId(), callId).orElseThrow();
+        if (mapper.toolAccess(work.conversationId()).version() != step.accessVersion()) {
+            return settle(row, new Outcome("SKIPPED", "TOOL_ACCESS_CHANGED", null));
+        }
+        var original = mapper.listModelContext(work.conversationId(), work.turnId(), step.cutoff()).stream()
+                .filter(message -> step.sourceIds().contains(message.id()) && message.id().equals(messageId)).findFirst();
+        if (original.isEmpty()) return settle(row, new Outcome("FAILED", "MATERIAL_UNAVAILABLE", null));
+        Message message = original.get();
+        var receipt = json.createObjectNode().put("messageId", message.id().toString())
+                .put("role", message.role()).put("text", message.text());
+        return settle(row, new Outcome("SUCCEEDED", null, receipt));
+    }
+
+    @Transactional
+    public boolean acceptSummary(Work work, Step step) {
+        lock(work.conversationId());
+        if (!mapper.isRunning(work.turnId()) || mapper.toolAccess(work.conversationId()).version() != step.accessVersion()) {
+            return false;
+        }
+        mapper.markCallAccepted(work.turnId(), step.number());
+        return true;
     }
 
     @Transactional
@@ -213,8 +407,8 @@ public class ConversationStore {
             return false;
         }
         mapper.markCallAccepted(work.turnId(), step.number());
-        List<UUID> consumed = mapper.markUserMessagesConsumed(work.turnId(), step.number(), step.messageIds());
-        appendEvent(work.turnId(), "accepted", new Progress(step.number(), consumed));
+        List<UUID> consumed = mapper.markUserMessagesConsumed(work.turnId(), step.decision(), step.messageIds());
+        appendEvent(work.turnId(), "accepted", new Progress(step.decision(), consumed));
         return true;
     }
 
@@ -282,21 +476,22 @@ public class ConversationStore {
         lock(work.conversationId());
         ToolRow row = mapper.findTool(work.turnId(), callId).orElseThrow();
         var access = mapper.toolAccess(work.conversationId());
+        boolean sourceRead = SOURCE_TOOL.equals(row.tool());
         if (!row.state().equals("PROPOSED")) {
             // The same provider call ID can't dispatch again. A new grant can't expose an old receipt.
-            if (!access.allowed() || row.accessVersion() != access.version()) {
+            if ((!access.allowed() && !sourceRead) || row.accessVersion() != access.version()) {
                 return new Dispatch(redacted(row, "TOOL_ACCESS_CHANGED"), null);
             }
             return new Dispatch(progress(row), null);
         }
-        Tool tool = tools.available(work.owner()).stream().filter(item -> item.definition().name().equals(row.tool()))
+        Tool tool = sourceRead ? source : tools.available(work.owner()).stream().filter(item -> item.definition().name().equals(row.tool()))
                 .findFirst().orElse(null);
         String skipped = null;
         if (!mapper.isRunning(work.turnId())) {
             skipped = "CANCELLED_BY_USER";
         } else if (budgetStop != null) {
             skipped = budgetStop;
-        } else if (!access.allowed() || row.accessVersion() != access.version()) {
+        } else if ((!access.allowed() && !sourceRead) || row.accessVersion() != access.version()) {
             skipped = "TOOL_ACCESS_CHANGED";
         } else if (tool == null || row.definitionVersion() == null || tool.definition().version() != row.definitionVersion()) {
             skipped = "TOOL_NOT_DECLARED";
@@ -333,8 +528,11 @@ public class ConversationStore {
             skipUnstarted(work.turnId(), reason);
             endTurn(work.turnId(), "FAILED", reason);
         }
-        // The worker is exiting without a confirmed outcome for these admitted operations.
-        for (ToolRow row : mapper.listTurnTools(work.turnId())) {
+        markMissingReceipts(work.turnId());
+    }
+
+    private void markMissingReceipts(UUID turnId) {
+        for (ToolRow row : mapper.listTurnTools(turnId)) {
             if ("DISPATCHED".equals(row.state())) {
                 settle(row, new Outcome("UNKNOWN", "TOOL_RECEIPT_MISSING", null));
             }
@@ -393,12 +591,12 @@ public class ConversationStore {
     }
 
     private void endTurn(UUID turnId, String state, String reason) {
-        mapper.endTurn(turnId, state, reason);
+        mapper.endTurn(turnId, state, reason, replaySeconds);
         appendEvent(turnId, "terminal", new Transition(state, reason));
     }
 
     private void appendEvent(UUID turnId, String kind, Object payload) {
-        long sequence = mapper.nextEventSequence(turnId);
+        long sequence = mapper.nextEventSequence(turnId, replaySeconds);
         mapper.insertEvent(turnId, sequence, kind, json.writeValueAsString(payload));
     }
 
@@ -412,7 +610,7 @@ public class ConversationStore {
     public record Message(UUID id, UUID turnId, long sequence, String role, String text, Integer modelStep, UUID clientMessageId) {}
     public record History(Conversation conversation, List<Message> messages, List<Snapshot> turns, List<ToolProgress> tools) {}
     public record TurnView(Snapshot turn, List<Message> replies, List<ToolProgress> tools) {}
-    public record Snapshot(UUID id, UUID conversationId, String provider, String model, String state, String reason, long cursor) {
+    public record Snapshot(UUID id, UUID conversationId, String provider, String model, String state, String reason, long cursor, long eventsPrunedThrough, UUID resumedFrom) {
         public boolean terminal() {
             return !state.equals("QUEUED") && !state.equals("RUNNING");
         }
@@ -421,10 +619,10 @@ public class ConversationStore {
     public record Transition(String state, String reason) {}
     public record Progress(int step, List<UUID> messageIds) {}
     public record Delta(UUID messageId, long sequence, String text) {}
-    public record Work(UUID turnId, UUID conversationId, String owner, Choice choice, Settings settings) {}
-    public record Step(int number, long cutoff, List<Message> context, Message assistant, String messageIds,
+    public record Work(UUID turnId, UUID conversationId, String owner, Choice choice, Settings settings, UUID resumedFrom) {}
+    public record Step(int number, int decision, long cutoff, List<Message> context, Message assistant, String messageIds,
                        List<Definition> definitions, long accessVersion, List<ToolProgress> facts,
-                       Set<UUID> nativeReplies, Set<UUID> interruptedTurns) {}
+                       Set<UUID> nativeReplies, Set<UUID> interruptedTurns, List<UUID> operations, Set<UUID> sourceIds) {}
     public record ToolProgress(UUID operationId, UUID turnId, int step, String tool, String state, String reason,
                                JsonNode receipt) {}
     public record Proposal(String id, String name, String fingerprint) {}

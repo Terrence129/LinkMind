@@ -80,6 +80,14 @@ set -a
 set +a
 ```
 
+## 回放停止、进程恢复和长历史（第 5–6 步）
+
+- `./scripts/run-conversation-replay.sh --runtime` 使用真实 Chromium、受控模型和本机数据库。覆盖执行设置、双页停止、断线重试、分片合并和过期回放、进程退出、重复恢复、摘要预算、来源变化以及受控超窗。退出测试会终止这次回放自己的后端进程。清理验收限定为本次创建的合成会话。
+- `LINKMIND_EVENT_MERGE_MILLIS=0 LINKMIND_REPLAY_CASE=stream ./scripts/run-conversation-replay.sh --runtime` 以相同的 400 个密集分片建立逐片写入对照。
+- 配置两家凭据后运行 `LINKMIND_OPENAI_MODEL=gpt-6.2-astra LINKMIND_DEEPSEEK_MODEL=deepseek-v4-pro ./scripts/run-conversation-replay.sh --compact-live`。这是合成对话的真实模型验收，测试窗口会人为缩小以触发两次滚动压缩。设置 `LINKMIND_REPLAY_REVERSE=1` 可从 DeepSeek 开始，再切到 OpenAI。输出包含会话、摘要轮次和换模型轮次的 ID。用 `LINKMIND_REPLAY_CASE=stream` 可单跑短问写入量与首段显示基线。真实模型回放使用共享合成身份，应依次运行。
+
+对话页的「执行设置」保存本人预算及所选模型的上下文配置。部署默认值在 [application.properties](backend/src/main/resources/application.properties) 中，新轮创建时保存当时的有效设置。费用是依据供应商用量和已配置费率得出的估算。使用未附公开规格的模型或自定义端点时，可通过 `LINKMIND_MODEL_CAPABILITIES` 提供精确模型 ID 及容量，例如 `[{"provider":"example","model":"text-a","capacity":{"window":131072,"maxOutput":16384}}]`。费用上限需要填写 `inputPerMillion` 和 `outputPerMillion`，也可选填 `maxInput` 和 `cachedInputPerMillion`。分片合并默认启用，事件删除需显式设置 `LINKMIND_EVENT_CLEANUP=true`，默认回放期限为 24 小时。升级已有后端时先停掉旧版执行进程，再启动支持租约和回放水位的版本。
+
 ## 构建和检查
 
 两端可独立构建。Maven 的 `verify` 目前验证编译和打包。数据库连通性按下面的运行检查验证。

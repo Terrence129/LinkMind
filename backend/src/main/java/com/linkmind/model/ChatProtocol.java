@@ -24,7 +24,7 @@ final class ChatProtocol implements ModelClient.Protocol {
     }
 
     @Override
-    public Object request(String model, Settings settings, List<Input> inputs, List<Definition> tools) {
+    public Object request(String model, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens) {
         var messages = new ArrayList<JsonNode>();
         for (Input input : inputs) {
             if (input.nativeItems().isEmpty()) {
@@ -37,6 +37,7 @@ final class ChatProtocol implements ModelClient.Protocol {
         request.put("model", model);
         request.put("messages", messages);
         request.put("stream", true);
+        if (outputTokens > 0) request.put("max_tokens", outputTokens);
         request.put("stream_options", Map.of("include_usage", true));
         if (settings.protocol() == ModelCatalog.Protocol.DEEPSEEK_CHAT) {
             request.put("thinking", Map.of("type", settings.thinking() ? "enabled" : "disabled"));

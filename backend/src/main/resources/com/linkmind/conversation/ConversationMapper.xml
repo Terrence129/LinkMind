@@ -31,6 +31,8 @@
             <arg column="state" javaType="string"/>
             <arg column="reason" javaType="string"/>
             <arg column="event_sequence" javaType="_long"/>
+            <arg column="events_pruned_through" javaType="_long"/>
+            <arg column="resumed_from" javaType="java.util.UUID"/>
         </constructor>
     </resultMap>
 
@@ -60,6 +62,7 @@
             <arg column="model" javaType="string"/>
             <arg column="configuration" javaType="string"/>
             <arg column="owner_id" javaType="string"/>
+            <arg column="resumed_from" javaType="java.util.UUID"/>
         </constructor>
     </resultMap>
 
@@ -117,7 +120,7 @@
     </select>
 
     <select id="listTurns" resultMap="snapshot">
-        SELECT id, conversation_id, provider, model, state, reason, event_sequence
+        SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from
         FROM conversation_turn WHERE conversation_id = #{conversationId} ORDER BY first_sequence
     </select>
 
@@ -127,7 +130,7 @@
     </select>
 
     <select id="findOwnedTurn" resultMap="snapshot">
-        SELECT t.id, t.conversation_id, t.provider, t.model, t.state, t.reason, t.event_sequence
+        SELECT t.id, t.conversation_id, t.provider, t.model, t.state, t.reason, t.event_sequence, t.events_pruned_through, t.resumed_from
         FROM conversation_turn t JOIN conversation c ON c.id = t.conversation_id
         WHERE t.id = #{turnId} AND c.owner_id = #{owner}
     </select>
@@ -144,7 +147,7 @@
     </select>
 
     <select id="findPendingTail" resultMap="snapshot">
-        SELECT id, conversation_id, provider, model, state, reason, event_sequence
+        SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from
         FROM conversation_turn WHERE conversation_id = #{conversationId} AND state IN ('QUEUED', 'RUNNING')
         ORDER BY first_sequence DESC LIMIT 1
     </select>
@@ -170,13 +173,14 @@
     </select>
 
     <select id="claimNextTurn" resultMap="claimedTurn" affectData="true" flushCache="true">
-        UPDATE conversation_turn SET state = 'RUNNING'
+        UPDATE conversation_turn SET state = 'RUNNING', worker_id = #{worker},
+            worker_until = now() + make_interval(secs => #{seconds})
         WHERE id = (SELECT t.id FROM conversation_turn t
             WHERE t.conversation_id = #{conversationId} AND t.state = 'QUEUED'
               AND NOT EXISTS (SELECT 1 FROM conversation_turn r
                               WHERE r.conversation_id = #{conversationId} AND r.state = 'RUNNING')
             ORDER BY t.first_sequence LIMIT 1)
-        RETURNING id, provider, model, configuration,
+        RETURNING id, provider, model, configuration, resumed_from,
             (SELECT c.owner_id FROM conversation c WHERE c.id = conversation_turn.conversation_id) AS owner_id
     </select>
 
@@ -198,7 +202,7 @@
             UNION
             SELECT mc.assistant_message_id
             FROM excluded_message e
-            JOIN conversation_model_call mc ON jsonb_exists(mc.message_ids, e.id::text)
+            JOIN conversation_model_call mc ON jsonb_exists(mc.message_ids, e.id::text) OR jsonb_exists(mc.source_message_ids, e.id::text)
             JOIN conversation_turn src ON src.id = mc.turn_id
             WHERE src.conversation_id = #{conversationId}
         )
@@ -220,7 +224,7 @@
         INSERT INTO conversation_model_call (
             turn_id, sequence, purpose, input_cutoff, message_ids, assistant_message_id, tool_definitions, tool_result_ids
         )
-        VALUES (#{turnId}, #{sequence}, #{purpose}, #{cutoff}, CAST(#{messageIds} AS jsonb), #{assistantId},
+        VALUES (#{turnId}, #{sequence}, #{purpose}, #{cutoff}, CAST(#{messageIds} AS jsonb), #{assistantId,jdbcType=OTHER},
                 CAST(#{toolDefinitions} AS jsonb), CAST(#{toolResultIds} AS jsonb))
     </insert>
 
@@ -286,13 +290,18 @@
             SELECT 1 FROM conversation_tool_call tc JOIN conversation_turn t ON t.id = tc.turn_id
             WHERE t.conversation_id = #{conversationId} AND tc.operation_id &lt;&gt; #{row.operationId}
               AND tc.tool = #{row.tool} AND tc.argument_hash = #{row.argumentHash}
-              AND (tc.state IN ('DISPATCHED', 'UNKNOWN') OR (tc.state = 'SUCCEEDED' AND tc.turn_id = #{row.turnId}))
+              AND (tc.state IN ('DISPATCHED', 'UNKNOWN') OR (tc.state = 'SUCCEEDED' AND tc.turn_id IN (
+                  WITH RECURSIVE lineage(id, parent) AS (
+                      SELECT id, resumed_from FROM conversation_turn WHERE id = #{row.turnId}
+                      UNION ALL SELECT p.id, p.resumed_from FROM conversation_turn p JOIN lineage l ON p.id = l.parent
+                  ) SELECT id FROM lineage
+              )))
         )
     </select>
 
     <select id="listInterruptedTurns" resultType="java.util.UUID">
         SELECT id FROM conversation_turn
-        WHERE conversation_id = #{conversationId} AND state IN ('FAILED', 'CANCELLED')
+        WHERE conversation_id = #{conversationId} AND state IN ('FAILED', 'CANCELLED', 'INTERRUPTED')
     </select>
 
     <select id="ownsToolResult" resultType="boolean">
@@ -308,7 +317,12 @@
 
     <select id="listRequiredToolResults" resultType="java.util.UUID">
         SELECT DISTINCT required_tool_result FROM conversation_message
-        WHERE turn_id = #{turnId} AND required_tool_result IS NOT NULL
+        WHERE required_tool_result IS NOT NULL AND turn_id IN (
+            WITH RECURSIVE lineage(id, parent) AS (
+                SELECT id, resumed_from FROM conversation_turn WHERE id = #{turnId}
+                UNION ALL SELECT t.id, t.resumed_from FROM conversation_turn t JOIN lineage l ON t.id = l.parent
+            ) SELECT id FROM lineage
+        )
     </select>
 
     <insert id="insertTool">
@@ -352,19 +366,183 @@
     </select>
 
     <select id="isRunning" resultType="boolean">
-        SELECT state = 'RUNNING' FROM conversation_turn WHERE id = #{turnId}
+        SELECT state = 'RUNNING' AND worker_until > now() FROM conversation_turn WHERE id = #{turnId}
     </select>
 
     <update id="endTurn">
-        UPDATE conversation_turn SET state = #{state}, reason = #{reason} WHERE id = #{turnId}
+        UPDATE conversation_turn SET state = #{state}, reason = #{reason},
+            events_replay_until = now() + make_interval(secs => #{seconds}) WHERE id = #{turnId}
     </update>
 
     <select id="nextEventSequence" resultType="long" affectData="true" flushCache="true">
-        UPDATE conversation_turn SET event_sequence = event_sequence + 1 WHERE id = #{turnId} RETURNING event_sequence
+        UPDATE conversation_turn SET event_sequence = event_sequence + 1,
+            events_replay_until = CASE WHEN state NOT IN ('QUEUED', 'RUNNING')
+                THEN greatest(events_replay_until, now() + make_interval(secs => #{seconds})) END
+        WHERE id = #{turnId} RETURNING event_sequence
     </select>
 
     <insert id="insertEvent">
         INSERT INTO conversation_event (turn_id, sequence, kind, payload)
         VALUES (#{turnId}, #{sequence}, #{kind}, CAST(#{payload} AS jsonb))
+    </insert>
+    <select id="renewWorker" resultMap="snapshot" affectData="true" flushCache="true">
+        UPDATE conversation_turn SET worker_until = now() + make_interval(secs => #{seconds})
+        WHERE id = #{turnId} AND worker_id = #{worker} AND worker_until > now()
+        RETURNING id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from
+    </select>
+
+    <update id="releaseWorker">
+        UPDATE conversation_turn SET worker_id = NULL, worker_until = NULL
+        WHERE id = #{turnId} AND worker_id = #{worker}
+    </update>
+
+    <update id="clearOrphan">
+        UPDATE conversation_turn SET worker_id = NULL, worker_until = NULL WHERE id = #{turnId}
+    </update>
+
+    <select id="lockOrphan" resultMap="orphan">
+        SELECT t.id, t.conversation_id, t.state
+        FROM conversation_turn t JOIN conversation c ON c.id = t.conversation_id
+        WHERE c.owner_id IN
+        <foreach collection="owners" item="owner" open="(" separator="," close=")">#{owner}</foreach>
+          AND (t.worker_until IS NULL OR t.worker_until &lt;= now())
+          AND (t.state = 'RUNNING' OR t.worker_id IS NOT NULL OR EXISTS (
+              SELECT 1 FROM conversation_tool_call op
+              WHERE op.turn_id = t.id AND op.state = 'DISPATCHED'
+          ))
+        ORDER BY t.worker_until NULLS FIRST, t.id LIMIT 1 FOR UPDATE OF c, t SKIP LOCKED
+    </select>
+
+    <resultMap id="orphan" type="com.linkmind.conversation.ConversationMapper$Orphan">
+        <constructor>
+            <arg column="id" javaType="java.util.UUID"/>
+            <arg column="conversation_id" javaType="java.util.UUID"/>
+            <arg column="state" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <update id="truncateReplies">
+        UPDATE conversation_message m SET text = coalesce((
+            SELECT string_agg(e.payload->>'text', '' ORDER BY e.sequence)
+            FROM conversation_event e
+            WHERE e.turn_id = #{turnId} AND e.sequence &lt;= #{cursor} AND e.kind = 'delta'
+              AND e.payload->>'messageId' = m.id::text
+        ), '') WHERE m.turn_id = #{turnId} AND m.role = 'assistant'
+    </update>
+
+    <select id="findRecovery" resultType="java.util.UUID">
+        SELECT id FROM conversation_turn WHERE resumed_from = #{source}
+    </select>
+
+    <select id="findRecoveryOperation" resultType="java.util.UUID">
+        SELECT interrupted_turn_id FROM conversation_recovery_request
+        WHERE conversation_id = #{conversationId} AND operation_id = #{operation}
+    </select>
+
+    <update id="setRecovery">
+        UPDATE conversation_turn SET resumed_from = #{source} WHERE id = #{turnId}
+    </update>
+
+    <insert id="saveRecoveryOperation">
+        INSERT INTO conversation_recovery_request (conversation_id, operation_id, interrupted_turn_id, successor_turn_id)
+        VALUES (#{conversationId}, #{operation}, #{source}, #{successor})
+        ON CONFLICT (conversation_id, operation_id) DO NOTHING
+    </insert>
+
+    <update id="initializeRetention">
+        UPDATE conversation_turn SET events_replay_until = now() + make_interval(secs => #{seconds})
+        WHERE id IN (SELECT id FROM conversation_turn WHERE state NOT IN ('QUEUED', 'RUNNING')
+                       AND events_replay_until IS NULL ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED)
+    </update>
+
+    <select id="lockExpiredEvents" resultType="java.util.UUID">
+        SELECT t.id FROM conversation_turn t JOIN conversation c ON c.id = t.conversation_id
+        WHERE t.events_pruned_through &lt; t.event_sequence AND t.events_replay_until &lt;= now()
+          AND t.state NOT IN ('QUEUED', 'RUNNING')
+          <if test="scope != null">AND t.conversation_id = #{scope}</if>
+          AND NOT EXISTS (SELECT 1 FROM conversation_tool_call op WHERE op.turn_id = t.id
+                          AND op.state IN ('PROPOSED', 'DISPATCHED'))
+        ORDER BY t.events_replay_until, t.id LIMIT 1 FOR UPDATE OF c, t SKIP LOCKED
+    </select>
+
+    <select id="pruneEvents" resultType="int" affectData="true" flushCache="true">
+        WITH deleted AS (
+            DELETE FROM conversation_event WHERE turn_id = #{turnId} AND sequence IN (
+                SELECT sequence FROM conversation_event WHERE turn_id = #{turnId}
+                ORDER BY sequence LIMIT #{limit}
+            ) RETURNING sequence
+        ), watermark AS (SELECT max(sequence) AS seq, count(*) AS rows FROM deleted)
+        UPDATE conversation_turn t SET events_pruned_through = greatest(t.events_pruned_through, w.seq)
+        FROM watermark w WHERE t.id = #{turnId} RETURNING w.rows::integer
+    </select>
+
+    <resultMap id="settings" type="com.linkmind.conversation.ConversationMapper$SettingsRow">
+        <constructor>
+            <arg column="provider" javaType="string"/>
+            <arg column="settings" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <select id="readSettings" resultMap="settings">
+        SELECT provider, settings FROM conversation_runtime_settings WHERE owner_id = #{owner}
+          AND ((provider = #{provider} AND model = #{model}) OR (provider = '' AND model = ''))
+    </select>
+
+    <insert id="writeSettings">
+        INSERT INTO conversation_runtime_settings (owner_id, provider, model, settings)
+        VALUES (#{owner}, #{provider}, #{model}, CAST(#{settings} AS jsonb))
+        ON CONFLICT (owner_id, provider, model) DO UPDATE SET settings = excluded.settings
+    </insert>
+
+    <delete id="deleteSettings">
+        DELETE FROM conversation_runtime_settings WHERE owner_id = #{owner} AND provider = #{provider} AND model = #{model}
+    </delete>
+
+    <update id="recordCallInput">
+        UPDATE conversation_model_call SET message_ids = CAST(#{ids} AS jsonb),
+            source_message_ids = CAST(#{sourceIds} AS jsonb), context_summary_id = #{summary,jdbcType=OTHER},
+            estimated_input_tokens = #{tokens} WHERE turn_id = #{turnId} AND sequence = #{step}
+    </update>
+
+    <update id="recordUsage">
+        UPDATE conversation_model_call SET usage = coalesce(CAST(#{usage,jdbcType=VARCHAR} AS jsonb), usage)
+        WHERE turn_id = #{turnId} AND sequence = #{step}
+    </update>
+    <update id="finishOpenCall">
+        UPDATE conversation_model_call
+        SET reason = #{reason}, usage = CAST(#{usage,jdbcType=VARCHAR} AS jsonb), finished_at = now()
+        WHERE turn_id = #{turnId} AND sequence = #{step} AND finished_at IS NULL
+    </update>
+    <update id="recordCost">
+        UPDATE conversation_model_call SET estimated_cost = #{cost,jdbcType=NUMERIC}
+        WHERE turn_id = #{turnId} AND sequence = #{step}
+    </update>
+
+    <resultMap id="summary" type="com.linkmind.conversation.ConversationMapper$SummaryRow">
+        <constructor>
+            <arg column="id" javaType="java.util.UUID"/>
+            <arg column="conversation_id" javaType="java.util.UUID"/>
+            <arg column="turn_id" javaType="java.util.UUID"/>
+            <arg column="call_sequence" javaType="_int"/>
+            <arg column="source_message_ids" javaType="string"/>
+            <arg column="source_fingerprint" javaType="string"/>
+            <arg column="first_sequence" javaType="_long"/>
+            <arg column="last_sequence" javaType="_long"/>
+            <arg column="access_version" javaType="_long"/>
+            <arg column="text" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <select id="listSummaries" resultMap="summary">
+        SELECT * FROM conversation_context_summary WHERE conversation_id = #{conversationId}
+            AND last_sequence &lt;= #{cutoff} ORDER BY last_sequence DESC, created_at DESC, id LIMIT 32
+    </select>
+
+    <insert id="insertSummary">
+        INSERT INTO conversation_context_summary (id, conversation_id, turn_id, call_sequence, source_message_ids,
+            source_fingerprint, first_sequence, last_sequence, access_version, text)
+        VALUES (#{row.id}, #{row.conversationId}, #{row.turnId}, #{row.callSequence},
+            CAST(#{row.sourceIds} AS jsonb), #{row.sourceFingerprint}, #{row.firstSequence}, #{row.lastSequence},
+            #{row.accessVersion}, #{row.text})
     </insert>
 </mapper>

@@ -24,7 +24,7 @@ final class ResponsesProtocol implements ModelClient.Protocol {
     }
 
     @Override
-    public Object request(String model, Settings settings, List<Input> inputs, List<Definition> tools) {
+    public Object request(String model, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens) {
         var items = new ArrayList<JsonNode>();
         for (Input input : inputs) {
             if (input.nativeItems().isEmpty()) {
@@ -38,6 +38,7 @@ final class ResponsesProtocol implements ModelClient.Protocol {
         request.put("input", items);
         request.put("store", false);
         request.put("stream", true);
+        if (outputTokens > 0) request.put("max_output_tokens", outputTokens);
         if (!tools.isEmpty()) {
             request.put("tools", tools.stream().map(tool -> Map.of("type", "function", "name", tool.name(),
                     "description", tool.description(), "parameters", tool.parameters(), "strict", true)).toList());
@@ -81,7 +82,11 @@ final class ResponsesProtocol implements ModelClient.Protocol {
                 case "response.incomplete" -> Result.failure(
                         "max_output_tokens".equals(response.path("incomplete_details").path("reason").asString())
                                 ? "OUTPUT_TRUNCATED" : "MODEL_INCOMPLETE", usage);
-                case "response.failed", "error" -> Result.failure("MODEL_RESPONSE_FAILED", usage);
+                case "response.failed", "error" -> {
+                    String code = response.path("error").path("code").asString(event.path("code").asString(""));
+                    yield Result.failure("context_length_exceeded".equals(code) || "context_window_exceeded".equals(code)
+                            ? "CONTEXT_FULL" : "MODEL_RESPONSE_FAILED", usage);
+                }
                 case "" -> throw new InvalidEvent();
                 default -> null;
             };
