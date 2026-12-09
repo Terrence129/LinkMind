@@ -16,6 +16,7 @@
 
 - [总览](#总览)
   - [双入口怎样复用同一套 Java 执行核心](#双入口怎样复用同一套-java-执行核心)
+    - [LinkMind 当前 Runtime 与 DeepSeek Superagent 对比](#linkmind-当前-runtime-与-deepseek-superagent-对比)
 - [1 一条消息归入哪次执行](#1-一条消息归入哪次执行)
   - [1.1 上一轮还在执行，用户又发来一句怎么办](#11-上一轮还在执行用户又发来一句怎么办)
 - [2 谁决定下一步做什么](#2-谁决定下一步做什么)
@@ -72,6 +73,54 @@ flowchart TD
 ```
 
 普通聊天支持新建、历史列表、切换、重开后续聊和停止。列表和读写按本人身份过滤。A 正在生成时切到 B 只改变页面订阅，切回 A 按原 turnId 恢复。持续助手拥有固定主会话，日常问答同样直接结束本轮。模型根据对话提出持续委托，由后端确定用户、触发范围和授权，保存成功后才确认接单。普通聊天默认只使用当前会话材料，不自动创建持续事项。
+
+#### LinkMind 当前 Runtime 与 DeepSeek Superagent 对比
+
+```mermaid
+flowchart LR
+    subgraph linkmind["LinkMind · 对话 Runtime 已实现"]
+        direction TB
+        lmWeb["普通聊天 / 私人主会话"]
+        lmApi["Spring Boot · 对话 API"]
+        lmStore[("PostgreSQL · 轮次 / 正文 / 摘要 / 回执")]
+        lmRun["Java 轮次执行器 · 上下文 / 预算 / 恢复"]
+        lmModel["当轮 LLM · OpenAI 或 DeepSeek"]
+        lmTools["工具执行 · 授权复核 / 去重"]
+
+        lmWeb <-->|"提交 · 快照 / SSE"| lmApi
+        lmApi <-->|"写入或读取会话状态"| lmStore
+        lmStore <-->|"领取轮次 · 保存执行结果"| lmRun
+        lmRun <-->|"模型请求 · 文本或工具提议"| lmModel
+        lmRun <-->|"派发 · 回执"| lmTools
+    end
+
+    subgraph deepseek["DeepSeek Superagent · 公开原型"]
+        direction TB
+        dsSource["GitHub / 飞书"]
+        dsEngine["Engine · Policy / Ticket / Assignment"]
+        dsMain["主会话 LLM · 评估与协调"]
+        dsWorker["Worker LLM · 每个 Ticket 独立会话"]
+        dsTools["编码工具 / 子代理"]
+        dsStore[("SQLite · 事项 / 指派 / 事件 / 回执")]
+        dsOutbox["Outbox · 回原渠道交付"]
+
+        dsSource -->|"接收事件"| dsEngine
+        dsEngine <-->|"候选、关键报告 · 结构化决定"| dsMain
+        dsEngine <-->|"派发、跟进 · 进展、结果"| dsWorker
+        dsWorker <-->|"执行 · 工具结果"| dsTools
+        dsEngine <-->|"保存或读取持久状态"| dsStore
+        dsEngine -->|"入队交付"| dsOutbox
+    end
+
+    linkmind ~~~ deepseek
+
+    classDef model fill:#e6edff,stroke:#435bbb,color:#172554
+    classDef control fill:#e0f2ed,stroke:#26816b,color:#103f34
+    class lmModel,dsMain,dsWorker model
+    class lmRun,dsEngine control
+```
+
+左侧是 LinkMind 第 1–6 步已实现的架构，两个对话入口共用 Java 轮次执行器。右侧是 DeepSeek Superagent 公开原型，主会话按事件评估，Worker 在独立会话里执行事项。LinkMind 的持续委托、等待和唤醒属于第 7 步设计。[LinkMind 第 7 步](02-conversation-implementation.md#7-让持续助手接单等待唤醒并交付) · [Superagent 架构](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/docs/007-architecture.md#L197-L215)
 
 | Java 要移植的逻辑 | 已核查的上游动作 | LinkMind 负责的边界 |
 | --- | --- | --- |
@@ -187,7 +236,7 @@ Superagent 对已归属事项的人工跟进有明确路径：由该事项的 wo
 | Superagent 研究原型 | 随仓配置同时装入 Harness 的基本压缩、手动 compact 和工具结果裁剪插件。工具结果裁剪设置为 8192 字符阈值、保留头部 4096 和尾部 1024；这些是单个结果的字符参数。另一路 worker 输入超过长度限制时带上可定位原文的资源引用。[插件配置](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/cordis.patch.yml#L79-L95) · [输入预览与原文定位](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/executor/dsh.ts#L329-L343) | 单条过大结果可以先提供带出处的预览，历史整体是否要压缩仍按目标模型的 token 预算判断。 |
 | 托管 API | OpenAI Responses 可按阈值自动生成不透明的加密压缩项，也提供独立压缩入口。Claude API 可由服务端把早期轮次摘要化，支持按需或阈值触发。[OpenAI Responses](https://developers.openai.com/api/docs/guides/compaction) · [Claude API](https://platform.claude.com/docs/en/build-with-claude/compaction) | 同厂商续接有现成协议。双提供方之间需要能独立重建的产品侧上下文。 |
 
-**LinkMind 首版方案（待实现、实测）。** 每次模型调用都先组装一次，包括工具执行后的续接。输入预算取目标模型上下文窗口扣除预留输出和估算余量；系统指令、工具声明及协议开销也计入。阈值和预留量按模型配置，用实际用量校准。
+**LinkMind 首版方案。** 每次模型调用都先组装一次，包括工具执行后的续接。输入预算取目标模型上下文窗口扣除预留输出和估算余量；系统指令、工具声明及协议开销也计入。阈值和预留量按模型配置，用实际用量校准。实现和双模型回放见[第 6 步验收](02-conversation-implementation.md#第-6-步验收记录)。
 
 **上游上下文默认值。** DSH 的 compaction-basic 在装载时默认开启，thresholdRatio=0.80、retainRatio=0.16、headroomTokens=65536，摘要输出 maxTokens 默认继承 headroomTokens，压力压缩额外重试和实际超窗恢复次数均为 1。它先扣除模型输出预留，再扣 headroom，并取比例阈值与剩余容量的较小者；近期保留量按扣除输出后的容量计算。FreeHand 的可选压缩默认关闭，固定阈值未设，启用时默认 reserve_tokens=16384、keep_recent_tokens=20000；有窗口时取窗口减预留，并受显式阈值约束。Superagent 在两个配置组都装入 DSH 压缩插件，未在这两处覆写压缩比例；8192/4096/1024 是工具结果裁剪的字符阈值、头部和尾部长度。实际依赖版本的默认值须随版本核对。[DSH 默认解析](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/compaction/compaction-basic/src/config.ts#L19-L24) · [缺省回退与自动开关](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/compaction/compaction-basic/src/config.ts#L74-L109) · [容量换算](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/compaction/compaction-basic/src/config.ts#L175-L214) · [FreeHand 默认值](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/src/freehand/runtime/compaction.py#L13-L16) · [FreeHand 阈值函数](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/src/freehand/runtime/compaction.py#L90-L105) · [Superagent 第一组](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/cordis.patch.yml#L79-L95) · [第二组](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/cordis.patch.yml#L177-L193)
 
@@ -222,7 +271,7 @@ flowchart TD
 
 1. **固定输入。** 以每一次模型请求为单位固定输入截止序号，组装此前可见历史、本轮消息、工具提议与对应回执，再按接收顺序纳入本步新跟进。每条消息在同一请求中只出现一次；此前提及的内容可以随历史再次出现。保留各自角色、停在哪段、工具调用与结果的关联。最近原文按预算从后往前选，发送时按时间正序。用户点停止留下的片段按第 4 题读取。
 2. **压缩安全区间。** 保留当前用户原话、当前步骤以及仍待回填的调用。工具调用与同批结果作为一组处理。选择较早且已闭合的连续区间交给摘要模型；已有摘要可与新增旧区间合并。摘要输入本身也要能装入窗口，必要时分段处理。若将来的工具支持按权限读回完整结果，可回填带调用 ID、明确省略标记和原文引用的预览；调用与回执的协议配对仍须完整。验收时把关键事实放在被省略的中段，只有实际读回后才能据此作答。本期没有读回能力时，单条当前输入或不可拆回执本身超限就报告原因。
-3. **保存可追溯的摘要。** 用当轮已选且获准的提供方发起无工具的摘要请求，记录会话、覆盖序号、来源版本、模型及用量。摘要说明目标、现行约束、已被纠正的信息、已核实结果及待办，注明它是历史资料。身份、权限、执行状态与回执继续从可信记录读取。涉及精确引文时按来源定位原文。摘要仅在当前会话范围内使用。
+3. **保存可追溯的摘要。** 用当轮已选且获准的提供方发起无工具的摘要请求，记录会话、覆盖序号、来源版本、模型及用量。摘要说明目标、现行约束、已被纠正的信息、已核实结果及待办，注明它是历史资料。身份、权限、执行状态与回执继续从可信记录读取。涉及精确引文时按服务端生成的短引用定位原文，回查限于当前摘要的有效来源。摘要仅在当前会话范围内使用。
 4. **发布与降级。** 生成后核对来源版本和当前可见范围，重新计量完整请求。取消、摘要为空、没有缩小或来源已变时丢弃候选；旧快照可用且能装下才继续。来源有变先重读。提供方实际报超窗时允许一次有界重组，仍超限则说明原因并保留会话。换提供方时重新检查可发送范围和窗口，使用获准的产品侧摘要及原文，厂商私有压缩项留在原提供方。摘要请求单列计量，纳入本轮时间和调用预算。
 
 **源码与复用。** FreeHand 的假服务收到两次请求：摘要请求无工具，续聊请求恢复工具。测试核对末条消息与原文相等，归档包含全部原始条目。另一个测试在摘要期间改写 transcript，断言新文本保留且没有发布归档。连续超窗用例记录“普通调用、摘要、普通调用”的顺序，第二次仍超限便以 context_full 结束。并行用例构造两项调用和两份结果，断言保留区含两组内容，未配对调用数为零。LinkMind 可复用这些输入和断言。数据库中的原消息、版本检查以及跨提供方可见性由 LinkMind 实现。[尾部与阈值测试](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/tests/test_compaction.py#L43-L106) · [并发修改与超窗恢复](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/tests/test_compaction.py#L206-L253) · [并行回执](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/tests/test_compaction.py#L322-L335)
@@ -282,9 +331,11 @@ Superagent 的发件箱在同一事务中记录消息和待发送工作，交付
 
 **持续助手。** 用户离开后，事项可以等待事件或等待本人决定。重新打开主会话，应能沿同一事项找到接单、提问和结果。
 
+第 7 步采用 Superagent 的双角色分工。主助手负责日常对话、受理新委托及判断无明确归属的跟进。每个 workId 绑定一个内部 Worker 会话，负责已授权的执行、问人、等待和交付。两类会话使用相同 Java 执行器，模型可相同。明确指向问题或事项的答复经过权限与版本校验后直达 Worker，授权事件同理。Worker 进展、问答与结果依托 PostgreSQL 持久化，原主会话只读取受众可见的投影。人等待期间不占运行槽，普通聊天只走自己的会话。[主助手与 Worker](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/docs/007-architecture.md#L197-L215) · [投递归属](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/docs/003-execution.md#L108-L114)
+
 | 用户问题 | 源码与复用 | LinkMind 设计与完成标准 |
 | --- | --- | --- |
-| 怎样知道已接单？ | Superagent 的 create 接收结构化 accept 结果，保存 ticket 后才发 acknowledgement 并启动 assignment。[接单顺序](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/core/tickets.ts#L34-L55) | 建议仅持续助手声明内部委托能力。模型提议目标和等待条件，后端用可信身份核验并按调用 ID 幂等保存，再把 workId 交回。只在持久化成功时显示接单状态。分别回放写入失败、提交响应丢失和普通聊天零工具，核对记录数为零、一、零。 |
+| 怎样知道已接单？ | Superagent 的 create 接收结构化 accept 结果，保存 ticket 后才发 acknowledgement 并启动 assignment。[接单顺序](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/core/tickets.ts#L34-L55) | 持续助手声明接单和管理事项的内部工具。模型提议目标和等待条件，后端用可信身份核验并按调用 ID 幂等保存，再把 workId 交回。只在持久化成功时显示接单状态。分别回放写入失败、提交响应丢失和普通聊天零工具，核对记录数为零、一、零。 |
 | 离开后去哪看结果？ | Superagent 按阶段列事项；outbox 在同一事务记录消息和交付工作，重复消息 ID 不入队。[事项视图](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/views/tickets.ts#L35-L50) · [去重交付](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/outbox.ts#L26-L50) | 本地交付可直接将结果消息与事项进度同事务写入原对话，按事项和结果事件去重，提交后通知订阅者。离线时投递同一事件两次，重开后能从事项看到唯一结果、来源回执和结束状态。 |
 | 隔天回答助手的问题还能接上吗？ | addInput 保存输入；等待人答复时暂扣自动输入，活动 assignment 则可接收跟进。[等待分支](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/core/tickets.ts#L231-L245) | 将待答问题、问题版本和 workId 一起保存。授权事件先到时记录事件。重启后用户在原对话回复“用下午四点”，复核事项和事件仍有效后只推进一次；若该时段已经失效，说明变化并重新询问。 |
 | 同时委托两件事，怎样只改其中之一？ | handBack 记录交回原因，最后一个负责事项交回后才重新送评。[归属交回](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/core/part.ts#L37-L48) | 向模型提供本人可见的活动事项及当前回复所指对象，由模型选择目标或澄清。后端校验 workId、归属和版本。并行找房间、整理聚餐名单，说“聚餐先停”后分别投递事件，仅找房间继续；去掉区分线索后说“那个先停”，澄清前两个事项均保留。 |
@@ -296,7 +347,7 @@ Superagent 的发件箱在同一事务中记录消息和待发送工作，交付
 | 用户问题 | 源码与复用 | LinkMind 设计与完成标准 |
 | --- | --- | --- |
 | 回复中断，如何继续？ | DSH 用 turn、step 和重试事件还原尝试状态；第 4 题提供按调用 ID 保存回执的边界。[重试展示](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/client/ui-chat/src/client/conversation-nodes/retry.ts#L16-L50) | 请求丢失沿用客户端 ID；主动恢复创建关联旧轮的新尝试。先读已保存文本和回执，已有成功结果可直接用于续写；结果未知的动作保留待核对。让查询成功后答案断流，点击恢复两次，断言一个恢复尝试、一份完整答案、工具总执行一次。 |
-| 怎样编辑旧问题或重新生成？ | buildForkSeed 取到指定事件的闭区间，为继承段增加边界并闭合未结束的步骤。[分支构造](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/session/src/fork.ts#L10-L29) | 编辑从原问题之前分支并追加新版问题；重新生成从原问题之后、原回答之前分支。保存来源会话及切点，原答案可读。后续旧消息和旧摘要不能进入新路径，已经发生的外部动作仍可从原操作记录核对。改第三轮问题后分别续问两条路径，核对请求、原历史和操作执行次数。 |
+| 怎样编辑旧问题或重新生成？ | buildForkSeed 取到指定事件的闭区间，为继承段增加边界并闭合未结束的步骤。[分支构造](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/session/src/fork.ts#L10-L29) | 编辑从原问题之前分支并追加新版问题；重新生成从原回答实际消费的输入和证据分支，保留 in-flight 跟进。保存来源会话及切点，原答案可读。后续旧消息和旧摘要不能进入新路径，已经发生的外部动作仍可从原操作记录核对。改第三轮问题后分别续问两条路径，核对请求、原历史和操作执行次数。 |
 | 只记得正文，能找回聊天吗？ | Hermes 的消息搜索支持会话范围、角色、分页和排序。[检索入口](https://github.com/NousResearch/hermes-agent/blob/de69cdd79603bfeebed126d87c546e09e6011066/persistence/conversation/search.py#L109-L119) | 在本人可见会话内匹配标题或正文，按会话合并命中并返回定位片段；先限制归属再分页。以相同关键词造两用户数据，搜“聚餐预算”只返回本人结果，打开可续聊。建议归档后可搜、删除后不可搜；删除仍有关联委托的对话前，明确展示事项是否继续及结果去向，具体删除策略待产品确认。 |
 | “改这段”指哪个版本？ | DSH 用附件版本、提供方 fileId 和消息内位置关联一次图片引用。文字选区和产物版本由 LinkMind 补充。[请求引用](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/llm/llm-deepseek/src/request-files.ts#L9-L34) | 首先支持引用已保存文本，提交来源消息、修订和选区，后端检查范围及可见性，从原文还原。相同句子分布在两段时只改所选处；来源已换版则保留草稿并要求重选。附件或独立产物启用时沿用对象版本契约，另验文件读取和权限。 |
 
@@ -374,3 +425,9 @@ Superagent 的发件箱在同一事务中记录消息和待发送工作，交付
 - 2026-12-09：明确开放式待答问题、恢复时按操作防重及模型自主决策的代码审查与成对验收。
 - 2026-12-09：将 Codex 式动态选择题记为后续考虑，本期按自由文本答复验收事项恢复。
 - 2026-12-09：明确常规对话的模型选择范围，补记已实现的双模型流式工具往返和持久化回执入口。
+
+**2026-12-09** 对齐第 5、6 步的实现与验收记录，补充摘要用短引用查阅原文的边界。
+
+**2026-12-09** 加入 LinkMind 已实现的 Runtime 与 Superagent 公开原型的 Mermaid 架构对比图。
+
+- 2026-12-09：确认第 7 步采用独立的主助手和逐事项 Worker 会话，第 8、9 步采用固定分支前缀、范围内检索和故障回放。
