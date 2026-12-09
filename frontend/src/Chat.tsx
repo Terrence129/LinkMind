@@ -1,7 +1,7 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {FormEvent} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
-import type {Choice, History, Message, StreamEvent, Submission, Turn} from './api';
+import type {AvailableModel, History, Message, StreamEvent, Submission, ToolProgress, Turn} from './api';
 
 const reasons: Record<string, string> = {
     CANCELLED_QUEUED: '已取消排队',
@@ -13,15 +13,49 @@ const reasons: Record<string, string> = {
     MODEL_CONNECTION_LOST: '模型连接中断',
     MODEL_UNAVAILABLE: '该模型配置已不可用',
     MODEL_AUTH: '模型服务拒绝了凭据',
+    MODEL_KEY_MISSING: '请在后端配置此模型的 API Key',
     MODEL_RATE_LIMIT: '模型服务限流，请稍后再试',
     INVALID_STREAM: '模型返回了无法读取的响应',
     UNSUPPORTED_OUTPUT: '模型返回了当前不支持的内容',
+    MODEL_INCOMPLETE: '模型未完成回复',
+    MODEL_RESPONSE_FAILED: '模型服务返回了失败状态',
+    MODEL_HTTP_ERROR: '模型服务暂时无法处理请求',
+    TOOL_CALL_CONFLICT: '模型重复使用了有冲突的工具调用标识',
+    TURN_TIMEOUT: '本轮已达到执行时限',
+    TURN_STEP_LIMIT: '本轮已达到执行步数上限',
+    MATERIAL_UNAVAILABLE: '所选工具回执已不可用。可以移除回执后继续编辑这条消息。',
 };
+
+function toolStatus(tool: ToolProgress) {
+    const name = tool.tool === 'lookup_rooms' ? '会议室查询'
+        : tool.tool === 'reserve_room' ? '模拟预订' : '工具调用';
+    switch (tool.state) {
+        case 'DISPATCHED': return tool.tool === 'lookup_rooms' ? '正在查询会议室' : `${name}已派发，等待回执`;
+        case 'SUCCEEDED': return `${name}已完成`;
+        case 'UNKNOWN': return `${name}结果待核对`;
+        case 'FAILED': return `${name}失败`;
+        case 'SKIPPED': {
+            const explanation = tool.reason === 'NEW_INPUT' ? '收到新输入'
+                : tool.reason === 'TOOL_ACCESS_CHANGED' ? '授权已变化'
+                    : tool.reason === 'TOOL_ARGUMENTS' ? '参数无效'
+                        : tool.reason === 'TOOL_ALREADY_DISPATCHED' ? '相同操作已有派发记录'
+                            : tool.reason === 'TOOL_NOT_DECLARED' ? '该步骤无此能力' : reasons[tool.reason ?? ''];
+            return `${name}未执行${explanation ? ` · ${explanation}` : ''}`;
+        }
+    }
+}
+
+function mergeTools(previous: ToolProgress[], updates: ToolProgress[]) {
+    const rows = new Map(previous.map(tool => [tool.operationId, tool]));
+    updates.forEach(tool => rows.set(tool.operationId, tool));
+    return [...rows.values()];
+}
 
 function mergeEvent(history: History, turnId: string, event: StreamEvent): History {
     const turn = history.turns.find(item => item.id === turnId);
     if (!turn || event.sequence <= turn.cursor) return history;
     let messages = history.messages;
+    let tools = history.tools ?? [];
     let transition = {};
     switch (event.kind) {
         case 'message':
@@ -45,6 +79,9 @@ function mergeEvent(history: History, turnId: string, event: StreamEvent): Histo
             }
             break;
         }
+        case 'tool':
+            tools = mergeTools(tools, [event.payload]);
+            break;
         case 'state':
         case 'terminal':
             transition = event.payload;
@@ -53,6 +90,7 @@ function mergeEvent(history: History, turnId: string, event: StreamEvent): Histo
     return {
         ...history,
         messages,
+        tools,
         turns: history.turns.map(item => item.id === turnId ? {...item, ...transition, cursor: event.sequence} : item),
     };
 }
@@ -62,6 +100,9 @@ function useHistory(conversationId: string) {
     const [error, setError] = useState('');
     const [reconnecting, setReconnecting] = useState(false);
     const [revision, setRevision] = useState(0);
+    const settlingTurns = [...new Set((history?.tools ?? []).filter(tool => tool.state === 'DISPATCHED'
+        && history?.turns.some(turn => turn.id === tool.turnId && turn.state !== 'RUNNING' && turn.state !== 'QUEUED'))
+        .map(tool => tool.turnId))].join(',');
 
     function reload() {
         setRevision(value => value + 1);
@@ -113,6 +154,27 @@ function useHistory(conversationId: string) {
         };
     }, [conversationId, revision]);
 
+    useEffect(() => {
+        if (!settlingTurns) return;
+        const controller = new AbortController();
+        let interval: number | undefined;
+        async function readReceipts() {
+            const results = await Promise.allSettled(settlingTurns.split(',').map(id =>
+                api<{tools: ToolProgress[]}>(`/turns/${id}`, {signal: controller.signal})));
+            if (controller.signal.aborted) return;
+            const receipts = results.flatMap(result => result.status === 'fulfilled' ? result.value.tools : []);
+            setHistory(previous => previous ? {
+                ...previous, tools: mergeTools(previous.tools ?? [], receipts),
+            } : previous);
+            interval = window.setTimeout(readReceipts, 900);
+        }
+        void readReceipts();
+        return () => {
+            controller.abort();
+            window.clearTimeout(interval);
+        };
+    }, [conversationId, settlingTurns]);
+
     return {history, error, reconnecting, reload};
 }
 
@@ -132,13 +194,14 @@ function messageStatus(message: Message, turn?: Turn) {
 }
 
 export function Chat({conversationId, owner, models, onActivity}: {
-    conversationId: string; owner: string; models: Choice[]; onActivity: () => void;
+    conversationId: string; owner: string; models: AvailableModel[]; onActivity: () => void;
 }) {
     const storageKey = `linkmind.pending.${owner}.${conversationId}`;
     const {history, error, reconnecting, reload} = useHistory(conversationId);
     const [pending, setPending] = useState(() => readPending(storageKey));
     const [draft, setDraft] = useState(() => pending?.text ?? '');
     const [choiceIndex, setChoiceIndex] = useState<number | null>(null);
+    const [requiredToolResult, setRequiredToolResult] = useState<string | undefined>(pending?.requiredToolResult);
     const [sending, setSending] = useState(false);
     const [stopping, setStopping] = useState<string | null>(null);
     const [feedback, setFeedback] = useState('');
@@ -149,6 +212,8 @@ export function Chat({conversationId, owner, models, onActivity}: {
     const previousChoice = models.findIndex(model => latestTurn?.model === model.model && latestTurn?.provider === model.provider);
     const selected = choiceIndex ?? Math.max(0, previousChoice);
     const choice = models[selected];
+    const sendingChoice = pending
+        ? models.find(model => model.provider === pending.provider && model.model === pending.model) : choice;
     const messages = history?.messages.filter(message => message.text.length > 0)
         .sort((a, b) => a.sequence - b.sequence) ?? [];
     const active = history?.turns.filter(turn => turn.state === 'QUEUED' || turn.state === 'RUNNING') ?? [];
@@ -159,6 +224,7 @@ export function Chat({conversationId, owner, models, onActivity}: {
             sessionStorage.removeItem(storageKey);
             setPending(null);
             setDraft('');
+            setRequiredToolResult(undefined);
             setFeedback('');
         }
     }, [history, pending, storageKey]);
@@ -172,7 +238,9 @@ export function Chat({conversationId, owner, models, onActivity}: {
     async function handleSend(event: FormEvent) {
         event.preventDefault();
         if (submitLock.current || (!pending && (!draft.trim() || !choice))) return;
-        const input = pending ?? {...choice, clientMessageId: crypto.randomUUID(), text: draft};
+        const input = pending ?? {
+            provider: choice.provider, model: choice.model, clientMessageId: crypto.randomUUID(), text: draft, requiredToolResult,
+        };
         submitLock.current = true;
         setPending(input);
         setSending(true);
@@ -183,6 +251,7 @@ export function Chat({conversationId, owner, models, onActivity}: {
             sessionStorage.removeItem(storageKey);
             setDraft('');
             setPending(null);
+            setRequiredToolResult(undefined);
             followTail.current = true;
             reload();
             onActivity();
@@ -234,8 +303,20 @@ export function Chat({conversationId, owner, models, onActivity}: {
                                 <div className="message-text">{message.text}</div>
                                 {message.role === 'user' && <div className="message-status">{messageStatus(message, turn)}</div>}
                             </article>
+                            {closesTurn && history?.tools?.filter(tool => tool.turnId === message.turnId)
+                                .map(tool => <div key={tool.operationId} className="tool-status" data-operation-id={tool.operationId}>
+                                    <span role="status">{toolStatus(tool)}</span>
+                                    {tool.state === 'SUCCEEDED' && <button type="button" disabled={pending !== null}
+                                        aria-pressed={requiredToolResult === tool.operationId}
+                                        onClick={() => setRequiredToolResult(tool.operationId)}>带入这条回执</button>}
+                                </div>)}
                             {closesTurn && turn?.reason && turn.state !== 'COMPLETED' &&
                                 <p className="turn-notice" role="status">{reasons[turn.reason] ?? '回复未完成'}</p>}
+                            {closesTurn && turn?.reason === 'MATERIAL_UNAVAILABLE' && <button type="button"
+                                disabled={pending !== null || Boolean(draft.trim())} onClick={() => {
+                                    setDraft(messages.filter(item => item.turnId === turn.id && item.role === 'user').at(-1)?.text ?? '');
+                                    setRequiredToolResult(undefined);
+                                }}>移除回执并编辑</button>}
                         </div>;
                     })}
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
@@ -255,9 +336,16 @@ export function Chat({conversationId, owner, models, onActivity}: {
                     onChange={event => setDraft(event.target.value)} disabled={pending !== null}/>
                 {feedback && <p className="form-error" role="alert">{feedback}</p>}
                 {!models.length && <p className="muted">请在后端配置至少一个文本模型。</p>}
+                {sendingChoice?.cloud &&
+                    <p className="muted" id="model-disclosure">本轮会将允许使用的对话内容发送给所选云模型。</p>}
+                {requiredToolResult && <div className="tool-status">
+                    <span role="status">将带入已选回执</span>
+                    <button type="button" disabled={pending !== null} onClick={() => setRequiredToolResult(undefined)}>移除回执</button>
+                </div>}
                 <div className="composer-actions">
                     <label className="model-picker">模型
-                        <select aria-label="模型" value={pending ? models.findIndex(model => model.model === pending.model
+                        <select aria-label="模型" aria-describedby={sendingChoice?.cloud ? 'model-disclosure' : undefined}
+                            value={pending ? models.findIndex(model => model.model === pending.model
                             && model.provider === pending.provider) : selected}
                             disabled={!models.length || pending !== null}
                             onChange={event => setChoiceIndex(Number(event.target.value))}>

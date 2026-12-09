@@ -56,12 +56,13 @@ public interface ConversationMapper {
 
     void insertModelCall(@Param("turnId") UUID turnId, @Param("sequence") int sequence,
                          @Param("purpose") String purpose, @Param("cutoff") long cutoff,
-                         @Param("messageIds") String messageIds, @Param("assistantId") UUID assistantId);
+                         @Param("messageIds") String messageIds, @Param("assistantId") UUID assistantId,
+                         @Param("toolDefinitions") String toolDefinitions, @Param("toolResultIds") String toolResultIds);
 
     void markCallAccepted(@Param("turnId") UUID turnId, @Param("step") int step);
 
     List<UUID> markUserMessagesConsumed(@Param("turnId") UUID turnId, @Param("step") int step,
-                                        @Param("cutoff") long cutoff);
+                                        @Param("ids") String ids);
 
     void appendMessageText(@Param("id") UUID id, @Param("text") String text);
 
@@ -69,6 +70,36 @@ public interface ConversationMapper {
                     @Param("reason") String reason, @Param("usage") String usage);
 
     boolean hasFollowUp(@Param("turnId") UUID turnId, @Param("cutoff") long cutoff);
+
+    boolean hasUnseenInput(@Param("conversationId") UUID conversationId, @Param("turnId") UUID turnId,
+                           @Param("step") int step);
+
+    boolean hasQueuedTurn(@Param("conversationId") UUID conversationId);
+
+    ToolAccess toolAccess(@Param("conversationId") UUID conversationId);
+
+    Optional<ToolRow> findTool(@Param("turnId") UUID turnId, @Param("callId") String callId);
+
+    List<ToolRow> listTools(@Param("conversationId") UUID conversationId);
+
+    List<ToolRow> listTurnTools(@Param("turnId") UUID turnId);
+
+    boolean hasPriorEffect(@Param("conversationId") UUID conversationId, @Param("row") ToolRow row);
+
+    List<UUID> listInterruptedTurns(@Param("conversationId") UUID conversationId);
+
+    boolean ownsToolResult(@Param("conversationId") UUID conversationId, @Param("operationId") UUID operationId);
+
+    void requireToolResult(@Param("messageId") UUID messageId, @Param("operationId") UUID operationId);
+
+    List<UUID> listRequiredToolResults(@Param("turnId") UUID turnId);
+
+    void insertTool(@Param("row") ToolRow row);
+
+    void dispatchTool(@Param("operationId") UUID operationId);
+
+    void settleTool(@Param("operationId") UUID operationId, @Param("state") String state,
+                    @Param("reason") String reason, @Param("receipt") String receipt);
 
     void insertTurn(@Param("id") UUID id, @Param("conversationId") UUID conversationId, @Param("entry") String entry,
                     @Param("sequence") long sequence, @Param("provider") String provider, @Param("model") String model,
@@ -92,6 +123,10 @@ public interface ConversationMapper {
                      @Param("payload") String payload);
 
     record EventRow(long sequence, String kind, String payload) {}
-    record ExistingMessage(UUID messageId, UUID turnId, String text, String provider, String model) {}
-    record ClaimedTurn(UUID id, String provider, String model, String configuration) {}
+    record ExistingMessage(UUID messageId, UUID turnId, String text, String provider, String model, UUID requiredToolResult) {}
+    record ClaimedTurn(UUID id, String provider, String model, String configuration, String owner) {}
+    record ToolAccess(boolean allowed, long version) {}
+    record ToolRow(UUID operationId, UUID turnId, int step, int batchIndex, String callId, String tool,
+                   Integer definitionVersion, long accessVersion, String argumentHash,
+                   String state, String reason, String receipt) {}
 }

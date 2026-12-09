@@ -2,7 +2,7 @@ import {useEffect, useState} from 'react';
 import type {FormEvent} from 'react';
 import {createRoot} from 'react-dom/client';
 import {api, ApiError, errorMessage, post} from './api';
-import type {Choice, Conversation} from './api';
+import type {AvailableModel, Conversation} from './api';
 import {Chat} from './Chat';
 import './styles.css';
 
@@ -93,7 +93,7 @@ function locationChat() {
 function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
     const [main, setMain] = useState<Conversation | null>(null);
     const [conversations, setConversations] = useState<Conversation[]>([]);
-    const [models, setModels] = useState<Choice[]>([]);
+    const [models, setModels] = useState<AvailableModel[]>([]);
     const [selected, setSelected] = useState(locationChat);
     const [revision, setRevision] = useState(0);
     const [error, setError] = useState('');
@@ -104,7 +104,7 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
     useEffect(() => {
         const controller = new AbortController();
         const {signal} = controller;
-        Promise.all([post<Conversation>('/conversations/main', undefined, signal), api<Choice[]>('/models', {signal})])
+        Promise.all([post<Conversation>('/conversations/main', undefined, signal), api<AvailableModel[]>('/models', {signal})])
             .then(([assistant, choices]) => {
                 setMain(assistant);
                 setModels(choices);

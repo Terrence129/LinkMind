@@ -40,49 +40,69 @@ public class ConversationController {
         this.json = json;
     }
 
+    /** Lists the configured provider and model choices for a signed-in user. */
     @GetMapping("/models")
-    List<ModelCatalog.Choice> models(HttpServletRequest request) {
+    List<ModelCatalog.AvailableModel> models(HttpServletRequest request) {
         access.requireOwner(request);
-        return models.choices();
+        return models.availableModels();
     }
 
+    /** Lists the owner's conversations, including the main conversation, most recently updated first. */
     @GetMapping("/conversations")
     List<Conversation> conversations(HttpServletRequest request) {
         return store.list(owner(request));
     }
 
+    /** Creates an empty regular chat for the owner and returns it with HTTP 201. */
     @PostMapping("/conversations")
     @ResponseStatus(HttpStatus.CREATED)
     Conversation create(HttpServletRequest request) {
         return store.create(owner(request));
     }
 
+    /** Returns the owner's main assistant conversation, creating it on first use. */
     @PostMapping("/conversations/main")
     Conversation main(HttpServletRequest request) {
         return store.main(owner(request));
     }
 
+    /** Returns a consistent snapshot of the conversation, its messages, and its turns with event cursors. */
     @GetMapping("/conversations/{id}/messages")
     History history(HttpServletRequest request, @PathVariable UUID id) {
         return store.history(owner(request), id);
     }
 
+    /**
+     * Stores a user message for background processing and returns its message and turn IDs with HTTP 202.
+     * The message can join the latest unfinished turn if it uses the same provider and model.
+     * Retrying with the same client message ID, text, and model choice returns the original receipt.
+     */
     @PostMapping(value = "/conversations/{id}/turns", consumes = MediaType.APPLICATION_JSON_VALUE)
     @ResponseStatus(HttpStatus.ACCEPTED)
     Receipt submit(HttpServletRequest request, @PathVariable UUID id, @RequestBody Submission input) {
         return store.submit(owner(request), id, input);
     }
 
+    /** Returns the turn's current state and its saved assistant replies, including partial output. */
     @GetMapping("/turns/{id}")
     TurnView turn(HttpServletRequest request, @PathVariable UUID id) {
         return store.view(owner(request), id);
     }
 
+    /**
+     * Cancels a queued or running turn and returns its current snapshot.
+     * Saved replies are retained, and a turn that has already ended keeps its state.
+     */
     @PostMapping("/turns/{id}/cancel")
     Snapshot cancel(HttpServletRequest request, @PathVariable UUID id) {
         return store.cancel(owner(request), id);
     }
 
+    /**
+     * Streams saved turn events after the requested cursor using server-sent events.
+     * The {@code Last-Event-ID} header takes precedence over the {@code after} query parameter.
+     * Returns HTTP 204 when the turn has ended and the client is already caught up.
+     */
     @GetMapping(value = "/turns/{id}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     ResponseEntity<StreamingResponseBody> subscribe(HttpServletRequest request, HttpServletResponse response,
                                                     @PathVariable UUID id, @RequestParam(defaultValue = "0") long after,

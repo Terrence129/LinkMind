@@ -36,11 +36,14 @@ public class LocalAccess {
                        @Value("${linkmind.replay.password-a}") String replayA,
                        @Value("${linkmind.replay.password-b}") String replayB) {
         this.origin = origin;
-        if (environment.matchesProfiles("replay")) {
+        boolean integration = environment.matchesProfiles("model-integration");
+        if (integration || environment.matchesProfiles("replay")) {
             if (replayA.isBlank() || replayB.isBlank() || replayA.equals(replayB)) {
                 throw new IllegalArgumentException("The replay profile requires two distinct replay passwords");
             }
-            this.passwords = Map.of("replay-a", replayA, "replay-b", replayB);
+            this.passwords = integration
+                    ? Map.of("model-check-a", replayA, "model-check-b", replayB)
+                    : Map.of("replay-a", replayA, "replay-b", replayB);
             this.quickLogin = false;
         } else {
             this.passwords = local.isBlank() ? Map.of() : Map.of(LOCAL_OWNER, local);

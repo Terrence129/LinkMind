@@ -49,6 +49,7 @@
             <arg column="text" javaType="string"/>
             <arg column="provider" javaType="string"/>
             <arg column="model" javaType="string"/>
+            <arg column="required_tool_result" javaType="java.util.UUID"/>
         </constructor>
     </resultMap>
 
@@ -58,6 +59,31 @@
             <arg column="provider" javaType="string"/>
             <arg column="model" javaType="string"/>
             <arg column="configuration" javaType="string"/>
+            <arg column="owner_id" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="toolAccess" type="com.linkmind.conversation.ConversationMapper$ToolAccess">
+        <constructor>
+            <arg column="fixture_tools_allowed" javaType="_boolean"/>
+            <arg column="fixture_tools_version" javaType="_long"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="toolRow" type="com.linkmind.conversation.ConversationMapper$ToolRow">
+        <constructor>
+            <idArg column="operation_id" javaType="java.util.UUID"/>
+            <arg column="turn_id" javaType="java.util.UUID"/>
+            <arg column="step" javaType="_integer"/>
+            <arg column="batch_index" javaType="_integer"/>
+            <arg column="call_id" javaType="string"/>
+            <arg column="tool" javaType="string"/>
+            <arg column="definition_version" javaType="integer"/>
+            <arg column="access_version" javaType="_long"/>
+            <arg column="argument_hash" javaType="string"/>
+            <arg column="state" javaType="string"/>
+            <arg column="reason" javaType="string"/>
+            <arg column="receipt" javaType="string"/>
         </constructor>
     </resultMap>
 
@@ -112,7 +138,7 @@
     </select>
 
     <select id="findSubmittedMessage" resultMap="existingMessage">
-        SELECT m.id, m.turn_id, m.text, t.provider, t.model
+        SELECT m.id, m.turn_id, m.text, t.provider, t.model, m.required_tool_result
         FROM conversation_message m JOIN conversation_turn t ON t.id = m.turn_id
         WHERE m.conversation_id = #{conversationId} AND m.client_message_id = #{clientId}
     </select>
@@ -150,7 +176,8 @@
               AND NOT EXISTS (SELECT 1 FROM conversation_turn r
                               WHERE r.conversation_id = #{conversationId} AND r.state = 'RUNNING')
             ORDER BY t.first_sequence LIMIT 1)
-        RETURNING id, provider, model, configuration
+        RETURNING id, provider, model, configuration,
+            (SELECT c.owner_id FROM conversation c WHERE c.id = conversation_turn.conversation_id) AS owner_id
     </select>
 
     <select id="lastMessageSequence" resultType="long">
@@ -158,9 +185,28 @@
     </select>
 
     <select id="listModelContext" resultMap="message">
+        WITH RECURSIVE excluded_message(id) AS (
+            SELECT mc.assistant_message_id
+            FROM conversation_model_call mc
+            JOIN conversation_turn src ON src.id = mc.turn_id
+            JOIN conversation c ON c.id = src.conversation_id
+            WHERE c.id = #{conversationId} AND EXISTS (
+                SELECT 1 FROM conversation_tool_call tc
+                WHERE jsonb_exists(mc.tool_result_ids, tc.operation_id::text)
+                  AND (NOT c.fixture_tools_allowed OR tc.access_version &lt;&gt; c.fixture_tools_version)
+            )
+            UNION
+            SELECT mc.assistant_message_id
+            FROM excluded_message e
+            JOIN conversation_model_call mc ON jsonb_exists(mc.message_ids, e.id::text)
+            JOIN conversation_turn src ON src.id = mc.turn_id
+            WHERE src.conversation_id = #{conversationId}
+        )
         SELECT m.id, m.turn_id, m.sequence, m.role, m.text, m.model_step, m.client_message_id
         FROM conversation_message m JOIN conversation_turn t ON t.id = m.turn_id
-        WHERE m.conversation_id = #{conversationId} AND m.sequence &lt;= #{cutoff} AND m.text &lt;&gt; ''
+        WHERE m.conversation_id = #{conversationId} AND m.sequence &lt;= #{cutoff}
+          AND (m.text &lt;&gt; '' OR t.id = #{turnId})
+          AND NOT EXISTS (SELECT 1 FROM excluded_message e WHERE e.id = m.id)
           AND (t.id = #{turnId} OR (t.first_sequence &lt; (SELECT first_sequence FROM conversation_turn WHERE id = #{turnId})
                 AND (t.state &lt;&gt; 'CANCELLED' OR m.role = 'assistant' OR m.model_step IS NOT NULL)))
         ORDER BY t.first_sequence, m.sequence
@@ -171,8 +217,11 @@
     </select>
 
     <insert id="insertModelCall">
-        INSERT INTO conversation_model_call (turn_id, sequence, purpose, input_cutoff, message_ids, assistant_message_id)
-        VALUES (#{turnId}, #{sequence}, #{purpose}, #{cutoff}, CAST(#{messageIds} AS jsonb), #{assistantId})
+        INSERT INTO conversation_model_call (
+            turn_id, sequence, purpose, input_cutoff, message_ids, assistant_message_id, tool_definitions, tool_result_ids
+        )
+        VALUES (#{turnId}, #{sequence}, #{purpose}, #{cutoff}, CAST(#{messageIds} AS jsonb), #{assistantId},
+                CAST(#{toolDefinitions} AS jsonb), CAST(#{toolResultIds} AS jsonb))
     </insert>
 
     <update id="markCallAccepted">
@@ -181,7 +230,8 @@
 
     <select id="markUserMessagesConsumed" resultType="java.util.UUID" affectData="true" flushCache="true">
         UPDATE conversation_message SET model_step = #{step}
-        WHERE turn_id = #{turnId} AND role = 'user' AND sequence &lt;= #{cutoff} AND model_step IS NULL
+        WHERE turn_id = #{turnId} AND role = 'user' AND model_step IS NULL
+          AND jsonb_exists(CAST(#{ids} AS jsonb), id::text)
         RETURNING id
     </select>
 
@@ -199,6 +249,86 @@
         SELECT EXISTS (SELECT 1 FROM conversation_message
                        WHERE turn_id = #{turnId} AND role = 'user' AND sequence &gt; #{cutoff})
     </select>
+
+    <select id="hasUnseenInput" resultType="boolean">
+        SELECT EXISTS (
+            SELECT 1 FROM conversation_message m
+            JOIN conversation_turn t ON t.id = m.turn_id
+            JOIN conversation_model_call mc ON mc.turn_id = #{turnId} AND mc.sequence = #{step}
+            WHERE m.conversation_id = #{conversationId} AND m.role = 'user'
+              AND t.state IN ('QUEUED', 'RUNNING') AND NOT jsonb_exists(mc.message_ids, m.id::text)
+        )
+    </select>
+
+    <select id="hasQueuedTurn" resultType="boolean">
+        SELECT EXISTS (SELECT 1 FROM conversation_turn WHERE conversation_id = #{conversationId} AND state = 'QUEUED')
+    </select>
+
+    <select id="toolAccess" resultMap="toolAccess">
+        SELECT fixture_tools_allowed, fixture_tools_version FROM conversation WHERE id = #{conversationId}
+    </select>
+
+    <select id="findTool" resultMap="toolRow">
+        SELECT * FROM conversation_tool_call WHERE turn_id = #{turnId} AND call_id = #{callId}
+    </select>
+
+    <select id="listTools" resultMap="toolRow">
+        SELECT tc.* FROM conversation_tool_call tc JOIN conversation_turn t ON t.id = tc.turn_id
+        WHERE t.conversation_id = #{conversationId} ORDER BY t.first_sequence, tc.step, tc.batch_index
+    </select>
+
+    <select id="listTurnTools" resultMap="toolRow">
+        SELECT * FROM conversation_tool_call WHERE turn_id = #{turnId} ORDER BY step, batch_index
+    </select>
+
+    <select id="hasPriorEffect" resultType="boolean">
+        SELECT EXISTS (
+            SELECT 1 FROM conversation_tool_call tc JOIN conversation_turn t ON t.id = tc.turn_id
+            WHERE t.conversation_id = #{conversationId} AND tc.operation_id &lt;&gt; #{row.operationId}
+              AND tc.tool = #{row.tool} AND tc.argument_hash = #{row.argumentHash}
+              AND (tc.state IN ('DISPATCHED', 'UNKNOWN') OR (tc.state = 'SUCCEEDED' AND tc.turn_id = #{row.turnId}))
+        )
+    </select>
+
+    <select id="listInterruptedTurns" resultType="java.util.UUID">
+        SELECT id FROM conversation_turn
+        WHERE conversation_id = #{conversationId} AND state IN ('FAILED', 'CANCELLED')
+    </select>
+
+    <select id="ownsToolResult" resultType="boolean">
+        SELECT EXISTS (
+            SELECT 1 FROM conversation_tool_call tc JOIN conversation_turn t ON t.id = tc.turn_id
+            WHERE t.conversation_id = #{conversationId} AND tc.operation_id = #{operationId}
+        )
+    </select>
+
+    <update id="requireToolResult">
+        UPDATE conversation_message SET required_tool_result = #{operationId} WHERE id = #{messageId}
+    </update>
+
+    <select id="listRequiredToolResults" resultType="java.util.UUID">
+        SELECT DISTINCT required_tool_result FROM conversation_message
+        WHERE turn_id = #{turnId} AND required_tool_result IS NOT NULL
+    </select>
+
+    <insert id="insertTool">
+        INSERT INTO conversation_tool_call (
+            operation_id, turn_id, step, batch_index, call_id, tool, definition_version, access_version, argument_hash, state
+        )
+        VALUES (#{row.operationId}, #{row.turnId}, #{row.step}, #{row.batchIndex}, #{row.callId}, #{row.tool},
+                #{row.definitionVersion,jdbcType=INTEGER}, #{row.accessVersion}, #{row.argumentHash}, 'PROPOSED')
+    </insert>
+
+    <update id="dispatchTool">
+        UPDATE conversation_tool_call SET state = 'DISPATCHED', dispatched_at = now()
+        WHERE operation_id = #{operationId} AND state = 'PROPOSED'
+    </update>
+
+    <update id="settleTool">
+        UPDATE conversation_tool_call
+        SET state = #{state}, reason = #{reason}, settled_at = now(), receipt = CAST(#{receipt,jdbcType=VARCHAR} AS jsonb)
+        WHERE operation_id = #{operationId} AND state IN ('PROPOSED', 'DISPATCHED')
+    </update>
 
     <insert id="insertTurn">
         INSERT INTO conversation_turn (id, conversation_id, entry, first_sequence, provider, model, configuration, state)

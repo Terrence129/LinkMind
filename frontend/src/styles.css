@@ -109,6 +109,8 @@ button:disabled { cursor: default; opacity: 0.55; }
 .message-status, .turn-notice, .active-turn { color: var(--muted); font-size: 0.82rem; }
 .message-status { margin-top: 7px; }
 .turn-notice { margin: 8px 0 0; color: var(--error); }
+.tool-status { margin-top: 8px; color: var(--muted); font-size: 0.82rem; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.tool-status button { padding: 5px 8px; min-height: 28px; }
 .active-turns:empty { display: none; }
 .active-turn { display: flex; gap: 10px; justify-content: space-between; align-items: center; }
 .composer {

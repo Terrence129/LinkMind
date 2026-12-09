@@ -35,8 +35,9 @@ export function errorMessage(failure: unknown) {
 }
 
 export type Choice = {provider: string; model: string};
+export type AvailableModel = Choice & {cloud?: boolean};
 export type Conversation = {id: string; entry: 'CHAT' | 'MAIN'; title: string};
-export type Submission = Choice & {clientMessageId: string; text: string};
+export type Submission = Choice & {clientMessageId: string; text: string; requiredToolResult?: string};
 export type Message = {
     id: string; turnId: string; sequence: number; role: 'user' | 'assistant';
     text: string; modelStep: number | null; clientMessageId: string | null;
@@ -45,11 +46,18 @@ export type Turn = Choice & {
     id: string; conversationId: string; state: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
     reason: string | null; cursor: number;
 };
-export type History = {conversation: Conversation; messages: Message[]; turns: Turn[]};
+export type ToolProgress = {
+    operationId: string; turnId: string; step: number; tool: string;
+    state: 'DISPATCHED' | 'SUCCEEDED' | 'SKIPPED' | 'FAILED' | 'UNKNOWN';
+    reason: string | null;
+    receipt: {rooms?: {name: string; hour: number; seats: number}[]; reserved?: boolean} | null;
+};
+export type History = {conversation: Conversation; messages: Message[]; turns: Turn[]; tools?: ToolProgress[]};
 export type Transition = Pick<Turn, 'state' | 'reason'>;
 export type StreamEvent = {sequence: number} & (
     | {kind: 'message'; payload: Message}
     | {kind: 'delta'; payload: {messageId: string; sequence: number; text: string}}
     | {kind: 'accepted'; payload: {step: number; messageIds: string[]}}
+    | {kind: 'tool'; payload: ToolProgress}
     | {kind: 'state' | 'terminal'; payload: Transition}
 );

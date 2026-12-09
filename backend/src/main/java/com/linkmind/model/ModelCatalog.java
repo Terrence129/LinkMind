@@ -7,19 +7,47 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.net.URI;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 @Component
 public class ModelCatalog {
+    private static final String OPENAI_RESPONSES = "https://api.openai.com/v1/responses";
+    private static final String DEEPSEEK_CHAT = "https://api.deepseek.com/chat/completions";
+    private static final Pattern GPT_6_OR_LATER = Pattern.compile("gpt-(?:[6-9]|[1-9][0-9]+)(?:[.-].+)?");
+    private static final Set<String> DEEPSEEK_MODELS = Set.of("deepseek-v4-pro", "deepseek-flash");
     private final Map<Choice, Endpoint> endpoints = new LinkedHashMap<>();
+    private final OpenAiModels openAiModels;
+    private final boolean officialCatalog;
+    private final Endpoint openAi;
+    private final Endpoint deepSeek;
+    private volatile List<String> listedOpenAi = List.of();
+    private Instant nextCatalogRefresh = Instant.MIN;
 
-    public ModelCatalog(Environment environment, @Value("${linkmind.model.idle-seconds}") int idleSeconds) {
+    public ModelCatalog(Environment environment, OpenAiModels openAiModels,
+                        @Value("${linkmind.model.openai-key}") String openAiKey,
+                        @Value("${linkmind.model.deepseek-key}") String deepSeekKey,
+                        @Value("${linkmind.model.idle-seconds}") int idleSeconds,
+                        @Value("${linkmind.runtime.max-steps}") int maxSteps,
+                        @Value("${linkmind.runtime.turn-timeout-seconds}") int turnSeconds) {
         if (idleSeconds < 1 || idleSeconds > 600) {
             throw new IllegalArgumentException("LINKMIND_STREAM_IDLE_SECONDS must be between 1 and 600");
         }
+        if (maxSteps < 1 || maxSteps > 1000 || turnSeconds < 1 || turnSeconds > 7200) {
+            throw new IllegalArgumentException("Invalid LINKMIND_MAX_STEPS or LINKMIND_TURN_TIMEOUT_SECONDS");
+        }
+        if (environment.matchesProfiles("replay") && environment.matchesProfiles("model-integration")) {
+            throw new IllegalArgumentException("Select one conversation test profile");
+        }
+        this.openAiModels = openAiModels;
+        officialCatalog = !environment.matchesProfiles("replay") && !environment.matchesProfiles("model-integration");
         for (String slot : List.of("primary", "secondary")) {
             String prefix = "linkmind.model." + slot + ".";
             String url = environment.getRequiredProperty(prefix + "url");
@@ -39,37 +67,145 @@ public class ModelCatalog {
             if (environment.matchesProfiles("replay") && !loopback) {
                 throw new IllegalArgumentException("Replay model endpoints must be on 127.0.0.1");
             }
+            Protocol protocol = Protocol.valueOf(environment.getRequiredProperty(prefix + "protocol")
+                    .strip().replace('-', '_').toUpperCase(Locale.ROOT));
+            boolean thinking = environment.getRequiredProperty(prefix + "thinking", Boolean.class);
             Choice choice = new Choice(provider, model);
-            var endpoint = new Endpoint(new Settings(url, idleSeconds), environment.getRequiredProperty(prefix + "key"));
+            var endpoint = new Endpoint(new Settings(url, idleSeconds, protocol, thinking, maxSteps, turnSeconds),
+                    environment.getRequiredProperty(prefix + "key"), !loopback);
             if (endpoints.putIfAbsent(choice, endpoint) != null) {
                 throw new IllegalArgumentException("Duplicate text model configuration in slot " + slot);
             }
         }
+        openAi = new Endpoint(new Settings(OPENAI_RESPONSES, idleSeconds, Protocol.OPENAI_RESPONSES, false, maxSteps, turnSeconds),
+                officialCatalog ? resolveKey(openAiKey, "api.openai.com") : "", true);
+        deepSeek = new Endpoint(new Settings(DEEPSEEK_CHAT, idleSeconds, Protocol.DEEPSEEK_CHAT, true, maxSteps, turnSeconds),
+                officialCatalog ? resolveKey(deepSeekKey, "api.deepseek.com") : "", true);
     }
 
-    public List<Choice> choices() {
-        return List.copyOf(endpoints.keySet());
+    private String resolveKey(String primary, String host) {
+        if (!primary.isBlank()) {
+            return primary;
+        }
+        return endpoints.values().stream().filter(value -> hasOfficialHost(value, host) && !value.key().isBlank())
+                .map(Endpoint::key).findFirst().orElse("");
+    }
+
+    public List<AvailableModel> availableModels() {
+        refreshOpenAi();
+        var available = new LinkedHashMap<Choice, Endpoint>();
+        if (!openAi.key().isBlank()) {
+            listedOpenAi.forEach(id -> available.put(new Choice("OpenAI", id), openAi));
+        }
+        if (!deepSeek.key().isBlank()) {
+            available.put(new Choice("DeepSeek", "deepseek-v4-pro"), deepSeek);
+            available.put(new Choice("DeepSeek", "deepseek-flash"), deepSeek);
+        }
+        endpoints.forEach((choice, endpoint) -> {
+            if (canSelect(choice, endpoint) && (!officialCatalog
+                    || (!hasOfficialHost(endpoint, "api.openai.com") && !hasOfficialHost(endpoint, "api.deepseek.com")))) {
+                available.putIfAbsent(choice, endpoint);
+            }
+        });
+        return available.entrySet().stream().map(entry -> new AvailableModel(entry.getKey().provider(),
+                entry.getKey().model(), entry.getValue().cloud())).toList();
     }
 
     public Settings settings(Choice choice) {
-        Endpoint endpoint = endpoints.get(choice);
-        if (endpoint == null) {
+        Endpoint endpoint = findEndpoint(choice);
+        if (endpoint == null || !canSelect(choice, endpoint)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "所选模型不可用");
         }
         return endpoint.settings();
     }
 
     public String keyFor(Choice choice, Settings saved) {
-        Endpoint endpoint = endpoints.get(choice);
-        if (endpoint == null || !endpoint.settings().url().equals(saved.url())) {
+        Endpoint endpoint = findEndpoint(choice);
+        if (!matchesRoute(endpoint, saved)) {
+            endpoint = endpoints.get(choice);
+        }
+        // A persisted official selection can outlive the catalogue cache after an application restart.
+        if (!matchesRoute(endpoint, saved) && "OpenAI".equals(choice.provider()) && eligibleOpenAi(choice.model())
+                && OPENAI_RESPONSES.equals(saved.url()) && !openAi.key().isBlank()) {
+            endpoint = openAi;
+        }
+        if (!matchesRoute(endpoint, saved)) {
             throw new ModelFailure("MODEL_UNAVAILABLE");
+        }
+        if (endpoint.cloud() && endpoint.key().isBlank()) {
+            throw new ModelFailure("MODEL_KEY_MISSING");
         }
         return endpoint.key();
     }
 
+    private static boolean matchesRoute(Endpoint endpoint, Settings saved) {
+        return endpoint != null && endpoint.settings().url().equals(saved.url())
+                && endpoint.settings().protocol() == saved.protocol();
+    }
+
+    private Endpoint findEndpoint(Choice choice) {
+        if ("OpenAI".equals(choice.provider()) && listedOpenAi.contains(choice.model()) && !openAi.key().isBlank()) {
+            return openAi;
+        }
+        if ("DeepSeek".equals(choice.provider()) && DEEPSEEK_MODELS.contains(choice.model()) && !deepSeek.key().isBlank()) {
+            return deepSeek;
+        }
+        return endpoints.get(choice);
+    }
+
+    private boolean canSelect(Choice choice, Endpoint endpoint) {
+        if (!officialCatalog) {
+            return true;
+        }
+        if (hasOfficialHost(endpoint, "api.openai.com")) {
+            return eligibleOpenAi(choice.model()) && listedOpenAi.contains(choice.model());
+        }
+        if (hasOfficialHost(endpoint, "api.deepseek.com")) {
+            return DEEPSEEK_MODELS.contains(choice.model());
+        }
+        return true;
+    }
+
+    private static boolean hasOfficialHost(Endpoint endpoint, String host) {
+        URI url = URI.create(endpoint.settings().url());
+        return "https".equals(url.getScheme()) && host.equalsIgnoreCase(url.getHost())
+                && (url.getPort() == -1 || url.getPort() == 443);
+    }
+
+    private synchronized void refreshOpenAi() {
+        if (openAi.key().isBlank() || Instant.now().isBefore(nextCatalogRefresh)) {
+            return;
+        }
+        var listed = openAiModels.list(openAi.key());
+        listed.ifPresent(ids -> listedOpenAi = ids.stream().filter(ModelCatalog::eligibleOpenAi).distinct()
+                .sorted(Comparator.comparing((String id) -> id.endsWith("-healthcare"))
+                        .thenComparing(Comparator.reverseOrder())).toList());
+        nextCatalogRefresh = Instant.now().plus(listed.isPresent() ? Duration.ofMinutes(5) : Duration.ofSeconds(20));
+    }
+
+    private static boolean eligibleOpenAi(String model) {
+        return model != null && GPT_6_OR_LATER.matcher(model).matches();
+    }
+
     public record Choice(String provider, String model) {}
+    public record AvailableModel(String provider, String model, boolean cloud) {}
 
-    public record Settings(String url, int idleSeconds) {}
+    public enum Protocol { COMPATIBLE_TEXT, OPENAI_RESPONSES, DEEPSEEK_CHAT }
 
-    private record Endpoint(Settings settings, String key) {}
+    public record Settings(String url, int idleSeconds, Protocol protocol, boolean thinking, int maxSteps, int turnSeconds) {
+        public Settings {
+            // V1 turns stored only the endpoint and the idle timeout.
+            if (protocol == null) {
+                protocol = Protocol.COMPATIBLE_TEXT;
+            }
+            if (maxSteps == 0) {
+                maxSteps = 1000;
+            }
+            if (turnSeconds == 0) {
+                turnSeconds = 1800;
+            }
+        }
+    }
+
+    private record Endpoint(Settings settings, String key, boolean cloud) {}
 }
