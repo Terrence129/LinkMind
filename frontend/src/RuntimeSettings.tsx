@@ -1,6 +1,6 @@
 import {useEffect, useRef, useState} from 'react';
 import type {FormEvent} from 'react';
-import {api, errorMessage} from './api';
+import {api, errorMessage, post} from './api';
 import type {Choice} from './api';
 
 type Budget = {
@@ -33,6 +33,32 @@ const contextFields = [
     ['compactRetries', '压缩额外尝试次数', 0, 1],
     ['overflowRetries', '超窗重组次数', 0, 1],
 ] as const;
+
+function DraftAudienceForm() {
+    const [label, setLabel] = useState('');
+    const [state, setState] = useState({pending: false, message: ''});
+    async function register(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        setState({pending: true, message: ''});
+        try {
+            const reader = await post<{label: string}>('/memory/draft-audiences', {label: label.trim()});
+            setLabel('');
+            setState({pending: false, message: `已登记「${reader.label}」。可以在聊天中指定给这个受众起草。`});
+        } catch (failure) {
+            setState({pending: false, message: errorMessage(failure)});
+        }
+    }
+    return <details>
+        <summary>草稿受众</summary>
+        <form onSubmit={register}>
+            <label>本地受众名称<input value={label} required maxLength={160} disabled={state.pending}
+                onChange={event => setLabel(event.target.value)}/></label>
+            <p className="muted">登记名称后，可在私聊中指定允许写进草稿的内容。</p>
+            <button disabled={state.pending || !label.trim()}>登记受众</button>
+            <p role="status">{state.message}</p>
+        </form>
+    </details>;
+}
 
 export function RuntimeSettings({choice, onClose}: {choice: Choice; onClose: () => void}) {
     const dialog = useRef<HTMLDialogElement>(null);
@@ -124,5 +150,6 @@ export function RuntimeSettings({choice, onClose}: {choice: Choice; onClose: () 
         </form> : error ? <div className="form-error" role="alert">{error}
             <button type="button" onClick={() => setAttempt(next => next + 1)}>重新加载</button></div>
             : <p role="status">正在加载设置…</p>}
+        <DraftAudienceForm/>
     </dialog>;
 }

@@ -39,7 +39,8 @@ export type AvailableModel = Choice & {cloud?: boolean; reasoningEfforts?: strin
 export type Conversation = {id: string; entry: 'CHAT' | 'MAIN'; title: string};
 export type Delivery = 'STEER' | 'QUEUE' | 'INTERRUPT_AND_SEND';
 export type Submission = Choice & {
-    clientMessageId: string; text: string; requiredToolResult?: string; quote?: Quote;
+    clientMessageId: string; text: string; draftSelection?: {reader: string; start: number; end: number};
+    requiredToolResult?: string; quote?: Quote;
     delivery?: Delivery; targetTurnId?: string; renderedThrough?: number; reasoningEffort?: string;
 };
 export type QueueItem = Choice & {messageId: string; turnId: string; version: number; text: string; reasoningEffort?: string | null};
@@ -55,7 +56,8 @@ export type ToolProgress = {
     operationId: string; turnId: string; step: number; tool: string;
     state: 'DISPATCHED' | 'SUCCEEDED' | 'SKIPPED' | 'FAILED' | 'UNKNOWN';
     reason: string | null;
-    receipt: {rooms?: {name: string; hour: number; seats: number}[]; reserved?: boolean} | null;
+    receipt: {rooms?: {name: string; hour: number; seats: number}[]; reserved?: boolean; reader?: string; draft?: string;
+        status?: string; revision?: number; importId?: string} | null;
 };
 export type ReasoningPart = {turnId: string; call: number; block: string; text: string; outcome: string | null};
 export type TurnView = {turn: Turn; replies: Message[]; tools: ToolProgress[]; reasoning?: ReasoningPart[]};

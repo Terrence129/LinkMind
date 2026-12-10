@@ -11,6 +11,8 @@ const reasons: Record<string, string> = {
     CANCELLED_BY_USER: '已停止生成',
     EMPTY_RESPONSE: '模型返回了空回复',
     STREAM_CLOSED: '连接提前关闭，已保留收到的内容',
+    EXECUTION_ERROR: '后端执行失败，本轮没有完成',
+    MEMORY_READ_UNAVAILABLE: '这次记忆查询暂时无法完成',
     STREAM_TIMEOUT: '等待模型回复超时',
     OUTPUT_TRUNCATED: '达到模型输出上限，可以降低思考强度后重试。',
     MODEL_CONNECTION_LOST: '模型连接中断',
@@ -26,6 +28,7 @@ const reasons: Record<string, string> = {
     MODEL_HTTP_ERROR: '模型服务暂时无法处理请求',
     TOOL_CALL_CONFLICT: '模型重复使用了有冲突的工具调用标识',
     TURN_TIMEOUT: '本轮已达到执行时限',
+    DRAFT_UNAVAILABLE: '这次未能生成草稿。请检查受众和选段后重试。',
     TURN_STEP_LIMIT: '本轮已达到执行步数上限',
     TURN_COST_LIMIT: '本轮已达到估算费用上限',
     TURN_USAGE_UNKNOWN: '模型未返回完整用量，已暂停以核对费用',
@@ -35,15 +38,30 @@ const reasons: Record<string, string> = {
     MATERIAL_UNAVAILABLE: '所选工具回执已不可用。可以移除回执后继续编辑这条消息。',
 };
 
+const toolNames: Record<string, string> = {
+    lookup_rooms: '会议室查询', reserve_room: '模拟预订', read_conversation_source: '读取原文', reply_with_source_passage: '直接回复原文',
+    memory_import: '导入记忆', memory_import_stop: '停止导入', memory_import_status: '查看导入进度',
+    memory_search: '查找记忆', memory_get: '查看记忆', memory_save: '保存记忆',
+    memory_revise: '纠正记忆', memory_confirm: '确认记忆', memory_forget: '忘记记忆',
+    memory_support: '补充记忆出处', memory_revoke_source: '停用记忆来源', memory_list_grants: '查看记忆授权',
+    memory_grant: '授权使用记忆', memory_revoke: '撤回记忆授权', resolve_audience: '查找草稿受众', compose_draft: '起草',
+};
+
 function toolStatus(tool: ToolProgress) {
-    const name = tool.tool === 'lookup_rooms' ? '会议室查询'
-        : tool.tool === 'reserve_room' ? '模拟预订'
-            : tool.tool === 'read_conversation_source' ? '读取原文' : '工具调用';
+    const name = toolNames[tool.tool] ?? '工具调用';
     switch (tool.state) {
         case 'DISPATCHED': return tool.tool === 'lookup_rooms' ? '正在查询会议室' : `${name}已派发，等待回执`;
-        case 'SUCCEEDED': return `${name}已完成`;
+        case 'SUCCEEDED':
+            if (tool.receipt?.status === 'PENDING') return '已记为候选，等待核实';
+            if (tool.receipt?.revision && ['memory_save','memory_revise','memory_confirm','memory_support'].includes(tool.tool)) {
+                return `${name}已完成 · 第 ${tool.receipt.revision} 版`;
+            }
+            return `${name}已完成`;
         case 'UNKNOWN': return `${name}结果待核对`;
-        case 'FAILED': return `${name}失败`;
+        case 'FAILED':
+            if (tool.reason === 'CONFLICT') return `${name}失败 · 版本已变化`;
+            if (tool.reason === 'NOT_AVAILABLE') return `${name}失败 · 所需材料不可用`;
+            return `${name}失败`;
         case 'SKIPPED': {
             const explanation = tool.reason === 'NEW_INPUT' ? '收到新输入'
                 : tool.reason === 'TOOL_ACCESS_CHANGED' ? '授权已变化'
@@ -53,6 +71,102 @@ function toolStatus(tool: ToolProgress) {
             return `${name}未执行${explanation ? ` · ${explanation}` : ''}`;
         }
     }
+}
+
+function MemorySources({tool}: {tool: ToolProgress}) {
+    const [sources, setSources] = useState<{sourceId: string; quote: string; revision: number | null; pending: boolean}[] | null>(null);
+    const [error, setError] = useState('');
+    const [loading, setLoading] = useState(false);
+    async function toggle() {
+        setError('');
+        if (sources) { setSources(null); return; }
+        setLoading(true);
+        try { setSources(await api<NonNullable<typeof sources>>(`/turns/${tool.turnId}/memory-sources/${tool.operationId}`)); }
+        catch (failure) { setError(failure instanceof ApiError && failure.status === 410 ? '这次查询的出处已失效' : errorMessage(failure)); }
+        finally { setLoading(false); }
+    }
+    return <div><button type="button" disabled={loading} aria-expanded={sources !== null} onClick={() => void toggle()}>
+        {loading ? '正在读取出处' : sources ? '收起出处' : '查看查询出处'}</button>
+        {sources?.length === 0 && <p>本次查询没有可展示的原文。</p>}
+        {sources?.map(source => <blockquote key={JSON.stringify(source)}>
+            {source.revision && <small>{source.pending ? '待核实' : '记忆'} · 第 {source.revision} 版</small>}
+            <p className="message-text">{source.quote}</p>
+        </blockquote>)}
+        {error && <p role="status">{error}</p>}</div>;
+}
+
+type ImportReceipt = {
+    status: 'PROCESSING' | 'COMPLETED' | 'STOPPED' | 'FAILED';
+    published: number; merged: number; pending: number; unsaved: number; unavailable: number;
+    reviewedPages: number; reason?: string;
+    entries: {sourceId?: string; itemId?: string; revision?: number; outcome: string; statement?: string; reason?: string}[];
+};
+
+const importStates = {PROCESSING: '正在导入记忆', COMPLETED: '记忆导入已完成', STOPPED: '记忆导入已停止', FAILED: '记忆导入未完成'};
+const importOutcomes: Record<string,string> = {
+    PUBLISHED: '已发布', MERGED: '已合并', PENDING: '待核实', UNSAVED: '未保存', UNAVAILABLE: '已不可读'
+};
+const importReasons: Record<string,string> = {
+    SOURCE_UNAVAILABLE: '原文已不可用', EVIDENCE_INSUFFICIENT: '原文依据不足',
+    INVALID_EVIDENCE: '无法定位准确原文', INVALID_ADDITIONAL_EVIDENCE: '无法定位补充原文',
+    NEEDS_CLARIFICATION: '有影响使用的信息需要核实', INVALID_REVISION: '关联记忆的版本已变化',
+    CONFLICT: '关联记忆的版本已变化', NOT_AVAILABLE: '原文或记忆已不可用',
+    SNAPSHOT_CHANGED: '材料有更新，正在重新核对'
+};
+
+function ImportProgress({id, refreshKey}: {id: string; refreshKey: number}) {
+    const [receipt, setReceipt] = useState<ImportReceipt | null>(null);
+    const [stopping, setStopping] = useState(false);
+    const [error, setError] = useState('');
+    const path = `/memory/imports/${id}`;
+    useEffect(() => {
+        const request = new AbortController();
+        let timer: ReturnType<typeof setTimeout>;
+        const refresh = async () => {
+            try {
+                const actual = await api<ImportReceipt>(path, {signal: request.signal});
+                if (request.signal.aborted) return;
+                setReceipt(previous => previous && previous.status !== 'PROCESSING' && actual.status === 'PROCESSING' ? previous : actual);
+                setError('');
+                if (actual.status === 'PROCESSING') timer = setTimeout(refresh, 1500);
+            } catch (failure) {
+                if (request.signal.aborted) return;
+                setError(errorMessage(failure));
+                if (!(failure instanceof ApiError && failure.status === 404)) timer = setTimeout(refresh, 3000);
+            }
+        };
+        void refresh();
+        const focus = () => { clearTimeout(timer); void refresh(); };
+        window.addEventListener('focus',focus);
+        return () => { request.abort(); clearTimeout(timer); window.removeEventListener('focus',focus); };
+    }, [path, refreshKey]);
+    async function stop() {
+        setStopping(true);
+        try {
+            setReceipt(await post<ImportReceipt>(path + '/stop'));
+            setError('');
+        } catch (failure) { setError(errorMessage(failure)); }
+        finally { setStopping(false); }
+    }
+    return <div data-memory-import-id={id}>
+        <span role="status">{receipt ? importStates[receipt.status] : '正在读取导入进度'}</span>
+        {receipt && <>
+            <p role="status">已发布 {receipt.published} · 已合并 {receipt.merged} · 待核实 {receipt.pending} · 未保存 {receipt.unsaved}
+                {receipt.unavailable > 0 && ` · 已不可读 ${receipt.unavailable}`}</p>
+            {receipt.reason && <p>{importReasons[receipt.reason] ?? (receipt.status === 'PROCESSING'
+                ? '暂时无法完成复核，正在重试。' : '复核未完成，已保留此前提交的记忆。')}</p>}
+            {receipt.entries.length > 0 && <details><summary>查看导入结果</summary><ul>
+                {receipt.entries.map((entry, index) => <li key={`${entry.itemId ?? entry.sourceId ?? 'entry'}-${index}`}>
+                    {importOutcomes[entry.outcome]}{entry.statement && ` · ${entry.statement}（第 ${entry.revision} 版）`}
+                    {entry.reason && ` · ${importReasons[entry.reason] ?? '此条未能提交'}`}
+                </li>)}
+            </ul></details>}
+            {receipt.status === 'PROCESSING' && <button type="button" disabled={stopping} onClick={() => void stop()}>
+                {stopping ? '正在停止' : '停止导入'}
+            </button>}
+        </>}
+        {error && <p role="status">{error}</p>}
+    </div>;
 }
 
 function mergeTools(previous: ToolProgress[], updates: ToolProgress[]) {
@@ -273,6 +387,8 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
     const {history, error, reconnecting, reload, replaceTurn, changed} = useHistory(owner, conversationId);
     const [pending, setPending] = useState(() => readPending(storageKey));
     const [draft, setDraft] = useState(() => pending?.text ?? '');
+    const [selectedRange, setSelectedRange] = useState<{start: number; end: number}>();
+    const [draftReader, setDraftReader] = useState('');
     const [quote, setQuote] = useState<{ref: Quote; preview: string} | null>(() =>
         pending?.quote ? {ref: pending.quote, preview: ''} : null);
     const [editing, setEditing] = useState<{message: Message; text: string} | null>(null);
@@ -424,6 +540,7 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
             ? snapshot?.turns.find(item => item.id === targetTurnId)?.cursor ?? 0 : undefined;
         const input = pending ?? {
             provider: model!.provider, model: model!.model, clientMessageId: crypto.randomUUID(), text: draft,
+            draftSelection: selectedRange && draftReader.trim() ? {reader: draftReader.trim(), ...selectedRange} : undefined,
             requiredToolResult, quote: quote?.ref, delivery, targetTurnId, renderedThrough,
             reasoningEffort: delivery === 'STEER' ? undefined : effort || undefined,
         };
@@ -446,6 +563,8 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
             }
             sessionStorage.removeItem(storageKey);
             setDraft('');
+            setDraftReader('');
+            setSelectedRange(undefined);
             setPending(null);
             setRequiredToolResult(undefined);
             setQuote(null);
@@ -627,7 +746,13 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                             {message.role === 'user' && <ReasoningDetails parts={thinking}/>}
                             {closesTurn && history?.tools?.filter(tool => tool.turnId === message.turnId)
                                 .map(tool => <div key={tool.operationId} className="tool-status" data-operation-id={tool.operationId}>
-                                    <span role="status">{toolStatus(tool)}</span>
+                                    {tool.receipt?.importId && ['memory_import','memory_import_status','memory_import_stop','memory_save','memory_revise','memory_support'].includes(tool.tool)
+                                        ? <ImportProgress key={tool.receipt.importId} id={tool.receipt.importId} refreshKey={messages.length}/>
+                                        : <span role="status">{toolStatus(tool)}</span>}
+                                    {tool.state === 'SUCCEEDED' && ['memory_search','memory_get'].includes(tool.tool) && <MemorySources tool={tool}/>}
+                                    {tool.tool === 'compose_draft' && tool.state === 'SUCCEEDED' && tool.receipt?.draft &&
+                                        <details open><summary>给{tool.receipt.reader}的草稿</summary>
+                                            <p className="message-text">{tool.receipt.draft}</p></details>}
                                     {tool.state === 'SUCCEEDED' && ['lookup_rooms', 'reserve_room'].includes(tool.tool) && <button type="button" disabled={pending !== null}
                                         aria-pressed={requiredToolResult === tool.operationId}
                                         onClick={() => setRequiredToolResult(tool.operationId)}>带入这条回执</button>}
@@ -711,7 +836,22 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
             <form className="composer" onSubmit={handleSend}>
                 <label htmlFor="message" className="sr-only">消息</label>
                 <textarea id="message" placeholder="输入消息…" value={draft} maxLength={20000} rows={3}
-                    onChange={event => setDraft(event.target.value)} disabled={pending !== null}/>
+                    onSelect={event => {
+                        const {selectionStart: start, selectionEnd: end} = event.currentTarget;
+                        if (end > start) setSelectedRange({start, end});
+                    }}
+                    onChange={event => {
+                        setDraft(event.target.value);
+                        setSelectedRange(undefined);
+                        setDraftReader('');
+                    }} disabled={pending !== null}/>
+                {selectedRange && !pending && <details className="draft-selection">
+                    <summary>用选中文字生成对外草稿</summary>
+                    <blockquote>{draft.slice(selectedRange.start, selectedRange.end)}</blockquote>
+                    <label>此次草稿的受众<input value={draftReader} maxLength={160}
+                        onChange={event => setDraftReader(event.target.value)}/></label>
+                    <button type="button" onClick={() => {setSelectedRange(undefined); setDraftReader('');}}>移除选区</button>
+                </details>}
                 {feedback && <p className="form-error" role="alert">{feedback}</p>}
                 {quote && <div className="tool-status">
                     <span>已引用选区{quote.preview ? ` · ${quote.preview.slice(0, 120)}` : ''}</span>
