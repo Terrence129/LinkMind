@@ -14,6 +14,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
@@ -80,6 +81,26 @@ public class ConversationController {
     @GetMapping("/conversations/{id}/messages")
     History history(HttpServletRequest request, @PathVariable UUID id) {
         return store.history(owner(request), id);
+    }
+
+    @GetMapping("/turns/{turn}/memory-sources/{operation}")
+    List<MemoryCitation> memorySources(HttpServletRequest request, @PathVariable UUID turn, @PathVariable UUID operation) {
+        return store.memorySources(owner(request),turn,operation);
+    }
+
+    @GetMapping("/memory/imports/{id}")
+    JsonNode importReceipt(HttpServletRequest request, @PathVariable UUID id) {
+        return requireImport(store.importReceipt(owner(request),id));
+    }
+
+    @PostMapping("/memory/imports/{id}/stop")
+    JsonNode stopImport(HttpServletRequest request, @PathVariable UUID id) {
+        return requireImport(store.stopImport(owner(request),id));
+    }
+
+    private JsonNode requireImport(JsonNode receipt) {
+        if ("NOT_AVAILABLE".equals(receipt.path("status").asString())) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        return receipt;
     }
 
     /** Stores the user's delivery choice and returns the durable message and turn IDs. */

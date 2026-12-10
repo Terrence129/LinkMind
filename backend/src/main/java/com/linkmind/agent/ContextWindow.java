@@ -103,7 +103,27 @@ final class ContextWindow {
             }
         }
         var tail = entries.subList(cut, entries.size());
-        tail.forEach(entry -> inputs.add(entry.input()));
+        Entry previous = null;
+        for (Entry entry : tail) {
+            if (previous != null && previous.message().role().equals("user") && entry.message().role().equals("user")
+                    && !previous.message().turnId().equals(entry.message().turnId())) {
+                String outcome = step.interruptedTurns().contains(previous.message().turnId()) ? "interrupted" : "completed";
+                String next = work.turnId().equals(entry.message().turnId()) ? "active user request" : "historical user turn";
+                inputs.add(new Input("system", "Runtime turn boundary: the preceding user turn is " + outcome
+                        + ". Its text is historical reference. No subsequent answer to that message is available here. The "
+                        + next + " follows."));
+            }
+            previous = entry;
+            inputs.add(entry.input());
+            if (entry.provenance() != null) inputs.add(entry.provenance());
+        }
+        var committed = step.facts().stream().filter(fact -> work.turnId().equals(fact.turnId())).toList();
+        if (!committed.isEmpty()) {
+            inputs.add(new Input("system", "Execution update for the current user turn. The following operations "
+                    + "already completed during this turn. Their original exchanges were removed because earlier inputs "
+                    + "became stale. Report the confirmed change to the user who requested it in the active turn. Earlier closed requests remain historical context.\n"
+                    + json.writeValueAsString(committed)));
+        }
         int tokens = model.estimate(work.choice(), work.settings(), inputs, definitions, output);
         return new Plan(inputs, tail.stream().map(entry -> entry.message().id()).toList(), sources, definitions,
                 row == null ? null : row.id(), output, tokens);
@@ -192,7 +212,7 @@ final class ContextWindow {
         }
     }
 
-    record Entry(Message message, Input input) {}
+    record Entry(Message message, Input input, Input provenance) {}
     record Plan(List<Input> inputs, List<UUID> visibleIds, List<UUID> sourceIds, List<Definition> definitions,
                 UUID summaryId, int output, int tokens) {}
     private record Cached(SummaryRow summary, int count) {}

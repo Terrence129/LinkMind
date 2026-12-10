@@ -310,6 +310,10 @@
     </update>
 
     <update id="editQueuedMessage">
+        WITH cleared_selection AS (
+            DELETE FROM memory_draft_selection s USING conversation_message m
+            WHERE s.message_id = m.id AND m.id = #{messageId} AND m.text IS DISTINCT FROM #{text}
+        )
         UPDATE conversation_message SET text = #{text} WHERE id = #{messageId}
     </update>
 
@@ -336,22 +340,40 @@
     </select>
 
     <select id="listModelContext" resultMap="message">
-        WITH RECURSIVE excluded_message(id) AS (
+        WITH RECURSIVE conversation_calls AS MATERIALIZED (
+            SELECT mc.assistant_message_id,mc.tool_result_ids,mc.message_ids,mc.source_message_ids
+            FROM conversation_turn t JOIN conversation_model_call mc ON mc.turn_id=t.id
+            WHERE t.conversation_id=#{conversationId}
+        ), material AS MATERIALIZED (
+            SELECT d.message_id,d.operation_id FROM conversation_message m
+            JOIN conversation_memory_material d ON d.message_id=m.id
+            WHERE m.conversation_id=#{conversationId}
+        ), relevant_operations AS MATERIALIZED (
+            SELECT DISTINCT operation_id AS id FROM material
+        ), invalid_operations AS MATERIALIZED (
+            SELECT id FROM relevant_operations WHERE NOT conversation_memory_operation_current(id)
+        ), excluded_message(id) AS (
             SELECT mc.assistant_message_id
-            FROM conversation_model_call mc
-            JOIN conversation_turn src ON src.id = mc.turn_id
-            JOIN conversation c ON c.id = src.conversation_id
-            WHERE c.id = #{conversationId} AND EXISTS (
-                SELECT 1 FROM conversation_tool_call tc
-                WHERE jsonb_exists(mc.tool_result_ids, tc.operation_id::text)
+            FROM conversation_calls mc JOIN conversation c ON c.id=#{conversationId}
+            WHERE EXISTS (
+                SELECT 1 FROM jsonb_array_elements_text(mc.tool_result_ids) AS used(id)
+                JOIN conversation_tool_call tc ON tc.operation_id=used.id::uuid
+                WHERE tc.memory_version IS NULL
                   AND (NOT c.fixture_tools_allowed OR tc.access_version &lt;&gt; c.fixture_tools_version)
             )
             UNION
+            SELECT m.id FROM conversation_message m JOIN conversation c ON c.id=m.conversation_id
+            WHERE c.id=#{conversationId} AND (
+                EXISTS (SELECT FROM material d JOIN invalid_operations op ON op.id=d.operation_id
+                    WHERE d.message_id=m.id)
+                OR (m.memory_version &lt;&gt; coalesce((SELECT version FROM memory_owner WHERE owner_id=c.owner_id),0)
+                    AND NOT EXISTS (SELECT FROM conversation_memory_material d WHERE d.message_id=m.id))
+                OR (m.fork_source_id IS NOT NULL AND EXISTS (
+                    SELECT FROM memory_forget_scope f WHERE f.owner_id=c.owner_id AND f.source_id=m.fork_source_id)))
+            UNION
             SELECT mc.assistant_message_id
             FROM excluded_message e
-            JOIN conversation_model_call mc ON jsonb_exists(mc.message_ids, e.id::text) OR jsonb_exists(mc.source_message_ids, e.id::text)
-            JOIN conversation_turn src ON src.id = mc.turn_id
-            WHERE src.conversation_id = #{conversationId}
+            JOIN conversation_calls mc ON jsonb_exists(mc.message_ids, e.id::text) OR jsonb_exists(mc.source_message_ids, e.id::text)
         )
         SELECT m.id, m.turn_id, m.sequence, m.role, m.text, m.model_step, m.client_message_id
         FROM conversation_message m JOIN conversation_turn t ON t.id = m.turn_id
@@ -423,17 +445,22 @@
         SELECT fixture_tools_allowed, fixture_tools_version FROM conversation WHERE id = #{conversationId}
     </select>
 
+    <sql id="toolColumns">
+        tc.operation_id, tc.turn_id, tc.step, tc.batch_index, tc.call_id, tc.tool, tc.definition_version,
+        tc.access_version, tc.argument_hash, tc.state, tc.reason, tc.receipt
+    </sql>
+
     <select id="findTool" resultMap="toolRow">
-        SELECT * FROM conversation_tool_call WHERE turn_id = #{turnId} AND call_id = #{callId}
+        SELECT <include refid="toolColumns"/> FROM conversation_tool_call tc WHERE turn_id = #{turnId} AND call_id = #{callId}
     </select>
 
     <select id="listTools" resultMap="toolRow">
-        SELECT tc.* FROM conversation_tool_call tc JOIN conversation_turn t ON t.id = tc.turn_id
+        SELECT <include refid="toolColumns"/> FROM conversation_tool_call tc JOIN conversation_turn t ON t.id = tc.turn_id
         WHERE t.conversation_id = #{conversationId} ORDER BY t.first_sequence, tc.step, tc.batch_index
     </select>
 
     <select id="listTurnTools" resultMap="toolRow">
-        SELECT * FROM conversation_tool_call WHERE turn_id = #{turnId} ORDER BY step, batch_index
+        SELECT <include refid="toolColumns"/> FROM conversation_tool_call tc WHERE turn_id = #{turnId} ORDER BY step, batch_index
     </select>
 
     <select id="hasPriorEffect" resultType="boolean">

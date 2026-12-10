@@ -63,7 +63,8 @@ interface ChatHistoryMapper {
     void saveFact(@Param("child") UUID child, @Param("operation") UUID operation);
 
     @Select("""
-            SELECT tc.* FROM conversation_fork_fact f JOIN conversation_tool_call tc ON tc.operation_id = f.operation_id
+            SELECT tc.operation_id, tc.turn_id, tc.step, tc.batch_index, tc.call_id, tc.tool, tc.definition_version,
+                   tc.access_version, tc.argument_hash, tc.state, tc.reason, tc.receipt FROM conversation_fork_fact f JOIN conversation_tool_call tc ON tc.operation_id = f.operation_id
             JOIN conversation_turn t ON t.id = tc.turn_id JOIN conversation c ON c.id = t.conversation_id
             WHERE f.child_id = #{child} AND c.fixture_tools_allowed AND tc.access_version = c.fixture_tools_version
             ORDER BY tc.proposed_at, tc.operation_id

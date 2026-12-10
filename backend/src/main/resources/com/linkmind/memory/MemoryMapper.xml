@@ -1,0 +1,254 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.linkmind.memory.MemoryMapper">
+    <!-- A recovery turn can have no new user message. Follow only its server-owned
+         interrupted turn lineage, stopping as soon as there is newer user input. -->
+    <sql id="requestPassages">
+        WITH RECURSIVE lineage(id,conversation_id,resumed_from) AS (
+            SELECT t.id,t.conversation_id,t.resumed_from FROM conversation_turn t
+            JOIN conversation_available c ON c.id=t.conversation_id
+            WHERE t.id=#{turn} AND c.owner_id=#{owner}
+            UNION
+            SELECT p.id,p.conversation_id,p.resumed_from FROM lineage l
+            JOIN conversation_turn p ON p.id=l.resumed_from AND p.conversation_id=l.conversation_id AND p.state='INTERRUPTED'
+            WHERE NOT EXISTS (SELECT FROM conversation_message m
+                WHERE m.turn_id=l.id AND m.conversation_id=l.conversation_id AND m.role='user')
+        ), selected AS (
+            SELECT m.id,m.turn_id,m.text,m.model_step FROM lineage l JOIN conversation_message m
+              ON m.turn_id=l.id AND m.conversation_id=l.conversation_id AND m.role='user'
+            ORDER BY m.sequence DESC LIMIT 1
+        ), passages AS (
+            SELECT s.text AS quote,0 AS ordinal FROM selected s WHERE s.turn_id=#{turn} AND s.model_step IS NOT NULL
+            UNION ALL
+            SELECT f.quote,f.ordinal FROM selected s JOIN memory_search_fragment f
+              ON f.owner_id=#{owner} AND f.source_id=s.id AND f.source_version=md5(s.text)
+            WHERE s.turn_id&lt;>#{turn}
+        )
+    </sql>
+    <select id="userNamedSubject" resultType="boolean">
+        <include refid="requestPassages"/>
+        SELECT EXISTS (SELECT FROM passages WHERE strpos(quote,#{name})>0)
+    </select>
+    <select id="latestUserInput" resultType="string">
+        <include refid="requestPassages"/>
+        SELECT string_agg(quote,chr(10) ORDER BY ordinal) FROM passages
+    </select>
+    <!-- Score only the text visible in this scope. Identifiers/dates are filtered separately. -->
+    <sql id="lexicalScore">
+        SELECT coalesce(sum(length(term)),0) AS score FROM jsonb_array_elements_text(cast(#{terms} AS jsonb)) AS q(term)
+        WHERE strpos(lower(visible.body),term)>0
+    </sql>
+    <!-- rankedInput is one of two static CTE names supplied below. Both batches enforce identical evidence checks. -->
+    <sql id="supportedMatches">
+        SELECT r.*,support.source_id,support.source_version,support.quote
+        FROM ${rankedInput} r JOIN LATERAL (
+            SELECT e.source_id,e.source_version,e.quote FROM memory_evidence e
+            JOIN LATERAL (
+                SELECT f.occurred_at FROM memory_reference_source f WHERE f.owner_id=r.owner_id AND f.source_id=e.source_id
+                  AND f.source_version=e.source_version AND memory_origin_passage_visible(r.owner_id,e.source_id,e.source_version,e.quote) LIMIT 1
+            ) live ON true
+            WHERE e.item_id=r.item_id AND e.revision=r.revision AND NOT e.confirmation
+            <if test="subject != null or named != null">AND memory_passage_matches_subject(r.owner_id,e.source_id,e.source_version,e.quote,#{subject},#{named})</if>
+            ORDER BY live.occurred_at DESC,e.source_id LIMIT 1
+        ) support ON true
+        WHERE memory_social_identity_current(r.item_id,r.revision)
+          AND NOT EXISTS (SELECT FROM memory_evidence c WHERE c.item_id=r.item_id AND c.revision=r.revision
+            AND c.confirmation AND NOT EXISTS (SELECT FROM memory_fragment f WHERE f.owner_id=r.owner_id
+                AND f.source_id=c.source_id AND f.source_version=c.source_version AND strpos(f.quote,c.quote)>0))
+    </sql>
+    <select id="revisions" resultType="string">
+        WITH matched AS MATERIALIZED (
+            SELECT r.*,i.owner_id,i.current_revision,rank.score,a.starts,a.ends
+            FROM memory_item i JOIN memory_revision r ON r.item_id=i.id
+            LEFT JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
+            LEFT JOIN memory_social_item si ON si.item_id=i.id AND si.owner_id=i.owner_id
+            CROSS JOIN LATERAL (
+                SELECT CASE WHEN si.item_id IS NULL THEN r.statement ELSE concat_ws(' ',r.statement,
+                    (SELECT min(f.matter_label) FROM memory_social_feed f
+                     WHERE f.owner_id=si.owner_id AND f.matter_id=si.matter_id AND f.active),
+                    (SELECT string_agg(concat_ws(' ',p.mention,p.role,a.person_name),' ')
+                     FROM memory_social_participant p LEFT JOIN memory_social_actor a ON a.id=p.actor_id
+                      AND a.owner_id=i.owner_id AND a.mapping_version=p.mapping_version
+                     WHERE p.item_id=r.item_id AND p.revision=r.revision)) END AS body
+            ) visible
+            CROSS JOIN LATERAL (<include refid="lexicalScore"/>) rank
+            WHERE i.owner_id=#{owner} AND NOT i.forgotten
+            <if test="item != null"> AND i.id=#{item} </if>
+            <if test="terms != '[]'"> AND rank.score>0 </if>
+            <choose>
+                <when test="pending">
+                    AND r.state='PENDING' AND r.base_revision=i.current_revision
+                    AND (r.valid_until IS NULL OR r.valid_until>#{from}) AND r.valid_from&lt;#{until}
+                </when>
+                <otherwise>
+                    AND r.state='PUBLISHED' AND a.starts&lt;#{until} AND (a.ends IS NULL OR a.ends>#{from})
+                </otherwise>
+            </choose>
+        ), first_batch AS MATERIALIZED (
+            SELECT * FROM matched ORDER BY score DESC,created_at DESC,item_id,revision LIMIT 24
+        ), top_hits AS MATERIALIZED (
+            <include refid="supportedMatches"><property name="rankedInput" value="first_batch"/></include>
+            ORDER BY r.score DESC,r.created_at DESC,r.item_id,r.revision LIMIT 12
+        ), remaining AS (
+            SELECT * FROM matched ORDER BY score DESC,created_at DESC,item_id,revision OFFSET 24
+        ), direct AS MATERIALIZED (
+            SELECT * FROM top_hits
+            UNION ALL
+            ( <include refid="supportedMatches"><property name="rankedInput" value="remaining"/></include>
+              ORDER BY r.score DESC,r.created_at DESC,r.item_id,r.revision
+              LIMIT (SELECT 12-count(*) FROM top_hits)) )
+        SELECT jsonb_strip_nulls(jsonb_build_object('itemId',r.item_id,'revision',r.revision,
+          'expectedRevision',r.current_revision,'baseRevision',r.base_revision,'statement',r.statement,
+          'fields',r.fields,'validFrom',coalesce(r.starts,r.valid_from),
+          'validUntil',CASE WHEN r.starts IS NULL THEN r.valid_until ELSE r.ends END,
+          'state',r.state,'sourceId',r.source_id,'quote',r.quote,
+          'collaboration',memory_social_roles(r.item_id,r.revision)))::text
+        FROM (
+            SELECT * FROM direct
+            <!-- Only an owner search may expand a hit. Each sibling must independently survive the evidence, time and revocation filters. -->
+            <if test="includeRelated">
+            UNION ALL
+            SELECT DISTINCT ON (related.item_id,related.revision) related.*
+            FROM (SELECT * FROM direct ORDER BY score DESC,created_at DESC,item_id LIMIT 2) anchor
+            CROSS JOIN LATERAL (
+                SELECT rev.*,i.owner_id,i.current_revision,0::bigint AS score,a.starts,a.ends,
+                       e.source_id,e.source_version,e.quote
+                FROM memory_evidence e JOIN memory_item i ON i.id=e.item_id
+                JOIN memory_revision rev ON rev.item_id=i.id AND rev.revision=e.revision
+                JOIN memory_applicability a ON a.item_id=rev.item_id AND a.revision=rev.revision
+                WHERE e.source_id=anchor.source_id AND e.source_version=anchor.source_version AND NOT e.confirmation
+                  AND i.owner_id=#{owner} AND NOT i.forgotten AND rev.state='PUBLISHED'
+                  AND a.starts&lt;#{until} AND (a.ends IS NULL OR a.ends>#{from})
+                  AND NOT EXISTS (SELECT FROM direct d WHERE d.item_id=e.item_id AND d.revision=e.revision)
+                  AND EXISTS (SELECT FROM memory_supported_revision supported
+                              WHERE supported.item_id=e.item_id AND supported.revision=e.revision)
+                  AND EXISTS (SELECT FROM memory_fragment f WHERE f.owner_id=i.owner_id AND f.source_id=e.source_id
+                              AND f.source_version=e.source_version AND strpos(f.quote,e.quote)>0)
+                  <if test="subject != null or named != null">AND memory_passage_matches_subject(i.owner_id,e.source_id,e.source_version,e.quote,#{subject},#{named})</if>
+                ORDER BY rev.created_at DESC,e.item_id,e.quote LIMIT 2
+            ) related
+            </if>
+        ) r ORDER BY r.score DESC,r.created_at DESC,r.item_id LIMIT 12
+    </select>
+    <!-- A bounded fallback after word search and its alternate both missed. Frequencies use only
+         the current owner's supported, in-scope statements inside the chosen time window. -->
+    <select id="characterAnchor" resultType="java.util.UUID">
+        WITH recent AS MATERIALIZED (
+            SELECT r.*,i.owner_id FROM memory_item i
+            JOIN memory_revision r ON r.item_id=i.id AND r.revision=i.current_revision
+            JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
+            WHERE i.owner_id=#{owner} AND NOT i.forgotten AND r.state='PUBLISHED'
+              AND a.starts&lt;#{until} AND (a.ends IS NULL OR a.ends>#{from})
+            ORDER BY r.created_at DESC,i.id LIMIT 64
+        ), available AS MATERIALIZED (
+            <include refid="supportedMatches"><property name="rankedInput" value="recent"/></include>
+        ), hits AS MATERIALIZED (
+            SELECT a.item_id,q.symbol,q.occurrences::int, count(*) OVER (PARTITION BY q.symbol) AS frequency
+            FROM available a CROSS JOIN jsonb_each_text(CAST(#{characters} AS jsonb)) AS q(symbol,occurrences)
+            WHERE strpos(#{request},a.quote)=0 AND (strpos(a.statement,q.symbol)>0 OR strpos(a.quote,q.symbol)>0)
+        ), corpus AS (SELECT count(*) AS n FROM available)
+        SELECT item_id FROM hits CROSS JOIN corpus
+        WHERE n&lt;8 OR frequency*2&lt;=n
+        GROUP BY item_id HAVING count(*)>=2 OR max(occurrences)>=2
+        ORDER BY sum(ln(1+(n-frequency+0.5)/(frequency+0.5)) * least(occurrences,2)) DESC, item_id LIMIT 1
+    </select>
+    <select id="history" resultType="string">
+        WITH lexical AS MATERIALIZED (
+        SELECT f.*, rank.score, CASE WHEN s.source_id IS NOT NULL THEN
+                                  jsonb_strip_nulls(jsonb_build_object('application',s.application,'matterId',s.matter_id,
+                                  'matter',s.matter_label,'actorId',s.actor_id,'speaker',s.source_name,
+                                  'personId',s.person_id,'confirmedName',s.person_name,'originalBasis',s.original_basis,
+                                  'quotedSource',s.origin_id)) END AS collaboration
+        FROM memory_search_fragment f LEFT JOIN memory_social_context s ON s.owner_id=f.owner_id AND s.source_id=f.source_id
+        CROSS JOIN LATERAL (SELECT concat_ws(' ',f.quote,s.source_name,s.person_name,s.matter_label,s.application) AS body) visible
+        CROSS JOIN LATERAL (<include refid="lexicalScore"/>) rank
+        WHERE f.owner_id=#{owner}
+        <if test="subject != null or named != null">AND memory_passage_matches_subject(f.owner_id,f.source_id,f.source_version,f.quote,#{subject},#{named})</if>
+        <if test="from != null"> AND f.occurred_at>=#{from} </if>
+        <if test="until != null"> AND f.occurred_at&lt;#{until} </if>
+        <if test="source != null"> AND f.source_id=#{source} </if>
+        <if test="source != null and quote != null"> AND strpos(f.quote,#{quote})>0 </if>
+        <if test="version != null"> AND f.source_version=#{version} </if>
+        <if test="fragment != null"> AND f.ordinal=#{fragment} </if>
+        <if test="offset != null"> AND #{offset}&lt;length(f.quote) </if>
+        <if test="terms != '[]'"> AND rank.score>0 </if>
+        ORDER BY rank.score DESC,f.occurred_at DESC,f.source_id,f.ordinal LIMIT 32),
+        ranked AS (
+            <choose>
+            <when test="source == null and terms != '[]'">
+                <!-- Strong collaborative hits may start halfway through a witness's account. Only adjacent
+                     fragments that are still visible to this subject scope may accompany that hit. -->
+                SELECT DISTINCT ON (source_id,ordinal) enriched.* FROM (
+                    SELECT * FROM lexical
+                    UNION ALL
+                    SELECT f.*,anchor.score,anchor.collaboration FROM (
+                        SELECT * FROM lexical WHERE collaboration IS NOT NULL
+                        ORDER BY score DESC,occurred_at DESC,source_id,ordinal LIMIT 3
+                    ) anchor JOIN memory_search_fragment f ON f.owner_id=anchor.owner_id AND f.source_id=anchor.source_id
+                         AND f.source_version=anchor.source_version AND f.ordinal IN (anchor.ordinal-1,anchor.ordinal+1)
+                    <if test="subject != null or named != null">
+                        WHERE memory_passage_matches_subject(f.owner_id,f.source_id,f.source_version,f.quote,#{subject},#{named})
+                    </if>
+                ) enriched ORDER BY source_id,ordinal,score DESC
+            </when>
+            <otherwise>SELECT * FROM lexical</otherwise>
+            </choose>
+        ), candidates AS (
+            SELECT ranked.*,row_number() OVER (ORDER BY score DESC,occurred_at DESC,source_id,ordinal) AS overall,
+                   row_number() OVER (PARTITION BY source_id ORDER BY score DESC,ordinal) AS within_source,
+                   bool_or(collaboration IS NOT NULL) OVER () AS has_collaboration
+            FROM ranked
+        ), matches AS MATERIALIZED (
+            SELECT * FROM candidates ORDER BY
+                CASE WHEN NOT has_collaboration OR overall&lt;=3 THEN 0 WHEN within_source=1 THEN 1 ELSE 2 END,
+                score DESC,occurred_at DESC,source_id,ordinal LIMIT 8)
+        SELECT jsonb_strip_nulls(jsonb_build_object('sourceId',m.source_id,'sourceVersion',m.source_version,
+          'fragment',m.ordinal,'quote',substr(m.quote,w.start_at+1,2000),'offset',w.start_at,
+          'nextOffset',CASE WHEN length(m.quote)>w.start_at+2000 THEN w.start_at+2000 END,
+          'occurredAt',m.occurred_at,'collaboration',m.collaboration,'laterApplicableRevisions',updates.rows))::text
+        FROM matches m CROSS JOIN LATERAL (
+          SELECT
+          <choose>
+            <when test="offset != null">CAST(#{offset} AS integer)</when>
+            <when test="source != null and quote == null">0</when>
+            <when test="source != null">greatest(strpos(m.quote,#{quote})-1-200,0)</when>
+            <otherwise>greatest(coalesce((SELECT strpos(lower(m.quote),term) FROM jsonb_array_elements_text(
+              cast(#{terms} AS jsonb)) AS q(term) WHERE strpos(lower(m.quote),term)>0
+              ORDER BY length(term) DESC,strpos(lower(m.quote),term) LIMIT 1),1)-1-200,0)</otherwise>
+          </choose> AS start_at
+        ) w LEFT JOIN LATERAL (
+            WITH applicable AS MATERIALIZED (
+                SELECT r.*,i.owner_id,e.revision AS historical_revision,a.starts,a.ends
+                FROM memory_evidence e JOIN memory_item i ON i.id=e.item_id AND i.owner_id=m.owner_id AND NOT i.forgotten
+                JOIN memory_revision r ON r.item_id=i.id AND r.revision>e.revision AND r.state='PUBLISHED'
+                JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
+                WHERE e.source_id=m.source_id AND e.source_version=m.source_version AND NOT e.confirmation
+                  AND strpos(substr(m.quote,w.start_at+1,2000),e.quote)>0
+                  AND a.starts&lt;#{applicableUntil} AND (a.ends IS NULL OR a.ends>#{applicableFrom})
+            ), verified AS (
+                <include refid="supportedMatches"><property name="rankedInput" value="applicable"/></include>
+                ORDER BY r.starts DESC,r.item_id,r.revision DESC LIMIT 3
+            )
+            SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('itemId',v.item_id,'historicalRevision',v.historical_revision,
+                'revision',v.revision,'statement',v.statement,'validFrom',v.starts,'validUntil',v.ends,
+                'sourceId',v.source_id,'quote',v.quote))) AS rows FROM verified v
+        ) updates ON true ORDER BY m.score DESC,m.occurred_at DESC,m.source_id,m.ordinal
+    </select>
+    <select id="shared" resultType="string">
+        SELECT DISTINCT jsonb_build_object('itemId',r.item_id,'revision',r.revision,
+          'statement',visible.body,'validFrom',a.starts,'validUntil',a.ends,'expiresAt',g.expires_at)::text AS result, rank.score
+        FROM memory_grant g JOIN memory_supported_revision r ON r.owner_id=g.owner_id AND r.item_id=g.item_id
+        JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
+        CROSS JOIN LATERAL (SELECT r.fields->>g.field_name AS body) visible
+        CROSS JOIN LATERAL (<include refid="lexicalScore"/>) rank
+        WHERE g.owner_id=#{owner} AND g.audience_id=#{audience} AND g.purpose=#{purpose} AND (g.expires_at IS NULL OR g.expires_at>now()) AND NOT g.revoked AND visible.body IS NOT NULL
+          AND (g.revision=r.revision OR (g.continuous AND g.revision&lt;=r.revision))
+          AND r.state='PUBLISHED' AND a.starts&lt;#{until} AND (a.ends IS NULL OR a.ends>#{from})
+          AND EXISTS (SELECT FROM memory_fragment f WHERE f.owner_id=g.owner_id AND f.source_id=g.source_id
+                      AND f.source_version=g.source_version)
+          AND NOT EXISTS (SELECT FROM memory_forget_scope h WHERE h.owner_id=g.owner_id AND h.source_id=g.source_id)
+        <if test="item != null"> AND g.item_id=#{item} </if>
+        <if test="terms != '[]'"> AND rank.score>0 </if>
+        ORDER BY rank.score DESC,result LIMIT 12
+    </select>
+</mapper>

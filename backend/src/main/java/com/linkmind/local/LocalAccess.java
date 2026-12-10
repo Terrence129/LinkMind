@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 @Component
 public class LocalAccess {
@@ -41,9 +42,10 @@ public class LocalAccess {
             if (replayA.isBlank() || replayB.isBlank() || replayA.equals(replayB)) {
                 throw new IllegalArgumentException("The replay profile requires two distinct replay passwords");
             }
-            this.passwords = integration
-                    ? Map.of("model-check-a", replayA, "model-check-b", replayB)
-                    : Map.of("replay-a", replayA, "replay-b", replayB);
+            String namespace = environment.getProperty("LINKMIND_REPLAY_NAMESPACE", "").strip();
+            String prefix = integration ? "model-check-" : "replay-";
+            if (!namespace.isEmpty()) prefix += UUID.fromString(namespace) + "-";
+            this.passwords = Map.of(prefix + "a", replayA, prefix + "b", replayB);
             this.quickLogin = false;
         } else {
             this.passwords = local.isBlank() ? Map.of() : Map.of(LOCAL_OWNER, local);

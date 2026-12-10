@@ -129,6 +129,9 @@ public interface ConversationMapper {
     List<UUID> markUserMessagesConsumed(@Param("turnId") UUID turnId, @Param("step") int step,
                                         @Param("ids") String ids);
 
+    @org.apache.ibatis.annotations.Select("SELECT EXISTS(SELECT FROM conversation_message WHERE id=#{id} AND text='')")
+    boolean replyEmpty(UUID id);
+
     void appendMessageText(@Param("id") UUID id, @Param("text") String text);
 
     void finishCall(@Param("turnId") UUID turnId, @Param("step") int step,

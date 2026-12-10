@@ -1,12 +1,15 @@
 package com.linkmind.conversation;
 
 import com.linkmind.action.RoomTools;
+import com.linkmind.memory.MemoryService;
+import com.linkmind.memory.draft.AudienceDraft;
 import com.linkmind.action.RoomTools.Outcome;
 import com.linkmind.action.RoomTools.Tool;
 import com.linkmind.conversation.ConversationMapper.ExistingMessage;
 import com.linkmind.conversation.ConversationMapper.QueueItem;
 import com.linkmind.conversation.ConversationMapper.ToolRow;
 import com.linkmind.conversation.ConversationMapper.SummaryRow;
+import com.linkmind.memory.PublicationReview;
 import com.linkmind.model.ModelCatalog;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelCatalog.Settings;
@@ -31,10 +34,14 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import com.linkmind.memory.dreaming.DreamingJobs;
 
 @Service
 public class ConversationStore {
+    private final DreamingJobs dreaming;
     public static final String SOURCE_TOOL = "read_conversation_source";
+    public static final String VERBATIM_TOOL = "reply_with_source_passage";
+    private final Definition verbatim;
     private final Tool source;
     private final ConversationMapper mapper;
     private final ObjectMapper json;
@@ -46,9 +53,15 @@ public class ConversationStore {
     private final WorkMapper works;
     private final ChatHistoryMapper chats;
     private final WorkTools workTools;
+    private final MemoryTools memoryTools;
+    private final MemoryService memory;
+    private final ConversationMemoryMapper dependencies;
+    private final AudienceDraft drafts;
 
     public ConversationStore(ConversationMapper mapper, ObjectMapper json, ModelCatalog models, RoomTools tools,
-                             RuntimeSettings runtime, WorkMapper works, WorkTools workTools, ChatHistoryMapper chats, @Value("${linkmind.events.replay-seconds}") int replaySeconds,
+                             RuntimeSettings runtime, WorkMapper works, WorkTools workTools, DreamingJobs dreaming, ChatHistoryMapper chats,
+                             MemoryTools memoryTools, MemoryService memory, ConversationMemoryMapper dependencies, AudienceDraft drafts,
+                             @Value("${linkmind.events.replay-seconds}") int replaySeconds,
                              @Value("${linkmind.runtime.lease-seconds}") int leaseSeconds) {
         if (replaySeconds < 1 || leaseSeconds < 3) {
             throw new IllegalArgumentException("Invalid LINKMIND_EVENT_REPLAY_SECONDS or LINKMIND_WORKER_LEASE_SECONDS");
@@ -58,7 +71,12 @@ public class ConversationStore {
         this.runtime = runtime;
         this.works = works;
         this.chats = chats;
+        this.dreaming = dreaming;
         this.workTools = workTools;
+        this.memory = memory;
+        this.memoryTools = memoryTools;
+        this.dependencies = dependencies;
+        this.drafts = drafts;
         this.mapper = mapper;
         this.json = json;
         this.source = new Tool(new Definition(SOURCE_TOOL,
@@ -68,6 +86,18 @@ public class ConversationStore {
                     {"type":"object","properties":{"messageId":{"type":"string","description":"Exact message_ref from the summary, such as S12"}},
                      "required":["messageId"],"additionalProperties":false}
                     """), 1), false);
+        this.verbatim = new Definition(VERBATIM_TOOL,
+                "Deliver one unchanged value or passage as the entire reply. For a directly usable value from a published revision in this turn, supply the task date as asOf, copy its itemId, revision, sourceId and exact value into passage, and leave before and after empty. Use today for a current value. For a current user message, leave itemId, revision and asOf null. Use when the user's requested output "
+                + "is an exact copy, including when proofreading finds nothing to correct. Identify which characters introduce or surround the requested text and which belong to the text itself. "
+                + "Call alone without accompanying commentary. If edits are needed, write the edited result normally.",
+                json.readTree("""
+                    {"type":"object","properties":{
+                      "asOf":{"type":["string","null"],"description":"ISO local date the delivered value must apply to. Null for a user-message passage."},"itemId":{"type":["string","null"]},"revision":{"type":["integer","null"]},"sourceId":{"type":["string","null"],"description":"Source UUID from the selected revision, or the current user message UUID (null for the sole input)."},
+                      "passage":{"type":["string","null"],"description":"For a retrieved revision, copy the required value exactly from its statement or fields. For a user message, copy the requested text excluding presentation delimiters, or use null with boundaries for a long passage."},
+                      "before":{"type":"string","description":"Unique literal text immediately BEFORE the requested passage, including an opening delimiter if it only presents the passage. Empty for a retrieved value or the start of a message."},
+                      "after":{"type":"string","description":"Unique literal text immediately AFTER the passage, including a closing delimiter if it only presents the passage. Empty for a retrieved value or the end of a message."}},
+                     "required":["itemId","revision","asOf","sourceId","passage","before","after"],"additionalProperties":false}
+                    """),1);
         this.models = models;
         this.tools = tools;
     }
@@ -105,12 +135,64 @@ public class ConversationStore {
         return mapper.findOwnedTurn(owner, turnId).orElseThrow(ConversationStore::notFound);
     }
 
+    public record MemoryCitation(UUID sourceId, String quote, Integer revision, boolean pending,String sourceVersion,Integer startOffset,Integer endOffset) {
+        public MemoryCitation(UUID sourceId,String quote,Integer revision,boolean pending) {
+            this(sourceId,quote,revision,pending,null,null,null);
+        }
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public List<MemoryCitation> memorySources(String owner, UUID turnId, UUID operation) {
+        Snapshot turn=ownedTurn(owner,turnId);
+        var row=mapper.listTurnTools(turnId).stream().filter(t->t.operationId().equals(operation)
+                && Set.of("memory_get","memory_search").contains(t.tool()) && "SUCCEEDED".equals(t.state()))
+                .findFirst().orElseThrow(ConversationStore::notFound);
+        if (!dependencies.currentOperations(turn.conversationId(),json.writeValueAsString(List.of(operation)))) {
+            throw new ResponseStatusException(HttpStatus.GONE,"这次查询的出处已失效");
+        }
+        var receipt=json.readTree(row.receipt());
+        var citations=new LinkedHashSet<MemoryCitation>();
+        for(String section:List.of("revisions","history","pendingReview")) {
+            for(JsonNode part:receipt.path(section)) {
+                for (JsonNode linked:part.path("laterApplicableRevisions")) {
+                    citations.add(new MemoryCitation(UUID.fromString(linked.path("sourceId").asString()),
+                            linked.path("quote").asString(),linked.path("revision").asInt(),false));
+                    addReviewCitations(turn,linked,false,citations);
+                }
+                if (part.hasNonNull("sourceId") && part.hasNonNull("quote")) {
+                    citations.add(new MemoryCitation(UUID.fromString(part.path("sourceId").asString()),
+                            part.path("quote").asString(),part.hasNonNull("revision") ? part.path("revision").asInt() : null,
+                            section.equals("pendingReview")));
+                    addReviewCitations(turn,part,section.equals("pendingReview"),citations);
+                }
+            }
+        }
+        return citations.stream().map(c->dependencies.locateCitation(owner,c.sourceId(),c.quote(),c.revision(),c.pending()))
+                .filter(java.util.Objects::nonNull).toList();
+    }
+
+    private void addReviewCitations(Snapshot turn,JsonNode part,boolean pending,Set<MemoryCitation> citations) {
+        if (part.hasNonNull("itemId") && part.hasNonNull("revision"))
+            citations.addAll(dependencies.reviewCitations(turn.conversationId(),UUID.fromString(part.path("itemId").asString()),
+                    part.path("revision").asInt(),pending));
+    }
+
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public List<Event> events(String owner, UUID turnId, long after) {
         checkCursor(ownedTurn(owner, turnId), after);
-        return mapper.listEvents(turnId, after).stream()
+        var events=mapper.listEvents(turnId, after).stream()
                 .map(row -> new Event(row.sequence(), row.kind(), json.readTree(row.payload())))
                 .toList();
+        var operations=events.stream().filter(event -> event.kind().equals("tool"))
+                .map(Event::payload).filter(payload -> hasMemoryMaterial(payload.path("tool").asString(""),payload.path("receipt")))
+                .map(payload -> UUID.fromString(payload.path("operationId").asString())).toList();
+        var unavailable=unavailableMaterial(operations);
+        if (unavailable.isEmpty()) return events;
+        return events.stream().map(event -> {
+            if (!event.kind().equals("tool") || !unavailable.contains(UUID.fromString(event.payload().path("operationId").asString()))) return event;
+            var payload=(tools.jackson.databind.node.ObjectNode)event.payload().deepCopy();
+            return new Event(event.sequence(),event.kind(),payload.putNull("receipt").put("reason","MATERIAL_UNAVAILABLE"));
+        }).toList();
     }
 
     public void checkCursor(Snapshot turn, long after) {
@@ -142,7 +224,7 @@ public class ConversationStore {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "发送方式与目标轮次或显示位置不匹配");
         }
         Choice choice = new Choice(input.provider(), input.model());
-        String fingerprint = mode == null && input.reasoningEffort() == null ? null : digest(json.writeValueAsString(input));
+        String fingerprint = mode == null && input.reasoningEffort() == null && input.draftSelection() == null ? null : digest(json.writeValueAsString(input));
 
         // Use the original submitted payload for explicit deliveries even after queue edits.
         Optional<ExistingMessage> existing = mapper.findSubmittedMessage(id, input.clientMessageId());
@@ -192,12 +274,17 @@ public class ConversationStore {
         if (mode != null && !steer) mapper.setDeferred(turnId);
 
         Message message = mapper.insertMessage(UUID.randomUUID(), id, turnId, sequence, "user", input.clientMessageId(), input.text());
+        if (input.draftSelection() != null) drafts.bind(owner, message.id(), input.text(), input.draftSelection());
         if (fingerprint != null) mapper.recordDelivery(message.id(), fingerprint);
         if (steer) mapper.markSteer(turnId, sequence);
         if (input.requiredToolResult() != null) {
             mapper.requireToolResult(message.id(), input.requiredToolResult());
         }
-        if (quoteText != null) chats.quote(message.id(), input.quote(), quoteText);
+        if (quoteText != null) {
+            chats.quote(message.id(), input.quote(), quoteText);
+            dependencies.markQuote(message.id(), input.quote().messageId());
+            dependencies.copyMaterial(message.id(), input.quote().messageId());
+        }
         // Save the SSE event in the same transaction as the message so readers see both after commit.
         appendEvent(turnId, "message", message);
         if (sequence == 1 && conversation.entry().equals("CHAT")) {
@@ -207,10 +294,20 @@ public class ConversationStore {
         return new Receipt(message.id(), turnId);
     }
 
+    public JsonNode importReceipt(String owner, UUID id) {
+        return dreaming.receipt(owner,id);
+    }
+
+    @Transactional
+    public JsonNode stopImport(String owner, UUID id) {
+        return dreaming.stopImport(owner,id);
+    }
+
     @Transactional
     public Snapshot cancel(String owner, UUID turnId, Long renderedThrough) {
         Snapshot turn = ownedTurn(owner, turnId);
         ownedConversation(owner, turn.conversationId(), true);
+        dreaming.stopTurnImport(owner,turnId);
         cancelLocked(ownedTurn(owner, turnId), renderedThrough);
         return ownedTurn(owner, turnId);
     }
@@ -409,35 +506,78 @@ public class ConversationStore {
         if (work.settings().protocol() != ModelCatalog.Protocol.COMPATIBLE_TEXT) {
             var declared = new java.util.ArrayList<>(definitions);
             workTools.forEntry(entry).forEach(tool -> declared.add(tool.definition()));
+            declared.addAll(memoryTools.forEntry(entry));
+            if (entry.equals("CHAT") || entry.equals("MAIN")) {
+                declared.addAll(drafts.definitions());
+                declared.add(verbatim);
+            }
             definitions = List.copyOf(declared);
         }
         List<Message> context = mapper.listModelContext(work.conversationId(), work.turnId(), cutoff);
         List<ToolProgress> facts = configured.isEmpty() || !access.allowed() ? List.of()
                 : mapper.listTools(work.conversationId()).stream()
+                        .filter(row -> !isMemoryOperation(row.tool()) && !VERBATIM_TOOL.equals(row.tool()))
                         .filter(row -> !row.turnId().equals(work.turnId()) && row.accessVersion() == access.version())
                         .filter(row -> row.state().equals("SUCCEEDED") || row.state().equals("UNKNOWN"))
-                        .map(this::progress).toList();
+                        .map(this::progress).filter(fact -> sourceStillVisible(fact,context)).toList();
         if (access.allowed()) {
-            var inherited = chats.inheritedFacts(work.conversationId()).stream().map(this::progress).toList();
+            var inherited = chats.inheritedFacts(work.conversationId()).stream()
+                    .filter(row -> !isMemoryOperation(row.tool()) && !VERBATIM_TOOL.equals(row.tool()) && !SOURCE_TOOL.equals(row.tool()))
+                    .map(this::progress).toList();
             if (!inherited.isEmpty()) {
                 var combined = new java.util.ArrayList<>(inherited);
                 combined.addAll(facts);
                 facts = List.copyOf(combined);
             }
         }
+        Set<UUID> required = Set.copyOf(mapper.listRequiredToolResults(work.turnId()));
+        if (!required.isEmpty()) {
+            // An explicitly selected private receipt is input to this turn only.
+            var selected = new java.util.ArrayList<>(facts);
+            for (ToolRow row : mapper.listTools(work.conversationId())) {
+                if (required.contains(row.operationId()) && isMemoryOperation(row.tool()) && "SUCCEEDED".equals(row.state())
+                        && currentOperations(work, List.of(row.operationId()))) selected.add(progress(row));
+            }
+            facts = List.copyOf(selected);
+        }
+        if (work.resumedFrom() != null) {
+            var recovered = new java.util.ArrayList<>(facts);
+            for (ToolRow row : mapper.listTurnTools(work.resumedFrom())) {
+                if (memoryTools.handles(row.tool()) && !MemoryTools.READS.contains(row.tool()) && "SUCCEEDED".equals(row.state())
+                        && currentOperations(work, List.of(row.operationId()))) {
+                    recovered.add(new ToolProgress(row.operationId(), row.turnId(), row.step(), row.tool(), row.state(), null, null));
+                }
+            }
+            facts = List.copyOf(recovered);
+        }
         var usedOperations = new LinkedHashSet<UUID>();
         facts.forEach(fact -> usedOperations.add(fact.operationId()));
         var nativeReplies = new HashSet<UUID>();
         for (Message message : context) {
             NativeUse use = nativeUses.get(message.id());
-            if (use != null && use.accessVersion() == access.version()) {
+            if (use != null && use.accessVersion() == access.version()
+                    && currentOperations(work, use.operations())) {
                 nativeReplies.add(message.id());
                 if (use.includesReceipt()) {
                     usedOperations.addAll(use.operations());
                 }
             }
         }
-        if (!usedOperations.containsAll(mapper.listRequiredToolResults(work.turnId()))) {
+        // A successful mutation can invalidate the read that prompted it. In that case
+        // the native exchange is gone, but its independently valid commit receipt survives.
+        if (!nativeUses.isEmpty()) {
+            var committed = new java.util.ArrayList<>(facts);
+            for (ToolRow row : mapper.listTurnTools(work.turnId())) {
+                if (memoryTools.handles(row.tool()) && !MemoryTools.READS.contains(row.tool())
+                        && "SUCCEEDED".equals(row.state()) && !usedOperations.contains(row.operationId())
+                        && currentOperations(work,List.of(row.operationId()))) {
+                    committed.add(progress(row));
+                    usedOperations.add(row.operationId());
+                }
+            }
+            facts = List.copyOf(committed);
+        }
+        if (!usedOperations.containsAll(required)) {
             endTurn(work.turnId(), "FAILED", "MATERIAL_UNAVAILABLE");
             return Optional.empty();
         }
@@ -447,6 +587,14 @@ public class ConversationStore {
                 replySequence, "assistant", null, "");
         return Optional.of(new Step(0, 0, cutoff, context, assistant, "[]", definitions, access.version(), facts,
                 Set.copyOf(nativeReplies), Set.copyOf(mapper.listInterruptedTurns(work.conversationId())), List.copyOf(usedOperations), Set.of()));
+    }
+
+    private boolean sourceStillVisible(ToolProgress fact, List<Message> context) {
+        if (!SOURCE_TOOL.equals(fact.tool())) return true;
+        if (fact.receipt() == null) return false;
+        String source = fact.receipt().path("messageId").asString("");
+        return context.stream().anyMatch(message -> message.id().toString().equals(source)
+                && message.text().equals(fact.receipt().path("text").asString("")));
     }
 
     public long steerThrough(UUID turnId) {
@@ -466,8 +614,10 @@ public class ConversationStore {
         if (!mapper.isRunning(work.turnId()) || !chats.available(work.conversationId())
                 || worker.filter(item -> !item.state().equals("ACTIVE") || !validGrant(item)).isPresent()) return Optional.empty();
         if (mapper.toolAccess(work.conversationId()).version() != step.accessVersion()) return Optional.empty();
-        if (!sourceIds.isEmpty()) {
-            Set<UUID> covered = Set.copyOf(sourceIds);
+        var covered = new HashSet<>(sourceIds);
+        covered.addAll(ids);
+        if (!currentOperations(work, step.operations())) return Optional.empty();
+        if (!covered.isEmpty()) {
             var planned = step.context().stream().filter(message -> covered.contains(message.id())).toList();
             var current = mapper.listModelContext(work.conversationId(), work.turnId(), step.cutoff()).stream()
                     .filter(message -> covered.contains(message.id())).toList();
@@ -480,6 +630,7 @@ public class ConversationStore {
                 summarizing ? null : step.assistant().id(), json.writeValueAsString(definitions),
                 json.writeValueAsString(summarizing ? List.of() : step.operations()));
         mapper.recordCallInput(work.turnId(), number, savedIds, json.writeValueAsString(sourceIds), summary, tokens);
+        if (!summarizing) recordReplyDependencies(step.assistant().id(), covered, step.operations());
         return Optional.of(new Step(number, decision, step.cutoff(), step.context(), step.assistant(), savedIds,
                 definitions, step.accessVersion(), step.facts(), step.nativeReplies(), step.interruptedTurns(),
                 step.operations(), Set.copyOf(sourceIds)));
@@ -597,8 +748,13 @@ public class ConversationStore {
     }
 
     @Transactional
+    public boolean nativeSteerInputsCurrent(Work work, Step step, long through, List<UUID> ids) {
+        return lockSteerScope(work, step) && containsModelInputs(work, through, ids);
+    }
+
+    @Transactional
     public Optional<Step> advanceNativeSteer(Work work, Step step, long through, List<UUID> ids, Result prior) {
-        if (!lockSteerScope(work, step)) return Optional.empty();
+        if (!nativeSteerInputsCurrent(work, step, through, ids)) return Optional.empty();
         mapper.markNativeSteer(work.turnId(), step.number(), null);
         mapper.finishCall(work.turnId(), step.number(), "STEERED", prior == null ? null : usage(prior));
         long sequence = mapper.nextMessageSequence(work.conversationId());
@@ -613,10 +769,14 @@ public class ConversationStore {
                 json.writeValueAsString(step.definitions()), json.writeValueAsString(step.operations()));
         // The provider owns the continuation context, so a local size estimate is unavailable.
         mapper.recordCallInput(work.turnId(), number, messageIds, json.writeValueAsString(sourceIds), null, null);
+        var priorInputs = new HashSet<>(identifiers(step.messageIds()));
+        priorInputs.add(step.assistant().id());
+        priorInputs.addAll(sourceIds);
+        recordReplyDependencies(reply.id(), priorInputs, step.operations());
         mapper.markCallAccepted(work.turnId(), number);
         var consumed = mapper.markUserMessagesConsumed(work.turnId(), decision, messageIds);
         appendEvent(work.turnId(), "accepted", new Progress(decision, consumed));
-        return Optional.of(new Step(number, decision, through, step.context(), reply, messageIds, step.definitions(),
+        return Optional.of(new Step(number, decision, through, mapper.listModelContext(work.conversationId(),work.turnId(),through), reply, messageIds, step.definitions(),
                 step.accessVersion(), step.facts(), step.nativeReplies(), step.interruptedTurns(), step.operations(), Set.copyOf(sourceIds)));
     }
 
@@ -630,7 +790,7 @@ public class ConversationStore {
         var worker = works.worker(work.conversationId());
         worker.ifPresent(item -> lock(item.mainId()));
         lock(work.conversationId());
-        return mapper.isRunning(work.turnId()) && chats.available(work.conversationId())
+        return mapper.isRunning(work.turnId()) && chats.available(work.conversationId()) && callInputsCurrent(work, step)
                 && mapper.toolAccess(work.conversationId()).version() == step.accessVersion()
                 && works.worker(work.conversationId()).map(this::validGrant).orElse(true);
     }
@@ -684,6 +844,7 @@ public class ConversationStore {
         boolean followUp = mapper.hasFollowUp(work.turnId(), step.cutoff());
         if (!followUp) {
             endTurn(work.turnId(), "COMPLETED", reason);
+            dreaming.enqueue(work.turnId());
         }
         return followUp ? StepFinish.FOLLOW_UP : StepFinish.STOP;
     }
@@ -838,6 +999,8 @@ public class ConversationStore {
             long sequence = mapper.nextMessageSequence(child.id());
             var copy = mapper.insertMessage(UUID.randomUUID(), child.id(), seed, sequence, message.role(),
                     message.role().equals("user") ? UUID.randomUUID() : null, message.text());
+            dependencies.markFork(copy.id(), message.id());
+            dependencies.copyMaterial(copy.id(), message.id());
             copied.put(message.id(), copy);
             chats.quoted(message.id()).ifPresent(quote -> {
                 Message source = copied.get(quote.sourceId());
@@ -852,7 +1015,7 @@ public class ConversationStore {
         var access = mapper.toolAccess(parent);
         for (ToolRow fact : permittedFacts) {
             if (access.allowed() && fact.accessVersion() == access.version()
-                    && !workTools.contains(fact.tool()) && !SOURCE_TOOL.equals(fact.tool())
+                    && !workTools.contains(fact.tool()) && !isMemoryOperation(fact.tool()) && !SOURCE_TOOL.equals(fact.tool()) && !VERBATIM_TOOL.equals(fact.tool())
                     && Set.of("SUCCEEDED", "UNKNOWN").contains(fact.state())
                     && (edit ? prefixTurns.contains(fact.turnId()) && !fact.turnId().equals(anchor.turnId())
                     : exact.contains(fact.operationId()))) chats.saveFact(child.id(), fact.operationId());
@@ -977,6 +1140,337 @@ public class ConversationStore {
                 + "and hand_back_work_input to return a directed human message outside the work's scope. Work: "
                 + json.writeValueAsString(Map.of("title", item.title(), "goal", item.goal(), "workId", item.id())))
                 .orElse("");
+    }
+
+    private boolean isMemoryOperation(String name) {
+        return memoryTools.handles(name) || drafts.handles(name);
+    }
+
+    private void recordReplyDependencies(UUID reply, java.util.Collection<UUID> messages, List<UUID> operations) {
+        String inputs = json.writeValueAsString(messages);
+        String toolsUsed = json.writeValueAsString(operations);
+        dependencies.markReply(reply, inputs, toolsUsed);
+        dependencies.recordMaterial(reply, inputs, toolsUsed);
+    }
+
+    private boolean currentOperations(Work work, java.util.Collection<UUID> operations) {
+        return operations.isEmpty() || dependencies.currentOperations(work.conversationId(), json.writeValueAsString(operations));
+    }
+
+    public Map<UUID,List<String>> citedText(Step step) {
+        var replies = new java.util.HashMap<UUID,String>();
+        for (Message message : step.context()) {
+            if (message.role().equals("assistant") && !message.text().isEmpty()) replies.put(message.id(),message.text());
+        }
+        if (replies.isEmpty()) return Map.of();
+        var byMessage = new java.util.HashMap<UUID,Set<String>>();
+        for (var citation : dependencies.citedText(json.writeValueAsString(replies.keySet()))) {
+            var matches = byMessage.computeIfAbsent(citation.messageId(), ignored -> new HashSet<>());
+            collectSharedText(replies.get(citation.messageId()),citation.text(),matches);
+        }
+        var result = new java.util.HashMap<UUID,List<String>>();
+        byMessage.forEach((id, matches) -> {
+            var selected = new java.util.ArrayList<String>();
+            matches.stream().sorted(java.util.Comparator.comparingInt(String::length).reversed()
+                    .thenComparing(java.util.Comparator.naturalOrder())).forEach(match -> {
+                if (selected.size() < 8 && selected.stream().noneMatch(s -> s.contains(match))) selected.add(match);
+            });
+            if (!selected.isEmpty()) result.put(id,selected);
+        });
+        return result;
+    }
+
+    // Cite literal runs at Unicode word boundaries in both the admitted answer and its actual
+    // tool response. Optional structured fields are not needed and no unseen text is projected.
+    private static void collectSharedText(String reply, String evidence, Set<String> matches) {
+        var words = java.text.BreakIterator.getWordInstance(java.util.Locale.ROOT);
+        words.setText(evidence);
+        int start = words.first();
+        while (start < evidence.length()) {
+            int next = words.following(start);
+            int end = next;
+            int lastMatch = start;
+            while (end != java.text.BreakIterator.DONE && end - start <= 500
+                    && reply.contains(evidence.substring(start,end))) {
+                lastMatch = end;
+                end = words.next();
+            }
+            if (lastMatch > start) {
+                String shared = evidence.substring(start,lastMatch).strip();
+                if (shared.length() >= 4 && shared.codePoints().anyMatch(Character::isLetterOrDigit)) matches.add(shared);
+            }
+            start = Math.max(next,lastMatch);
+        }
+    }
+
+    public boolean hasApplicablePrivateMemory(Work work) {
+        return memory.hasApplicablePrivateMemory(work.owner());
+    }
+
+    public String sourceClock(Work work, List<UUID> ids) {
+        return memory.sourceClock(work.owner(),work.turnId(),ids);
+    }
+
+    public boolean callInputsCurrent(Work work, Step step) {
+        if (!currentOperations(work, step.operations())) return false;
+        var ids = new HashSet<>(identifiers(step.messageIds()));
+        ids.addAll(step.sourceIds());
+        return containsModelInputs(work, step.cutoff(), ids);
+    }
+
+    private boolean containsModelInputs(Work work, long cutoff, java.util.Collection<UUID> ids) {
+        if (ids.isEmpty()) return true;
+        var current = mapper.listModelContext(work.conversationId(), work.turnId(), cutoff);
+        return current.stream().map(Message::id).collect(java.util.stream.Collectors.toSet()).containsAll(ids);
+    }
+
+    private String memoryDenial(Work work, Step step, ToolRow row, String stop) {
+        return memoryDenial(work, step, row, stop, () -> callInputsCurrent(work, step));
+    }
+
+    private String memoryDenial(Work work, Step step, ToolRow row, String stop, java.util.function.BooleanSupplier materialCurrent) {
+        if (stop != null) return stop;
+        if (!mapper.isRunning(work.turnId())) return "CANCELLED_BY_USER";
+        if (steerThrough(work.turnId()) > step.cutoff()) return "NEW_INPUT";
+        if (!chats.available(work.conversationId()) || !materialCurrent.getAsBoolean()) return "MATERIAL_UNAVAILABLE";
+        if (works.worker(work.conversationId()).filter(item -> item.closed() || !validGrant(item)).isPresent()) return "WORK_ACCESS_CHANGED";
+        if (row.definitionVersion() == null || step.definitions().stream().noneMatch(def -> def.name().equals(row.tool()))) return "TOOL_NOT_DECLARED";
+        if (!MemoryTools.READS.contains(row.tool()) && mapper.hasUnseenInput(work.conversationId(),work.turnId(),step.number())) return "NEW_INPUT";
+        return null;
+    }
+
+    @Transactional
+    public ToolProgress deliverPassage(Work work, Step step, String callId, JsonNode args, java.util.function.Supplier<String> budgetStop) {
+        lock(work.conversationId());
+        var row=mapper.findTool(work.turnId(),callId).orElseThrow();
+        String denial=memoryDenial(work,step,row,budgetStop.get());
+        if (!"PROPOSED".equals(row.state())) return denial==null ? progress(row) : redacted(row,denial);
+        if (denial!=null) return settle(row,new Outcome("SKIPPED",denial,null));
+        if (args.hasNonNull("itemId") || args.hasNonNull("revision")) {
+            memory.lockVersion(work.owner());
+            var visible=identifiers(step.messageIds());
+            visible.retainAll(step.nativeReplies());
+            String value=args.path("passage").asString("");
+            java.time.LocalDate asOf;
+            try { asOf=java.time.LocalDate.parse(args.path("asOf").asString("")); }
+            catch (java.time.DateTimeException invalid) {
+                return settle(row,new Outcome("FAILED","TARGET_DATE_REQUIRED",null));
+            }
+            if (visible.isEmpty() || value.isBlank() || value.length()>2000 || !args.path("revision").isIntegralNumber()
+                    || !args.path("before").isString() || !args.path("before").asString().isEmpty()
+                    || !args.path("after").isString() || !args.path("after").asString().isEmpty()
+                    || !dependencies.visibleRevisionValue(work.turnId(),json.writeValueAsString(visible),json.writeValueAsString(step.operations()),
+                        args.path("itemId").asString(""),args.path("revision").asInt(),args.path("sourceId").asString(""),asOf,value))
+                return settle(row,new Outcome("FAILED","INVALID_SOURCE_SELECTION",null));
+            denial=memoryDenial(work,step,row,budgetStop.get());
+            if (denial!=null) return settle(row,new Outcome("SKIPPED",denial,null));
+            if (mapper.toolAccess(work.conversationId()).version()!=step.accessVersion())
+                return settle(row,new Outcome("SKIPPED","TOOL_ACCESS_CHANGED",null));
+            if (!mapper.replyEmpty(step.assistant().id())) return settle(row,new Outcome("FAILED","REPLY_ALREADY_STARTED",null));
+            if (!delta(work,step,value)) return settle(row,new Outcome("SKIPPED","NEW_INPUT",null));
+            return settle(row,new Outcome("SUCCEEDED",null,json.createObjectNode()
+                    .put("itemId",args.path("itemId").asString()).put("revision",args.path("revision").asInt())));
+        }
+        var visible=identifiers(step.messageIds());
+        var candidates=step.context().stream().filter(m -> visible.contains(m.id()) && work.turnId().equals(m.turnId())
+                && "user".equals(m.role()) && (!args.hasNonNull("sourceId") || m.id().toString().equals(args.path("sourceId").asString()))).toList();
+        if (candidates.size()!=1 || !args.path("before").isString() || !args.path("after").isString())
+            return settle(row,new Outcome("FAILED","INVALID_SOURCE_SELECTION",null));
+        var selected=candidates.getFirst();
+        var passage=VerbatimReply.extract(selected.text(),args.path("passage").asString(""),
+                args.path("before").asString(),args.path("after").asString());
+        if (passage.isEmpty()) return settle(row,new Outcome("FAILED","AMBIGUOUS_SOURCE_SELECTION",null));
+        if (!mapper.replyEmpty(step.assistant().id()))
+            return settle(row,new Outcome("FAILED","REPLY_ALREADY_STARTED",null));
+        if (!delta(work,step,passage.get())) return settle(row,new Outcome("SKIPPED","NEW_INPUT",null));
+        return settle(row,new Outcome("SUCCEEDED",null,json.createObjectNode().put("sourceId",selected.id().toString())));
+    }
+
+    private JsonNode memoryArguments(Work work,Step step,ToolRow row,JsonNode arguments) {
+        var args = memoryTools.arguments(row.tool(), arguments);
+        if (!MemoryTools.READS.contains(row.tool()) && !Set.of("memory_forget", "memory_revoke_source", "memory_import_stop").contains(row.tool()) && args.isObject()) {
+            var selected = identifiers(step.messageIds());
+            var sources = step.context().stream().filter(m -> selected.contains(m.id()) && m.role().equals("user")
+                    && m.turnId().equals(work.turnId())).map(m -> m.id().toString()).toList();
+            if (!args.has("sourceId") && sources.size() == 1) {
+                ((tools.jackson.databind.node.ObjectNode)args).put("sourceId", sources.getFirst());
+            }
+            if (!sources.contains(args.path("sourceId").asString("")))
+                return null;
+        }
+        return args;
+    }
+
+    @Transactional(readOnly=true)
+    public PublicationReview.Claim memoryReviewInput(Work work,Step step,String callId,JsonNode arguments) {
+        var row=mapper.findTool(work.turnId(),callId).orElseThrow();
+        if (!"PROPOSED".equals(row.state()) || memoryDenial(work,step,row,null)!=null
+                || !Set.of("memory_save","memory_revise","memory_support").contains(row.tool())
+                || !Set.of("CHAT","MAIN").contains(ownedConversation(work.owner(),work.conversationId(),false).entry())) return null;
+        var args=memoryArguments(work,step,row,arguments);
+        if(args==null || args.path("candidate").asBoolean(false)) return null;
+        var claim=memory.proposedClaim(work.owner(),work.turnId(),row.tool(),args,List.of());
+        return claim==null || memory.exactClaim(work.owner(),work.turnId(),args,claim) ? null : claim;
+    }
+
+    @Transactional
+    public ToolProgress executeMemory(Work work, Step step, String callId, JsonNode arguments, java.util.function.Supplier<String> budgetStop, PublicationReview.Claim checked, String reviewFailure, String narrowedStatement) {
+        works.worker(work.conversationId()).ifPresent(item -> lock(item.mainId()));
+        lock(work.conversationId());
+        ToolRow row = mapper.findTool(work.turnId(), callId).orElseThrow();
+        return executeMemoryRow(work, step, row, arguments, budgetStop, () -> callInputsCurrent(work, step),checked,reviewFailure,narrowedStatement);
+    }
+
+    /** Called after a failed read transaction has rolled back. Keep successful siblings usable. */
+    @Transactional
+    public ToolProgress failedMemoryRead(Work work,String callId) {
+        lock(work.conversationId());
+        var row=mapper.findTool(work.turnId(),callId).orElseThrow();
+        if (!MemoryTools.READS.contains(row.tool())) throw new IllegalArgumentException("Expected a read operation");
+        return "PROPOSED".equals(row.state()) ? settle(row,new Outcome("FAILED","MEMORY_READ_UNAVAILABLE",null)) : progress(row);
+    }
+
+    public record ForgetCall(String id, JsonNode arguments) {}
+
+    @Transactional
+    public List<ToolProgress> executeForgetBatch(Work work, Step step, List<ForgetCall> calls,
+                                                java.util.function.Supplier<String> budgetStop) {
+        works.worker(work.conversationId()).ifPresent(item -> lock(item.mainId()));
+        lock(work.conversationId());
+        memory.lockVersion(work.owner());
+        var rows = calls.stream().map(call -> mapper.findTool(work.turnId(),call.id()).orElseThrow()).toList();
+        for (var row : rows) {
+            if (row.step() != step.number() || !row.tool().equals("memory_forget"))
+                throw new IllegalArgumentException("Expected forget proposals from the same model response");
+        }
+        // The conversation and owner locks keep the admission snapshot stable against other writers.
+        // A successful forget in this transaction can itself invalidate that shared input.
+        boolean admitted = callInputsCurrent(work, step);
+        var results = new java.util.ArrayList<ToolProgress>(calls.size());
+        for (int i = 0; i < calls.size(); i++)
+            results.add(executeMemoryRow(work,step,rows.get(i),calls.get(i).arguments(),budgetStop,() -> admitted,null,null,null));
+        return results;
+    }
+
+    private ToolProgress executeMemoryRow(Work work, Step step, ToolRow row, JsonNode arguments,
+            java.util.function.Supplier<String> budgetStop, java.util.function.BooleanSupplier materialCurrent, PublicationReview.Claim checked, String reviewFailure, String narrowedStatement) {
+        String denial = memoryDenial(work, step, row, budgetStop.get(), materialCurrent);
+        if (!"PROPOSED".equals(row.state())) {
+            return denial == null && currentOperations(work, List.of(row.operationId())) ? progress(row) : redacted(row,"MATERIAL_UNAVAILABLE");
+        }
+        if (denial != null) return settle(row, new Outcome("SKIPPED", denial, null));
+        if (work.resumedFrom() != null && !MemoryTools.READS.contains(row.tool())
+                && works.origin(work.turnId(), step.number()).isEmpty()) {
+            var prior = mapper.listTurnTools(work.resumedFrom()).stream()
+                    .filter(old -> old.tool().equals(row.tool()) && old.argumentHash().equals(row.argumentHash())
+                            && old.state().equals("SUCCEEDED")).findFirst();
+            if (prior.isPresent() && currentOperations(work, List.of(prior.get().operationId())))
+                return settle(row, new Outcome("SUCCEEDED", null, json.createObjectNode()
+                    .put("originalOperationId", prior.get().operationId().toString()).put("status", "ALREADY_COMMITTED")));
+            return settle(row, new Outcome("SKIPPED","RECOVERY_REQUIRES_ORIGINAL_OPERATION",null));
+        }
+        if (!MemoryTools.READS.contains(row.tool()) && !dependencies.hasUserInstruction(work.turnId(), step.messageIds())) {
+            return settle(row, new Outcome("SKIPPED", "MEMORY_SOURCE_REQUIRED", null));
+        }
+        long before = memory.version(work.owner());
+        var args=memoryArguments(work,step,row,arguments);
+        if(args==null) return settle(row,new Outcome("SKIPPED","MEMORY_SOURCE_REQUIRED",null));
+        if (Set.of("memory_import","memory_import_status","memory_import_stop").contains(row.tool())) {
+            JsonNode result;
+            try {
+                var importId=args.hasNonNull("importId") ? UUID.fromString(args.path("importId").asString()) : null;
+                result=switch (row.tool()) {
+                    case "memory_import" -> dreaming.startImport(work.owner(),work.turnId(),
+                            UUID.fromString(args.path("sourceId").asString()),row.operationId());
+                    case "memory_import_status" -> importId==null ? dreaming.recent(work.owner(),false)
+                            : dreaming.receipt(work.owner(),importId);
+                    default -> importId==null ? dreaming.recent(work.owner(),true) : dreaming.stopImport(work.owner(),importId);
+                };
+            } catch (IllegalArgumentException invalid) {
+                result=json.createObjectNode().put("status","INVALID");
+            }
+            String status=result.path("status").asString();
+            boolean ok=Set.of("PROCESSING","COMPLETED","STOPPED","FAILED","SUCCEEDED","SELECTION_REQUIRED").contains(status);
+            // The durable tool receipt is an import reference. Live results are fetched for each status request.
+            if ("memory_import".equals(row.tool()) && ok) {
+                result=json.createObjectNode().put("status",status).put("importId",result.path("importId").asString());
+            }
+            dependencies.markTool(row.operationId(),before);
+            return settle(row,new Outcome(ok ? "SUCCEEDED" : "FAILED",ok ? null : status,result));
+        }
+        if (reviewFailure!=null) {
+            var deferred=dreaming.startImport(work.owner(),work.turnId(),UUID.fromString(args.path("sourceId").asString()),row.operationId());
+            if (deferred.hasNonNull("importId")) {
+                dependencies.markTool(row.operationId(),before);
+                return settle(row,new Outcome("SUCCEEDED",null,json.createObjectNode()
+                        .put("status",deferred.path("status").asString()).put("importId",deferred.path("importId").asString())
+                        .put("reason",reviewFailure)));
+            }
+            return settle(row,new Outcome("FAILED",reviewFailure,null));
+        }
+        var claim=checked==null?null:memory.proposedClaim(work.owner(),work.turnId(),row.tool(),args,List.of());
+        boolean supported=checked!=null && checked.equals(claim);
+        if (supported && narrowedStatement!=null) {
+            var narrowed=(tools.jackson.databind.node.ObjectNode)args;
+            narrowed.put("statement",narrowedStatement);
+            narrowed.remove("fields");
+        }
+        JsonNode receipt = memory.executeReviewed(work.owner(), work.conversationId(), work.turnId(), row.operationId(), row.tool(), args,
+                () -> memoryDenial(work,step,row,budgetStop.get(),materialCurrent) == null, supported);
+        String status = receipt.path("status").asString("FAILED");
+        boolean success = "SUCCEEDED".equals(status) || "PENDING".equals(status);
+        if (success && Set.of("memory_save","memory_revise").contains(row.tool())
+                && !args.path("quote").asString("").contains(args.path("statement").asString(""))) {
+            dependencies.recordRevisionOrigins(work.owner(),UUID.fromString(receipt.path("itemId").asString()),
+                    receipt.path("revision").asInt(),step.messageIds(),json.writeValueAsString(step.operations()));
+        }
+        if (supported && narrowedStatement!=null && "SUCCEEDED".equals(status))
+            ((tools.jackson.databind.node.ObjectNode)receipt).put("savedStatement",narrowedStatement);
+        long version = MemoryTools.READS.contains(row.tool()) ? before : memory.version(work.owner());
+        dependencies.markTool(row.operationId(), version);
+        if (success && MemoryTools.READS.contains(row.tool()) && (args.path("targetPeriod").hasNonNull("from") || args.path("targetPeriod").hasNonNull("until"))) {
+            dependencies.recordPeriod(row.operationId(), memory.normalizedPeriod(args.get("targetPeriod")));
+        }
+        return settle(row, new Outcome(success ? "SUCCEEDED" : "FAILED", success ? null : status, receipt));
+    }
+
+    /** A structured composer submission explicitly requests a local deliverable.
+     * Record its origin separately when the private model has finished without producing it. */
+    @Transactional
+    public Optional<String> admitSelectedDraft(Work work, Step step, UUID message, UUID audience) {
+        lock(work.conversationId());
+        if (drafts.selection(work,step).filter(s->s.messageId().equals(message) && s.id().equals(audience)).isEmpty()) return Optional.empty();
+        var rows=mapper.listTurnTools(work.turnId());
+        if (rows.stream().filter(t->t.tool().equals("compose_draft") && t.state().equals("SUCCEEDED"))
+                .anyMatch(t->message.toString().equals(json.readTree(t.receipt()).path("selectedMessageId").asString("")))) return Optional.empty();
+        String callId="selected-draft/"+UUID.randomUUID();
+        int index=rows.stream().filter(t->t.step()==step.number()).mapToInt(ToolRow::batchIndex).max().orElse(-1)+1;
+        mapper.insertTool(new ToolRow(UUID.randomUUID(),work.turnId(),step.number(),index,callId,"compose_draft",
+                1,step.accessVersion(),message.toString(),"PROPOSED",null,null));
+        return Optional.of(callId);
+    }
+
+    @Transactional
+    public ToolProgress beginDraft(Work work, Step step, String callId, String stop) {
+        lock(work.conversationId());
+        ToolRow row = mapper.findTool(work.turnId(),callId).orElseThrow();
+        String denial = memoryDenial(work,step,row,stop);
+        if (denial != null || works.entry(work.conversationId()).equals("WORKER")) return row.state().equals("PROPOSED")
+                ? settle(row,new Outcome("SKIPPED",denial == null ? "WORK_ACCESS_CHANGED" : denial,null)) : redacted(row,"MATERIAL_UNAVAILABLE");
+        if (!row.state().equals("PROPOSED")) return redacted(row,"ALREADY_PROCESSED");
+        dependencies.markTool(row.operationId(), memory.version(work.owner()));
+        mapper.dispatchTool(row.operationId());
+        return progress(mapper.findTool(work.turnId(),callId).orElseThrow());
+    }
+
+    @Transactional
+    public ToolProgress finishDraft(Work work, Step step, String callId, JsonNode receipt) {
+        lock(work.conversationId());
+        ToolRow row = mapper.findTool(work.turnId(),callId).orElseThrow();
+        if (memoryDenial(work,step,row,null) != null || !currentOperations(work,List.of(row.operationId())))
+            return settle(row,new Outcome("SKIPPED","MATERIAL_UNAVAILABLE",null));
+        String error = receipt.path("error").asString(null);
+        return settle(row, new Outcome(error == null ? "SUCCEEDED" : "FAILED", error, receipt));
     }
 
     @Transactional
@@ -1393,7 +1887,21 @@ public class ConversationStore {
     }
 
     private List<ToolProgress> publicProgress(List<ToolRow> rows) {
-        return rows.stream().filter(row -> !row.state().equals("PROPOSED")).map(this::progress).toList();
+        var tools=rows.stream().filter(row -> !row.state().equals("PROPOSED")).map(this::progress).toList();
+        var unavailable=unavailableMaterial(tools.stream().filter(tool -> hasMemoryMaterial(tool.tool(),tool.receipt()))
+                .map(ToolProgress::operationId).toList());
+        if (unavailable.isEmpty()) return tools;
+        return tools.stream().map(tool -> unavailable.contains(tool.operationId())
+                ? new ToolProgress(tool.operationId(),tool.turnId(),tool.step(),tool.tool(),tool.state(),"MATERIAL_UNAVAILABLE",null)
+                : tool).toList();
+    }
+
+    private boolean hasMemoryMaterial(String tool,JsonNode receipt) {
+        return receipt!=null && !receipt.isNull() && (MemoryTools.READS.contains(tool) || receipt.has("eligiblePassages"));
+    }
+
+    private Set<UUID> unavailableMaterial(List<UUID> operations) {
+        return operations.isEmpty() ? Set.of() : Set.copyOf(dependencies.unavailableOperations(json.writeValueAsString(operations)));
     }
 
     private static ToolProgress redacted(ToolRow row, String reason) {
@@ -1441,7 +1949,9 @@ public class ConversationStore {
     public record Submission(UUID clientMessageId, String text, String provider, String model, UUID requiredToolResult,
                              Quote quote, Delivery delivery, UUID targetTurnId, Long renderedThrough,
                              @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-                             String reasoningEffort) {}
+                             String reasoningEffort,
+                             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                             AudienceDraft.Selection draftSelection) {}
     public record QueueChange(QueueAction action, Long version, String text, UUID neighborId, UUID targetTurnId) {}
     public record Receipt(UUID messageId, UUID turnId) {}
     public record Message(UUID id, UUID turnId, long sequence, String role, String text, Integer modelStep, UUID clientMessageId) {
@@ -1464,7 +1974,12 @@ public class ConversationStore {
     public record Work(UUID turnId, UUID conversationId, String owner, Choice choice, Settings settings, UUID resumedFrom) {}
     public record Step(int number, int decision, long cutoff, List<Message> context, Message assistant, String messageIds,
                        List<Definition> definitions, long accessVersion, List<ToolProgress> facts,
-                       Set<UUID> nativeReplies, Set<UUID> interruptedTurns, List<UUID> operations, Set<UUID> sourceIds) {}
+                       Set<UUID> nativeReplies, Set<UUID> interruptedTurns, List<UUID> operations, Set<UUID> sourceIds) {
+        public Step withDefinitions(List<Definition> adjusted) {
+            return new Step(number,decision,cutoff,context,assistant,messageIds,adjusted,accessVersion,facts,
+                    nativeReplies,interruptedTurns,operations,sourceIds);
+        }
+    }
     public record ToolProgress(UUID operationId, UUID turnId, int step, String tool, String state, String reason,
                                JsonNode receipt) {}
     public record Proposal(String id, String name, String fingerprint) {}

@@ -137,6 +137,14 @@ public class ModelClient {
     public Result generate(UUID turnId, long cutoff, Choice choice, Settings settings, List<Input> inputs,
                            List<Definition> tools, int outputTokens, long remainingMillis,
                            BooleanSupplier accepted, Predicate<String> delta, Reasoning reasoning, Steering steering) {
+        return generate(turnId, cutoff, choice, settings, inputs, tools, outputTokens, remainingMillis,
+                accepted, delta, reasoning, steering, () -> true);
+    }
+
+    public Result generate(UUID turnId, long cutoff, Choice choice, Settings settings, List<Input> inputs,
+                           List<Definition> tools, int outputTokens, long remainingMillis,
+                           BooleanSupplier accepted, Predicate<String> delta, Reasoning reasoning, Steering steering,
+                           BooleanSupplier inputCurrent) {
         Execution execution = executions.get(turnId);
         if (execution == null) return Result.failure("CANCELLED_BY_USER", null);
         if (remainingMillis <= 0) return Result.failure("TURN_TIMEOUT", null);
@@ -180,7 +188,7 @@ public class ModelClient {
             String aborted = request.reason.get();
             if (aborted != null) return Result.failure(aborted, null);
             if (socketEndpoint != null) {
-                Result result = readSocket(execution, request, socketEndpoint, key, body, streams, steering);
+                Result result = readSocket(execution, request, socketEndpoint, key, body, streams, steering, inputCurrent);
                 if (result != null) return result;
                 // Only a failed connection before the first request falls back to HTTP.
                 synchronized (execution) {
@@ -188,6 +196,7 @@ public class ModelClient {
                     if (execution.steerThrough > cutoff) return Result.failure("STEERED", null);
                 }
             }
+            if (!inputCurrent.getAsBoolean()) return Result.failure("CONTEXT_CHANGED", null);
             boolean cutAfterText = trace.request(body);
             request.headers = http.sendAsync(outgoing, HttpResponse.BodyHandlers.ofInputStream());
             if (request.reason.get() != null) request.headers.cancel(true);
@@ -238,7 +247,7 @@ public class ModelClient {
 
     private Result readSocket(Execution execution, Request request, URI endpoint, String key, byte[] body,
                               java.util.function.Supplier<Stream> streams,
-                              Steering steering) throws InterruptedException {
+                              Steering steering, BooleanSupplier inputCurrent) throws InterruptedException {
         var listener = request.listener;
         var connection = http.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(6))
                 .header("Authorization", "Bearer " + key).buildAsync(endpoint, listener);
@@ -262,6 +271,7 @@ public class ModelClient {
         String responseId = null;
         Result prior = null;
         try {
+            if (!inputCurrent.getAsBoolean()) return Result.failure("CONTEXT_CHANGED", null);
             trace.request(body);
             sendSocket(request.socket, create);
             while (request.reason.get() == null && !listener.closed()) {
@@ -322,6 +332,10 @@ public class ModelClient {
                             if (outputs.isEmpty() || outputs.size() != prior.calls().size()) {
                                 return Result.failure("MODEL_STEER_UNCERTAIN", stream.usage());
                             }
+                            if (!steering.canContinue(pending)) {
+                                steering.rejected();
+                                return Result.failure("STEERED", stream.usage());
+                            }
                             follow.put("previous_response_id", responseId);
                             sendSocket(request.socket, follow);
                             toolsSupplied = true;
@@ -346,6 +360,10 @@ public class ModelClient {
                 if (responseId != null && pending == null && request.cutoff < through) {
                     pending = steering.inputs(through);
                     if (pending == null) return Result.failure("STEERED", stream.usage());
+                    if (!steering.canContinue(pending)) {
+                        steering.rejected();
+                        return Result.failure("STEERED", stream.usage());
+                    }
                     sendSocket(request.socket, json.valueToTree(Map.of("type", "response.steer",
                             "previous_response_id", responseId, "input", pending.messages())));
                 }
@@ -460,6 +478,7 @@ public class ModelClient {
 
     public interface Steering {
         boolean initialAccepted();
+        boolean canContinue(SteerBatch batch);
         SteerBatch inputs(long through);
         boolean advance(SteerBatch batch, Result prior);
         void rejected();
