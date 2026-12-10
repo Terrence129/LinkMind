@@ -1,15 +1,22 @@
 import {useEffect, useRef, useState} from 'react';
 import type {FormEvent} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
-import type {QueueItem, WorkAction, WorkCommand, WorkItem} from './api';
+import {EffortPicker, effortLabel, ReasoningDetails} from './Reasoning';
+import type {AvailableModel, QueueItem, WorkAction, WorkCommand, WorkItem} from './api';
 
 function stateLabel(item: WorkItem) {
     if (item.state === 'COMPLETED') return '已交付';
     if (item.state === 'PAUSED') return '已暂停';
     if (item.state === 'WITHDRAWN') return '已撤回';
     if (item.state === 'WAITING') return item.question ? '等你答复' : '等待后续事件';
-    if (item.turnState === 'RUNNING') return '正在处理';
+    if (item.turnState === 'RUNNING') {
+        if (item.receipts.some(receipt => receipt.turnId === item.activeTurnId && receipt.state === 'DISPATCHED')) return '正在执行工具';
+        if (item.reasoning?.some(part => part.turnId === item.activeTurnId && !part.outcome)) return '正在思考';
+        return item.activity?.some(entry => entry.turnId === item.activeTurnId) ? '正在生成' : '等待模型';
+    }
     if (item.turnState === 'QUEUED') return '已接单 · 排队中';
+    if (item.reason === 'MODEL_STEER_UNCERTAIN') return '改向送达待核对';
+    if (item.reason === 'OUTPUT_TRUNCATED') return '达到输出上限，可调低强度后继续';
     return '处理未完成';
 }
 
@@ -25,7 +32,7 @@ function readCommand(key: string): WorkCommand | null {
     }
 }
 
-function WorkCard({item, update}: {item: WorkItem; update: (item: WorkItem) => void}) {
+function WorkCard({item, model, update}: {item: WorkItem; model?: AvailableModel; update: (item: WorkItem) => void}) {
     const storage = `linkmind.work.control.${item.id}`;
     const [command, setCommand] = useState(() => readCommand(storage));
     const [draft, setDraft] = useState(() => command?.text ?? '');
@@ -118,9 +125,10 @@ function WorkCard({item, update}: {item: WorkItem; update: (item: WorkItem) => v
         });
     }
 
-    function changeQueue(row: QueueItem, action: 'EDIT' | 'UP' | 'DOWN' | 'REMOVE', neighborId?: string) {
+    function changeQueue(row: QueueItem, action: 'EDIT' | 'UP' | 'DOWN' | 'REMOVE' | 'STEER', neighborId?: string) {
         void request(`queue/${row.messageId}`, {
             action, version: row.version, neighborId, text: action === 'EDIT' ? editing?.text : undefined,
+            targetTurnId: action === 'STEER' ? item.activeTurnId : undefined,
         }, () => {
             if (editing?.item.messageId === row.messageId) setEditing(null);
         });
@@ -128,6 +136,7 @@ function WorkCard({item, update}: {item: WorkItem; update: (item: WorkItem) => v
 
     return <article className="work-item" data-work-id={item.id} data-work-version={item.version}>
         <header><strong>{item.title}</strong><span className="muted" data-work-state={item.state} role="status">{stateLabel(item)}</span></header>
+        <ReasoningDetails parts={item.reasoning ?? []}/>
         {item.deliveries.map(delivery => <div key={delivery.id} className="work-delivery" data-work-delivery={delivery.kind}
             data-delivery-id={delivery.id}>
             <span className="muted">{deliveryLabel[delivery.kind]}</span>
@@ -164,12 +173,15 @@ function WorkCard({item, update}: {item: WorkItem; update: (item: WorkItem) => v
                     </div>
                 </> : <>
                     <div className="message-text">{row.text}</div>
+                    <span className="muted">{row.model} · {effortLabel(row.reasoningEffort)}</span>
                     <div className="queue-actions">
                         <button type="button" disabled={disabled} onClick={() => setEditing({item: row, text: row.text})}>编辑</button>
                         <button type="button" disabled={disabled || index === 0}
                             onClick={() => changeQueue(row, 'UP', queue[index - 1]?.messageId)}>上移</button>
                         <button type="button" disabled={disabled || index === queue.length - 1}
                             onClick={() => changeQueue(row, 'DOWN', queue[index + 1]?.messageId)}>下移</button>
+                        {item.activeTurnId && <button type="button" disabled={disabled} title="沿用正在运行轮次的档位"
+                            onClick={() => changeQueue(row, 'STEER')}>转为当轮改向</button>}
                         <button type="button" disabled={disabled} onClick={() => changeQueue(row, 'REMOVE')}>撤回排队</button>
                     </div>
                 </>}
@@ -180,6 +192,9 @@ function WorkCard({item, update}: {item: WorkItem; update: (item: WorkItem) => v
             <textarea id={`answer-${item.id}`} rows={2} value={draft} maxLength={6000}
                 onChange={event => setDraft(event.target.value)} disabled={disabled}/>
             <div className="work-actions">
+                {canWithdraw && <EffortPicker label="下一轮思考强度" options={model?.reasoningEfforts ?? []}
+                    value={item.reasoningEffort} disabled={disabled}
+                    change={value => void request('reasoning', {version: item.version, reasoningEffort: value || null}, () => {})}/>}
                 {paused
                     ? <button type="button" disabled={disabled} onClick={() => control('RESUME')}>继续事项</button>
                     : <button type="submit" disabled={disabled || !hasDraft}>
@@ -205,7 +220,7 @@ function WorkCard({item, update}: {item: WorkItem; update: (item: WorkItem) => v
     </article>;
 }
 
-export function WorkItems({conversationId}: {conversationId: string}) {
+export function WorkItems({conversationId, models}: {conversationId: string; models: AvailableModel[]}) {
     const [items, setItems] = useState<WorkItem[]>([]);
     const [error, setError] = useState('');
     const updateSequence = useRef(0);
@@ -242,6 +257,7 @@ export function WorkItems({conversationId}: {conversationId: string}) {
     return <section className="work-items" aria-label="委托事项">
         <h2>委托事项</h2>
         {error && <p role="status">{error}，正在重新读取事项。</p>}
-        {items.map(item => <WorkCard key={item.id} item={item} update={update}/>)}
+        {items.map(item => <WorkCard key={item.id} item={item}
+            model={models.find(model => model.provider === item.provider && model.model === item.model)} update={update}/>)}
     </section>;
 }

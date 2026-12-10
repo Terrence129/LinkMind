@@ -35,21 +35,21 @@ export function errorMessage(failure: unknown) {
 }
 
 export type Choice = {provider: string; model: string};
-export type AvailableModel = Choice & {cloud?: boolean};
+export type AvailableModel = Choice & {cloud?: boolean; reasoningEfforts?: string[]};
 export type Conversation = {id: string; entry: 'CHAT' | 'MAIN'; title: string};
 export type Delivery = 'STEER' | 'QUEUE' | 'INTERRUPT_AND_SEND';
 export type Submission = Choice & {
     clientMessageId: string; text: string; requiredToolResult?: string; quote?: Quote;
-    delivery?: Delivery; targetTurnId?: string; renderedThrough?: number;
+    delivery?: Delivery; targetTurnId?: string; renderedThrough?: number; reasoningEffort?: string;
 };
-export type QueueItem = Choice & {messageId: string; turnId: string; version: number; text: string};
+export type QueueItem = Choice & {messageId: string; turnId: string; version: number; text: string; reasoningEffort?: string | null};
 export type Message = {
     id: string; turnId: string; sequence: number; role: 'user' | 'assistant';
     text: string; revision?: string; modelStep: number | null; clientMessageId: string | null;
 };
 export type Turn = Choice & {
     id: string; conversationId: string; state: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED';
-    reason: string | null; cursor: number; resumedFrom?: string | null;
+    reason: string | null; cursor: number; resumedFrom?: string | null; reasoningEffort?: string | null;
 };
 export type ToolProgress = {
     operationId: string; turnId: string; step: number; tool: string;
@@ -57,14 +57,18 @@ export type ToolProgress = {
     reason: string | null;
     receipt: {rooms?: {name: string; hour: number; seats: number}[]; reserved?: boolean} | null;
 };
+export type ReasoningPart = {turnId: string; call: number; block: string; text: string; outcome: string | null};
+export type TurnView = {turn: Turn; replies: Message[]; tools: ToolProgress[]; reasoning?: ReasoningPart[]};
 export type History = {conversation: Conversation; messages: Message[]; turns: Turn[]; tools?: ToolProgress[];
-    queue?: QueueItem[]; archived?: boolean; parent?: {conversationId: string; messageId: string; cutoff: number} | null};
+    queue?: QueueItem[]; reasoning?: ReasoningPart[]; archived?: boolean; parent?: {conversationId: string; messageId: string; cutoff: number} | null};
 export type Transition = Pick<Turn, 'state' | 'reason'>;
 export type StreamEvent = {sequence: number} & (
     | {kind: 'message'; payload: Message}
     | {kind: 'delta'; payload: {messageId: string; sequence: number; text: string}}
     | {kind: 'accepted'; payload: {step: number; messageIds: string[]}}
     | {kind: 'tool'; payload: ToolProgress}
+    | {kind: 'reasoning'; payload: ReasoningPart}
+    | {kind: 'reasoningEnd'; payload: {call: number; outcome: string}}
     | {kind: 'state' | 'terminal'; payload: Transition}
 );
 
@@ -75,7 +79,7 @@ export type WorkCommand = {operationId: string; version: number; action: WorkAct
 export type WorkItem = {
     id: string; title: string; state: 'ACTIVE' | 'WAITING' | 'PAUSED' | 'COMPLETED' | 'WITHDRAWN';
     version: number; question: string | null; eventKey: string | null; turnState: Turn['state']; reason: string | null;
-    activeTurnId?: string | null;
+    activeTurnId?: string | null; provider: string; model: string; reasoningEffort?: string | null; reasoning?: ReasoningPart[];
     deliveries: {id: string; version: number; kind: 'QUESTION' | 'RESULT' | 'REPLY' | 'HAND_BACK'; text: string}[];
     receipts: ToolProgress[];
     activity?: {id: string; turnId: string; text: string}[];

@@ -2,8 +2,9 @@ import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {FormEvent} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
 import {RuntimeSettings} from './RuntimeSettings';
+import {EffortPicker, effortLabel, ReasoningDetails} from './Reasoning';
 import {WorkItems} from './WorkItems';
-import type {AvailableModel, Delivery, History, Message, QueueItem, Quote, StreamEvent, Submission, ToolProgress, Turn} from './api';
+import type {AvailableModel, Delivery, History, Message, QueueItem, Quote, StreamEvent, Submission, ToolProgress, Turn, TurnView} from './api';
 
 const reasons: Record<string, string> = {
     CANCELLED_QUEUED: '已取消排队',
@@ -11,8 +12,9 @@ const reasons: Record<string, string> = {
     EMPTY_RESPONSE: '模型返回了空回复',
     STREAM_CLOSED: '连接提前关闭，已保留收到的内容',
     STREAM_TIMEOUT: '等待模型回复超时',
-    OUTPUT_TRUNCATED: '达到模型输出上限',
+    OUTPUT_TRUNCATED: '达到模型输出上限，可以降低思考强度后重试。',
     MODEL_CONNECTION_LOST: '模型连接中断',
+    MODEL_STEER_UNCERTAIN: '连接中断，改向是否送达尚未确认。',
     MODEL_UNAVAILABLE: '该模型配置已不可用',
     MODEL_AUTH: '模型服务拒绝了凭据',
     MODEL_KEY_MISSING: '请在后端配置此模型的 API Key',
@@ -68,6 +70,7 @@ function mergeEvent(history: History, turnId: string, event: StreamEvent): Histo
     if (!turn || event.sequence <= turn.cursor) return history;
     let messages = history.messages;
     let tools = history.tools ?? [];
+    let reasoning = history.reasoning ?? [];
     let transition = {};
     switch (event.kind) {
         case 'message':
@@ -94,8 +97,25 @@ function mergeEvent(history: History, turnId: string, event: StreamEvent): Histo
         case 'tool':
             tools = mergeTools(tools, [event.payload]);
             break;
+        case 'reasoning': {
+            const part = event.payload;
+            const match = reasoning.find(item => item.turnId === turnId && item.call === part.call && item.block === part.block);
+            reasoning = match ? reasoning.map(item => item === match ? {...item, text: item.text + part.text, outcome: null} : item)
+                : [...reasoning, part];
+            break;
+        }
+        case 'reasoningEnd': {
+            const {call, outcome} = event.payload;
+            reasoning = reasoning.map(item => item.turnId === turnId && item.call === call ? {...item, outcome} : item);
+            break;
+        }
+        case 'terminal': {
+            const outcome = event.payload.reason ?? event.payload.state;
+            reasoning = reasoning.map(item => item.turnId === turnId && !item.outcome ? {...item, outcome} : item);
+            transition = event.payload;
+            break;
+        }
         case 'state':
-        case 'terminal':
             transition = event.payload;
             break;
     }
@@ -103,6 +123,7 @@ function mergeEvent(history: History, turnId: string, event: StreamEvent): Histo
         ...history,
         messages,
         tools,
+        reasoning,
         turns: history.turns.map(item => item.id === turnId ? {...item, ...transition, cursor: event.sequence} : item),
     };
 }
@@ -214,12 +235,13 @@ function useHistory(owner: string, conversationId: string) {
         };
     }, [conversationId, settlingTurns]);
 
-    function replaceTurn(view: {turn: Turn; replies: Message[]; tools: ToolProgress[]}) {
+    function replaceTurn(view: TurnView) {
         setHistory(previous => previous && ({
             ...previous,
             messages: [...previous.messages.filter(message => message.turnId !== view.turn.id || message.role !== 'assistant'),
                 ...view.replies],
             tools: mergeTools(previous.tools ?? [], view.tools),
+            reasoning: [...(previous.reasoning ?? []).filter(part => part.turnId !== view.turn.id), ...(view.reasoning ?? [])],
             turns: previous.turns.map(turn => turn.id === view.turn.id ? view.turn : turn),
         }));
     }
@@ -236,7 +258,8 @@ function readPending(key: string): Submission | null {
 }
 
 function messageStatus(message: Message, turn?: Turn) {
-    if (message.modelStep !== null) return `模型已接收 · 第 ${message.modelStep} 步`;
+    if (message.modelStep === null && turn?.reason === 'MODEL_STEER_UNCERTAIN') return '送达待核对';
+    if (message.modelStep !== null) return `已进入模型请求 · 第 ${message.modelStep} 步`;
     if (turn?.state === 'QUEUED') return '已收到 · 排队中';
     if (turn?.state === 'CANCELLED' || turn?.state === 'FAILED' || turn?.state === 'INTERRUPTED') return '已收到 · 模型未确认接收';
     return '已收到 · 等待模型';
@@ -282,6 +305,10 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
     const previousChoice = models.findIndex(model => latestTurn?.model === model.model && latestTurn?.provider === model.provider);
     const selected = choiceIndex ?? Math.max(0, previousChoice);
     const choice = models[selected];
+    const [effortChoice, setEffortChoice] = useState<Record<string, string>>({});
+    const modelKey = choice ? choice.provider + '/' + choice.model : '';
+    const preferredEffort = effortChoice[modelKey] ?? (previousChoice === selected ? latestTurn?.reasoningEffort ?? '' : '');
+    const effort = choice?.reasoningEfforts?.includes(preferredEffort) ? preferredEffort : '';
     const sendingChoice = pending
         ? models.find(model => model.provider === pending.provider && model.model === pending.model) : choice;
     const savedMessages = history?.messages ?? [];
@@ -295,6 +322,11 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
         .sort((a, b) => a.sequence - b.sequence);
     const active = history?.turns.filter(turn => turn.state === 'QUEUED' || turn.state === 'RUNNING') ?? [];
     const running = active.find(turn => turn.state === 'RUNNING');
+    const reasoningParts = history?.reasoning ?? [];
+    const reasoningAnchors = new Map<string, string>();
+    for (const message of messages) {
+        if (!reasoningAnchors.has(message.turnId)) reasoningAnchors.set(message.turnId, message.id);
+    }
     const notices = history?.turns.filter(turn => turn.state === 'FAILED' || turn.state === 'CANCELLED' || turn.state === 'INTERRUPTED') ?? [];
     const steerChoice = models.find(model => model.provider === running?.provider && model.model === running.model);
     const canChooseDelivery = Boolean(draft.trim() && choice && !pending && !pendingStop && !sending);
@@ -393,6 +425,7 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
         const input = pending ?? {
             provider: model!.provider, model: model!.model, clientMessageId: crypto.randomUUID(), text: draft,
             requiredToolResult, quote: quote?.ref, delivery, targetTurnId, renderedThrough,
+            reasoningEffort: delivery === 'STEER' ? undefined : effort || undefined,
         };
         if (!pending && delivery === 'INTERRUPT_AND_SEND') {
             setFrozen(snapshot?.messages.filter(message => message.turnId === targetTurnId && message.role === 'assistant') ?? []);
@@ -406,7 +439,7 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
             sessionStorage.setItem(storageKey, JSON.stringify(input));
             await post(`/conversations/${conversationId}/turns`, input);
             if (replaces) {
-                const view = await api<{turn: Turn; replies: Message[]; tools: ToolProgress[]}>(`/turns/${input.targetTurnId}`)
+                const view = await api<TurnView>(`/turns/${input.targetTurnId}`)
                     .catch(() => undefined);
                 if (view) replaceTurn(view);
                 setFrozen(null);
@@ -436,14 +469,15 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
         }
     }
 
-    async function updateQueue(item: QueueItem, action: 'EDIT' | 'REMOVE' | 'UP' | 'DOWN', neighborId?: string) {
+    async function updateQueue(item: QueueItem, action: 'EDIT' | 'REMOVE' | 'UP' | 'DOWN' | 'STEER', neighborId?: string) {
         if (queueLock.current) return;
         queueLock.current = true;
         setQueueBusy(true);
         setFeedback('');
         try {
             await post(`/conversations/${conversationId}/queue/${item.messageId}`,
-                {action, version: item.version, neighborId, text: action === 'EDIT' ? queueEdit?.text : undefined});
+                {action, version: item.version, neighborId, text: action === 'EDIT' ? queueEdit?.text : undefined,
+                    targetTurnId: action === 'STEER' ? running?.id : undefined});
             if (queueEdit?.item.messageId === item.messageId) setQueueEdit(null);
             changed();
         } catch (failure) {
@@ -462,7 +496,7 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
         setStopping(true);
         try {
             await post(`/turns/${input.turnId}/cancel`, {renderedThrough: input.renderedThrough});
-            const view = await api<{turn: Turn; replies: Message[]; tools: ToolProgress[]}>(`/turns/${input.turnId}`);
+            const view = await api<TurnView>(`/turns/${input.turnId}`);
             replaceTurn(view);
             sessionStorage.removeItem(stopKey);
             setPendingStop(null);
@@ -557,7 +591,11 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                         const closesTurn = !messages.slice(index + 1).some(item => item.turnId === message.turnId);
                         const settled = turn && !['RUNNING', 'QUEUED'].includes(turn.state);
                         const regular = history?.conversation.entry === 'CHAT';
+                        const thinking = reasoningAnchors.get(message.turnId) === message.id
+                            ? reasoningParts.filter(part => part.turnId === message.turnId)
+                                .sort((a, b) => a.call - b.call) : [];
                         return <div key={message.id}>
+                            {message.role === 'assistant' && <ReasoningDetails parts={thinking}/>}
                             <article className={`message ${message.role}`} data-message-id={message.id} tabIndex={-1}>
                                 <div className="speaker">{message.role === 'user' ? '你' : 'LinkMind'}</div>
                                 <div className="message-text">{message.text}</div>
@@ -586,6 +624,7 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                                     <button onClick={() => setSelecting(null)}>取消引用</button>
                                 </div>}
                             </article>
+                            {message.role === 'user' && <ReasoningDetails parts={thinking}/>}
                             {closesTurn && history?.tools?.filter(tool => tool.turnId === message.turnId)
                                 .map(tool => <div key={tool.operationId} className="tool-status" data-operation-id={tool.operationId}>
                                     <span role="status">{toolStatus(tool)}</span>
@@ -595,6 +634,11 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                                 </div>)}
                             {closesTurn && turn?.reason && turn.state !== 'COMPLETED' && turn.state !== 'INTERRUPTED' &&
                                 <p className="turn-notice" role="status">{reasons[turn.reason] ?? '回复未完成'}</p>}
+                            {closesTurn && turn?.reason === 'OUTPUT_TRUNCATED' && <button type="button"
+                                disabled={pending !== null || Boolean(draft.trim())} onClick={() => {
+                                    setDraft(messages.filter(item => item.turnId === turn.id && item.role === 'user').at(-1)?.text ?? '');
+                                    document.getElementById('message')?.focus();
+                                }}>调整强度并重试</button>}
                             {closesTurn && turn?.reason === 'MATERIAL_UNAVAILABLE' && <button type="button"
                                 disabled={pending !== null || Boolean(draft.trim())} onClick={() => {
                                     setDraft(messages.filter(item => item.turnId === turn.id && item.role === 'user').at(-1)?.text ?? '');
@@ -617,10 +661,14 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                         <button type="button" disabled={stopping} onClick={() => void confirmStop(pendingStop)}>重试停止</button>
                     </div>}
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
-                    {history?.conversation.entry === 'MAIN' && <WorkItems conversationId={conversationId}/>}
+                    {history?.conversation.entry === 'MAIN' && <WorkItems conversationId={conversationId} models={models}/>}
                     <div className="active-turns">
                         {active.filter(turn => !queuedIds.has(turn.id)).map(turn => <div key={turn.id} className="active-turn" data-turn-id={turn.id}>
-                            <span role="status">{turn.state === 'RUNNING' ? '正在生成' : '排队中'} · {turn.model}</span>
+                            <span role="status">{turn.state === 'QUEUED' ? '排队中'
+                                : history?.tools?.some(tool => tool.turnId === turn.id && tool.state === 'DISPATCHED') ? '正在执行工具'
+                                : reasoningParts.some(part => part.turnId === turn.id && !part.outcome) ? '正在思考'
+                                : messages.some(message => message.turnId === turn.id && message.role === 'assistant') ? '正在生成'
+                                : '等待模型'} · {turn.model} · {effortLabel(turn.reasoningEffort)}</span>
                             <button type="button" disabled={pendingStop !== null || pending?.delivery === 'INTERRUPT_AND_SEND'} onClick={() => stop(turn)}>
                                 {turn.state === 'QUEUED' ? '取消排队' : '停止生成'}
                             </button>
@@ -641,7 +689,10 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                                 </> : <>
                                     <div className="message-text">{item.text}</div>
                                     <div className="queue-actions">
-                                        <span className="muted">{item.model}</span>
+                                        <span className="muted">{item.model} · {effortLabel(item.reasoningEffort)}</span>
+                                        {running && <button type="button" disabled={queueBusy}
+                                            title={`沿用当前轮的 ${running.model} · ${effortLabel(running.reasoningEffort)}`}
+                                            onClick={() => void updateQueue(item, 'STEER')}>转为当轮改向</button>}
                                         <button type="button" disabled={queueBusy}
                                             onClick={() => setQueueEdit({item, text: item.text})}>编辑</button>
                                         <button type="button" disabled={queueBusy || index === 0}
@@ -684,13 +735,15 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                             {models.map((model, index) => <option key={index} value={index}>{model.provider} · {model.model}</option>)}
                         </select>
                     </label>
+                    <EffortPicker options={choice?.reasoningEfforts ?? []} value={pending ? pending.reasoningEffort : effort}
+                        disabled={pending !== null} change={value => setEffortChoice(previous => ({...previous, [modelKey]: value}))}/>
                     <button className="primary" type="submit" disabled={sending || pendingStop !== null || (!pending && (!choice || !draft.trim()))}>
                         {sendLabel}
                     </button>
                 </div>
                 {active.length > 0 && !pending && <div role="group" aria-label="在途消息发送方式" className="delivery-actions">
                     {running && <button type="button" disabled={!canChooseDelivery || !steerChoice}
-                        title={steerChoice ? `继续使用 ${steerChoice.model}` : undefined} onClick={() => void send('STEER')}>当轮改向</button>}
+                        title={`沿用当前轮的 ${running.model} · ${effortLabel(running.reasoningEffort)}`} onClick={() => void send('STEER')}>当轮改向</button>}
                     <button type="button" disabled={!canChooseDelivery} onClick={() => void send('QUEUE')}>排队发送</button>
                     {running && <button type="button" disabled={!canChooseDelivery}
                         onClick={() => void send('INTERRUPT_AND_SEND')}>打断后发送</button>}

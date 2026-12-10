@@ -139,7 +139,7 @@ button:disabled { cursor: default; opacity: 0.55; }
     border: 0;
     color: inherit;
 }
-.composer-actions { display: flex; align-items: center; gap: 10px; justify-content: space-between; }
+.composer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; justify-content: space-between; }
 .model-picker { display: flex; align-items: center; min-width: 0; gap: 8px; color: var(--muted); font-size: 0.875rem; }
 .model-picker select {
     min-width: 0;
@@ -150,7 +150,24 @@ button:disabled { cursor: default; opacity: 0.55; }
     border-radius: 8px;
     padding: 0 6px;
 }
-.composer-actions .primary { flex: none; }
+.composer-actions .primary { flex: none; margin-inline-start: auto; }
+.effort-picker { flex: none; }
+.reasoning-details {
+    margin: .5rem 0;
+    padding: 0 .8rem;
+    border-inline-start: 2px solid var(--line);
+    color: var(--muted);
+    font-size: .875rem;
+    overflow-wrap: anywhere;
+}
+.reasoning-details summary {
+    width: fit-content;
+    max-width: 100%;
+    padding: .5rem 0;
+    cursor: pointer;
+}
+.reasoning-details .message-text { margin: .25rem 0 .75rem; }
+.reasoning-details p { margin: .25rem 0 .75rem; }
 .composer .form-error, .composer .muted { margin: 6px 4px; }
 
 @media (max-width: 640px) {
