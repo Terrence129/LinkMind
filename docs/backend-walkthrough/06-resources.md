@@ -22,7 +22,7 @@
 | 配置段 | 它控制的具体行为 |
 | --- | --- |
 | [监听与配置加载](../../backend/src/main/resources/application.properties#L1) | 默认在 127.0.0.1:8080 等请求；允许从进程工作目录读取可选的 .env.local。 |
-| [数据源](../../backend/src/main/resources/application.properties#L6) | 默认用本机 5432 端口的 linkmind_demo。用户名、密码可覆盖。连接池允许启动时暂时连不上，最少空闲连接为零；等池中连接 2000 毫秒、验证 1000 毫秒。驱动的连接、socket 超时分别为 2 秒、3 秒。 |
+| [数据源](../../backend/src/main/resources/application.properties#L6) | 默认用本机 5432 端口的 linkmind_demo。用户名、密码可覆盖。连接池允许启动时暂时连不上，最少空闲连接为零；等池中连接 2000 毫秒、验证 1000 毫秒。驱动连接超时为 2 秒，socket 读取超时默认为 15 秒，可通过 `LINKMIND_DB_SOCKET_TIMEOUT_SECONDS` 调整。 |
 | [Web 与会话](../../backend/src/main/resources/application.properties#L16) | 开启虚拟线程，MVC 异步请求超时 25000 毫秒。登录 Cookie 名为 LINKMIND_SESSION，HttpOnly 限制页面脚本读取，SameSite 使用 Strict。 |
 | [登录来源与密码](../../backend/src/main/resources/application.properties#L22) | 默认页面来源是本机 5173 端口，快捷登录默认 auto。普通本机密码及验收用两份密码各自从环境读取。具体生效条件见 LocalAccess。 |
 | [两个模型槽位](../../backend/src/main/resources/application.properties#L29) | primary、secondary 各自指定 URL、供应商、模型 ID、密钥、协议、思考强度列表和默认 thinking 开关。未显式选择协议的自定义槽使用 compatible-text。 |

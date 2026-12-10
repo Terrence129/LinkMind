@@ -99,9 +99,38 @@ set +a
 
 私人助手的事项卡片也可以直接补充要求、排队、暂停或继续指定事项。用 `LINKMIND_REPLAY_PART=work-controls ./scripts/run-conversation-replay.sh --delivery` 回放两个独立事项。在配置了两家模型凭据时，`--delivery-live` 可检查真实模型理解主聊天里的定向要求。 [事项控制回放](docs/demo/02-conversation-implementation.md#事项控制回放)
 
+## 回放记忆
+
+从普通对话或私人助手说出偏好，再开一个对话做相关任务。可在对话中询问依据、纠正或要求忘记。后台整理默认开启，日期按主机时区解释，可用 `LINKMIND_MEMORY_TIME_ZONE` 指定时区。给特定读者拟稿时，可在「执行设置」登记受众，也可以在消息输入框选中允许用于本次草稿的原文。
+
+- `./scripts/run-conversation-replay.sh --memory` 使用 Chromium、两种受控模型协议和现有 PostgreSQL，覆盖跨会话取用、更正、遗忘、历史依赖及草稿授权。
+- 配好两家模型凭据和型号后运行 `./scripts/run-conversation-replay.sh --memory-live` 验证真实模型生命周期，运行 `./scripts/run-conversation-replay.sh --memory-quality-live` 检查相反偏好、无偏好和无关任务。脚本打印本次合成账号的证据目录。
+- 在 backend 下运行 `LINKMIND_MEMORY_DATABASE_TESTS=1 ./mvnw verify` 验证数据库行为并生成 JAR，再从仓库根运行 `node scripts/replay-memory-dreaming.mjs` 检查后台整理、协作来源及重启恢复。后者在同一数据库中使用本轮专属 schema。
+
+- `LINKMIND_REPLAY_CASE=personal-learning ./scripts/run-conversation-replay.sh --memory-live` 从两种入口分别学习新目标，再换会话与模型检验接续、纠正及遗忘。
+- `LINKMIND_REPLAY_CASE=menu-attribution ./scripts/run-conversation-replay.sh --memory-live` 核验吃素的是本人还是来宾，并在纠正归属后分别订餐。
+- `LINKMIND_REPLAY_PART=worker-memory ./scripts/run-conversation-replay.sh --delivery` 从事项等待开始，核对纠正、撤权和重复唤醒后的实际请求。
+- `./scripts/benchmark-memory-turns.sh --memory` 比较记忆接入前后的受控首字和终态耗时。改用 `--memory-live` 对照真实供应商，并增加后台整理开启时的一组数据。每组使用本地数据库中的临时 schema。
+
+- `LINKMIND_SOCIAL_CASE=journey node scripts/replay-memory-dreaming.mjs OpenAI` 跟踪同一个条目从自然交代到两群隔离、重启换模型、撤权和遗忘。起始供应商换为 `DeepSeek` 可检验反向流程。两家凭据和型号均通过环境变量配置。使用 `LINKMIND_SOCIAL_CASE=domain` 可核对跨来源维修和指定日期取用。
+- `LINKMIND_DREAMING_LOAD=1 LOGGING_LEVEL_COM_LINKMIND_MEMORY_DREAMING=DEBUG node scripts/replay-memory-dreaming.mjs` 测同一用户在 1 千、1 万和 10 万条历史下的后台积压。
+
+要将所有私聊质量用例固定在同一后端构建，先执行一次 `backend/mvnw -f backend/pom.xml verify`，然后在仓库根运行下列命令。每组使用新账号，证据目录的 `backend.sha256` 可核对实际运行版本。个人学习与饮食回放也可通过 `LINKMIND_REPLAY_JAR` 指定同一构建。
+
+```sh
+export LINKMIND_QUALITY_JAR="$PWD/backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar"
+failed=0
+for sample in cup radio lessons booklet rehearsal backups expenses tickets kiln bike negatives; do
+    LINKMIND_QUALITY_SAMPLE="$sample" ./scripts/run-conversation-replay.sh --memory-quality-live || failed=1
+done
+test "$failed" -eq 0
+```
+
+完整判据和已知行为差距见[记忆实施与验收](docs/demo/01-memory-implementation.md#本地实施与验收结果)。
+
 ## 构建和检查
 
-两端可独立构建。Maven 的 `verify` 目前验证编译和打包。数据库连通性按下面的运行检查验证。
+两端可独立构建。Maven 的 `verify` 验证编译、默认测试和打包。上面的记忆验收命令另启用 PostgreSQL 集成测试。
 
 ```sh
 (cd backend && export JAVA_HOME=$(/usr/libexec/java_home -v 21) && ./mvnw clean verify)

@@ -339,7 +339,7 @@ Dots 的公开示例显示，用户可在比较场地的工作进行中补充预
 | 自动压缩 | LINKMIND_AUTO_COMPACT | true | 开／关；关闭后实际超窗则保留历史并结束请求 |
 | 触发阈值占模型窗口比例 | LINKMIND_COMPACT_THRESHOLD_PERCENT | 80%（环境值 80） | 50–95%，整数 |
 | 近期原文占可用消息预算比例 | LINKMIND_COMPACT_RETAIN_PERCENT | 16%（环境值 16） | 5–40%，整数 |
-| 每次普通请求输出预留与输出上限 | LINKMIND_OUTPUT_TOKENS | 4096 | 256–32768 token |
+| 每次普通请求输出预留与输出上限 | LINKMIND_OUTPUT_TOKENS | 16384 | 256–32768 token |
 | 压缩提前量（估算及协议余量） | LINKMIND_CONTEXT_HEADROOM_TOKENS | 2048 | 256–16384 token |
 | 每次摘要请求最大输出 | LINKMIND_SUMMARY_TOKENS | 2048 | 256–8192 token |
 | 压力压缩额外尝试／提供方报超窗后重组 | LINKMIND_COMPACT_RETRIES / LINKMIND_OVERFLOW_RETRIES | 1 / 1 | 各 0–1 次，均受执行剩余时间限制 |
