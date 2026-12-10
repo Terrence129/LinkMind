@@ -293,6 +293,7 @@ public class ModelClient {
                             if (pending == null || id.isBlank() || !responseId.equals(receipt.path("previous_response_id").asString(""))) {
                                 return Result.failure("MODEL_STEER_UNCERTAIN", stream.usage());
                             }
+                            // 这里仅确认改向请求已接收。后继 response.created 到来时才推进本地调用。
                             steerId = id;
                         }
                         case "response.steer.failed" -> {

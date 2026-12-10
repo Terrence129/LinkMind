@@ -108,6 +108,7 @@ public class LocalAccess {
         if (oldSession != null) {
             oldSession.invalidate();
         }
+        // 登录成功后换一份会话，后续请求凭新 Cookie 找回服务端保存的身份。
         request.getSession().setAttribute(OWNER, owner);
         return owner;
     }

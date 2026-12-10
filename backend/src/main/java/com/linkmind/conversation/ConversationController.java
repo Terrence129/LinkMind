@@ -86,6 +86,7 @@ public class ConversationController {
     @PostMapping(value = "/conversations/{id}/turns", consumes = MediaType.APPLICATION_JSON_VALUE)
     @ResponseStatus(HttpStatus.ACCEPTED)
     Receipt submit(HttpServletRequest request, @PathVariable UUID id, @RequestBody Submission input) {
+        // 先提交数据库事务，再通知本进程中的模型连接。连接中断后仍能查到发送回执。
         Receipt receipt = store.submit(owner(request), id, input);
         if (input.delivery() == Delivery.INTERRUPT_AND_SEND) {
             modelClient.cancel(input.targetTurnId());

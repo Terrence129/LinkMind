@@ -48,6 +48,7 @@ final class StreamBuffer {
     }
 
     private synchronized void timedFlush(long ticket) {
+        // 定时回调可能已在等锁。只有当前这一批的回调可以刷出缓冲区。
         if (ticket != generation || stopped) return;
         try {
             flush();

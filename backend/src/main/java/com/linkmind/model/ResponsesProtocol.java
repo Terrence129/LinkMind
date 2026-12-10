@@ -121,6 +121,7 @@ final class ResponsesProtocol implements ModelClient.Protocol {
                     String id = item.path("call_id").asString("");
                     String name = item.path("name").asString("");
                     String params = item.path("arguments").asString("");
+                    // 有参数分片时，与完成事件给出的整串逐字核对后再交给执行器。
                     StringBuilder parts = arguments.get(item.path("id").asString(""));
                     if (id.isBlank() || name.isBlank() || !item.path("arguments").isString()
                             || params.length() > 100_000 || (parts != null && !params.contentEquals(parts))) {

@@ -81,6 +81,7 @@ public class RuntimeSettings {
         if (view.budget().costUsd().signum() > 0 && !view.capacity().priced()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "该模型缺少计价配置，请关闭费用限制或补齐价格");
         }
+        // 入队时冻结预算和窗口参数，稍后修改页面设置只影响新建的轮次。
         return new Settings(route.url(), view.budget().idleSeconds(), route.protocol(), route.thinking(),
                 view.budget().maxSteps(), view.budget().turnSeconds(), view.budget().toolParallelism(),
                 view.budget().costUsd(), view.context(), view.capacity(), route.reasoningEffort(), route.reasoningEfforts());

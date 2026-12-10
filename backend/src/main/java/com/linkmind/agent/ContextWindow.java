@@ -110,6 +110,7 @@ final class ContextWindow {
     }
 
     private Cached cached(SummaryRow row, List<Entry> entries, Step step) {
+        // 权限版本和原文都要对得上，旧摘要才能代替这段历史。
         if (row.accessVersion() != step.accessVersion()) return null;
         int count = json.readTree(row.sourceIds()).size();
         if (count < 1 || count >= entries.size() || !safeBoundary(entries, count)) return null;

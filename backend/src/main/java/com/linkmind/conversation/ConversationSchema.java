@@ -16,6 +16,7 @@ public class ConversationSchema {
     // Keep the existing health endpoint reachable when PostgreSQL is unavailable at startup.
     public synchronized void ensureReady() {
         if (!ready) {
+            // 迁移成功才让后台领取任务。数据库暂时不可用时，下次请求可以重试。
             flyway.migrate();
             ready = true;
         }

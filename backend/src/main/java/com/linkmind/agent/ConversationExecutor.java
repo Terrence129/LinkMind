@@ -201,6 +201,7 @@ public class ConversationExecutor {
                 }
                 String stop = budget.stopped();
                 if (stop == null && decision == work.settings().maxSteps()) stop = "TURN_STEP_LIMIT";
+                // 工具回执会带回下一次模型调用，所以同一轮用户请求可以跨多次模型请求。
                 var toolResults = executeBatch(work, step, calls, budget, stop);
                 if (stop != null) {
                     store.fail(work, stop);

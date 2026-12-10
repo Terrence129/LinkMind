@@ -591,6 +591,7 @@ public class ConversationStore {
                         && "user".equals(message.role())).toList();
         if (messages.isEmpty() || messages.getLast().sequence() != through
                 || messages.stream().mapToLong(message -> message.text().length()).sum() > 40_000) return List.of();
+        // 发送前留下待确认标记。进程若在收到确认前退出，恢复时仍能识别这次不确定的投递。
         mapper.markNativeSteer(work.turnId(), step.number(), through);
         return messages;
     }
@@ -858,6 +859,7 @@ public class ConversationStore {
         }
         long sequence = mapper.nextMessageSequence(child.id());
         UUID turn = createTurn(child, sequence, choice, settings);
+        // 编辑问题需要新用户消息；重新生成回答时，刚复制的历史已含当时的问题。
         if (edit) {
             var revised = mapper.insertMessage(UUID.randomUUID(), child.id(), turn, sequence, "user", input.operationId(), input.text());
             appendEvent(turn, "message", revised);
@@ -1266,6 +1268,7 @@ public class ConversationStore {
 
     private WorkMapper.Item ownWork(String owner, UUID id) {
         var first = works.find(id).orElseThrow(ConversationStore::notFound);
+        // 主会话与事项会话可能被两个入口同时修改。按主会话、事项会话的顺序取锁。
         ownedConversation(owner, first.mainId(), true);
         lock(first.workerId());
         return works.find(id).filter(this::validGrant).orElseThrow(ConversationStore::notFound);

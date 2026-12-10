@@ -2,6 +2,8 @@
 
 LinkMind 本机工作区支持固定的私人助手会话和独立的普通对话。页面通过 Vite 同源代理访问 Spring Boot，消息、轮次、工具回执和可重放的流事件保存在 PostgreSQL。登录后可选择模型、发送消息，在生成期间补充要求，从历史中继续对话。`GET /api/health` 继续用 MyBatis 检查 PostgreSQL 连通性。
 
+后端的启动、登录、一次模型调用及各文件的方法解释见[后端源码走读](docs/backend-walkthrough/README.md)。
+
 ## 本机启动
 
 以下命令在 macOS 上从仓库根目录执行。前后端分别在两个终端运行。
