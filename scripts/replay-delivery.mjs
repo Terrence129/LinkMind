@@ -11,7 +11,7 @@ const live = process.argv[2] === '--delivery-live';
 const web = process.env.LINKMIND_REPLAY_WEB;
 const fixture = process.env.LINKMIND_REPLAY_FIXTURE;
 const key = process.env.LINKMIND_REPLAY_CONTROL_KEY;
-const owner = live ? 'model-check-a' : 'replay-a';
+const owner = [live ? 'model-check' : 'replay', process.env.LINKMIND_REPLAY_NAMESPACE, 'a'].filter(Boolean).join('-');
 const models = [
     {provider: 'OpenAI', model: process.env.LINKMIND_MODEL_ID},
     {provider: 'DeepSeek', model: process.env.LINKMIND_ALT_MODEL_ID},
@@ -213,6 +213,57 @@ async function delegate(page, model, {title, goal, response, args}) {
     await match(model, ['You are the user', title, 'workId'], text(model, '已接收委托'));
     const sent = await sendComplete(page, `请接单并作为持续委托独立跟进。事项标题请原样使用「${title}」。目标：${goal} 主助手只确认收单；事项里的追问和交付交给独立执行者。`);
     return sent.reply.turnId;
+}
+
+async function workerMemory(page, model, tag) {
+    assert(!live, 'The Worker race uses a controlled event schedule');
+    async function ownerAction(message, name, args) {
+        await control({action:'plan', model:model.model, actions:tool(model,name,args)});
+        await control({action:'plan', model:model.model, actions:text(model,'已处理。')});
+        const view=(await sendComplete(page,message)).view;
+        const result=view.tools.find(row=>row.tool===name);
+        assert.equal(result?.state,'SUCCEEDED', JSON.stringify(view.tools));
+        return result.receipt;
+    }
+    for (const revoked of [false,true]) {
+        const label=tag + (revoked ? '-撤权' : '-修订');
+        const title='核对收件安排'+label, eventKey='到件'+label;
+        const mainId=await main(page,model);
+        await delegate(page,model,{title,goal:'收到到件事件后，查获准的收件地点再交付。',
+            response:'wait_for_work_input',args:{question:null,eventKey}});
+        const work=await waitFor(async()=> (await works(page,mainId)).find(w=>w.title===title && w.state==='WAITING'),
+            'Worker did not wait');
+        await createChat(page,model);
+        const before='旧收件处'+label, after='新收件处'+label, secret='私人原因'+label;
+        const sentence=value=>'收件地点是'+value+'，原因是'+secret+'。';
+        const fact=value=>({statement:sentence(value),quote:sentence(value),fields:[{name:'place',text:value}]});
+        const saved=await ownerAction(sentence(before),'memory_save',fact(before));
+        const grant=await ownerAction('允许这个事项持续读取收件地点。','memory_grant',{
+            itemId:saved.itemId,expectedRevision:1,audienceId:work.id,field:'place',continuous:true,purpose:'work'});
+        await ownerAction(sentence(after),'memory_revise',{...fact(after),itemId:saved.itemId,expectedRevision:1});
+        if (revoked) await ownerAction('撤回这个事项的读取授权。','memory_revoke',{grantId:grant.grantId});
+        const wake='事件到达'+label;
+        await match(model,['You are the worker',title,wake],tool(model,'memory_get',{itemId:saved.itemId}));
+        await match(model,['You are the worker',title,wake],tool(model,'report_work',{text:revoked?'没有可用的收件地点。':after}));
+        await Promise.all([event(page,work.id,eventKey,label,wake),event(page,work.id,eventKey,label,wake)]);
+        const finished=await waitFor(async()=> (await works(page,mainId)).find(w=>w.id===work.id && w.deliveries.some(d=>d.kind==='RESULT')),
+            'Worker did not deliver');
+        assert.equal(finished.deliveries.filter(d=>d.kind==='RESULT').length,1);
+        assert.equal(sql(`select count(distinct turn_id) from delegated_work_input where work_id='${work.id}' and source_id='${label}'`),'1');
+        const records=await fetch(fixture+'/control/records',{headers:{authorization:'Bearer '+key}}).then(r=>r.json());
+        const payloads=records.filter(r=>r.kind==='model').map(r=>r.request).filter(r=>{
+            const context=JSON.stringify(r.input??r.messages);
+            return context.includes('You are the worker') && context.includes(wake);
+        });
+        assert(payloads.length>=2);
+        for (const request of payloads) {
+            const wire=JSON.stringify(request);
+            assert(!wire.includes(before) && !wire.includes(secret));
+            assert(!request.tools?.some(t=>(t.name??t.function?.name)==='memory_grant'));
+        }
+        assert.equal(payloads.some(r=>JSON.stringify(r.input??r.messages).includes(after)),!revoked);
+        report.push({model:model.model,check:'Worker memory after '+(revoked?'revocation':'revision'),work:work.id,requests:payloads.length});
+    }
 }
 
 async function delegation(page, model, tag) {
@@ -880,6 +931,12 @@ try {
         console.log(`Running delivery replay for ${model.provider} ${model.model}`);
         const tag = randomUUID().slice(0, 8);
         let page = await freshPage();
+        if (process.env.LINKMIND_REPLAY_PART === 'worker-memory') {
+            await workerMemory(page,model,tag);
+            console.log(JSON.stringify(report.filter(r=>r.model===model.model)));
+            await page.context().close();
+            continue;
+        }
         if (process.env.LINKMIND_REPLAY_PART === 'work-controls') {
             if (live) await workControlsLive(page, model, tag);
             else await workControls(page, model, tag);

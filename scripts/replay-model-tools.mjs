@@ -7,7 +7,9 @@ import {setTimeout as delay} from 'node:timers/promises';
 
 const require = createRequire(new URL('../frontend/package.json', import.meta.url));
 const {chromium} = require(process.env.LINKMIND_PLAYWRIGHT || 'playwright-core');
-const live = process.argv[2] === '--live';
+const memoryMode = ['--memory', '--memory-live'].includes(process.argv[2]);
+const qualityMode = process.argv[2] === '--memory-quality-live';
+const live = ['--live', '--memory-live', '--memory-quality-live'].includes(process.argv[2]);
 const models = [
     {provider: 'OpenAI', model: process.env.LINKMIND_MODEL_ID, responses: true},
     {provider: 'DeepSeek', model: process.env.LINKMIND_ALT_MODEL_ID, responses: false},
@@ -17,7 +19,8 @@ const fixture = process.env.LINKMIND_REPLAY_FIXTURE;
 const origin = {origin: web};
 const auth = {authorization: `Bearer ${process.env.LINKMIND_REPLAY_CONTROL_KEY}`};
 const tag = randomUUID().slice(0, 8);
-const owner = live ? 'model-check-a' : 'replay-a';
+const namespace = process.env.LINKMIND_REPLAY_NAMESPACE;
+const owner = (live ? 'model-check-' : 'replay-') + (namespace ? namespace + '-' : '') + 'a';
 const browser = await chromium.launch(process.env.LINKMIND_CHROMIUM ? {executablePath: process.env.LINKMIND_CHROMIUM} : {});
 const page = await browser.newPage({viewport: {width: 1100, height: 840}});
 
@@ -63,14 +66,14 @@ const payload = output => JSON.parse(output.output ?? output.content);
 
 async function allRequests() {
     if (!live) return (await fixtureRecords()).filter(record => record.kind === 'model').map(record => record.request);
-    const source = await readFile(process.env.LINKMIND_MODEL_TRACE, 'utf8');
+    const source = await readFile(process.env.LINKMIND_MODEL_TRACE, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; return ''; });
     return source.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
 }
 
-async function login() {
+async function login(account = owner, password = process.env.LINKMIND_REPLAY_PASSWORD_A) {
     await page.goto(web);
-    await page.getByLabel('身份').fill(owner);
-    await page.getByLabel('密码').fill(process.env.LINKMIND_REPLAY_PASSWORD_A);
+    await page.getByLabel('身份').fill(account);
+    await page.getByLabel('密码').fill(password);
     await page.getByRole('button', {name: '登录', exact: true}).click();
     await page.getByRole('button', {name: '私人助手', exact: true}).waitFor();
 }
@@ -107,8 +110,9 @@ async function turn(id) {
 async function terminal(id) {
     return until(async () => {
         const row = await turn(id);
-        return ['COMPLETED', 'FAILED', 'CANCELLED'].includes(row.turn.state) && row;
-    }, `Turn ${id} did not finish`);
+        const finished = ['COMPLETED', 'FAILED', 'CANCELLED'].includes(row.turn.state) || (qualityMode && row.turn.state === 'INTERRUPTED');
+        return finished && row;
+    }, `Turn ${id} did not finish`, (memoryMode || qualityMode) ? (live ? 1_860_000 : 65_000) : undefined);
 }
 
 async function completed(id) {
@@ -290,7 +294,9 @@ async function revokedAfterQueue({chat, initial, roomName, secondary, operationI
         const sent = (await allRequests()).find(request => hasText(request, after));
         assert(hasText(sent, initial));
         assert(!JSON.stringify(sent).includes(roomName));
-        assert.equal(sent.tools, undefined);
+        const declared = (sent.tools ?? []).map(tool => tool.name ?? tool.function?.name);
+        assert(!declared.includes('lookup_rooms') && !declared.includes('reserve_room'));
+        assert(declared.includes('memory_search'));
         const required = `[${tag}-required] 请用我选中的四点回执回复。`;
         await page.locator(`[data-operation-id="${operationId}"]`).getByRole('button', {name: '带入这条回执'}).click();
         const joined = await send(required);
@@ -502,6 +508,40 @@ async function noToolDecision(model) {
 
 try {
     await login();
+    if (qualityMode) {
+        const {replayMemoryQuality} = await import('./replay-memory-quality.mjs');
+        await replayMemoryQuality({models, owner, page, login, openChat, send, terminal, allRequests});
+    } else if (!live && memoryMode && process.env.LINKMIND_REPLAY_CASE === 'named-recovery') {
+        const {namedRecovery} = await import('./replay-memory-recovery.mjs');
+        await namedRecovery({models,page,openChat,send,plan,textReply,toolsReply,terminal});
+    } else if (!live && memoryMode && process.env.LINKMIND_REPLAY_CASE === 'read-budget') {
+        const {memoryReadBudget} = await import('./replay-memory-read-budget.mjs');
+        await memoryReadBudget({models,page,openChat,send,plan,textReply,toolsReply,terminal,allRequests,until,release});
+    } else if (memoryMode && process.env.LINKMIND_REPLAY_CASE === 'memory-latency') {
+        const {memoryLatency} = await import('./replay-memory-latency.mjs');
+        await memoryLatency({live,models,page,send,openChat,plan,textReply,toolsReply,terminal});
+    } else if (live && memoryMode && process.env.LINKMIND_REPLAY_CASE === 'menu-attribution') {
+        const {menuReplay}=await import('./replay-memory-menu.mjs');
+        await menuReplay({models,page,login,owner,openChat,send,terminal,allRequests,until});
+    } else if (!live && memoryMode && process.env.LINKMIND_REPLAY_CASE === 'memory-publication-recovery') {
+        const {publicationRecovery} = await import('./replay-memory-publication.mjs');
+        await publicationRecovery({page,web,model:models[0],openChat,send,terminal,allRequests,until,control,release,toolsReply,textReply});
+    } else if (live && memoryMode && process.env.LINKMIND_REPLAY_CASE === 'memory-publication') {
+        const {memoryPublication} = await import('./replay-memory-publication.mjs');
+        await memoryPublication({page,web,models,owner,login,openChat,send,terminal,allRequests,until});
+    } else if (live && memoryMode && process.env.LINKMIND_REPLAY_CASE === 'personal-learning') {
+        const {personalLearning} = await import('./replay-memory-learning.mjs');
+        await personalLearning({page, web, models, owner, login, openChat, choose, send, terminal, allRequests, until});
+    } else if (memoryMode) {
+        const {replayMemory} = await import('./replay-memory.mjs');
+        await replayMemory({live, models, tag, page, web, openChat, choose, send, completed, allRequests, until,
+            plan, toolsReply, textReply, messagesFor, owner, login, terminal});
+    } else await replayRoomTools();
+} finally {
+    await browser.close();
+}
+
+async function replayRoomTools() {
     const first = await correction(models[0], models[1], 8, 'a');
     await correction(models[1], models[0], 6, 'b');
     if (live) {
@@ -521,6 +561,4 @@ try {
         await mkdir(process.env.LINKMIND_REPLAY_ARTIFACTS, {recursive: true});
         await page.screenshot({path: `${process.env.LINKMIND_REPLAY_ARTIFACTS}/tool-conversation.png`});
     }
-} finally {
-    await browser.close();
 }

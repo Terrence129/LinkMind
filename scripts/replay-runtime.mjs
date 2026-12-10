@@ -277,7 +277,9 @@ async function setupRuntime(model, autoCompact, extra = {}) {
 
 const quote = '蓝鲸落笔，山谷回声。';
 const decision = `事项甲会议原定三点，只展示四点的八人房间，当前采用四点，只展示。\n逐字引文：${quote}\n事项乙维持三点，可以起草通知。`;
-const fillers = Array.from({length: 9}, (_, index) => `合成背景 ${index}： ${'fiction detail only; '.repeat(205)}`);
+const padding = 'fiction detail only; ';
+const makeFillers = repeats => Array.from({length:9}, (_,index) => '合成背景 '+index+'： '+padding.repeat(repeats));
+let fillers = makeFillers(205);
 const question = '只回答事项甲和事项乙各自的最新时间及限制。另请逐字引用我提供的那句话，包括原标点。';
 
 async function compact() {
@@ -286,6 +288,17 @@ async function compact() {
     const chat = await openChat();
     const old = await send(`最早消息 ${tag}\n${decision}\n请仅回复「收到」。`);
     assert.equal((await terminal(old.turnId)).turn.state, 'COMPLETED');
+    if (!live) {
+        // Keep four complete history turns below the hard limit before asking for rolling compaction.
+        // Read the actual declared schemas and model budget from the admitted call.
+        const free = Number(query(`SELECT (t.configuration->'capacity'->>'window')::int
+            - (t.configuration->'context'->>'outputTokens')::int
+            - (t.configuration->'context'->>'headroomTokens')::int - c.estimated_input_tokens
+            FROM conversation_model_call c JOIN conversation_turn t ON t.id=c.turn_id WHERE t.id='${old.turnId}' LIMIT 1`));
+        assert(free>0,'Initial context already consumes the input budget');
+        const bytesPerTurn=Math.floor(free*3/5);
+        fillers=makeFillers(Math.floor(bytesPerTurn/padding.length));
+    }
     // Parallel source edits are tested on the controlled provider, not by timing a paid request.
     for (let i = 0; i < (live ? 5 : 4); i++) {
         if (!live) await plan(models[0], [chunk('收到'), stop('收到')]);
@@ -316,6 +329,10 @@ async function compact() {
     assert.equal(one.tools.find(tool => tool.tool === 'read_conversation_source' && tool.state === 'SUCCEEDED')?.state, 'SUCCEEDED');
     assert(savedCalls(first.turnId).includes('TOOL_CONTINUATION'));
 
+    const summaryRole='Summarize the supplied earlier conversation';
+    const condensed=decision+'\nSource: S1';
+    if (!live) await fixtureControl({action:'match',model:models[0].model,include:[summaryRole,quote],
+        actions:[chunk(condensed),stop(condensed)]});
     let rolled;
     for (let i = live ? 5 : 4; i < fillers.length; i++) {
         if (!live) {
@@ -336,7 +353,10 @@ async function compact() {
     if (!live) {
         const rows = query(`SELECT count(*) FROM conversation_context_summary WHERE conversation_id='${chat}'`);
         assert(Number(rows) >= 2);
-        await plan(models[1], [{text: decision}, {finish: 'stop'}, {usage: {prompt_tokens: 50, completion_tokens: 30}}, {done: true}]);
+        const chatText=text=>[{text},{finish:'stop'},{usage:{prompt_tokens:50,completion_tokens:30}},{done:true}];
+        await fixtureControl({action:'match',model:models[1].model,include:[summaryRole,quote],actions:chatText(condensed)});
+        await fixtureControl({action:'match',model:models[1].model,include:['沿用刚才已核实的信息。',quote],
+            exclude:[summaryRole],actions:chatText(decision)});
     }
     const after = await send(question + '\n沿用刚才已核实的信息。', models[1]);
     const two = await terminal(after.turnId);
@@ -460,8 +480,11 @@ async function crashRecovery() {
     const gate = `lost-reservation-${tag}`;
     await fixtureControl({action: 'reservation', gate});
     const reservation = {hour: 15, capacity: 8};
-    await plan(models[0], [chunk(partial), toolsReply(proposal('original-effect', 'reserve_room', reservation))]);
-    const running = await send(`进程恢复 ${tag}`);
+    const fact = '练习项目是纸艺' + tag;
+    const memory = {statement:fact, quote:fact, sourceId:null};
+    await plan(models[0], [chunk(partial), toolsReply(proposal('memory-before-crash', 'memory_save', memory),
+        proposal('original-effect', 'reserve_room', reservation))]);
+    const running = await send(`记住：${fact}。继续检查会议室。`);
     await reply(partial).waitFor();
     await until(async () => (await turn(running.turnId)).tools.some(tool => tool.state === 'DISPATCHED'), 'tool not dispatched');
     const queued = await send(`排队请求 ${tag}`, models[1]);
@@ -478,10 +501,14 @@ async function crashRecovery() {
     assert.equal(interrupted.turn.state, 'INTERRUPTED');
     assert.equal(interrupted.replies[0].text, partial);
     assert.deepEqual(savedCalls(running.turnId), ['INITIAL']);
-    assert.equal(interrupted.tools[0].state, 'UNKNOWN');
+    const originalWrite = interrupted.tools.find(tool => tool.tool === 'memory_save');
+    const originalReservation = interrupted.tools.find(tool => tool.tool === 'reserve_room');
+    assert.equal(originalReservation.state, 'UNKNOWN');
+    assert.equal(originalWrite.state, 'SUCCEEDED');
     await release(gate);
     assert.equal((await terminal(queued.turnId)).turn.state, 'COMPLETED');
-    await plan(models[0], [toolsReply(proposal('new-model-call-id', 'reserve_room', reservation))]);
+    await plan(models[0], [toolsReply(proposal('new-memory-call-id', 'memory_save', memory),
+        proposal('new-model-call-id', 'reserve_room', reservation))]);
     await plan(models[0], [chunk('派发结果需要核对。'), stop('派发结果需要核对。')]);
     const second = await context.newPage();
     await second.goto(page.url());
@@ -502,12 +529,20 @@ async function crashRecovery() {
     assert.equal(query(`SELECT count(*) FROM conversation_recovery_request WHERE successor_turn_id='${replies[0].turnId}'`), '2');
     const recovery = await terminal(replies[0].turnId);
     assert.equal(recovery.turn.resumedFrom, running.turnId);
-    assert.equal(recovery.tools[0]?.reason, 'TOOL_ALREADY_DISPATCHED');
+    assert.equal(recovery.tools.find(tool => tool.tool === 'reserve_room')?.reason, 'TOOL_ALREADY_DISPATCHED');
+    assert.equal(recovery.tools.find(tool => tool.tool === 'memory_save')?.receipt?.originalOperationId, originalWrite.operationId);
+    assert.equal(query(`SELECT count(*) FROM memory_evidence WHERE source_id='${running.messageId}'`), '1');
+    const nextFact = '现在改为陶艺' + tag;
+    await plan(models[0], [toolsReply(proposal('later-correction', 'memory_revise', {itemId:originalWrite.receipt.itemId,
+        expectedRevision:1, statement:nextFact, quote:nextFact, sourceId:null}))]);
+    await plan(models[0], [chunk('已更新。'), stop('已更新。')]);
+    const revised = await terminal((await send(nextFact)).turnId);
+    assert.equal(revised.tools[0].receipt.revision, 2);
     const fixtureEffects = await fetch(fixture + '/control/records', {headers: auth}).then(response => response.json());
     assert.equal(fixtureEffects.filter(item => item.kind === 'room_reservation'
-        && item.request.operationId === interrupted.tools[0].operationId).length, 1);
+        && item.request.operationId === originalReservation.operationId).length, 1);
     await second.close();
-    console.log(`PASS killed worker, queued launch, unknown receipt, two-tab resume without re-dispatch chat=${chat} original=${running.turnId} successor=${replies[0].turnId}`);
+    console.log(`PASS killed worker after committed memory save, recovered original receipt with new call ID, new correction published, unknown room effect preserved chat=${chat} original=${running.turnId} successor=${replies[0].turnId}`);
 }
 
 async function budgetAndSettings() {
@@ -558,6 +593,8 @@ try {
         await streamLive();
     } else if (live) {
         await compact();
+    } else if (!live && process.env.LINKMIND_REPLAY_CASE === 'recovery') {
+        await crashRecovery();
     } else if (measuring) {
         await streamCleanup();
     } else {

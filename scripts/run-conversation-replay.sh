@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 root=$(pwd)
 mode=${1:---text}
 case "$mode" in
-    --text|--tools|--live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live) ;;
-    *) printf 'Usage: %s [--text|--tools|--live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live]\n' "$0" >&2; exit 2 ;;
+    --text|--tools|--live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live|--memory|--memory-live|--memory-quality-live) ;;
+    *) printf 'Usage: %s [--text|--tools|--live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live|--memory|--memory-live|--memory-quality-live]\n' "$0" >&2; exit 2 ;;
 esac
 if ! node scripts/replay-conversations.mjs --check-browser; then
     printf 'Replay requires Playwright and Chromium. From any directory, run:\n' >&2
@@ -67,10 +67,20 @@ for port in $ports; do
         exit 1
     fi
 done
-(cd backend && ./mvnw verify) > "$logs/build.log" 2>&1 || {
-    cat "$logs/build.log" >&2
-    exit 1
-}
+replay_jar=${LINKMIND_REPLAY_JAR:-}
+if [ "$mode" = --memory-quality-live ]; then replay_jar=${replay_jar:-${LINKMIND_QUALITY_JAR:-}}; fi
+if [ "${LINKMIND_REPLAY_CASE:-}" = memory-latency ] && [ -n "${LINKMIND_LATENCY_BASELINE_JAR:-}" ]; then
+    : "${LINKMIND_LATENCY_SCHEMA:?Use the isolated latency schema}"
+    replay_jar=$LINKMIND_LATENCY_BASELINE_JAR
+fi
+if [ -n "$replay_jar" ]; then
+    test -r "$replay_jar" || { echo "Cannot read replay jar" >&2; exit 1; }
+else
+    (cd backend && ./mvnw verify) > "$logs/build.log" 2>&1 || {
+        cat "$logs/build.log" >&2
+        exit 1
+    }
+fi
 if [ ! -f frontend/node_modules/vite/bin/vite.js ]; then
     printf 'Install frontend dependencies with (cd frontend && npm ci).\n' >&2
     exit 1
@@ -85,7 +95,12 @@ start() {
 }
 
 jar="$logs/linkmind-backend.jar"
-cp "$root/backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar" "$jar"
+if [ -n "$replay_jar" ]; then
+    cp "$replay_jar" "$jar"
+    shasum -a 256 "$jar" > "$logs/backend.sha256"
+else
+    cp "$root/backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar" "$jar"
+fi
 export LINKMIND_MODEL_URL="$LINKMIND_REPLAY_FIXTURE/v1/chat/completions"
 export LINKMIND_MODEL_PROTOCOL=compatible-text
 export LINKMIND_MODEL_PROVIDER=fixture
@@ -99,7 +114,12 @@ export LINKMIND_ALT_MODEL_KEY="$LINKMIND_MODEL_KEY"
 export LINKMIND_STREAM_IDLE_SECONDS=18
 export LINKMIND_TOOL_FIXTURE_ORIGIN=''
 profile=replay
-if [ "$mode" = --tools ] || [ "$mode" = --live ] || [ "$mode" = --runtime ] || [ "$mode" = --compact-live ] || [ "$mode" = --delivery ] || [ "$mode" = --delivery-live ] || [ "$mode" = --inflight ] || [ "$mode" = --inflight-live ]; then
+export LINKMIND_DREAMING_ENABLED=${LINKMIND_DREAMING_ENABLED:-false}
+if [ "$mode" = --memory ] || [ "$mode" = --memory-live ] || [ "$mode" = --memory-quality-live ] || [ "${LINKMIND_REPLAY_PART:-}" = worker-memory ]; then
+    export LINKMIND_REPLAY_NAMESPACE=$(node -e 'console.log(crypto.randomUUID())')
+fi
+if [ "$mode" = --memory-live ] || [ "$mode" = --memory-quality-live ]; then export LINKMIND_DREAMING_ENABLED=true; fi
+if [ "$mode" = --memory ] || [ "$mode" = --memory-live ] || [ "$mode" = --memory-quality-live ] || [ "$mode" = --tools ] || [ "$mode" = --live ] || [ "$mode" = --runtime ] || [ "$mode" = --compact-live ] || [ "$mode" = --delivery ] || [ "$mode" = --delivery-live ] || [ "$mode" = --inflight ] || [ "$mode" = --inflight-live ]; then
     export LINKMIND_TOOL_FIXTURE_ORIGIN="$LINKMIND_REPLAY_FIXTURE"
     export LINKMIND_MODEL_REASONING_EFFORTS=low,medium,high,xhigh,max
     export LINKMIND_ALT_MODEL_REASONING_EFFORTS=none,low,high,max
@@ -111,10 +131,13 @@ if [ "$mode" = --tools ] || [ "$mode" = --live ] || [ "$mode" = --runtime ] || [
     export LINKMIND_MAX_STEPS=8
     export LINKMIND_TURN_TIMEOUT_SECONDS=12
 fi
+if [ "$mode" = --memory ]; then
+    export LINKMIND_TURN_TIMEOUT_SECONDS=60
+fi
 if [ "$mode" = --delivery ] && [ "${LINKMIND_REPLAY_PART:-}" = work-controls ]; then
     export LINKMIND_TURN_TIMEOUT_SECONDS=75 LINKMIND_STREAM_IDLE_SECONDS=75
 fi
-if [ "$mode" = --live ] || [ "$mode" = --compact-live ] || [ "$mode" = --delivery-live ] || [ "$mode" = --inflight-live ]; then
+if [ "$mode" = --memory-live ] || [ "$mode" = --memory-quality-live ] || [ "$mode" = --live ] || [ "$mode" = --compact-live ] || [ "$mode" = --delivery-live ] || [ "$mode" = --inflight-live ]; then
     : "${OPENAI_API_KEY:?Set OPENAI_API_KEY}"
     : "${DEEPSEEK_API_KEY:?Set DEEPSEEK_API_KEY}"
     : "${LINKMIND_OPENAI_MODEL:?Set LINKMIND_OPENAI_MODEL}"
@@ -131,6 +154,14 @@ if [ "$mode" = --live ] || [ "$mode" = --compact-live ] || [ "$mode" = --deliver
     export LINKMIND_MODEL_TRACE="$logs/model-requests.ndjson"
 fi
 
+if [ "$mode" = --memory-live ]; then
+    # Lifecycle uses the product's configured step, wall-clock and idle defaults.
+    unset LINKMIND_MAX_STEPS LINKMIND_TURN_TIMEOUT_SECONDS LINKMIND_STREAM_IDLE_SECONDS
+fi
+if [ "${LINKMIND_REPLAY_CASE:-}" = memory-latency ]; then
+    export LINKMIND_DREAMING_ENABLED=${LINKMIND_LATENCY_DREAMING:-false}
+    if [ -n "${LINKMIND_LATENCY_BASELINE_JAR:-}" ]; then unset LINKMIND_REPLAY_NAMESPACE; fi
+fi
 if [ "$mode" = --delivery-live ]; then
     export LINKMIND_REPLAY_EOF_MARKER="接续-$(openssl rand -hex 10)"
 fi

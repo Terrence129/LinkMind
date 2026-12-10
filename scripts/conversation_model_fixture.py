@@ -77,19 +77,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(self.replay.records)
 
     def ws_message(self):
-        header = self.rfile.read(2)
-        if len(header) != 2 or header[0] != 0x81 or not header[1] & 0x80:
-            raise ValueError("expected a masked WebSocket message")
-        size = header[1] & 127
-        if size == 126:
-            size = struct.unpack("!H", self.rfile.read(2))[0]
-        elif size == 127:
-            size = struct.unpack("!Q", self.rfile.read(8))[0]
-        if size > 1_000_000:
-            raise ValueError("WebSocket fixture message too large")
-        mask = self.rfile.read(4)
-        payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(self.rfile.read(size)))
-        return json.loads(payload)
+        payload = bytearray()
+        expected_opcode = 1  # Text starts the message; subsequent frames are continuations.
+        while True:
+            header = self.rfile.read(2)
+            if len(header) != 2 or header[0] & 0x7f != expected_opcode or not header[1] & 0x80:
+                raise ValueError("unexpected WebSocket fixture frame")
+            size = header[1] & 127
+            if size == 126:
+                size = struct.unpack("!H", self.rfile.read(2))[0]
+            elif size == 127:
+                size = struct.unpack("!Q", self.rfile.read(8))[0]
+            if len(payload) + size > 1_000_000:
+                raise ValueError("WebSocket fixture message too large")
+            mask = self.rfile.read(4)
+            frame = self.rfile.read(size)
+            if len(mask) != 4 or len(frame) != size:
+                raise ValueError("incomplete WebSocket fixture frame")
+            payload.extend(byte ^ mask[index % 4] for index, byte in enumerate(frame))
+            if header[0] & 0x80:
+                return json.loads(payload)
+            expected_opcode = 0
 
     def ws_event(self, kind, **payload):
         data = json.dumps({"type": kind, **payload}).encode()
@@ -114,6 +122,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.replay.record("socket_create", original)
             mode = original["input"][-1]["content"]
             self.ws_event("response.created", response={"id": "resp_initial"})
+            if mode.startswith("clean-retry-"):
+                self.ws_event("response.output_text.delta", delta="已根据当前资料继续。")
+                self.ws_event("response.completed", response={"id": "resp_initial", "status": "completed", "output": []})
+                return
             self.ws_event("response.reasoning_summary_text.delta", item_id="rs_initial", summary_index=0,
                           delta="受控思考片段")
             steer = self.ws_message()
@@ -126,6 +138,8 @@ class Handler(BaseHTTPRequestHandler):
             if "native-drop" in mode:
                 return
             if "native-tool" in mode:
+                if "memory-pending" in mode and not self.replay.wait(mode):
+                    return
                 call = {"id": "fc_stale", "type": "function_call", "name": "lookup_rooms",
                         "call_id": "call_stale", "arguments": '{"hour":15,"seats":4}'}
                 self.ws_event("response.completed", response={"id": "resp_initial", "status": "completed", "output": [call]})
@@ -194,16 +208,28 @@ class Handler(BaseHTTPRequestHandler):
             plans = self.replay.plans[body["model"]]
             rules = self.replay.rules[body["model"]]
             serialized = json.dumps(body, ensure_ascii=False)
+            messages = body.get("messages", body.get("input", []))
             rule = next((rule for rule in rules
                          if all(term in serialized for term in rule["include"])
                          and not any(term in serialized for term in rule.get("exclude", []))), None)
             if rule:
                 rules.remove(rule)
-            actions = rule["actions"] if rule else plans.popleft() if plans else (self.responses_default(body) if self.path == "/v1/responses" else [
-                {"text": "本机回放收到："}, {"delay": 0.9},
-                {"text": body["messages"][-1]["content"]},
-                {"finish": "stop"}, {"usage": {"prompt_tokens": 4, "completion_tokens": 3}}, {"done": True},
-            ])
+                actions = rule["actions"]
+            elif messages and "Independently check each proposed memory" in str(messages[0].get("content", "")):
+                # A distinct background model call; it must never consume a foreground turn plan.
+                data = json.loads(messages[-1]["content"])
+                value = json.dumps({"checks": [{"id": row["id"], "supported": True,
+                    "parts": [{"detail": row["statement"], "quote": row["quotes"][0]}]} for row in data]})
+                if self.path == "/v1/responses":
+                    actions = self.responses_default({"input": [{"role": "user", "content": value}]})
+                else:
+                    actions = [{"text": value}, {"finish": "stop"}, {"done": True}]
+            else:
+                actions = plans.popleft() if plans else (self.responses_default(body) if self.path == "/v1/responses" else [
+                    {"text": "本机回放收到："}, {"delay": 0.9},
+                    {"text": body["messages"][-1]["content"]},
+                    {"finish": "stop"}, {"usage": {"prompt_tokens": 4, "completion_tokens": 3}}, {"done": True},
+                ])
         if actions and "http_status" in actions[0]:
             self.send_json({"error": "fixture error"}, actions[0]["http_status"])
             return

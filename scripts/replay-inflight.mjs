@@ -418,6 +418,57 @@ async function nativeThinking(model) {
     }
 }
 
+// Read the private material through HTTP, then switch this same conversation
+// to the socket route. The original socket receives an authorized reply in its history.
+async function nativeMemoryRevocation(model) {
+    const httpModel=models[1];
+    async function tool(page, text, name, args, response) {
+        const id=tag();
+        await control({action:'plan',model:httpModel.model,actions:[
+            {event:{choices:[{delta:{tool_calls:[{index:0,id,type:'function',function:{name,arguments:JSON.stringify(args)}}]},
+                finish_reason:'tool_calls'}]}},{done:true}]});
+        await control({action:'plan',model:httpModel.model,actions:answer(httpModel,response)});
+        return state(page,(await send(page,text)).receipt.turnId,'COMPLETED');
+    }
+    const records=async ()=>(await fetch(fixture+'/control/records',{headers:controlHeaders})).json();
+    for(const pending of [false,true]){
+        const source=await open(httpModel);
+        const page=await open(httpModel);
+        const identifier=tag();
+        const secret='墨竹'+identifier;
+        const mode=(pending?'native-tool-memory-pending-':'native-memory-before-')+identifier;
+        const change='clean-retry-'+identifier;
+        try {
+            const saved=await tool(source,secret,'memory_save',{statement:secret,quote:secret,sourceId:null},'已记住。');
+            const itemId=saved.tools[0].receipt.itemId;
+            await tool(page,'找回原先的名字。','memory_get',{itemId},secret);
+            await page.getByLabel('模型',{exact:true}).selectOption({label:model.provider+' · '+model.model});
+            const first=await send(page,mode);
+            await waitFor(async()=>(await records()).some(r=>r.kind==='socket_create' &&
+                r.request.input.at(-1)?.content===mode && JSON.stringify(r.request).includes(secret)), 'initial socket contains authorized material');
+            const checkpoint=(await records()).length;
+            if(pending) {
+                await send(page,change,'当轮改向');
+                await waitFor(async()=>(await records()).slice(checkpoint).some(r=>r.kind==='socket_steer'),'steer delivered before grant change');
+            }
+            await tool(source,'忘掉刚才的名字。','memory_forget',{itemId},'已停用。');
+            if(pending) await release(mode);
+            else await send(page,change,'当轮改向');
+            await state(page,first.receipt.turnId,'COMPLETED');
+            const after=(await records()).slice(checkpoint);
+            assert.equal(after.filter(r=>r.kind==='socket_steer').length,pending?1:0);
+            assert(!after.some(r=>r.kind==='socket_required_input'));
+            const rebuilt=after.find(r=>r.kind==='socket_create' && r.request.input.at(-1)?.content===change);
+            assert(rebuilt && !rebuilt.request.previous_response_id && !JSON.stringify(rebuilt.request).includes(secret));
+            console.log('PASS memory revocation before',pending?'pending tool frame':'steer frame','rebuilt clean socket request',first.receipt.turnId);
+        } finally {
+            if(pending) await release(mode);
+            await source.close();
+            await page.close();
+        }
+    }
+}
+
 async function liveEfforts(model) {
     const page = await open(model, true, 390);
     const picker = page.getByLabel('思考强度', {exact: true});
@@ -490,9 +541,10 @@ async function thinkingLive(model) {
 }
 
 try {
+    if (process.env.LINKMIND_REPLAY_CASE === 'native-memory') await nativeMemoryRevocation(models[0]);
     if (process.env.LINKMIND_REPLAY_CASE === 'native-thinking') await nativeThinking(models[0]);
     for (const [index, model] of models.entries()) {
-        if (process.env.LINKMIND_REPLAY_CASE === 'native-thinking') break;
+        if (['native-thinking','native-memory'].includes(process.env.LINKMIND_REPLAY_CASE)) break;
         if (live && process.env.LINKMIND_REPLAY_CASE === 'efforts') {
             await liveEfforts(model);
             continue;
@@ -510,7 +562,7 @@ try {
         await steerAndQueue(model, !live && index === 1);
         await interrupt(model, !live && index === 1);
     }
-    if (!live && !['thinking', 'native-thinking'].includes(process.env.LINKMIND_REPLAY_CASE)) await steerDuringTool(models[0]);
+    if (!live && !['thinking', 'native-thinking','native-memory'].includes(process.env.LINKMIND_REPLAY_CASE)) await steerDuringTool(models[0]);
 } finally {
     await browser.close();
 }
