@@ -25,6 +25,7 @@
     - [Dots 行为与事项控制](#dots-行为与事项控制)
 - [2 谁决定下一步做什么](#2-谁决定下一步做什么)
   - [2.1 执行可以持续多久，预算用完怎么办](#21-执行可以持续多久预算用完怎么办)
+  - [2.2 选择思考强度与查看思考进度](#22-选择思考强度与查看思考进度)
 - [3 双模型如何共用历史并完成工具往返](#3-双模型如何共用历史并完成工具往返)
   - [3.1 历史太长时怎样组装和压缩上下文](#31-历史太长时怎样组装和压缩上下文)
 - [4 停止、断线或进程退出后怎样续聊](#4-停止断线或进程退出后怎样续聊)
@@ -40,7 +41,7 @@ flowchart TD
   A --> T[保存独立消息，归入当前执行或创建下一轮]
   T --> R[每步按序接收跟进，检查取消与预算]
   R --> P[通过选定适配器请求模型]
-  P -.->|文本增量经执行器保存并推送| U
+  P -.->|正文与可见思考分别保存并推送| U
   P --> D{完整响应含工具提议吗}
   D -->|正常结束且只有回答或追问| C{终态提交前还有跟进吗}
   C -->|有| R
@@ -53,7 +54,7 @@ flowchart TD
   B -->|携带结果继续| R
 ```
 
-实线表示正常执行与工具往返，虚线表示用户在模型响应完成前看到的文字。模型先说“我来查一下”再提出调用时，页面可以显示这句话，执行器仍会等待实际回执。模型若只问“你指的是哪场会议？”，若收尾时没有新输入，这句追问就是本轮的最终回复。[后端边界](../backend-architecture.md#一轮对话怎么走)
+实线表示正常执行与工具往返，虚线表示用户在模型响应完成前看到的正文和思考进度。模型先说“我来查一下”再提出调用时，页面可以显示这句话，执行器仍会等待实际回执。模型若只问“你指的是哪场会议？”，若收尾时没有新输入，这句追问就是本轮的最终回复。[后端边界](../backend-architecture.md#一轮对话怎么走)
 
 | Spring Boot 后端职责 | 拥有的数据与执行决定 |
 | --- | --- |
@@ -156,7 +157,7 @@ flowchart LR
 
 #### 在途消息的产品目标
 
-普通聊天和持续助手在生成回复或调用工具时，用户应能决定新消息何时生效。同一条新消息可以是对当前工作的纠正、当前任务完成后的下一项工作，或停止旧轮后立即开始的新要求。页面应明确告诉用户新消息已收到、正在等待当轮接收、已进入后续队列，或正在确认停止和发送。
+普通聊天和持续助手在思考、生成回复或调用工具时，用户应能决定新消息何时生效。同一条新消息可以是对当前工作的纠正、当前任务完成后的下一项工作，或停止旧轮后立即开始的新要求。页面应明确告诉用户新消息已收到、正在等待当轮接收、已进入后续队列，或正在确认停止和发送。思考阶段的显示、强度生效及投递细节见[第 2.2 题](#22-选择思考强度与查看思考进度)。
 
 | 用户选择 | 要解决的问题 | 可观察结果 |
 | --- | --- | --- |
@@ -196,7 +197,7 @@ LinkMind 可保留同一个 `turnId`，将模型响应 ID、改向收件和实�
 
 | 操作 | LinkMind 执行语义 |
 | --- | --- |
-| 当轮改向 | 采用文档中的 HTTP/SSE 快速改向路径。借鉴 FreeHand 的持久收件和后继响应边界，每条改向按消息 ID 保存，从原轮中止截止序号更早的模型请求。旧请求以 `STEERED` 收尾，已显示的正文留在上下文，新请求仍使用原 `turnId` 和原模型。已经派发的工具先结算，回执随新要求进入下一模型步骤。若提交前目标已结束，新消息独立排队。FreeHand 的 Responses WebSocket 原生链路保留为可选传输方案。 |
+| 当轮改向 | 采用文档中的 HTTP/SSE 快速改向路径。借鉴 FreeHand 的持久收件和后继响应边界，每条改向按消息 ID 保存，从原轮中止截止序号更早的模型请求。旧请求以 `STEERED` 收尾，已显示的正文留在上下文，新请求仍使用原 `turnId` 和原模型。已经派发的工具先结算，回执随新要求进入下一模型步骤。若提交前目标已结束，新消息独立排队。支持原生改向的 OpenAI 路由见[第 2.2 题增量设计](#22-选择思考强度与查看思考进度)。 |
 | 排队发送 | 复用 DeepSeek Harness 的 `next-turn` 语义，每项都有独立轮次，即使继续选同一模型。待发消息可编辑、上下移动或撤回。同一会话锁裁定操作和领取的胜者，版本与相邻消息 ID 拦住过期操作。事件序号保持不变，后来启动的轮次按实际执行顺序读取之前的对话。排队内容在被领取前不会影响当前步骤的工具授权。 |
 | 打断后发送 | 沿用 OpenClaw 的精确运行目标和先保存可见前缀，以及 DeepSeek Harness 的保留收件箱和等待旧执行收尾。停止与新消息登记在同一事务提交，重试返回同一消息和轮次。已有待发项按队列顺序领取。旧轮已结束时，提交的新消息独立排队，其他正在运行的轮次继续。 |
 
@@ -262,6 +263,40 @@ Dots 的公开示例显示，用户可在比较场地的工作进行中补充预
 **生效顺序。** 后端内置值 → 环境变量 → 本人保存的界面配置。两个入口共用本人默认值；执行配置在新 turnId 开始时快照，刷新、在途跟进或修改设置均不重置。界面提供“恢复部署默认”。后端同样校验范围，非法部署值启动时报明配置名，非法界面值拒绝保存且保留旧值。配置默认值和 UI 区间是本项目的部署契约，未做真实负载校准。
 
 **完成标准。** 用低上限强制覆盖边界：同一 turnId 连收两次跟进后步数不重置；模拟摘要耗尽费用，抓取厂商端请求，确认摘要后的主请求数为零；让流保持连接却停止输出，页面最终显示超时并保留已有文本；一批工具超过并发上限时检查同时在途的数量。到限后刷新能读回终态和已完成回执。FreeHand 的费用测试让摘要花费触及上限，再断言循环返回 stopped_max_cost，可移植这一断言并增加 LinkMind 的页面及持久记录检查。[摘要费用测试](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/tests/test_compaction.py#L292-L301)
+
+### 2.2 选择思考强度与查看思考进度
+
+普通聊天、私人助手主聊天和独立事项采用相同的交互。用户发送前可以选择思考强度。运行中可以展开思考、查看工具进度，并随时选择当轮改向、排队发送或打断后发送。普通聊天的强度和投递参照 ChatGPT 与 Codex，独立事项的进度与定向控制对标 Dots，思考预览与历史衔接参考 OpenClaw。Dots 公开资料确认了事项进度和运行中补充指令，主聊天的推理展示及原模型流生效时点尚未披露。 [ChatGPT 思考强度](https://help.openai.com/en/articles/20001354-gpt-6-and-other-models-in-chatgpt#choose-a-thinking-level) · [Codex 改向与排队](https://learn.chatgpt.com/docs/prompting#steering-and-queuing) · [Dots 事项进度](https://learn.chatgpt.com/docs/dots/tasks-and-memory#assigned-work) · [OpenClaw 思考展示](https://docs.openclaw.ai/tools/thinking#reasoning-visibility-reasoning)
+
+**当前核查。** DeepSeek 官方路由显式开启思考，保留工具续接所需的 `reasoning_content`。此前从正常私人助手页面发起的真实回放中，DeepSeek V4 Pro 的轮次 `b64ee47d` 首次调用报告了 294 个推理 token。OpenAI Responses 请求由模型决定默认强度，演示库已有 GPT‑6.2 Astra 报告非零推理 token 的调用。V10 和 V11 在该基础上增加了可选强度、独立思考区和改向的受理记录。页面按实际模型事件区分等待、思考、工具和正文。 [模型路由](../../backend/src/main/java/com/linkmind/model/ModelCatalog.java#L85-L88) · [DeepSeek 流处理](../../backend/src/main/java/com/linkmind/model/ChatProtocol.java#L106-L109) · [OpenAI 请求构造](../../backend/src/main/java/com/linkmind/model/ResponsesProtocol.java#L26-L47) · [既有真实回放](02-conversation-implementation.md#事项控制回放)
+
+#### 思考强度怎样选择和生效
+
+在发送框的模型选择旁显示当前强度，切换模型时更新可选档位。「默认」沿用该路由的既有默认。服务端按提供方、模型及接入方式返回可选档位，校验提交值并保存到轮次快照；能力未确认的自定义端点只提供默认。Superagent 的 `ModelField` 从当前模型读取 `reasoning.efforts`，DeepSeek Harness 校验选项再序列化。LinkMind 直接复用轮次配置快照，旧轮缺少强度字段时按原配置读取。 [Superagent 选择控件](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/client/settings-kit.tsx#L71-L102) · [Harness 强度校验](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/llm/llm-deepseek/src/serialize.ts#L147-L156) · [LinkMind 轮次配置](../../backend/src/main/java/com/linkmind/conversation/RuntimeSettings.java#L75-L86)
+
+| 模型和路由 | 页面档位 | 模型请求 |
+| --- | --- | --- |
+| OpenAI GPT‑6.2 Astra / Sol，Responses | 默认、低、中、高、很高、最高 | 显式档位写入 `reasoning.effort`，依次为 `low`、`medium`、`high`、`xhigh`、`max`。这两个型号拒绝 `none`。 [OpenAI 强度协议](https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort) · [FreeHand 请求构造](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/src/freehand/runtime/providers.py#L304-L319) |
+| OpenAI GPT‑6 Luna 等支持关闭的型号，Responses | 默认、该型号支持的档位及关闭 | 关闭发送 `reasoning.effort: "none"`。 [GPT‑6 Luna 模型说明](https://developers.openai.com/api/docs/models/gpt-6-luna) |
+| DeepSeek V4 Pro / Flash，Chat Completions | 默认、关闭、低、高、最高 | 关闭发送 `thinking.type: "disabled"`。显式开启发送 `thinking.type: "enabled"`，以及顶层 `reasoning_effort` 的 `low`、`high` 或 `max`。官方默认是高。上游把 `medium`、`high`、`xhigh` 映射到同一个高档，页面只给一个「高」。 [DeepSeek 强度协议](https://api-docs.deepseek.com/guides/thinking_mode/#thinking-mode-toggle-and-effort-control) · [FreeHand 字段映射](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/src/freehand/runtime/providers.py#L672-L686) |
+
+当轮改向沿用原轮模型和强度，工具续接也沿用该快照。排队发送在提交时保存档位，打断后发送用本次新选的档位。待发项转成当轮改向时，界面提示将沿用目标轮的模型和强度。每个事项可单独设置下一轮的强度，后续事件唤醒使用该事项的设置。修改甲的设置只影响甲的新轮，已排队或已运行的轮次按各自快照执行。Superagent 在创建独立会话时写入角色配置，Hermes 按子 Agent 自己的配置解析强度。 [Superagent 角色初始化](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/role-models.ts#L14-L43) · [Hermes 子 Agent 强度](https://github.com/NousResearch/hermes-agent/blob/de69cdd79603bfeebed126d87c546e09e6011066/agent/subagents/config.py#L561-L586)
+
+#### 思考、工具和正文怎样展示
+
+- **按真实事件显示。** 发出请求后先显示「等待模型」。收到原生推理信号后出现可展开的「正在思考」，工具运行与正文各自显示。一次轮次可以在工具前后出现多段思考。模型未提供信号时沿用已知状态。DeepSeek Harness 把推理和正文解析成独立事件，LinkMind 在现有模型流和 SSE 上采用相同的区分。 [Harness 流事件转换](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/llm/llm-deepseek/src/translate.ts#L46-L79)
+- **按提供方接收可读内容。** OpenAI 在模型支持时请求 `reasoning.summary: "auto"`，用摘要分段和增量事件构建思考区。DeepSeek 将 `reasoning_content` 与正文分开接收。取用内容需符合当前会话和资料的可见范围，不能确认可见性时，页面展示已确认的思考阶段和工具进度。原生推理续接字段由同一提供方的适配器持有。用户可见的思考区独立于正文、搜索和引用，常规日志保持脱敏。 [OpenAI 摘要流](https://developers.openai.com/api/reference/resources/responses/streaming-events#response-reasoning-summary-text-delta) · [FreeHand 分流](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/src/freehand/runtime/providers.py#L1023-L1038) · [OpenClaw 可见性](https://docs.openclaw.ai/tools/thinking#reasoning-visibility-reasoning)
+- **按调用归属恢复。** 用轮次、模型调用和内容块关联展示事件。刷新或切回会话时，现有 SSE 游标与快照共同恢复可见进度，历史记录接管实时预览并去重。改向或停止时标记已显示的旧片段，丢弃旧调用迟到的片段。没有正文时仍可准确结束轮次，停止时只有已渲染的正文可以成为续聊前缀，已核验的工具结果按原回执保留。事项卡片仅订阅自己的 Worker。 [OpenClaw 预览交接](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/ui/src/pages/chat/chat-reasoning.ts#L37-L72) · [OpenClaw 可见性回放](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/ui/src/e2e/chat-reasoning-visibility.e2e.test.ts#L11-L112)
+
+#### 思考期间三种消息怎样投递
+
+| 操作 | 行为与实现 |
+| --- | --- |
+| 当轮改向 | 先确认已收到，等实际后继模型请求包含新消息后显示「已进入模型请求」。在支持原生改向的 OpenAI 路由上移植 FreeHand 的 `response.steer`，用业务消息 ID 关联当前响应、上游确认和后继响应。上游 `accepted` 只表示进入改向队列。上游以 `pending` 要求补齐工具结果或审批时，按协议续接已有结果。连接中断且上游是否已接收不明时，保留待确认状态。确认上游未接收或路由不支持原生改向时，可用现有 HTTP/SSE 在原 `turnId` 中重建请求。DeepSeek Chat 沿用该 HTTP/SSE 路径，已派发的工具先结算并只回填一次。 [FreeHand 改向源码](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/src/freehand/runtime/providers.py#L388-L448) · [FreeHand 流式改向测试](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/tests/test_steering.py#L27-L56) · [OpenAI 改向协议](https://developers.openai.com/api/docs/guides/steering) |
+| 排队发送 | 当前思考、工具和正文照常运行。待发项显示顺序和强度，支持编辑、移位、撤回或转为当轮改向。转移前核对目标轮、队列版本和该消息仍未领取，在同一事务中按原消息 ID 变更归属。 [Harness 领取源码](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/agent-loop/src/inbox.ts#L195-L207) · [编辑及转改向测试](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/api/session-controller/tests/commands-queue-attachment.host.spec.ts#L168-L230) |
+| 打断后发送 | 精确停止指定旧轮并登记一个独立后继，先保留已显示的正文和可核验回执。重复提交保持原结果，其他待发项按现有队列规则处理。纯思考时即使没有正文也能立即提交停止，后继等旧执行释放领取权；其他事项继续运行。 [OpenClaw 取消前取可见前缀](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/src/gateway/chat-abort.ts#L369-L429) · [Harness 取消与唤醒测试](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/agent-loop/tests/cancel.spec.ts#L1043-L1081) |
+
+验收从正常页面卡在「已开始思考、正文仍为空」时发起操作。回放需验证页面反馈、实际档位、轮次归属、请求次数、工具回执和最终回答。高强度可能在正文出现前用尽输出额度，页面应显示具体限制，预算根据两家实测校准。 [实施与验收](02-conversation-implementation.md#思考强度思考展示与在途交互)
 
 ## 3 双模型如何共用历史并完成工具往返
 
@@ -493,3 +528,4 @@ Superagent 的发件箱在同一事务中记录消息和待发送工作，交付
 - 2026-12-09 核对 Dots 的持续工作、定向跟进和停止行为，补充委托事项的源码对应关系及 LinkMind 的实际覆盖。
 
 - 2026-12-09 完成定向事项控制和 V9 状态迁移，记录暂停、输入领取及 Worker 回执的作用域。
+- 2026-12-10 补充思考强度、思考展示与思考期间三种投递方式的产品契约，记录模型适配和可复用源码。V10 和 V11 已接通目录档位、可见思考流与 OpenAI 原生改向。

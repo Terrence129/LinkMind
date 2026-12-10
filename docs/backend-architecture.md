@@ -65,7 +65,7 @@ personal-agent/
 
 - 提交使用 `POST /api/conversations/{id}/turns`，返回消息 ID 与轮次 ID。客户端消息 ID 用于重试去重。显式当轮改向和打断后发送绑定目标轮次，排队发送分配独立轮次。
 
-- 读取：GET /api/conversations/{id}/messages；GET /api/turns/{id} 读最终状态；GET /api/turns/{id}/events 流式输出。首版只需要文本增量、工具状态和结束事件；断线先查状态，不重提消息。
+- 读取：GET /api/conversations/{id}/messages；GET /api/turns/{id} 读最终状态；GET /api/turns/{id}/events 流式输出。流事件包含正文增量、可见思考片段、工具状态和终态。断线先读取快照和游标，再接续事件流。
 
 - `POST /api/turns/{id}/cancel` 单独停止指定轮次。`POST /api/conversations/{id}/queue/{messageId}` 按版本编辑、移动或撤回未领取消息。打断后发送在一个事务内停止原轮、保存渲染前缀并登记新消息。已派发的外部动作继续保存实际回执。
 
@@ -77,7 +77,7 @@ personal-agent/
 
 **并行接入，不是并行执行。** 每轮明确只选一家模型，记下提供方、模型 ID、用量和耗时。切换默认从下一轮生效；新模型读取同一份产品维护的对话与记忆，不拿另一家的 response ID 或内部推理字段接续。一次工具往返期间固定提供方；首版不自动跨厂商接管失败轮次，尤其不能在群回复状态不明时重跑。
 
-OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-calling)，DeepSeek 走 [DeepSeek Chat](https://api-docs.deepseek.com/guides/tool_calls/)。当前 Boot 4.1.2 上沿用 HTTP/SSE 传输，由各适配器解析原生工具格式，Java 轮次执行器控制回填和派发。Spring AI 仍可按字段保真与版本兼容性独立评估。常规对话页提供账号官方目录返回的全部 GPT‑6 及以后型号，以及 DeepSeek Pro 和 Flash。页面注明允许使用的对话内容会发往所选云模型。
+OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-calling)，DeepSeek 走 [DeepSeek Chat](https://api-docs.deepseek.com/guides/tool_calls/)。两家适配器保留 HTTP/SSE 路径。受支持的 OpenAI 官方路由默认使用 Responses WebSocket 进行原生改向，连接未建立即回到 HTTP/SSE。启用单轮费用限额时沿用 HTTP/SSE，确保收到本次用量再开始下一次调用。适配器解析原生工具和推理格式，由 Java 轮次执行器控制回填和派发。Spring AI 仍可按字段保真与版本兼容性独立评估。常规对话页提供账号官方目录返回的全部 GPT‑6 及以后型号，以及 DeepSeek Pro 和 Flash。页面注明允许使用的对话内容会发往所选云模型。
 
 ## 停止、恢复和长历史
 
@@ -152,3 +152,5 @@ OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-ca
 **2026-12-09** 增加在途消息投递和 V8 迁移。改向中止旧模型请求，队列领取与编辑共用会话锁，打断和后继登记共同提交。 [三种发送契约](demo/02-conversation-models.md#本期落地与回放)
 
 **2026-12-09** V9 为独立事项增加定向改向、排队、暂停和原事项接续，控制入口与 Worker 共用授权、事务和输入记录。
+
+**2026-12-10** 模型目录公布支持的思考强度，轮次保存提交时选择。可见思考用现有 SSE 和快照交付，OpenAI 原生改向分别记录待确认与实际纳入。 [思考和在途交互设计](demo/02-conversation-models.md#22-选择思考强度与查看思考进度)
