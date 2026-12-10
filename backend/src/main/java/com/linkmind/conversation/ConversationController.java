@@ -99,7 +99,8 @@ public class ConversationController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void changeQueue(HttpServletRequest request, @PathVariable UUID id, @PathVariable UUID messageId,
                      @RequestBody QueueChange change) {
-        store.changeQueue(owner(request), id, messageId, change);
+        UUID target = store.changeQueue(owner(request), id, messageId, change);
+        if (target != null) modelClient.steer(target, store.steerThrough(target));
     }
 
     /** Returns the turn's current state and its saved assistant replies, including partial output. */
@@ -170,8 +171,19 @@ public class ConversationController {
     @PostMapping("/work/{id}/queue/{messageId}")
     WorkView changeWorkQueue(HttpServletRequest request, @PathVariable UUID id, @PathVariable UUID messageId,
                              @RequestBody QueueChange input) {
-        return store.changeWorkQueue(owner(request), id, messageId, input);
+        WorkView result = store.changeWorkQueue(owner(request), id, messageId, input);
+        if (input.action() == QueueAction.STEER && result.activeTurnId() != null) {
+            modelClient.steer(result.activeTurnId(), store.steerThrough(result.activeTurnId()));
+        }
+        return result;
     }
+
+    @PostMapping("/work/{id}/reasoning")
+    WorkView workReasoning(HttpServletRequest request, @PathVariable UUID id, @RequestBody WorkReasoning input) {
+        return store.setWorkReasoning(owner(request), id, input.version(), input.reasoningEffort());
+    }
+
+    record WorkReasoning(long version, String reasoningEffort) {}
 
     @PostMapping("/work/{id}/withdraw")
     WorkView withdraw(HttpServletRequest request, @PathVariable UUID id, @RequestBody WorkVersion input) {

@@ -37,6 +37,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -186,6 +187,7 @@ public class ConversationExecutor {
             }
             if (attempt == null) return;
             Step step = attempt.call();
+            decision = step.decision();
             Result result = attempt.result();
             UUID replyId = step.assistant().id();
             continuingTools = "TOOL_CALLS".equals(result.reason());
@@ -278,18 +280,23 @@ public class ConversationExecutor {
                     plan.summaryId(), plan.tokens(), plan.definitions(), decision);
             if (admitted.isEmpty()) throw new ModelFailure("CONTEXT_CHANGED");
             Step call = admitted.get();
-            StreamBuffer text = new StreamBuffer(streamTimers, mergeMillis, mergeBytes,
-                    chunk -> store.delta(work, call, chunk), () -> model.cancel(work.turnId()));
+            // Provider previews can echo their inputs. Use the owner-visible projection
+            // only before private tool receipts and compacted source material enter the request.
+            boolean showReasoning = plan.summaryId() == null && call.facts().isEmpty()
+                    && work.resumedFrom() == null && plan.inputs().stream().allMatch(input -> input.nativeItems().isEmpty());
+            var output = new CallOutput(work, call, showReasoning, budget);
             Result result;
             boolean emitted;
             try {
                 result = generate(work, call, plan.inputs(), plan.definitions(), plan.output(), budget,
-                        () -> store.accepted(work, call), text::accept, false);
+                        () -> store.accepted(work, admitted.get()), output::reply, output::thought, output);
             } finally {
-                emitted = text.finish();
+                emitted = output.flush();
             }
+            call = output.call;
+            output.reasoning.settle(result.reason());
             store.account(work, call, result, budget.account(result));
-            if (result.reason().equals("CONTEXT_FULL") && !emitted && retry < retries && policy.autoCompact()) {
+            if (result.reason().equals("CONTEXT_FULL") && call.decision() == decision && !emitted && retry < retries && policy.autoCompact()) {
                 store.closeRequest(work, call, result);
             } else {
                 return new Attempt(call, result);
@@ -309,7 +316,7 @@ public class ConversationExecutor {
         Result result = generate(work, call, inputs, List.of(), output, budget, () -> store.acceptSummary(work, call), chunk -> {
             text.append(chunk);
             return text.length() <= 100_000;
-        }, true);
+        }, null, null);
         store.account(work, call, result, budget.account(result));
         store.closeRequest(work, call, result);
         return new SummaryResult(call.number(), result.reason().equals("STOP") ? text.toString() : "");
@@ -317,14 +324,134 @@ public class ConversationExecutor {
 
     private Result generate(Work work, Step call, List<Input> inputs, List<ModelClient.Definition> definitions, int output,
                             ExecutionBudget budget, java.util.function.BooleanSupplier accepted,
-                            java.util.function.Predicate<String> delta, boolean summary) {
+                            java.util.function.Predicate<String> delta, ModelClient.Reasoning reasoning,
+                            ModelClient.Steering steering) {
         try {
-            var settings = summary ? work.settings().forSummary() : work.settings();
+            var settings = reasoning == null ? work.settings().forSummary() : work.settings();
             model.steer(work.turnId(), store.steerThrough(work.turnId()));
             return model.generate(work.turnId(), call.cutoff(), work.choice(), settings, inputs, definitions, output,
-                    remaining(budget.deadline), accepted, delta);
+                    remaining(budget.deadline), accepted, delta, reasoning,
+                    settings.costUsd().signum() == 0 ? steering : null);
         } catch (ModelFailure failure) {
             return Result.failure(failure.getMessage(), null);
+        }
+    }
+
+    private final class CallOutput implements ModelClient.Steering {
+        private final Work work;
+        private final boolean showReasoning;
+        private final ExecutionBudget budget;
+        private Step call;
+        private StreamBuffer text;
+        private ReasoningPreview reasoning;
+
+        CallOutput(Work work, Step call, boolean showReasoning, ExecutionBudget budget) {
+            this.work = work;
+            this.showReasoning = showReasoning;
+            this.budget = budget;
+            reset(call);
+        }
+
+        private void reset(Step next) {
+            call = next;
+            text = new StreamBuffer(streamTimers, mergeMillis, mergeBytes,
+                    chunk -> store.delta(work, next, chunk), () -> model.cancel(work.turnId()));
+            reasoning = new ReasoningPreview(work, next, showReasoning);
+        }
+
+        boolean reply(String chunk) {
+            reasoning.beforeReply();
+            return text.accept(chunk);
+        }
+
+        void thought(String block, String chunk) {
+            reasoning.accept(block, chunk);
+        }
+
+        boolean flush() {
+            reasoning.flush();
+            return text.finish();
+        }
+
+        @Override
+        public boolean initialAccepted() {
+            return store.acceptedSocket(work, call);
+        }
+
+        @Override
+        public ModelClient.SteerBatch inputs(long through) {
+            if (call.decision() >= work.settings().maxSteps() || budget.stopped() != null) return null;
+            var messages = store.beginNativeSteer(work, call, through);
+            if (messages.isEmpty()) return null;
+            return new ModelClient.SteerBatch(through, messages.stream().map(message -> message.id()).toList(),
+                    messages.stream().map(message -> Map.of("role", "user", "content", store.withQuote(message))).toList());
+        }
+
+        @Override
+        public boolean advance(ModelClient.SteerBatch batch, Result prior) {
+            flush();
+            reasoning.settle("STEERED");
+            var next = store.advanceNativeSteer(work, call, batch.through(), batch.ids(), prior);
+            if (next.isEmpty()) return false;
+            if (prior != null) store.account(work, call, prior, budget.account(prior));
+            reset(next.get());
+            return true;
+        }
+
+        @Override
+        public void rejected() {
+            store.rejectNativeSteer(work, call);
+        }
+    }
+
+    private final class ReasoningPreview {
+        private final Work work;
+        private final Step call;
+        private final boolean showText;
+        private final Map<String, StreamBuffer> blocks = new LinkedHashMap<>();
+        private final Set<String> seen = new java.util.HashSet<>();
+        private int remaining = 12_000;
+        private int segment;
+        private boolean thinking;
+
+        ReasoningPreview(Work work, Step call, boolean showText) {
+            this.work = work;
+            this.call = call;
+            this.showText = showText;
+        }
+
+        void accept(String block, String text) {
+            String key = segment + ":" + block;
+            if (!seen.contains(key)) {
+                if (seen.size() >= 16) return;
+                seen.add(key);
+                if (!store.reasoning(work, call, key, "")) return;
+                thinking = true;
+            }
+            if (!showText || text.isEmpty() || remaining <= 0) return;
+            int end = Math.min(remaining, text.length());
+            if (end < text.length() && Character.isHighSurrogate(text.charAt(end - 1))) end--;
+            remaining -= end;
+            var buffer = blocks.computeIfAbsent(key, name -> new StreamBuffer(streamTimers, mergeMillis, mergeBytes,
+                    chunk -> store.reasoning(work, call, name, chunk), () -> model.cancel(work.turnId())));
+            buffer.accept(text.substring(0, end));
+        }
+
+        void beforeReply() {
+            if (!thinking) return;
+            thinking = false;
+            flush();
+            settle("COMPLETED");
+            segment++;
+        }
+
+        void flush() {
+            blocks.values().forEach(StreamBuffer::finish);
+            blocks.clear();
+        }
+
+        void settle(String outcome) {
+            if (!seen.isEmpty()) store.settleReasoning(work, call, outcome);
         }
     }
 

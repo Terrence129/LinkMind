@@ -19,7 +19,7 @@ interface WorkMapper {
                    w.question, w.event_key, w.last_turn_id, w.paused_from, t.provider, t.model,
                    coalesce(live.state, t.state) AS turn_state,
                    CASE WHEN live.id IS NULL THEN t.reason ELSE live.reason END AS reason,
-                   CASE WHEN live.state = 'RUNNING' THEN live.id END AS active_turn_id
+                   CASE WHEN live.state = 'RUNNING' THEN live.id END AS active_turn_id, w.reasoning_effort
             FROM delegated_work w JOIN conversation_turn t ON t.id = w.last_turn_id
             LEFT JOIN LATERAL (
                 SELECT id, state, reason FROM conversation_turn
@@ -107,6 +107,13 @@ interface WorkMapper {
     void delivered(@Param("id") UUID id, @Param("source") String source, @Param("sourceId") String sourceId,
                    @Param("turn") UUID turn, @Param("message") UUID message);
 
+    @Update("UPDATE delegated_work SET reasoning_effort = #{effort}, version = version + 1 WHERE id = #{id}")
+    void setReasoningEffort(@Param("id") UUID id, @Param("effort") String effort);
+
+    @Update("UPDATE delegated_work_input SET turn_id = #{turn}, text = #{text} WHERE work_id = #{id} AND message_id = #{message}")
+    void retargetInput(@Param("id") UUID id, @Param("message") UUID message, @Param("turn") UUID turn,
+                       @Param("text") String text);
+
     @Insert("INSERT INTO delegated_work_message(id, work_id, version, kind, text) VALUES(#{id}, #{work}, #{version}, #{kind}, #{text})")
     void publish(@Param("id") UUID id, @Param("work") UUID work, @Param("version") long version,
                  @Param("kind") String kind, @Param("text") String text);
@@ -169,7 +176,7 @@ interface WorkMapper {
 
     record Item(UUID id, UUID mainId, UUID workerId, String title, String goal, long grantVersion, long version,
                 String state, String question, String eventKey, UUID lastTurnId, String pausedFrom, String provider, String model,
-                String turnState, String reason, UUID activeTurnId) {
+                String turnState, String reason, UUID activeTurnId, String reasoningEffort) {
         boolean closed() { return state.equals("WITHDRAWN") || state.equals("COMPLETED"); }
     }
     record Activity(UUID id, UUID turnId, String text) {}

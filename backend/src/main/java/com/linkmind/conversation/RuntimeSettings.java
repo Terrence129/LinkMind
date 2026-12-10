@@ -83,7 +83,7 @@ public class RuntimeSettings {
         }
         return new Settings(route.url(), view.budget().idleSeconds(), route.protocol(), route.thinking(),
                 view.budget().maxSteps(), view.budget().turnSeconds(), view.budget().toolParallelism(),
-                view.budget().costUsd(), view.context(), view.capacity());
+                view.budget().costUsd(), view.context(), view.capacity(), route.reasoningEffort(), route.reasoningEfforts());
     }
 
     @Transactional

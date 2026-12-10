@@ -32,6 +32,16 @@ public interface ConversationMapper {
 
     Optional<Snapshot> findOwnedTurn(@Param("owner") String owner, @Param("turnId") UUID turnId);
 
+    List<ConversationStore.ReasoningPart> listReasoning(@Param("conversationId") UUID conversationId,
+                                                        @Param("turnId") UUID turnId);
+    void markNativeSteer(@Param("turnId") UUID turnId, @Param("call") int call, @Param("through") Long through);
+    boolean hasPendingNativeSteer(@Param("turnId") UUID turnId);
+    boolean needsSteerReceipt(@Param("turnId") UUID turnId, @Param("after") long after, @Param("through") long through);
+    void appendReasoning(@Param("turnId") UUID turnId, @Param("call") int call, @Param("block") String block,
+                         @Param("text") String text);
+    int settleReasoning(@Param("turnId") UUID turnId, @Param("call") int call, @Param("outcome") String outcome);
+    Message moveQueuedMessage(@Param("id") UUID id, @Param("turnId") UUID turnId, @Param("sequence") long sequence);
+
     List<EventRow> listEvents(@Param("turnId") UUID turnId, @Param("after") long after);
 
     Optional<ExistingMessage> findSubmittedMessage(@Param("conversationId") UUID conversationId,
@@ -70,7 +80,7 @@ public interface ConversationMapper {
                        @Param("settings") String settings);
     void deleteSettings(@Param("owner") String owner, @Param("provider") String provider, @Param("model") String model);
     void recordCallInput(@Param("turnId") UUID turnId, @Param("step") int step, @Param("ids") String ids,
-                         @Param("sourceIds") String sourceIds, @Param("summary") UUID summary, @Param("tokens") int tokens);
+                         @Param("sourceIds") String sourceIds, @Param("summary") UUID summary, @Param("tokens") Integer tokens);
     void recordUsage(@Param("turnId") UUID turnId, @Param("step") int step, @Param("usage") String usage);
     void finishOpenCall(@Param("turnId") UUID turnId, @Param("step") int step,
                         @Param("reason") String reason, @Param("usage") String usage);
@@ -180,7 +190,7 @@ public interface ConversationMapper {
     record EventRow(long sequence, String kind, String payload) {}
     record ExistingMessage(UUID messageId, UUID turnId, String text, String provider, String model,
                            UUID requiredToolResult, String deliveryFingerprint) {}
-    record QueueItem(UUID messageId, UUID turnId, long position, long version, String text, String provider, String model) {}
+    record QueueItem(UUID messageId, UUID turnId, long position, long version, String text, String provider, String model, String reasoningEffort) {}
     record ClaimedTurn(UUID id, String provider, String model, String configuration, String owner, UUID resumedFrom) {}
     record ToolAccess(boolean allowed, long version) {}
     record ToolRow(UUID operationId, UUID turnId, int step, int batchIndex, String callId, String tool,

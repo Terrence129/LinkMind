@@ -33,6 +33,7 @@
             <arg column="event_sequence" javaType="_long"/>
             <arg column="events_pruned_through" javaType="_long"/>
             <arg column="resumed_from" javaType="java.util.UUID"/>
+            <arg column="reasoning_effort" javaType="string"/>
         </constructor>
     </resultMap>
 
@@ -124,7 +125,7 @@
     </select>
 
     <select id="listTurns" resultMap="snapshot">
-        SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from
+        SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from, configuration-&gt;&gt;'reasoningEffort' AS reasoning_effort
         FROM conversation_turn WHERE conversation_id = #{conversationId}
           AND reason IS DISTINCT FROM 'QUEUE_WITHDRAWN' ORDER BY first_sequence
     </select>
@@ -135,10 +136,66 @@
     </select>
 
     <select id="findOwnedTurn" resultMap="snapshot">
-        SELECT t.id, t.conversation_id, t.provider, t.model, t.state, t.reason, t.event_sequence, t.events_pruned_through, t.resumed_from
+        SELECT t.id, t.conversation_id, t.provider, t.model, t.state, t.reason, t.event_sequence, t.events_pruned_through, t.resumed_from, t.configuration-&gt;&gt;'reasoningEffort' AS reasoning_effort
         FROM conversation_turn t JOIN conversation c ON c.id = t.conversation_id
         WHERE t.id = #{turnId} AND c.owner_id = #{owner} AND c.entry &lt;&gt; 'WORKER'
           AND EXISTS (SELECT 1 FROM conversation_available v WHERE v.id = c.id)
+    </select>
+
+    <resultMap id="reasoningPart" type="com.linkmind.conversation.ConversationStore$ReasoningPart">
+        <constructor>
+            <idArg column="turn_id" javaType="java.util.UUID"/>
+            <arg column="call_sequence" javaType="_int"/>
+            <arg column="block" javaType="string"/>
+            <arg column="text" javaType="string"/>
+            <arg column="outcome" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <select id="listReasoning" resultMap="reasoningPart">
+        SELECT r.turn_id, r.call_sequence, r.block, r.text,
+               CASE WHEN mc.reason IS NOT NULL THEN mc.reason
+                    WHEN r.outcome IS NOT NULL THEN r.outcome
+                    WHEN t.state NOT IN ('RUNNING','QUEUED') THEN coalesce(t.reason, t.state)
+               END AS outcome
+        FROM conversation_reasoning r
+        JOIN conversation_turn t ON t.id = r.turn_id
+        JOIN conversation_model_call mc ON mc.turn_id = r.turn_id AND mc.sequence = r.call_sequence
+        WHERE t.conversation_id = #{conversationId}
+        <if test="turnId != null">AND t.id = #{turnId}</if>
+        ORDER BY t.first_sequence DESC, r.call_sequence DESC, r.created_at, r.block LIMIT 120
+    </select>
+
+    <update id="markNativeSteer">
+        UPDATE conversation_model_call SET pending_steer_through = #{through}
+        WHERE turn_id = #{turnId} AND sequence = #{call}
+    </update>
+
+    <select id="hasPendingNativeSteer" resultType="boolean">
+        SELECT EXISTS (SELECT 1 FROM conversation_model_call
+                       WHERE turn_id = #{turnId} AND pending_steer_through IS NOT NULL)
+    </select>
+
+    <select id="needsSteerReceipt" resultType="boolean">
+        SELECT EXISTS (SELECT 1 FROM conversation_message WHERE turn_id = #{turnId}
+                       AND sequence &gt; #{after} AND sequence &lt;= #{through} AND required_tool_result IS NOT NULL)
+    </select>
+
+    <insert id="appendReasoning">
+        INSERT INTO conversation_reasoning (turn_id, call_sequence, block, text)
+        VALUES (#{turnId}, #{call}, #{block}, #{text})
+        ON CONFLICT (turn_id, call_sequence, block) DO UPDATE
+        SET text = conversation_reasoning.text || excluded.text, outcome = NULL
+    </insert>
+
+    <update id="settleReasoning">
+        UPDATE conversation_reasoning SET outcome = #{outcome} WHERE turn_id = #{turnId} AND call_sequence = #{call}
+          AND outcome IS DISTINCT FROM #{outcome}
+    </update>
+
+    <select id="moveQueuedMessage" resultMap="message" affectData="true" flushCache="true">
+        UPDATE conversation_message SET turn_id = #{turnId}, sequence = #{sequence} WHERE id = #{id}
+        RETURNING id, turn_id, sequence, role, text, model_step, client_message_id
     </select>
 
     <select id="listEvents" resultMap="event">
@@ -153,12 +210,12 @@
     </select>
 
     <select id="findRunning" resultMap="snapshot">
-        SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from
+        SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from, configuration-&gt;&gt;'reasoningEffort' AS reasoning_effort
         FROM conversation_turn WHERE conversation_id = #{conversationId} AND state = 'RUNNING'
     </select>
 
     <select id="findScopedTurn" resultMap="snapshot">
-        SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from
+        SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from, configuration-&gt;&gt;'reasoningEffort' AS reasoning_effort
         FROM conversation_turn WHERE conversation_id = #{conversationId} AND id = #{turnId}
     </select>
 
@@ -170,7 +227,7 @@
     </update>
 
     <select id="findPendingTail" resultMap="snapshot">
-        SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from
+        SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from, configuration-&gt;&gt;'reasoningEffort' AS reasoning_effort
         FROM conversation_turn WHERE conversation_id = #{conversationId} AND state IN ('QUEUED', 'RUNNING')
           AND (state = 'RUNNING' OR NOT deferred)
         ORDER BY first_sequence DESC LIMIT 1
@@ -232,12 +289,13 @@
             <arg column="text" javaType="string"/>
             <arg column="provider" javaType="string"/>
             <arg column="model" javaType="string"/>
+            <arg column="reasoning_effort" javaType="string"/>
         </constructor>
     </resultMap>
 
     <select id="listQueue" resultMap="queueItem">
         SELECT m.id AS message_id, t.id AS turn_id, coalesce(t.queue_position, t.first_sequence) AS position,
-               t.queue_version, m.text, t.provider, t.model
+               t.queue_version, m.text, t.provider, t.model, t.configuration-&gt;&gt;'reasoningEffort' AS reasoning_effort
         FROM conversation_turn t JOIN conversation_message m ON m.turn_id = t.id
         WHERE t.conversation_id = #{conversationId} AND t.state = 'QUEUED' AND t.deferred AND m.role = 'user'
         ORDER BY position
@@ -303,7 +361,8 @@
           AND (t.id = #{turnId} OR (t.state NOT IN ('QUEUED', 'RUNNING')
                 AND coalesce(t.execution_sequence, t.first_sequence) &lt; (
                     SELECT coalesce(execution_sequence, first_sequence) FROM conversation_turn WHERE id = #{turnId})
-                AND (t.state &lt;&gt; 'CANCELLED' OR t.reason = 'WORK_PAUSED' OR m.role = 'assistant' OR m.model_step IS NOT NULL)))
+                AND (t.state &lt;&gt; 'CANCELLED' OR t.reason = 'WORK_PAUSED' OR m.role = 'assistant' OR m.model_step IS NOT NULL)
+                AND (t.reason IS DISTINCT FROM 'MODEL_STEER_UNCERTAIN' OR m.role = 'assistant' OR m.model_step IS NOT NULL)))
         ORDER BY coalesce(t.execution_sequence, t.first_sequence), m.sequence
     </select>
 
@@ -482,7 +541,7 @@
     <select id="renewWorker" resultMap="snapshot" affectData="true" flushCache="true">
         UPDATE conversation_turn SET worker_until = now() + make_interval(secs => #{seconds})
         WHERE id = #{turnId} AND worker_id = #{worker} AND worker_until > now()
-        RETURNING id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from
+        RETURNING id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from, configuration-&gt;&gt;'reasoningEffort' AS reasoning_effort
     </select>
 
     <update id="releaseWorker">

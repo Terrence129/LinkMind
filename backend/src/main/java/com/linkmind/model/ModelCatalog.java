@@ -31,6 +31,7 @@ public class ModelCatalog {
     private final Map<Choice, Endpoint> endpoints = new LinkedHashMap<>();
     private final OpenAiModels openAiModels;
     private final boolean officialCatalog;
+    private final boolean replay;
     private final Endpoint openAi;
     private final Endpoint deepSeek;
     private volatile List<String> listedOpenAi = List.of();
@@ -52,7 +53,8 @@ public class ModelCatalog {
             throw new IllegalArgumentException("Select one conversation test profile");
         }
         this.openAiModels = openAiModels;
-        officialCatalog = !environment.matchesProfiles("replay") && !environment.matchesProfiles("model-integration");
+        replay = environment.matchesProfiles("replay");
+        officialCatalog = !replay && !environment.matchesProfiles("model-integration");
         for (String slot : List.of("primary", "secondary")) {
             String prefix = "linkmind.model." + slot + ".";
             String url = environment.getRequiredProperty(prefix + "url");
@@ -76,8 +78,13 @@ public class ModelCatalog {
                     .strip().replace('-', '_').toUpperCase(Locale.ROOT));
             boolean thinking = environment.getRequiredProperty(prefix + "thinking", Boolean.class);
             Choice choice = new Choice(provider, model);
-            var endpoint = new Endpoint(new Settings(url, idleSeconds, protocol, thinking, maxSteps, turnSeconds),
-                    environment.getRequiredProperty(prefix + "key"), !loopback);
+            List<String> efforts = java.util.Arrays.stream(environment.getProperty(prefix + "reasoning-efforts", "").split(","))
+                    .map(String::strip).filter(value -> !value.isEmpty()).distinct().toList();
+            List<String> allowed = protocol == Protocol.DEEPSEEK_CHAT ? List.of("none", "low", "high", "max")
+                    : protocol == Protocol.OPENAI_RESPONSES ? List.of("none", "low", "medium", "high", "xhigh", "max") : List.of();
+            if (!allowed.containsAll(efforts)) throw new IllegalArgumentException("Invalid reasoning efforts in slot " + slot);
+            var endpoint = new Endpoint(new Settings(url, idleSeconds, protocol, thinking, maxSteps, turnSeconds)
+                    .withReasoningEfforts(efforts), environment.getRequiredProperty(prefix + "key"), !loopback);
             if (endpoints.putIfAbsent(choice, endpoint) != null) {
                 throw new IllegalArgumentException("Duplicate text model configuration in slot " + slot);
             }
@@ -113,7 +120,8 @@ public class ModelCatalog {
             }
         });
         return available.entrySet().stream().map(entry -> new AvailableModel(entry.getKey().provider(),
-                entry.getKey().model(), entry.getValue().cloud())).toList();
+                entry.getKey().model(), entry.getValue().cloud(),
+                reasoningEfforts(entry.getKey(), entry.getValue().settings()))).toList();
     }
 
     public Settings settings(Choice choice) {
@@ -122,6 +130,40 @@ public class ModelCatalog {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "所选模型不可用");
         }
         return endpoint.settings();
+    }
+
+    public Settings settings(Choice choice, String effort) {
+        Settings route = settings(choice);
+        if (effort == null) return route;
+        if (!reasoningEfforts(choice, route).contains(effort)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "所选模型不支持这个思考强度");
+        }
+        return route.withReasoningEffort(effort);
+    }
+
+    URI steeringEndpoint(Choice choice, Settings settings) {
+        if (settings.protocol() != Protocol.OPENAI_RESPONSES) return null;
+        URI url = URI.create(settings.url());
+        if (replay && "127.0.0.1".equals(url.getHost()) && "http".equals(url.getScheme())) {
+            return URI.create("ws" + settings.url().substring("http".length()));
+        }
+        return OPENAI_RESPONSES.equals(settings.url()) && "OpenAI".equals(choice.provider()) && eligibleOpenAi(choice.model())
+                ? URI.create("wss://api.openai.com/v1/responses") : null;
+    }
+
+    static List<String> reasoningEfforts(Choice choice, Settings route) {
+        // A compatible protocol alone does not establish model capabilities.
+        if (route.protocol() == Protocol.DEEPSEEK_CHAT && "DeepSeek".equals(choice.provider())
+                && DEEPSEEK_MODELS.contains(choice.model()) && DEEPSEEK_CHAT.equals(route.url())) {
+            return List.of("none", "low", "high", "max");
+        }
+        if (!OPENAI_RESPONSES.equals(route.url())) return route.reasoningEfforts();
+        return switch (choice.model()) {
+            case "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol" ->
+                    List.of("low", "medium", "high", "xhigh", "max");
+            case "gpt-6-luna", "gpt-6.1-terra" -> List.of("none", "low", "medium", "high", "xhigh", "max");
+            default -> List.of();
+        };
     }
 
     public String keyFor(Choice choice, Settings saved) {
@@ -193,19 +235,29 @@ public class ModelCatalog {
     }
 
     public record Choice(String provider, String model) {}
-    public record AvailableModel(String provider, String model, boolean cloud) {}
+    public record AvailableModel(String provider, String model, boolean cloud, List<String> reasoningEfforts) {}
 
     public enum Protocol { COMPATIBLE_TEXT, OPENAI_RESPONSES, DEEPSEEK_CHAT }
 
     public record Settings(String url, int idleSeconds, Protocol protocol, Boolean thinking, Integer maxSteps, Integer turnSeconds,
-                           Integer toolParallelism, BigDecimal costUsd, Context context, Capacity capacity) {
+                           Integer toolParallelism, BigDecimal costUsd, Context context, Capacity capacity, String reasoningEffort, List<String> reasoningEfforts) {
         public Settings(String url, int idleSeconds, Protocol protocol, boolean thinking, int maxSteps, int turnSeconds) {
-            this(url, idleSeconds, protocol, thinking, maxSteps, turnSeconds, 10, BigDecimal.ZERO, null, null);
+            this(url, idleSeconds, protocol, thinking, maxSteps, turnSeconds, 10, BigDecimal.ZERO, null, null, null, List.of());
+        }
+
+        public Settings withReasoningEffort(String effort) {
+            return new Settings(url, idleSeconds, protocol, effort == null ? thinking : !"none".equals(effort),
+                    maxSteps, turnSeconds, toolParallelism, costUsd, context, capacity, effort, reasoningEfforts);
+        }
+
+        Settings withReasoningEfforts(List<String> efforts) {
+            return new Settings(url, idleSeconds, protocol, thinking, maxSteps, turnSeconds,
+                    toolParallelism, costUsd, context, capacity, reasoningEffort, efforts);
         }
 
         public Settings forSummary() {
             return new Settings(url, idleSeconds, protocol, false, maxSteps, turnSeconds,
-                    toolParallelism, costUsd, context, capacity);
+                    toolParallelism, costUsd, context, capacity, null, reasoningEfforts);
         }
 
         public Settings {
@@ -213,6 +265,7 @@ public class ModelCatalog {
             if (toolParallelism == null || toolParallelism == 0) toolParallelism = 10;
             if (costUsd == null) costUsd = BigDecimal.ZERO;
             if (thinking == null) thinking = false;
+            if (reasoningEfforts == null) reasoningEfforts = List.of();
             if (protocol == null) {
                 protocol = Protocol.COMPATIBLE_TEXT;
             }

@@ -24,7 +24,7 @@ final class ChatProtocol implements ModelClient.Protocol {
     }
 
     @Override
-    public Object request(String model, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens) {
+    public Object request(String model, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens, boolean preview) {
         var messages = new ArrayList<JsonNode>();
         for (Input input : inputs) {
             if (input.nativeItems().isEmpty()) {
@@ -49,6 +49,9 @@ final class ChatProtocol implements ModelClient.Protocol {
         request.put("stream_options", Map.of("include_usage", true));
         if (settings.protocol() == ModelCatalog.Protocol.DEEPSEEK_CHAT) {
             request.put("thinking", Map.of("type", settings.thinking() ? "enabled" : "disabled"));
+            if (settings.thinking() && settings.reasoningEffort() != null) {
+                request.put("reasoning_effort", settings.reasoningEffort());
+            }
         }
         if (!tools.isEmpty()) {
             request.put("tools", tools.stream().map(tool -> Map.of("type", "function", "function", Map.of(
@@ -59,8 +62,8 @@ final class ChatProtocol implements ModelClient.Protocol {
     }
 
     @Override
-    public ModelClient.Stream stream(Settings settings, Predicate<String> delta) {
-        return new ChatStream(delta, settings.protocol() == ModelCatalog.Protocol.DEEPSEEK_CHAT);
+    public ModelClient.Stream stream(Settings settings, Predicate<String> delta, ModelClient.Reasoning reasoning) {
+        return new ChatStream(delta, reasoning, settings.protocol() == ModelCatalog.Protocol.DEEPSEEK_CHAT);
     }
 
     private final class ChatStream extends ModelClient.Stream {
@@ -70,8 +73,8 @@ final class ChatProtocol implements ModelClient.Protocol {
         private final StringBuilder reasoning = new StringBuilder();
         private String finish;
 
-        ChatStream(Predicate<String> delta, boolean supportsTools) {
-            super(delta);
+        ChatStream(Predicate<String> delta, ModelClient.Reasoning preview, boolean supportsTools) {
+            super(delta, preview);
             this.supportsTools = supportsTools;
         }
 
@@ -105,7 +108,11 @@ final class ChatProtocol implements ModelClient.Protocol {
             }
             String next = delta.path("content").asString("");
             content.append(next);
-            reasoning.append(delta.path("reasoning_content").asString(""));
+            if (supportsTools) {
+                String thought = delta.path("reasoning_content").asString("");
+                reasoning.append(thought);
+                if (!thought.isEmpty()) thought("thinking", thought);
+            }
             return text(next);
         }
 
@@ -140,7 +147,7 @@ final class ChatProtocol implements ModelClient.Protocol {
 
         private tools.jackson.databind.node.ObjectNode assistant() {
             var message = json.createObjectNode().put("role", "assistant").put("content", content.toString());
-            if (!reasoning.isEmpty()) {
+            if (!reasoning.isEmpty() || !fragments.isEmpty()) {
                 message.put("reasoning_content", reasoning.toString());
             }
             return message;

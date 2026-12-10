@@ -24,7 +24,7 @@ final class ResponsesProtocol implements ModelClient.Protocol {
     }
 
     @Override
-    public Object request(String model, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens) {
+    public Object request(String model, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens, boolean preview) {
         var items = new ArrayList<JsonNode>();
         for (Input input : inputs) {
             if (input.nativeItems().isEmpty()) {
@@ -38,6 +38,13 @@ final class ResponsesProtocol implements ModelClient.Protocol {
         request.put("input", items);
         request.put("store", false);
         request.put("stream", true);
+        var reasoning = new LinkedHashMap<String, String>();
+        if (settings.reasoningEffort() != null) reasoning.put("effort", settings.reasoningEffort());
+        if (preview && !"none".equals(settings.reasoningEffort())
+                && !ModelCatalog.reasoningEfforts(new ModelCatalog.Choice("OpenAI", model), settings).isEmpty()) {
+            reasoning.put("summary", "auto");
+        }
+        if (!reasoning.isEmpty()) request.put("reasoning", reasoning);
         if (outputTokens > 0) request.put("max_output_tokens", outputTokens);
         if (!tools.isEmpty()) {
             request.put("tools", tools.stream().map(tool -> Map.of("type", "function", "name", tool.name(),
@@ -48,15 +55,15 @@ final class ResponsesProtocol implements ModelClient.Protocol {
     }
 
     @Override
-    public ModelClient.Stream stream(Settings settings, Predicate<String> delta) {
-        return new ResponsesStream(delta);
+    public ModelClient.Stream stream(Settings settings, Predicate<String> delta, ModelClient.Reasoning reasoning) {
+        return new ResponsesStream(delta, reasoning);
     }
 
     private static final class ResponsesStream extends ModelClient.Stream {
         private final Map<String, StringBuilder> arguments = new HashMap<>();
 
-        ResponsesStream(Predicate<String> delta) {
-            super(delta);
+        ResponsesStream(Predicate<String> delta, ModelClient.Reasoning reasoning) {
+            super(delta, reasoning);
         }
 
         @Override
@@ -69,6 +76,17 @@ final class ResponsesProtocol implements ModelClient.Protocol {
                 usage = response.path("usage");
             }
             return switch (event.path("type").asString("")) {
+                case "response.output_item.added" -> {
+                    if ("reasoning".equals(event.path("item").path("type").asString())) {
+                        thought(event.path("item").path("id").asString("reasoning") + ":0", "");
+                    }
+                    yield null;
+                }
+                case "response.reasoning_summary_text.delta", "response.reasoning_summary_part.added" -> {
+                    thought(event.path("item_id").asString("reasoning") + ":" + event.path("summary_index").asInt(0),
+                            event.path("delta").asString(""));
+                    yield null;
+                }
                 case "response.output_text.delta", "response.refusal.delta" -> text(event.path("delta").asString(""));
                 case "response.function_call_arguments.delta" -> {
                     var parts = arguments.computeIfAbsent(event.path("item_id").asString(""), ignored -> new StringBuilder());

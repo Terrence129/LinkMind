@@ -4,6 +4,7 @@ import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelCatalog.Settings;
 import jakarta.annotation.PreDestroy;
 import org.springframework.stereotype.Component;
+import org.springframework.beans.factory.annotation.Value;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -16,11 +17,13 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import java.net.http.WebSocket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -42,16 +45,19 @@ public class ModelClient {
     private final ChatProtocol chat;
     private final ResponsesProtocol responses;
     private final IntegrationTrace trace;
+    private final boolean nativeSteering;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
     private final ConcurrentHashMap<UUID, Execution> executions = new ConcurrentHashMap<>();
     private final ExecutorService disconnects = Executors.newVirtualThreadPerTaskExecutor();
     private final ScheduledThreadPoolExecutor timeouts =
             new ScheduledThreadPoolExecutor(1, Thread.ofPlatform().daemon().factory());
 
-    public ModelClient(ObjectMapper json, ModelCatalog catalog, IntegrationTrace trace) {
+    public ModelClient(ObjectMapper json, ModelCatalog catalog, IntegrationTrace trace,
+                       @Value("${linkmind.model.openai-native-steering}") boolean nativeSteering) {
         this.json = json;
         this.catalog = catalog;
         this.trace = trace;
+        this.nativeSteering = nativeSteering;
         this.chat = new ChatProtocol(json);
         this.responses = new ResponsesProtocol(json);
         timeouts.setRemoveOnCancelPolicy(true);
@@ -80,7 +86,9 @@ public class ModelClient {
         synchronized (execution) {
             execution.steerThrough = Math.max(execution.steerThrough, through);
             if (execution.request != null && execution.request.cutoff < through) {
-                abort(execution.request, "STEERED");
+                var listener = execution.request.listener;
+                if (listener != null) listener.wake();
+                else abort(execution.request, "STEERED");
             }
         }
     }
@@ -91,6 +99,10 @@ public class ModelClient {
             var headers = request.headers;
             if (headers != null) headers.cancel(true);
             closeBody(request.response);
+            var socket = request.socket;
+            if (socket != null) socket.abort();
+            var listener = request.listener;
+            if (listener != null) listener.signalClose();
         });
     }
 
@@ -104,7 +116,7 @@ public class ModelClient {
     }
 
     public int estimate(Choice choice, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens) {
-        byte[] body = json.writeValueAsBytes(protocol(settings).request(choice.model(), settings, inputs, tools, outputTokens));
+        byte[] body = json.writeValueAsBytes(protocol(settings).request(choice.model(), settings, inputs, tools, outputTokens, true));
         // Estimate the routed JSON, including tool schemas and native continuation items.
         int tokens = 0;
         int ascii = 0;
@@ -124,14 +136,14 @@ public class ModelClient {
 
     public Result generate(UUID turnId, long cutoff, Choice choice, Settings settings, List<Input> inputs,
                            List<Definition> tools, int outputTokens, long remainingMillis,
-                           BooleanSupplier accepted, Predicate<String> delta) {
+                           BooleanSupplier accepted, Predicate<String> delta, Reasoning reasoning, Steering steering) {
         Execution execution = executions.get(turnId);
         if (execution == null) return Result.failure("CANCELLED_BY_USER", null);
         if (remainingMillis <= 0) return Result.failure("TURN_TIMEOUT", null);
 
         String key = catalog.keyFor(choice, settings);
         Protocol protocol = protocol(settings);
-        byte[] body = json.writeValueAsBytes(protocol.request(choice.model(), settings, inputs, tools, outputTokens));
+        byte[] body = json.writeValueAsBytes(protocol.request(choice.model(), settings, inputs, tools, outputTokens, reasoning != null));
         var builder = HttpRequest.newBuilder(URI.create(settings.url()))
                 .timeout(Duration.ofMillis(Math.min(remainingMillis, settings.idleSeconds() * 1000L)))
                 .header("Content-Type", "application/json").header("Accept", "text/event-stream")
@@ -140,6 +152,8 @@ public class ModelClient {
         HttpRequest outgoing = builder.build();
 
         Request request = new Request(cutoff);
+        URI socketEndpoint = nativeSteering && steering != null ? catalog.steeringEndpoint(choice, settings) : null;
+        if (socketEndpoint != null) request.listener = new ResponsesSocket();
         synchronized (execution) {
             if (execution.cancelled) return Result.failure("CANCELLED_BY_USER", null);
             if (execution.steerThrough > cutoff) return Result.failure("STEERED", null);
@@ -152,14 +166,28 @@ public class ModelClient {
         var deadline = timeouts.schedule(() -> abort(request, "TURN_TIMEOUT"), remainingMillis, TimeUnit.MILLISECONDS);
 
         AtomicBoolean textArrived = new AtomicBoolean();
-        Stream stream = protocol.stream(settings, text -> {
-            boolean kept = request.reason.get() == null && delta.test(text);
+        java.util.function.Supplier<Stream> streams = () -> protocol.stream(settings, text -> {
+            if (request.reason.get() != null) return false;
+            if (superseded(execution, request)) return true;
+            boolean kept = delta.test(text);
             if (kept && !text.isEmpty()) textArrived.set(true);
-            return kept;
+            return kept || superseded(execution, request);
+        }, (block, text) -> {
+            if (reasoning != null && request.reason.get() == null) reasoning.accept(block, text);
         });
+        Stream stream = streams.get();
         try {
             String aborted = request.reason.get();
             if (aborted != null) return Result.failure(aborted, null);
+            if (socketEndpoint != null) {
+                Result result = readSocket(execution, request, socketEndpoint, key, body, streams, steering);
+                if (result != null) return result;
+                // Only a failed connection before the first request falls back to HTTP.
+                synchronized (execution) {
+                    request.listener = null;
+                    if (execution.steerThrough > cutoff) return Result.failure("STEERED", null);
+                }
+            }
             boolean cutAfterText = trace.request(body);
             request.headers = http.sendAsync(outgoing, HttpResponse.BodyHandlers.ofInputStream());
             if (request.reason.get() != null) request.headers.cancel(true);
@@ -204,7 +232,143 @@ public class ModelClient {
                 execution.request = null;
             }
             closeBody(request.response);
+            if (request.socket != null) request.socket.abort();
         }
+    }
+
+    private Result readSocket(Execution execution, Request request, URI endpoint, String key, byte[] body,
+                              java.util.function.Supplier<Stream> streams,
+                              Steering steering) throws InterruptedException {
+        var listener = request.listener;
+        var connection = http.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(6))
+                .header("Authorization", "Bearer " + key).buildAsync(endpoint, listener);
+        try {
+            request.socket = connection.get(7, TimeUnit.SECONDS);
+        } catch (ExecutionException | java.util.concurrent.TimeoutException failure) {
+            connection.cancel(true);
+            return request.reason.get() == null ? null : Result.failure(request.reason.get(), null);
+        } catch (InterruptedException interrupted) {
+            connection.cancel(true);
+            throw interrupted;
+        }
+        if (request.reason.get() != null) return Result.failure(request.reason.get(), null);
+        var create = (tools.jackson.databind.node.ObjectNode) json.readTree(new String(body, StandardCharsets.UTF_8));
+        create.remove("stream");
+        create.put("type", "response.create");
+        Stream stream = streams.get();
+        SteerBatch pending = null;
+        String steerId = null;
+        boolean toolsSupplied = false;
+        String responseId = null;
+        Result prior = null;
+        try {
+            trace.request(body);
+            sendSocket(request.socket, create);
+            while (request.reason.get() == null && !listener.closed()) {
+                var message = listener.next();
+                if (message != null && message.text() != null) {
+                    request.lastRead = System.nanoTime();
+                    var event = json.readTree(message.text());
+                    String type = event.path("type").asString("");
+                    switch (type) {
+                        case "response.created" -> {
+                            if (pending != null && steerId == null) return Result.failure("MODEL_STEER_UNCERTAIN", stream.usage());
+                            if (pending != null) {
+                                if (!steering.advance(pending, prior)) return Result.failure("MODEL_STEER_UNCERTAIN", stream.usage());
+                                request.cutoff = pending.through();
+                                stream = streams.get();
+                                pending = null;
+                                steerId = null;
+                                toolsSupplied = false;
+                            } else if (responseId != null || !steering.initialAccepted()) {
+                                return Result.failure("CANCELLED_BY_USER", stream.usage());
+                            }
+                            responseId = event.path("response").path("id").asString("");
+                            if (responseId.isBlank()) return Result.failure("INVALID_STREAM", stream.usage());
+                            prior = null;
+                        }
+                        case "response.steer.accepted" -> {
+                            var receipt = event.path("steer");
+                            String id = receipt.path("id").asString("");
+                            if (pending == null || id.isBlank() || !responseId.equals(receipt.path("previous_response_id").asString(""))) {
+                                return Result.failure("MODEL_STEER_UNCERTAIN", stream.usage());
+                            }
+                            steerId = id;
+                        }
+                        case "response.steer.failed" -> {
+                            if (pending == null) return Result.failure("INVALID_STREAM", stream.usage());
+                            steering.rejected();
+                            return Result.failure("STEERED", stream.usage());
+                        }
+                        case "response.steer.pending" -> {
+                            if (pending == null || steerId == null || prior == null || toolsSupplied
+                                    || !steerId.equals(event.path("steer").path("id").asString(""))) {
+                                return Result.failure("MODEL_STEER_UNCERTAIN", stream.usage());
+                            }
+                            var required = event.path("required_input");
+                            var follow = create.deepCopy();
+                            var outputs = follow.putArray("input");
+                            var seen = new java.util.HashSet<String>();
+                            for (var input : required) {
+                                String callId = input.path("call_id").asString("");
+                                if (!"function_call_output".equals(input.path("type").asString("")) || !seen.add(callId)
+                                        || prior.calls().stream().noneMatch(call -> call.id().equals(callId))) {
+                                    return Result.failure("MODEL_STEER_UNCERTAIN", stream.usage());
+                                }
+                                outputs.addObject().put("type", "function_call_output").put("call_id", callId)
+                                        .put("output", json.writeValueAsString(Map.of("status", "SKIPPED", "reason", "NEW_INPUT")));
+                            }
+                            if (outputs.isEmpty() || outputs.size() != prior.calls().size()) {
+                                return Result.failure("MODEL_STEER_UNCERTAIN", stream.usage());
+                            }
+                            follow.put("previous_response_id", responseId);
+                            sendSocket(request.socket, follow);
+                            toolsSupplied = true;
+                        }
+                        default -> {
+                            var terminal = stream.event(event);
+                            if (terminal != null) {
+                                if (pending == null) return terminal;
+                                if (!type.equals("response.completed") && !(type.equals("response.incomplete")
+                                        && "steered".equals(event.path("response").path("incomplete_details").path("reason").asString()))) {
+                                    return Result.failure("MODEL_STEER_UNCERTAIN", stream.usage());
+                                }
+                                prior = terminal;
+                            }
+                        }
+                    }
+                }
+                long through;
+                synchronized (execution) {
+                    through = execution.steerThrough;
+                }
+                if (responseId != null && pending == null && request.cutoff < through) {
+                    pending = steering.inputs(through);
+                    if (pending == null) return Result.failure("STEERED", stream.usage());
+                    sendSocket(request.socket, json.valueToTree(Map.of("type", "response.steer",
+                            "previous_response_id", responseId, "input", pending.messages())));
+                }
+            }
+            String reason = request.reason.get();
+            if (pending != null && !"CANCELLED_BY_USER".equals(reason)) reason = "MODEL_STEER_UNCERTAIN";
+            return Result.failure(reason == null ? "MODEL_CONNECTION_LOST" : reason, stream.usage());
+        } catch (ExecutionException | java.util.concurrent.TimeoutException | CancellationException failure) {
+            return Result.failure(pending == null ? "MODEL_CONNECTION_LOST" : "MODEL_STEER_UNCERTAIN", stream.usage());
+        } catch (IOException | JacksonException | InvalidEvent failure) {
+            return Result.failure(pending == null ? "INVALID_STREAM" : "MODEL_STEER_UNCERTAIN", stream.usage());
+        }
+    }
+
+    private static boolean superseded(Execution execution, Request request) {
+        if (request.listener == null) return false;
+        synchronized (execution) {
+            return execution.steerThrough > request.cutoff;
+        }
+    }
+
+    private void sendSocket(WebSocket socket, JsonNode body)
+            throws InterruptedException, ExecutionException, java.util.concurrent.TimeoutException {
+        socket.sendText(json.writeValueAsString(body), true).get(6, TimeUnit.SECONDS);
     }
 
     private String contextError(HttpResponse<InputStream> response) {
@@ -291,18 +455,39 @@ public class ModelClient {
         }
     }
 
+    public record SteerBatch(long through, List<UUID> ids, List<Map<String, String>> messages) {}
+
+    public interface Steering {
+        boolean initialAccepted();
+        SteerBatch inputs(long through);
+        boolean advance(SteerBatch batch, Result prior);
+        void rejected();
+    }
+
+    @FunctionalInterface
+    public interface Reasoning {
+        void accept(String block, String text);
+    }
+
     interface Protocol {
-        Object request(String model, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens);
-        Stream stream(Settings settings, Predicate<String> delta);
+        Object request(String model, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens, boolean preview);
+        Stream stream(Settings settings, Predicate<String> delta, Reasoning reasoning);
     }
 
     abstract static class Stream {
         private final Predicate<String> delta;
+        private final Reasoning reasoning;
         boolean visibleText;
         JsonNode usage;
 
-        Stream(Predicate<String> delta) {
+        Stream(Predicate<String> delta, Reasoning reasoning) {
             this.delta = delta;
+            this.reasoning = reasoning;
+        }
+
+        void thought(String block, String text) {
+            if (block.length() > 256 || text.indexOf(0) >= 0 || block.indexOf(0) >= 0) throw new InvalidEvent();
+            reasoning.accept(block, text);
         }
 
         abstract Result event(JsonNode event);
@@ -331,7 +516,9 @@ public class ModelClient {
     }
 
     private static final class Request {
-        final long cutoff;
+        volatile long cutoff;
+        volatile ResponsesSocket listener;
+        volatile WebSocket socket;
         final AtomicReference<String> reason = new AtomicReference<>();
         volatile long lastRead = System.nanoTime();
         volatile CompletableFuture<HttpResponse<InputStream>> headers;
