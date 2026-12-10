@@ -31,6 +31,7 @@ trap 'exit 143' TERM
 : "${JAVA_HOME:=$(/usr/libexec/java_home -v 21)}"
 export JAVA_HOME
 export LINKMIND_DB_NAME=linkmind_demo
+export LINKMIND_OPENAI_NATIVE_STEERING=${LINKMIND_OPENAI_NATIVE_STEERING:-false}
 export LINKMIND_CUSTOM_CONTEXT_WINDOW=${LINKMIND_CUSTOM_CONTEXT_WINDOW:-131072}
 export LINKMIND_CUSTOM_MAX_OUTPUT=${LINKMIND_CUSTOM_MAX_OUTPUT:-16384}
 export LINKMIND_REPLAY_PASSWORD_A="$(openssl rand -hex 18)"
@@ -100,6 +101,8 @@ export LINKMIND_TOOL_FIXTURE_ORIGIN=''
 profile=replay
 if [ "$mode" = --tools ] || [ "$mode" = --live ] || [ "$mode" = --runtime ] || [ "$mode" = --compact-live ] || [ "$mode" = --delivery ] || [ "$mode" = --delivery-live ] || [ "$mode" = --inflight ] || [ "$mode" = --inflight-live ]; then
     export LINKMIND_TOOL_FIXTURE_ORIGIN="$LINKMIND_REPLAY_FIXTURE"
+    export LINKMIND_MODEL_REASONING_EFFORTS=low,medium,high,xhigh,max
+    export LINKMIND_ALT_MODEL_REASONING_EFFORTS=none,low,high,max
     export LINKMIND_MODEL_PROTOCOL=openai-responses
     export LINKMIND_MODEL_URL="$LINKMIND_REPLAY_FIXTURE/v1/responses"
     export LINKMIND_MODEL_PROVIDER=OpenAI

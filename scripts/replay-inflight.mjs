@@ -40,12 +40,16 @@ async function control(action) {
     assert.equal((await fetch(fixture + '/control', {method: 'POST', headers: controlHeaders, body: JSON.stringify(action)})).status, 200);
 }
 
-async function requests(model) {
+async function envelopes(model) {
     const stored = live
         ? (await readFile(process.env.LINKMIND_MODEL_TRACE, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
         : (await (await fetch(fixture + '/control/records', {headers: controlHeaders})).json())
             .filter(row => row.kind === 'model').map(row => row.request);
-    return stored.filter(row => row.model === model.model).map(row => row.messages ?? row.input);
+    return stored.filter(row => row.model === model.model);
+}
+
+async function requests(model) {
+    return (await envelopes(model)).map(row => row.messages ?? row.input);
 }
 
 const users = input => input.filter(item => item.role === 'user').map(item => item.content);
@@ -281,12 +285,232 @@ async function steerDuringTool(model) {
     }
 }
 
+function thinking(model, text) {
+    if (model.provider === 'DeepSeek') return {
+        event: {choices: [{index: 0, delta: {reasoning_content: text}, finish_reason: null}]},
+    };
+    return {event: {type: 'response.reasoning_summary_text.delta', item_id: 'rs_fixture', summary_index: 0, delta: text}};
+}
+
+async function thinkingDelivery(model) {
+    const page = await open(model, false, 390);
+    const initial = tag(), corrected = tag(), moved = tag(), stop = tag(), next = tag();
+    const visible = '思考-预览-' + initial;
+    const picker = page.getByLabel('思考强度', {exact: true});
+    try {
+        if (model.provider === 'DeepSeek') assert.equal(await picker.locator('option[value="medium"]').count(), 0);
+        await picker.selectOption('high');
+        await rules(model, initial, [thinking(model, visible), {gate: initial}, ...answer(model, '旧正文')], [moved, corrected]);
+        await rules(model, moved, [thinking(model, '改向后的思考'), {gate: moved}, ...answer(model, '已改向')], [corrected]);
+        await rules(model, corrected, answer(model, '已采用最新要求'));
+        await rules(model, stop, [thinking(model, '停止前的思考'), {gate: stop}, ...answer(model, '迟到的正文')]);
+        await rules(model, next, answer(model, '后继回复'));
+        const original = await send(page, initial);
+        const thought = page.locator('[data-reasoning-call]').first();
+        await thought.getByText('正在思考', {exact: true}).waitFor();
+        assert.equal(await reply(page).count(), 0);
+        await page.reload();
+        await thought.getByText('正在思考', {exact: true}).waitFor();
+        await thought.locator('summary').click();
+        const snapshot = await view(page, original.receipt.turnId);
+        assert.equal(snapshot.turn.reasoningEffort, 'high');
+        assert.equal(snapshot.reasoning.length, 1);
+        await thought.getByText(visible, {exact: true}).waitFor();
+
+        await picker.selectOption('low');
+        const queued = await send(page, moved, '排队发送');
+        assert.equal((await view(page, queued.receipt.turnId)).turn.reasoningEffort, 'low');
+        assert.equal(only(moved, await requests(model)).length, 0);
+        await page.locator(`[data-queue-message-id="${queued.receipt.messageId}"]`)
+            .getByRole('button', {name: '转为当轮改向'}).click();
+        await waitFor(async () => (await view(page, original.receipt.turnId)).reasoning.some(part => part.call > 1),
+            'Promoted input reaches the same turn');
+        await page.locator('[data-reasoning-call]').getByText('思考 · 已改向', {exact: true}).waitFor();
+        const direct = await send(page, corrected, '当轮改向');
+        assert.equal(direct.receipt.turnId, original.receipt.turnId);
+        await state(page, original.receipt.turnId, 'COMPLETED');
+        const calls = (await envelopes(model)).filter(row => users(row.input ?? row.messages).some(value => value.includes(initial)));
+        const effortOf = row => row.reasoning?.effort ?? row.reasoning_effort;
+        assert.equal(calls.length, 3);
+        assert(calls.every(row => effortOf(row) === 'high'));
+        assert.equal((await history(page)).messages.filter(message => message.id === queued.receipt.messageId).length, 1);
+
+        await picker.selectOption('high');
+        const old = await send(page, stop);
+        await page.locator(`[data-reasoning-call^="${old.receipt.turnId}:"]`).getByText('正在思考').waitFor();
+        await picker.selectOption(model.provider === 'DeepSeek' ? 'none' : 'low');
+        const successor = await send(page, next, '打断后发送');
+        assert.notEqual(successor.receipt.turnId, old.receipt.turnId);
+        assert.equal((await state(page, old.receipt.turnId, 'CANCELLED')).replies.every(message => !message.text), true);
+        assert.equal((await state(page, successor.receipt.turnId, 'COMPLETED')).turn.reasoningEffort,
+            model.provider === 'DeepSeek' ? 'none' : 'low');
+        await repeat(page, successor);
+        const sent = (await envelopes(model)).filter(row => users(row.input ?? row.messages).at(-1)?.includes(next));
+        assert.equal(sent.length, 1);
+        if (model.provider === 'DeepSeek') assert.equal(sent[0].thinking.type, 'disabled');
+        else assert.equal(sent[0].reasoning.effort, 'low');
+
+        const invalid = await page.request.post(path(page, 'turns'), {headers, data: {
+            provider: model.provider, model: model.model, clientMessageId: randomUUID(),
+            text: 'invalid effort ' + next, reasoningEffort: 'invalid',
+        }});
+        assert.equal(invalid.status(), 400);
+        const limited = 'output-limit-' + tag();
+        const exhausted = model.provider === 'DeepSeek' ? [{finish: 'length'}, {done: true}]
+            : [{event: {type: 'response.incomplete', response: {status: 'incomplete',
+                incomplete_details: {reason: 'max_output_tokens'}}}}];
+        await rules(model, limited, [thinking(model, '只有思考时达到限制'), ...exhausted]);
+        await picker.selectOption('high');
+        const limitedTurn = await send(page, limited);
+        assert.equal((await state(page, limitedTurn.receipt.turnId, 'FAILED')).turn.reason, 'OUTPUT_TRUNCATED');
+        await page.getByRole('button', {name: '调整强度并重试', exact: true}).click();
+        assert.equal(await page.getByLabel('消息', {exact: true}).inputValue(), limited);
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+        console.log(`PASS ${model.provider} reasoning stream, reload, effort snapshot, queue promotion, steer, interrupt and output limit before answer`);
+    } finally {
+        await release(initial);
+        await release(moved);
+        await release(stop);
+        await page.close();
+    }
+}
+
+async function nativeThinking(model) {
+    for (const kind of ['native-tool', 'native-drop']) {
+        const page = await open(model);
+        const initial = kind + tag();
+        const correction = tag();
+        try {
+            const first = await send(page, initial);
+            await page.locator(`[data-reasoning-call^="${first.receipt.turnId}:"]`).getByText('正在思考').waitFor();
+            const second = await send(page, correction, '当轮改向');
+            assert.equal(first.receipt.turnId, second.receipt.turnId);
+            const result = await state(page, first.receipt.turnId, kind === 'native-drop' ? 'FAILED' : 'COMPLETED');
+            const raw = await (await fetch(fixture + '/control/records', {headers: controlHeaders})).json();
+            const deliveries = raw.filter(row => row.kind === 'socket_steer'
+                && row.request.input.some(input => input.content === correction));
+            assert.equal(deliveries.length, 1);
+            assert.equal(only(correction, await requests(model)).length, 0);
+            if (kind === 'native-drop') {
+                assert.equal(result.turn.reason, 'MODEL_STEER_UNCERTAIN');
+                assert.equal((await history(page)).messages.find(message => message.id === second.receipt.messageId).modelStep, null);
+                await page.getByText('送达待核对', {exact: true}).waitFor();
+                const next = '另发一轮-' + tag();
+                const deepSeek = models[1];
+                await page.getByLabel('模型', {exact: true}).selectOption({label: `DeepSeek · ${deepSeek.model}`});
+                await rules(deepSeek, next, answer(deepSeek, '新轮正常结束'));
+                const followUp = await send(page, next);
+                await state(page, followUp.receipt.turnId, 'COMPLETED');
+                const [routed] = only(next, await requests(deepSeek));
+                assert(routed);
+                assert(!users(routed).includes(correction));
+            } else {
+                const sent = raw.find(row => row.kind === 'socket_required_input').request;
+                assert.deepEqual(sent.input.map(input => [input.type, input.call_id, JSON.parse(input.output).reason]),
+                    [['function_call_output', 'call_stale', 'NEW_INPUT']]);
+                assert.equal(result.tools.length, 0);
+                assert(result.replies.some(reply => reply.text === correction));
+            }
+            console.log(`PASS native steering ${kind} ${first.receipt.turnId}`);
+        } finally {
+            await page.close();
+        }
+    }
+}
+
+async function liveEfforts(model) {
+    const page = await open(model, true, 390);
+    const picker = page.getByLabel('思考强度', {exact: true});
+    try {
+        for (const choice of ['', 'none', 'max']) {
+            await picker.selectOption(choice);
+            const marker = tag();
+            const {receipt} = await send(page, `请只回复校验编号 ${marker}，不用工具。`);
+            const result = await state(page, receipt.turnId, 'COMPLETED');
+            assert(result.replies.some(reply => reply.text.includes(marker)));
+            const calls = (await envelopes(model)).filter(row => only(marker, [row.messages ?? row.input]).length);
+            assert.equal(calls.length, 1);
+            if (model.provider === 'DeepSeek') {
+                assert.equal(calls[0].thinking.type, choice === 'none' ? 'disabled' : 'enabled');
+                assert.equal(calls[0].reasoning_effort, choice === 'max' ? 'max' : undefined);
+            } else assert.equal(calls[0].reasoning?.effort, choice || undefined);
+            console.log(`PASS LIVE EFFORT ${model.model} ${choice || 'default'} ${receipt.turnId}`);
+        }
+    } finally {
+        await page.close();
+    }
+}
+
+async function thinkingLive(model) {
+    const page = await open(model, false, 390);
+    const effort = page.getByLabel('思考强度', {exact: true});
+    const puzzle = mark => `计算一个组合计数题。一个 18×18 棋盘，每行和每列都恰好有两个被选中的格子。
+在第 r 行第 c 列，若 (11*r + 7*c + r*c) mod 17 属于 {0,3,5,9,12} 则该格禁止选。
+再限制被选中的格子不形成任何四个角全部选中的轴对齐矩形。求准确结果，认真推导并复核，不调用工具。
+验收编号 ${mark}。`;
+    const probe = async () => {
+        await effort.selectOption('high');
+        const {receipt} = await send(page, puzzle(tag()));
+        const scope = page.locator(`[data-reasoning-call^="${receipt.turnId}:"]`);
+        await waitFor(async () => {
+            const status = await view(page, receipt.turnId);
+            if (status.turn.state === 'QUEUED') return false;
+            assert.equal(status.turn.state, 'RUNNING', status.turn.reason ?? 'Thinking probe ended too soon');
+            return status.reasoning.some(part => !part.outcome) && await scope.getByText('正在思考', {exact: true}).count();
+        }, 'Observe real thinking before any visible answer');
+        assert(!(await view(page, receipt.turnId)).replies.some(item => item.text));
+        return receipt;
+    };
+    try {
+        const original = await probe();
+        await effort.selectOption('low');
+        const queue = await send(page, '跳过前一题，只回复这个新任务的编号 ' + tag(), '排队发送');
+        assert.equal((await view(page, queue.receipt.turnId)).turn.state, 'QUEUED');
+        const correction = tag();
+        const corrected = await send(page, `改变当前任务。只回复 ${correction}，结束这次计算。`, '当轮改向');
+        assert.equal(corrected.receipt.turnId, original.turnId);
+        const final = await state(page, original.turnId, 'COMPLETED');
+        assert(final.replies.some(message => message.text.includes(correction)));
+        assert.equal(final.turn.reasoningEffort, 'high');
+        assert.equal((await state(page, queue.receipt.turnId, 'COMPLETED')).turn.reasoningEffort, 'low');
+
+        const old = await probe();
+        await effort.selectOption(model.provider === 'DeepSeek' ? 'none' : 'low');
+        const next = tag();
+        const replacement = await send(page, `请只回复 ${next}`, '打断后发送');
+        const stopped = await state(page, old.turnId, 'CANCELLED');
+        assert(stopped.replies.every(message => !message.text));
+        const after = await state(page, replacement.receipt.turnId, 'COMPLETED');
+        assert(after.replies.some(message => message.text.includes(next)));
+        assert.equal(after.turn.reasoningEffort, model.provider === 'DeepSeek' ? 'none' : 'low');
+        console.log(`PASS LIVE THINKING ${model.provider} ${original.turnId} ${queue.receipt.turnId} ${old.turnId} ${after.turn.id}`);
+    } finally {
+        await page.close();
+    }
+}
+
 try {
+    if (process.env.LINKMIND_REPLAY_CASE === 'native-thinking') await nativeThinking(models[0]);
     for (const [index, model] of models.entries()) {
+        if (process.env.LINKMIND_REPLAY_CASE === 'native-thinking') break;
+        if (live && process.env.LINKMIND_REPLAY_CASE === 'efforts') {
+            await liveEfforts(model);
+            continue;
+        }
+        if (live && process.env.LINKMIND_REPLAY_CASE === 'thinking') {
+            await thinkingLive(model);
+            continue;
+        }
+
+        if (!live && process.env.LINKMIND_REPLAY_CASE === 'thinking') {
+            await thinkingDelivery(model);
+            continue;
+        }
+
         await steerAndQueue(model, !live && index === 1);
         await interrupt(model, !live && index === 1);
     }
-    if (!live) await steerDuringTool(models[0]);
+    if (!live && !['thinking', 'native-thinking'].includes(process.env.LINKMIND_REPLAY_CASE)) await steerDuringTool(models[0]);
 } finally {
     await browser.close();
 }

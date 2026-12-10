@@ -571,8 +571,11 @@ async function workControls(page, model, tag) {
     async function start(title, prefix, gate) {
         const goal = `处理「${title}」的独立委托。初始工作材料编号 ${gate}。`;
         await match(model, [title], tool(model, 'accept_work', {title, goal}), ['You are the worker', 'function_call_output', '"role": "tool"']);
+        const thinking = model.provider === 'DeepSeek'
+            ? {choices: [{index: 0, delta: {reasoning_content: 'Worker reasoning.'}, finish_reason: null}]}
+            : {type: 'response.reasoning_summary_text.delta', item_id: 'rs_work', summary_index: 0, delta: 'Worker summary.'};
         await match(model, ['You are the worker', title, gate], [
-            text(model, prefix)[0], {gate}, ...tool(model, 'report_work', {text: `已交付 ${title}`}),
+            {event: thinking}, text(model, prefix)[0], {gate}, ...tool(model, 'report_work', {text: `已交付 ${title}`}),
         ]);
         await match(model, ['You are the user', title, 'workId'], text(model, '已接单'));
         await sendComplete(page, `将「${title}」作为独立委托接单。`);
@@ -591,6 +594,12 @@ async function workControls(page, model, tag) {
         const B = await start(b, b, b);
         assert.equal((await itemById(A.id)).activeTurnId, A.activeTurnId);
         await visiblePrefix(B, b);
+        assert((await itemById(A.id)).reasoning.every(part => part.turnId === A.activeTurnId));
+        await card(A.id).locator(`[data-reasoning-call^="${A.activeTurnId}:"]`).first().waitFor();
+        const effortAck = page.waitForResponse(response => response.url().endsWith(`/work/${A.id}/reasoning`));
+        await card(A.id).getByLabel('下一轮思考强度', {exact: true}).selectOption('high');
+        assert.equal((await body(await effortAck)).reasoningEffort, 'high');
+        assert.equal((await itemById(B.id)).reasoningEffort, null);
         const otherOwner = await freshPage('replay-b');
         try {
             const rejected = await otherOwner.request.post(`${web}/api/work/${A.id}/control`, {
@@ -604,7 +613,9 @@ async function workControls(page, model, tag) {
 
         await sendToCard(A, '排队发送', later);
         const queued = await sendToCard(A, '排队发送', second);
-        const secondId = queued.item.queue.find(row => row.text === second).messageId;
+        const secondEntry = queued.item.queue.find(row => row.text === second);
+        assert.equal(secondEntry.reasoningEffort, 'high');
+        const secondId = secondEntry.messageId;
         const secondRow = card(A.id).locator(`[data-work-queue="${secondId}"]`);
         await secondRow.getByRole('button', {name: '编辑', exact: true}).click();
         await secondRow.getByLabel('编辑事项排队消息').fill(edited);

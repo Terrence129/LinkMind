@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Loopback-only, explicitly launched fixture. Requests must contain synthetic data."""
 import argparse
+import base64
+import hashlib
+import struct
 from collections import defaultdict, deque
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -64,11 +67,83 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def do_GET(self):
-        if self.path != "/control/records":
+        if self.path == "/v1/responses" and self.headers.get("Upgrade", "").lower() == "websocket":
+            if self.control_allowed():
+                self.native_steer()
+        elif self.path != "/control/records":
             self.send_json({"error": "not found"}, 404)
         elif self.control_allowed():
             with self.replay.condition:
                 self.send_json(self.replay.records)
+
+    def ws_message(self):
+        header = self.rfile.read(2)
+        if len(header) != 2 or header[0] != 0x81 or not header[1] & 0x80:
+            raise ValueError("expected a masked WebSocket message")
+        size = header[1] & 127
+        if size == 126:
+            size = struct.unpack("!H", self.rfile.read(2))[0]
+        elif size == 127:
+            size = struct.unpack("!Q", self.rfile.read(8))[0]
+        if size > 1_000_000:
+            raise ValueError("WebSocket fixture message too large")
+        mask = self.rfile.read(4)
+        payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(self.rfile.read(size)))
+        return json.loads(payload)
+
+    def ws_event(self, kind, **payload):
+        data = json.dumps({"type": kind, **payload}).encode()
+        size = len(data)
+        length = bytes([size]) if size < 126 else bytes([126]) + struct.pack("!H", size)
+        self.wfile.write(bytes([0x81]) + length + data)
+        self.wfile.flush()
+
+    def native_steer(self):
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        digest = hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", base64.b64encode(digest).decode())
+        self.end_headers()
+        self.connection.settimeout(12)
+        self.close_connection = True
+        try:
+            original = self.ws_message()
+            with self.replay.condition:
+                self.replay.record("socket_create", original)
+            mode = original["input"][-1]["content"]
+            self.ws_event("response.created", response={"id": "resp_initial"})
+            self.ws_event("response.reasoning_summary_text.delta", item_id="rs_initial", summary_index=0,
+                          delta="受控思考片段")
+            steer = self.ws_message()
+            with self.replay.condition:
+                self.replay.record("socket_steer", steer)
+            if steer["type"] != "response.steer" or steer["previous_response_id"] != "resp_initial":
+                raise ValueError("wrong steering target")
+            receipt = {"id": "steer_test", "previous_response_id": "resp_initial"}
+            self.ws_event("response.steer.accepted", steer=receipt)
+            if "native-drop" in mode:
+                return
+            if "native-tool" in mode:
+                call = {"id": "fc_stale", "type": "function_call", "name": "lookup_rooms",
+                        "call_id": "call_stale", "arguments": '{"hour":15,"seats":4}'}
+                self.ws_event("response.completed", response={"id": "resp_initial", "status": "completed", "output": [call]})
+                expected = [{"type": "function_call_output", "call_id": "call_stale"}]
+                self.ws_event("response.steer.pending", steer=receipt, required_input=expected)
+                follow = self.ws_message()
+                with self.replay.condition:
+                    self.replay.record("socket_required_input", follow)
+                if follow["previous_response_id"] != "resp_initial" or len(follow["input"]) != 1:
+                    raise ValueError("must send only the pending result")
+            else:
+                self.ws_event("response.incomplete", response={"id": "resp_initial", "status": "incomplete",
+                                                             "incomplete_details": {"reason": "steered"}})
+            self.ws_event("response.created", response={"id": "resp_successor"})
+            self.ws_event("response.output_text.delta", delta=steer["input"][-1]["content"])
+            self.ws_event("response.completed", response={"id": "resp_successor", "status": "completed", "output": []})
+        except (OSError, ValueError, KeyError, struct.error):
+            return
 
     def do_POST(self):
         if not self.control_allowed():
