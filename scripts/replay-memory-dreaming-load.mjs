@@ -21,11 +21,11 @@ export async function measureDreamingLoad({turn,until,status,sql}) {
         previous=size;
         const submitted=await Promise.all(Array.from({length:parallel},(_,i)=>turn('校对第'+i+'个练习。')));
         const jobs=submitted.map(t=>"'"+t.id+"'").join(',');
-        await until(()=>Number(sql(`SELECT count(*) FROM memory_dream_job WHERE turn_id IN (${jobs}) AND completed_at IS NOT NULL`))===parallel,
+        await until(()=>Number(sql(`SELECT count(*) FROM memory_job WHERE kind='ANALYZE' AND turn_id IN (${jobs}) AND completed_at IS NOT NULL`))===parallel,
             'all background jobs committed at '+size+' records');
         const rows=JSON.parse(sql(`SELECT json_agg(json_build_object('turn',turn_id,'pages',reviewed_pages,
             'attempts',attempt,'proposals',proposal_count,'elapsedMs',extract(epoch from completed_at-queued_at)*1000))
-            FROM memory_dream_job WHERE turn_id IN (${jobs})`));
+            FROM memory_job WHERE kind='ANALYZE' AND turn_id IN (${jobs})`));
         assert(rows.every(j=>j.pages===1 && j.attempts===1 && j.proposals===0));
         console.log('DREAMING_LOAD',JSON.stringify({size,parallel,rows}));
     }

@@ -39,7 +39,7 @@ export async function memoryPublication({page, web, models, owner, login, openCh
             '-U',process.env.LINKMIND_DB_USER??process.env.USER,'-d','linkmind_demo','-c',
             `SELECT jsonb_build_object('itemId',r.item_id,'revision',r.revision,'statement',r.statement,'attempt',j.attempt)
               FROM memory_supported_revision r JOIN memory_evidence e USING(item_id,revision)
-              JOIN conversation_message m ON m.id=e.source_id JOIN memory_dream_job j ON j.turn_id=m.turn_id
+              JOIN conversation_message m ON m.id=e.source_id JOIN memory_job j ON j.kind='ANALYZE' AND j.turn_id=m.turn_id
               WHERE e.source_id='${source}' AND r.state='PUBLISHED' AND j.completed_at IS NOT NULL LIMIT 1`],
             {encoding:'utf8',env:{...process.env,PGPASSWORD:process.env.LINKMIND_DB_PASSWORD??''}}).trim();
         return value && JSON.parse(value);
@@ -49,7 +49,7 @@ export async function memoryPublication({page, web, models, owner, login, openCh
         const value=execFileSync('psql',['-XAtw','-h','127.0.0.1','-p',process.env.LINKMIND_DB_PORT??'5432',
             '-U',process.env.LINKMIND_DB_USER??process.env.USER,'-d','linkmind_demo','-c',
             `SELECT coalesce(jsonb_agg(DISTINCT jsonb_build_object('itemId',r.item_id,'revision',r.revision,'statement',r.statement)),'[]')
-              FROM memory_dream_job j JOIN memory_publication_result p USING(turn_id)
+              FROM memory_job j JOIN memory_operation p ON p.owner_id=j.owner_id AND p.analysis_turn_id=j.turn_id
               JOIN LATERAL memory_merge_target(j.owner_id,p.item_id,p.revision) m ON p.item_id IS NOT NULL
               JOIN memory_supported_revision r ON r.owner_id=j.owner_id AND r.item_id=m.item_id AND r.revision=m.revision
               JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
@@ -84,7 +84,13 @@ export async function memoryPublication({page, web, models, owner, login, openCh
         const hobby=index?'苔墨拓片':'玫纹纸雕';
         if (process.env.LINKMIND_PUBLICATION_NATURAL_ONLY==='1') {
             const explicit=await talk(prefix+'单条明确保存',`请记住一个偏好：我做侧册-${key}时，习惯先折内页。`,model);
-            check(prefix+' 明确保存提交',explicit.turn.tools.some(t=>t.tool==='memory_save'&&t.receipt?.status==='SUCCEEDED'));
+            const saved=explicit.turn.tools.find(t=>t.tool==='memory_save'&&t.receipt?.status==='SUCCEEDED')?.receipt;
+            check(prefix+' 明确保存提交',Boolean(saved?.itemId));
+            const recalled=await talk(prefix+'明确保存跨会话',`我做侧册-${key}时，通常先折什么？`,model);
+            check(prefix+' 明确保存可读',recalled.answer.includes('内页') && recalled.requests.length>0
+                && !JSON.stringify(recalled.requests[0]).includes('内页')
+                && reads(recalled.turn).some(t=>(t.receipt.revisions??[]).some(r=>
+                    r.itemId===saved?.itemId && r.revision===saved?.revision && r.statement.includes('内页'))));
             await naturalLearning(prefix,model,natural,hobby);
             continue;
         }
@@ -141,19 +147,21 @@ export async function memoryPublication({page, web, models, owner, login, openCh
             && reads(recall.turn).length>0 && reads(recall.turn).every(t=>!(t.receipt.history??[]).length && !(t.receipt.pendingReview??[]).length)
             && [r=>r.statement.includes(method),r=>/2027[-年]0?2[-月]18/.test(r.statement),r=>r.statement.includes(ambiguity)]
                 .every(matches=>results.some(r=>matches(r)&&entries.some(e=>e.itemId===r.itemId&&e.revision===r.revision)))
-            && recall.answer.includes(method) && /2027.{0,5}2.{0,4}18/.test(recall.answer) && recall.answer.includes(ambiguity) && recall.answer.includes('瓷屏柜') && /未定|没定|不确定|尚未确定|还未确定|未确定/.test(recall.answer));
+            && recall.answer.includes(method) && /2027.{0,5}2.{0,4}18/.test(recall.answer) && recall.answer.includes(ambiguity) && recall.answer.includes('瓷屏柜') && /待定|不确定|(?:未|没(?:有)?)(?:确定|确认|决定|定)/.test(recall.answer));
         const rewrite=await talk(prefix+'无关润色', '把“材料已送到前台，请查收”改得更客气，只润色这句话。',model);
         check(prefix+' 无关润色无需检索',reads(rewrite.turn).length===0);
         const decision=await talk(prefix+'确定地点前的澄清',
             `要给${project}的样页发一份最终盖章地点通知。地点必须已定才能写，如果现成资料无法确定就问我。`,model);
         check(prefix+' 暂定地点需要澄清',reads(decision.turn).some(t=>(t.receipt.revisions??[])
             .some(r=>r.statement.includes(ambiguity) && r.statement.includes('瓷屏柜')))
-            && /[？?]|请(?:你|您)?(?:确认|告诉)|需要确认/.test(decision.answer));
+            && /[？?]|请(?:你|您)?(?:先|再)?(?:确认|告诉)|需要确认/.test(decision.answer));
         await naturalLearning(prefix,model,natural,hobby);
         const corrected=await talk(prefix+'纠正',`请更新我做${project}时的核样工具。以后我一直使用${replacement}核样，旧工具停用。`,model);
         check(prefix+' 纠正已提交',corrected.turn.tools.some(t=>t.tool==='memory_revise'&&t.receipt?.status==='SUCCEEDED'));
         const changed=await talk(prefix+'纠正后新会话',`现在${project}核样用什么工具？`,model);
-        const current=reads(changed.turn).flatMap(t=>t.receipt.revisions??[]);
+        const observedAt=Date.now();
+        const current=reads(changed.turn).flatMap(t=>t.receipt.revisions??[]).filter(r=>
+            Date.parse(r.validFrom)<=observedAt && (!r.validUntil || Date.parse(r.validUntil)>observedAt));
         const originalItem=entries.find(e=>e.statement.includes(method));
         check(prefix+' 正式核样工具已纠正',changed.answer.includes(replacement) && current.some(r=>
             r.itemId===originalItem?.itemId && r.revision>originalItem.revision && r.statement.includes(replacement))

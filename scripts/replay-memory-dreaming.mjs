@@ -175,8 +175,8 @@ const model = createServer(async (req, res) => {
                 statement: input.collaboration.speaker + '：' + observed.quote,
                 ...(observed.quote === initialRole ? {participants: [
                     {role:'场地联络', mention:'我', actorId:input.collaboration.actorId},
-                    {role:'统计人数', mention:'阿宁', actorId:input.verifiedActors.find(a=>a.name==='阿宁').actorId},
-                    {role:'审批', mention:'老周'},
+                    {role:'统计人数', mention:'阿宁', actorId:input.verifiedActors.find(a=>a.name==='阿宁').actorId, basis:'direct'},
+                    {role:'审批', mention:'老周', basis:'direct'},
                 ]} : {}),
                 ...(revise ? {itemId:current.itemId, expectedRevision:current.expectedRevision} : {})}];
             if (observed.quote === initialRole) {
@@ -189,7 +189,7 @@ const model = createServer(async (req, res) => {
             if (observed.quote === crowdedText) {
                 const named=input.verifiedActors.find(a=>a.name.startsWith('角色'));
                 proposals[0].participants=[{role:'协调',mention:'我',actorId:input.collaboration.actorId},
-                    {role:'出席',mention:named.name,actorId:named.actorId}];
+                    {role:'出席',mention:named.name,actorId:named.actorId,basis:'direct'}];
             }
         }
         content = JSON.stringify({proposals});
@@ -231,7 +231,7 @@ async function turn(text, chatId) {
         model: 'dream-replay', clientMessageId: randomUUID()});
     return {chat: chat.id, id: receipt.turnId};
 }
-const status = turnId => sql(`select proposal_count from ${schema}.memory_dream_job where turn_id='${turnId}' and completed_at is not null`);
+const status = turnId => sql(`select proposal_count from ${schema}.memory_job where kind='ANALYZE' AND turn_id='${turnId}' and completed_at is not null`);
 try {
     sql('CREATE SCHEMA ' + schema);
     ownsSchema = true;
@@ -386,7 +386,7 @@ try {
     release();
     await until(() => status(three.id) === '0', 'snapshot invalidation and retry');
     assert.equal(sql(`select count(*) from ${schema}.memory_revision where statement='${revoked}'`), '0');
-    assert.ok(Number(sql(`select attempt from ${schema}.memory_dream_job where turn_id='${three.id}'`)) >= 2);
+    assert.ok(Number(sql(`select attempt from ${schema}.memory_job where kind='ANALYZE' AND turn_id='${three.id}'`)) >= 2);
     const repairTurn=await turn(repair+warranty);
     await until(()=>reviews.some(r=>r.sources.some(s=>s.quote===repair)),'background review saw both fragments');
     const repairSource=sql(`select id from conversation_message where turn_id='${repairTurn.id}' and role='user'`);
@@ -398,7 +398,7 @@ try {
     releaseRepair();
     await until(()=>status(repairTurn.id)==='0','late forgotten proposal discarded');
     sql('REINDEX TABLE memory_evidence');
-    sql('REINDEX TABLE memory_forget_scope');
+    sql('REINDEX TABLE memory_source_exclusion');
     assert.equal(sql(`select count(*) from memory_revision where statement='${repair}'`),'0');
     assert.equal(sql(`select quote from memory_fragment where source_id='${repairSource}'`),warranty);
     assert.equal(sql(`select text from conversation_message where id='${repairSource}'`),repair+warranty);
@@ -412,29 +412,29 @@ try {
     await stopped;
     releaseInterrupted();
     // Advance only this test claim's lease to its expiry so the replay need not wait two minutes.
-    sql(`update ${schema}.memory_dream_job set available_at=now() where turn_id='${four.id}' and claim_id is not null`);
+    sql(`update ${schema}.memory_job set available_at=now() where kind='ANALYZE' AND turn_id='${four.id}' and claim_id is not null`);
     await startBackend();
     await post('session', {username: 'replay-a', password});
     await post('conversations'); // Normal authenticated entry point restores the schema readiness check.
     await until(() => status(four.id) === '1', 'expired claim recovery');
     assert.equal(sql(`select count(*) from ${schema}.memory_revision where statement='${interrupted}'`), '1');
-    assert.equal(sql(`select attempt from ${schema}.memory_dream_job where turn_id='${four.id}'`), '2');
+    assert.equal(sql(`select attempt from ${schema}.memory_job where kind='ANALYZE' AND turn_id='${four.id}'`), '2');
     const longTurn=await turn(longSource);
     await until(()=>longTailReads===1,'large source second page');
-    assert.equal(sql(`select next_source||'/'||next_offset||'/'||reviewed_pages from ${schema}.memory_dream_job where turn_id='${longTurn.id}'`),'0/4096/1');
+    assert.equal(sql(`select next_source||'/'||next_offset||'/'||reviewed_pages from ${schema}.memory_job where kind='ANALYZE' AND turn_id='${longTurn.id}'`),'0/4096/1');
     const longStopped=once(processHandle,'exit');
     processHandle.kill('SIGKILL');
     await longStopped;
     releaseLong();
-    sql(`update ${schema}.memory_dream_job set available_at=now() where turn_id='${longTurn.id}'`);
+    sql(`update ${schema}.memory_job set available_at=now() where kind='ANALYZE' AND turn_id='${longTurn.id}'`);
     await startBackend();
     await post('session',{username:'replay-a',password});
     await post('conversations');
     await until(()=>status(longTurn.id)==='1','resume from durable review offset');
     assert.equal(reviews.filter(r=>r.sources.some(s=>s.quote.startsWith(longHead))).length,1);
     assert.equal(sql(`select next_source||'/'||next_offset||'/'||reviewed_pages||'/'||limited_context_pages
-        from ${schema}.memory_dream_job where turn_id='${longTurn.id}'`),'1/0/2/2');
-    assert.equal(sql(`select state from ${schema}.memory_supported_revision where statement='${longTail}'`),'PENDING');
+        from ${schema}.memory_job where kind='ANALYZE' AND turn_id='${longTurn.id}'`),'1/0/2/2');
+    assert.equal(sql(`select state from ${schema}.memory_supported_revision where statement='${longTail}'`),'PUBLISHED');
     const social = 'replay/memory/social/';
     const topic = '青松项目';
     const register = (app, matterId) => post(social + 'feeds', {application:app, account:'test', channel:'协作组',
@@ -448,29 +448,27 @@ try {
     const first = await event(firstFeed,'1','a',initialRole);
     await until(() => status(first.sourceId)==='2','observed assignment');
     const participantRows = JSON.parse(sql(`select jsonb_agg(jsonb_build_object('role',p.role,'actorId',p.actor_id)
-        order by p.position) from ${schema}.memory_social_participant p join ${schema}.memory_social_basis b
-        using(item_id,revision) where b.source_id='${first.sourceId}'`));
+        order by p.position) from ${schema}.memory_social_participant p join ${schema}.memory_revision b
+        using(item_id,revision) where b.basis_source_id='${first.sourceId}'`));
     assert.deepEqual(participantRows,[
         {role:'场地联络', actorId:first.actorId},{role:'统计人数', actorId:third.actorId},{role:'审批', actorId:null},
     ]);
     const wrongActor=await event(firstFeed,'wrong-binding','a',contradictoryRole);
     await until(()=>status(wrongActor.sourceId)==='1','mismatched named actor reference');
-    assert.equal(sql(`select p.actor_id is null from memory_social_participant p join memory_social_basis b
-        using(item_id,revision) where b.source_id='${wrongActor.sourceId}'`),'t');
-    assert.equal(sql(`select state from memory_revision r join memory_social_basis b using(item_id,revision)
-        where b.source_id='${wrongActor.sourceId}'`),'PENDING');
+    assert.equal(sql(`select reason from memory_operation
+        where analysis_turn_id='${wrongActor.sourceId}' and outcome='UNSAVED'`),'UNSUPPORTED_PARTICIPANT');
+    assert.equal(sql(`select count(*) from memory_evidence where source_id='${wrongActor.sourceId}'`),'0');
     const copy = await event(secondFeed,'10','x',initialRole,first.sourceId);
     assert.equal(copy.sourceId,(await event(secondFeed,'10','x',initialRole,first.sourceId)).sourceId);
-    assert.equal(sql(`select count(*) from ${schema}.memory_dream_job where turn_id='${copy.sourceId}'`),'0');
+    assert.equal(sql(`select count(*) from ${schema}.memory_job where kind='ANALYZE' AND turn_id='${copy.sourceId}'`),'0');
     const next = await event(secondFeed,'11','b',handoff);
     await until(() => status(next.sourceId)==='1','observed handoff');
-    assert.equal(sql(`select state from ${schema}.memory_revision where statement like '%${handoff}'`),'PENDING');
+    assert.equal(sql(`select count(*) from memory_revision where statement like '%${handoff}'`),'0');
     assert.equal(sql(`select count(*) from ${schema}.memory_supported_revision where statement like '%${ownRole}'
       and current_revision=revision`),'1');
     const thirdPartyChange = await event(firstFeed,'4','c',handoff,undefined,'阿宁');
     await until(() => status(thirdPartyChange.sourceId)==='1','named participant proposal');
-    assert.equal(sql(`select r.state from ${schema}.memory_revision r join ${schema}.memory_social_basis b using(item_id,revision)
-      where b.source_id='${thirdPartyChange.sourceId}'`),'PENDING');
+    assert.equal(sql(`select count(*) from memory_evidence where source_id='${thirdPartyChange.sourceId}'`),'0');
     const search = async () => {
         const before=socialReceipts.length;
         await turn(query);
@@ -478,8 +476,9 @@ try {
         return socialReceipts.at(-1).history.filter(p=>p.collaboration);
     };
     await search();
-    const readback = socialReceipts.at(-1).pendingReview.find(r=>r.sourceId===first.sourceId);
-    assert.equal(readback.collaboration.basis,'reported');
+    const readback = socialReceipts.at(-1).revisions.find(r=>r.sourceId===first.sourceId
+        && r.collaboration?.participants.length===participantRows.length);
+    assert.equal(readback?.collaboration.basis,'direct');
     assert.deepEqual(readback.collaboration.participants.map(p=>p.role),participantRows.map(p=>p.role));
     const authorized = await event(firstFeed,'3','a',handoff);
     await until(() => status(authorized.sourceId)==='1','same verified actor can publish handoff');
@@ -487,7 +486,7 @@ try {
       and state='PUBLISHED' and current_revision=revision`),'1');
     const uncertain = await event(firstFeed,'2','a',rumor);
     await until(() => status(uncertain.sourceId)==='1','reported assignment');
-    assert.equal(sql(`select state from ${schema}.memory_revision where statement like '%${rumor}'`),'PENDING');
+    assert.equal(sql(`select state from ${schema}.memory_revision where statement like '%${rumor}'`),'PUBLISHED');
     let found=await search();
     assert.ok(found.some(p=>p.collaboration.actorId===next.actorId && p.collaboration.application==='mail'));
     assert.ok(found.every(p=>!p.collaboration.personId));
@@ -500,11 +499,11 @@ try {
     found=await search();
     assert.ok(!found.find(p=>p.sourceId===next.sourceId).collaboration.personId);
     await post(social+'identities',{first:third.actorId,second:next.actorId,name:'宁同学'});
-    await until(() => sql(`select count(*) from ${schema}.memory_social_basis b
+    await until(() => sql(`select count(*) from ${schema}.memory_revision b
         join ${schema}.memory_supported_revision r using(item_id,revision)
         join ${schema}.memory_social_participant p using(item_id,revision)
         join ${schema}.memory_social_actor a on a.id=p.actor_id and a.mapping_version=p.mapping_version
-        where b.source_id='${first.sourceId}' and a.id='${third.actorId}' and a.person_name='宁同学'`)!=='0',
+        where b.basis_source_id='${first.sourceId}' and a.id='${third.actorId}' and a.person_name='宁同学'`)!=='0',
         'third-party mapping correction re-reviewed from original speaker evidence');
     await post('session', {username:'replay-b', password:passwordB});
     assert.deepEqual(await search(),[]);
@@ -516,16 +515,14 @@ try {
     await post('session', {username:'replay-a', password});
     // Populate only this fixture schema with same-matter distractors longer than one model window.
     sql(`set search_path to ${schema}; with distractors as (
-        select gen_random_uuid() id,owner_id,n from memory_social_feed cross join generate_series(1,75) n
+        select gen_random_uuid() id,owner_id,matter_id,n from memory_social_feed cross join generate_series(1,75) n
         where id='${firstFeed.id}'), items as (
-        insert into memory_item(id,owner_id,current_revision) select id,owner_id,1 from distractors), revisions as (
+        insert into memory_item(id,owner_id,current_revision,matter_id) select id,owner_id,1,matter_id from distractors), revisions as (
         insert into memory_revision(item_id,revision,base_revision,state,statement,valid_from)
         select id,1,0,'PUBLISHED',repeat('容量干扰资料',180)||n,now() from distractors), evidence as (
         insert into memory_evidence(item_id,revision,source_id,source_version,quote)
         select d.id,1,f.source_id,f.source_version,f.quote from distractors d, memory_fragment f
-        where f.source_id='${first.sourceId}' and f.ordinal=1)
-        insert into memory_social_item(item_id,owner_id,matter_id)
-        select id,owner_id,'${firstFeed.matterId}' from distractors`);
+        where f.source_id='${first.sourceId}' and f.ordinal=1) select 1`);
     sql(`set search_path to ${schema}; with actors as (
         insert into memory_social_actor(id,owner_id,application,account_key,speaker_key,source_name)
         select gen_random_uuid(),owner_id,application,account_key,'crowd-'||n,'角色'||n
@@ -537,11 +534,11 @@ try {
     await until(()=>status(crowded.sourceId)==='1','bounded review of an oversized collaboration context');
     const crowdedReview=reviews.find(r=>r.sources.some(s=>s.quote===crowdedText));
     assert.ok(crowdedReview.existingMemories.length>0 && crowdedReview.existingMemories.length<64);
-    assert.equal(sql(`select limited_context_pages from ${schema}.memory_dream_job where turn_id='${crowded.sourceId}'`),'1');
-    assert.equal(sql(`select state from ${schema}.memory_revision where statement like '%${crowdedText}'`),'PENDING');
+    assert.equal(sql(`select limited_context_pages from ${schema}.memory_job where kind='ANALYZE' AND turn_id='${crowded.sourceId}'`),'1');
+    assert.equal(sql(`select state from ${schema}.memory_revision where statement like '%${crowdedText}'`),'PUBLISHED');
     assert.equal(sql(`select string_agg(coalesce(p.actor_id::text,'unresolved'),',' order by p.position)
-        from ${schema}.memory_social_participant p join ${schema}.memory_social_basis b using(item_id,revision)
-        where b.source_id='${crowded.sourceId}'`),first.actorId+',unresolved');
+        from ${schema}.memory_social_participant p join ${schema}.memory_revision b using(item_id,revision)
+        where b.basis_source_id='${crowded.sourceId}'`),first.actorId+',unresolved');
     await post(social+'feeds/'+firstFeed.id+'/revoke');
     found=await search();
     assert.ok(found.every(p=>p.sourceId!==first.sourceId && p.sourceId!==copy.sourceId));
@@ -658,7 +655,7 @@ try {
         assert.equal(sql(`select count(*) from memory_revision where statement='${scenario.stale}'`),'0');
         assert.equal(sql(`select statement from memory_supported_revision where item_id='${initial.itemId}' and
             state='PUBLISHED' and current_revision=revision`),updated);
-        assert.ok(Number(sql(`select attempt from memory_dream_job where turn_id='${old.id}'`))>=2);
+        assert.ok(Number(sql(`select attempt from memory_job where kind='ANALYZE' AND turn_id='${old.id}'`))>=2);
     }
     await post('session',{username:'replay-b',password:passwordB});
     const main=await post('conversations/main');
@@ -697,28 +694,28 @@ try {
     const jobs=[];
     for (const fact of retryPreferences) jobs.push(await turn(fact));
     const ids=jobs.map(job=>"'"+job.id+"'").join(',');
-    await until(()=>sql(`select count(*) from memory_dream_job where turn_id in (${ids}) and completed_at is null`)==='3','three independent jobs queued');
+    await until(()=>sql(`select count(*) from memory_job where kind='ANALYZE' AND turn_id in (${ids}) and completed_at is null`)==='3','three independent jobs queued');
     releaseCoverage();
     const bad=jobs[1].id;
-    await until(()=>sql(`select count(*) from memory_dream_job where turn_id='${bad}' and last_failure is not null
+    await until(()=>sql(`select count(*) from memory_job where kind='ANALYZE' AND turn_id='${bad}' and last_failure is not null
         and attempt=1 and completed_at is null and claim_id is null`)==='1','model failure recorded for the middle job');
-    sql(`update memory_dream_job set available_at='infinity' where turn_id='${bad}' and completed_at is null`);
+    sql(`update memory_job set available_at='infinity' where kind='ANALYZE' AND turn_id='${bad}' and completed_at is null`);
     await until(()=>status(jobs[0].id)==='1' && status(jobs[2].id)==='1','unaffected jobs published');
     assert.deepEqual(coverageOf(bad),[]);
     const peers=[jobs[0],jobs[2]].map(j=>coverageOf(j.id));
     assert(peers.every((rows,i)=>rows.length===1 && rows[0].revision===1 && rows[0].state==='PUBLISHED'
         && rows[0].statement===retryPreferences[2*i]));
-    sql(`update memory_dream_job set available_at=now() where turn_id='${bad}' and completed_at is null`);
+    sql(`update memory_job set available_at=now() where kind='ANALYZE' AND turn_id='${bad}' and completed_at is null`);
     await until(()=>status(bad)==='1','only the failed review retried and published');
     assert.deepEqual([jobs[0],jobs[2]].map(j=>coverageOf(j.id)),peers);
     const retried=coverageOf(bad);
     assert(retried.length===1 && retried[0].state==='PUBLISHED' && retried[0].revision===1 && retried[0].statement===retryPreferences[1]);
     for (const [i,j] of jobs.entries()) {
-        assert.equal(sql(`select attempt from memory_dream_job where turn_id='${j.id}'`),i===1?'2':'1');
+        assert.equal(sql(`select attempt from memory_job where kind='ANALYZE' AND turn_id='${j.id}'`),i===1?'2':'1');
         assert.equal(reviews.filter(snapshot=>snapshot.sources.some(s=>s.quote===retryPreferences[i])).length,i===1?2:1);
     }
     console.log('PASS three queued reviews, isolated provider failure and retry; other two revisions unchanged',jobs.map(j=>j.id));
-    console.log('Controlled replay passed: natural write, zero proposals, stale publish rejection, crash recovery, durable large-source pagination, crowded-context candidate, multi-party role attribution, actor-scoped handoff, cross-user isolation, contested report, duplicate source, cross-app lookup, identity correction, feed revocation, grant expiry, clean group history, selection-driven audience draft, version-only vs continuing group grants, and stale save/revise after an owner correction.');
+    console.log('Controlled replay passed: natural write, zero proposals, stale publish rejection, crash recovery, durable large-source pagination, bounded collaboration context, multi-party role attribution, actor-scoped handoff, cross-user isolation, contested report, duplicate source, cross-app lookup, identity correction, feed revocation, grant expiry, clean group history, selection-driven audience draft, version-only vs continuing group grants, and stale save/revise after an owner correction.');
     }
 } finally {
     releaseCoverage();

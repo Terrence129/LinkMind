@@ -12,7 +12,7 @@ function publication(source) {
                 'jobUsage',j.usage,'attempt',j.attempt) FROM memory_evidence e
          JOIN memory_supported_revision r USING (item_id,revision)
          JOIN conversation_message m ON m.id=e.source_id JOIN conversation_turn t ON t.id=m.turn_id
-         LEFT JOIN memory_dream_job j ON j.turn_id=t.id WHERE e.source_id='${source}' AND r.state='PUBLISHED' LIMIT 1`],
+         LEFT JOIN memory_job j ON j.kind='ANALYZE' AND j.turn_id=t.id WHERE e.source_id='${source}' AND r.state='PUBLISHED' LIMIT 1`],
         {encoding:'utf8',env:{...process.env,PGPASSWORD:process.env.LINKMIND_DB_PASSWORD || ''}}).trim();
 }
 

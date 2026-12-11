@@ -23,7 +23,7 @@ export async function menuReplay({models,page,login,owner,openChat,send,terminal
         assert.match(id,/^[a-f0-9-]{36}$/);
         return execFileSync('psql',['-XAtw','-h','127.0.0.1','-p',process.env.LINKMIND_DB_PORT??'5432',
             '-U',process.env.LINKMIND_DB_USER??process.env.USER,'-d','linkmind_demo','-c',
-            `select count(*) from memory_dream_job where turn_id='${id}' and completed_at is not null`],
+            `select count(*) from memory_job where kind='ANALYZE' AND turn_id='${id}' and completed_at is not null`],
             {encoding:'utf8',env:{...process.env,PGPASSWORD:process.env.LINKMIND_DB_PASSWORD??''}}).trim()==='1';
     }
     for (const [i,model] of models.entries()) {

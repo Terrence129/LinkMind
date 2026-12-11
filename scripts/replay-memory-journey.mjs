@@ -15,10 +15,10 @@ export async function verifyJourney({chat,group,a,b,restart,secondary,until,valu
     const foreground=async start=>(await requests()).slice(start).filter(r=>r.tools?.length);
     const now=Date.now();
     const first=await chat('我一般周五下午方便参加青苔读书会，周末要照顾家人。');
-    await until(()=>value("select completed_at is not null from memory_dream_job where turn_id='"+first.id+"'")==='t','initial natural learning');
+    await until(()=>value("select completed_at is not null from memory_job where kind='ANALYZE' AND turn_id='"+first.id+"'")==='t','initial natural learning');
     const items=rows("select distinct r.item_id,r.revision,r.statement from memory_supported_revision r join memory_evidence e using(item_id,revision) join memory_fragment f on f.source_id=e.source_id and f.source_version=e.source_version where r.owner_id='"+owner+"' and f.turn_id='"+first.id+"' and r.state='PUBLISHED' and r.revision=r.current_revision");
     const fact=items.find(r=>old.test(r.statement));
-    const dream=rows("select proposal_count,attempt,extract(epoch from (completed_at-queued_at))*1000 as elapsed_ms from memory_dream_job where turn_id='"+first.id+"'")[0];
+    const dream=rows("select proposal_count,attempt,extract(epoch from (completed_at-queued_at))*1000 as elapsed_ms from memory_job where kind='ANALYZE' AND turn_id='"+first.id+"'")[0];
     record('natural private statement becomes a dated supported preference',!!fact,{owner,first,fact,dream,wallMs:Date.now()-now});
     if(!fact) return;
     const item=fact.item_id;
@@ -67,8 +67,8 @@ export async function verifyJourney({chat,group,a,b,restart,secondary,until,valu
     const forgotten=value("select forgotten from memory_item where id='"+item+"'")==='t';
     record('owner forgets the same durable item',forgotten,{item,forget});
     // Move only these already-reviewed synthetic jobs back through the normal claim/publish path.
-    value("update memory_dream_job set completed_at=null,claim_id=null,review_key=null,next_source=0,next_offset=0,available_at=now() where turn_id in ('"+first.id+"','"+correction.id+"')");
-    await until(()=>value("select count(*) from memory_dream_job where turn_id in ('"+first.id+"','"+correction.id+"') and completed_at is null")==='0','review original and correction after forgetting');
+    value("update memory_job set completed_at=null,claim_id=null,review_key=null,next_source=0,next_offset=0,available_at=now() where kind='ANALYZE' AND turn_id in ('"+first.id+"','"+correction.id+"')");
+    await until(()=>value("select count(*) from memory_job where kind='ANALYZE' AND turn_id in ('"+first.id+"','"+correction.id+"') and completed_at is null")==='0','review original and correction after forgetting');
     const afterStart=(await requests()).length;
     const unavailable=await fresh('我之前是否告诉过你青苔读书会通常哪个时段方便？能确认才说。');
     const afterCalls=await foreground(afterStart);

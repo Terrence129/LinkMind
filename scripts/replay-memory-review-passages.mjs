@@ -28,7 +28,7 @@ export async function verifyReviewPassages({reviewPages,fixtureCalls,turn,until,
         assert(item && other && item!==other);
         if (kind==='otherPage') {
             assert(pages.every(p=>!p.includes(independent)));
-            assert.equal(sql(`select reviewed_pages from memory_dream_job where turn_id='${archived.id}'`),'2');
+            assert.equal(sql(`select reviewed_pages from memory_job where kind='ANALYZE' AND turn_id='${archived.id}'`),'2');
         }
         const before=await operate(label+'查看结论。','memory_get',{itemId:item});
         assert(JSON.stringify(before.receipt.revisions).includes(claim));

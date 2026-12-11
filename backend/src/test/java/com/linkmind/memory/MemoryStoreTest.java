@@ -1,5 +1,6 @@
 package com.linkmind.memory;
 
+import com.linkmind.memory.dreaming.DreamingJobs;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
@@ -13,6 +14,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -253,7 +255,7 @@ class MemoryStoreTest {
             tx.setRollbackOnly();
         });
         assertEquals(before,run("get",lookup));
-        assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM memory_receipt WHERE operation_id=?",Integer.class,operation));
+        assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM memory_operation WHERE operation_id=?",Integer.class,operation));
     }
 
     @Test void migrateLegacyMemoryWithEvidenceAndGrant() {
@@ -285,7 +287,8 @@ class MemoryStoreTest {
                     JOIN memory_grant g ON g.item_id=r.item_id AND g.source_version=e.source_version
                     WHERE r.item_id=? AND r.owner_id=? AND e.source_id=? AND g.id=? AND g.continuous AND NOT g.revoked AND g.purpose='draft' AND g.expires_at IS NULL
                     """,String.class,item,owner,source,grant));
-            legacy.update("INSERT INTO memory_revoked_source(owner_id,source_id,operation_id) VALUES(?,?,?)",owner,source,UUID.randomUUID());
+            legacy.update("INSERT INTO memory_source_exclusion(owner_id,source_id,scope,operation_id,revoked_at) VALUES(?,?,'SOURCE',?,now())",
+                    owner,source,UUID.randomUUID());
             assertEquals(0,legacy.queryForObject("SELECT count(*) FROM memory_supported_revision WHERE item_id=?",Integer.class,item));
         } finally {
             jdbc.execute("DROP SCHEMA "+schema+" CASCADE");
@@ -365,7 +368,138 @@ class MemoryStoreTest {
             Flyway.configure().dataSource(scoped).defaultSchema(schema).load().migrate();
             assertEquals("PENDING",legacy.queryForObject("SELECT state FROM memory_revision WHERE item_id=?",String.class,candidate));
             assertEquals(0,legacy.queryForObject("SELECT count(*) FROM memory_applicability WHERE item_id=?",Integer.class,candidate));
-            assertNull(legacy.queryForObject("SELECT prepared_review::text FROM memory_dream_job WHERE turn_id=?",String.class,turn));
+            assertNull(legacy.queryForObject("SELECT prepared_analysis::text FROM memory_job WHERE turn_id=?",String.class,turn));
+        } finally {
+            jdbc.execute("DROP SCHEMA "+schema+" CASCADE");
+        }
+    }
+
+    @Test void consolidateV42KeepsImportReceiptsRedirectsAndExclusions() {
+        var data=(DriverManagerDataSource)context.getBean(DataSource.class);
+        String schema="mem_upgrade_"+UUID.randomUUID().toString().replace("-","");
+        var scoped=new DriverManagerDataSource(data.getUrl()+"?currentSchema="+schema,data.getUsername(),data.getPassword());
+        var legacy=new JdbcTemplate(scoped);
+        var flyway=Flyway.configure().dataSource(scoped).defaultSchema(schema);
+        var importId=UUID.randomUUID();
+        var source=UUID.randomUUID();
+        var revoked=UUID.randomUUID();
+        var retired=UUID.randomUUID();
+        var canonical=UUID.randomUUID();
+        var candidate=UUID.randomUUID();
+        var saved=UUID.randomUUID();
+        var unsaved=UUID.randomUUID();
+        var oldRead=UUID.randomUUID();
+        String quote="装订使用麻线。",hidden="草案标记为试用。",body=quote+hidden;
+        jdbc.execute("CREATE SCHEMA "+schema);
+        try {
+            flyway.target("42").load().migrate();
+            legacy.update("INSERT INTO conversation(id,owner_id,entry,title) VALUES(?,?,'CHAT','V42 import')",conversation,owner);
+            legacy.update("""
+                INSERT INTO conversation_turn(id,conversation_id,entry,first_sequence,provider,model,configuration,state)
+                VALUES(?,?,'CHAT',1,'fixture','upgrade','{}','COMPLETED')
+                """,turn,conversation);
+            legacy.update("""
+                INSERT INTO conversation_message(id,conversation_id,turn_id,sequence,role,client_message_id,text,model_step)
+                VALUES(?,?,?,1,'user',gen_random_uuid(),?,1),(?,?,?,2,'user',gen_random_uuid(),'已撤回原文。',1)
+                """,source,conversation,turn,body,revoked,conversation,turn);
+            legacy.update("INSERT INTO memory_item(id,owner_id,current_revision) VALUES(?,?,0),(?,?,1),(?,?,0)",
+                    retired,owner,canonical,owner,candidate,owner);
+            for (UUID id:List.of(retired,canonical,candidate)) {
+                legacy.update("""
+                    INSERT INTO memory_revision(item_id,revision,base_revision,state,statement,valid_from)
+                    VALUES(?,1,0,?,?, '2020-01-01')
+                    """,id,id.equals(candidate)?"PENDING":"PUBLISHED",quote);
+                legacy.update("""
+                    INSERT INTO memory_evidence(item_id,revision,source_id,source_version,quote)
+                    VALUES(?,1,?,md5(?),?)
+                    """,id,source,body,quote);
+            }
+            var matter=UUID.randomUUID();
+            var feed=UUID.randomUUID();
+            var actor=UUID.randomUUID();
+            var namesake=UUID.randomUUID();
+            var speaker=UUID.randomUUID();
+            var differentSpeaker=UUID.randomUUID();
+            legacy.update("""
+                INSERT INTO memory_social_feed(id,owner_id,application,account_key,channel_key,matter_id,matter_label,model_turn)
+                VALUES(?,?,'fixture','account','group',?,'assembly',?)
+                """,feed,owner,matter,turn);
+            legacy.update("""
+                INSERT INTO memory_social_actor(id,owner_id,application,account_key,speaker_key,source_name)
+                VALUES(?,?,'fixture','account','first','同名'),(?,?,'fixture','account','second','同名')
+                """,actor,owner,namesake,owner);
+            legacy.update("""
+                INSERT INTO memory_social_event(id,feed_id,external_message,actor_id,occurred_at,body)
+                VALUES(?,?,'one',?,now(),?),(?,?,'two',?,now(),?)
+                """,speaker,feed,actor,quote,differentSpeaker,feed,namesake,quote);
+            legacy.update("INSERT INTO memory_social_item VALUES(?,?,?)",candidate,owner,matter);
+            legacy.update("INSERT INTO memory_social_basis VALUES(?,1,?,'direct')",candidate,speaker);
+            legacy.update("INSERT INTO memory_social_participant VALUES(?,1,0,'装订','同名',?,0)",candidate,actor);
+            var roles=legacy.queryForObject("SELECT memory_social_roles(?,1)::text",String.class,candidate);
+            assertTrue(legacy.queryForObject("SELECT memory_social_actor_can_update(?,?,1)",Boolean.class,speaker,candidate));
+            assertFalse(legacy.queryForObject("SELECT memory_social_actor_can_update(?,?,1)",Boolean.class,differentSpeaker,candidate));
+            legacy.update("INSERT INTO memory_applicability VALUES(?,1,'2020-01-01',null)",canonical);
+            legacy.update("INSERT INTO memory_merge VALUES(?,?,1,?,1)",owner,retired,canonical);
+            legacy.update("INSERT INTO memory_forget_scope(owner_id,source_id,source_version,quote) VALUES(?,?,md5(?),?)",
+                    owner,source,body,hidden);
+            legacy.update("INSERT INTO memory_revoked_source(owner_id,source_id,operation_id) VALUES(?,?,?)",owner,revoked,UUID.randomUUID());
+            legacy.update("""
+                INSERT INTO memory_dream_job(turn_id,owner_id,import_id,import_source,completed_at,failed_at,
+                                             retry_count,last_retry_reason,prepared_review)
+                VALUES(?,?,?,?,now(),now(),3,'EXTRACTION_STREAM_TIMEOUT','{"document":{"proposals":[]}}')
+                """,turn,owner,importId,source);
+            legacy.update("INSERT INTO memory_organization_job(item_id,revision,turn_id,owner_id,attempts,finished_at) VALUES(?,1,?,?,2,now())",
+                    retired,turn,owner);
+            legacy.update("""
+                INSERT INTO memory_import_range(turn_id,start_offset,end_offset,source_version,state)
+                VALUES(?,0,?,md5(?),'DONE'),(?,?,?,md5(?),'FAILED')
+                """,turn,quote.length(),body,turn,quote.length(),body.length(),body);
+            legacy.update("INSERT INTO memory_receipt VALUES(?,?,'old-fingerprint','{\"status\":\"SUCCEEDED\"}')",owner,saved);
+            legacy.update("""
+                INSERT INTO memory_publication_result VALUES(?,?,?,'PUBLISHED',null,?,1),(?,?,?,'UNSAVED','BAD_QUOTE',null,null)
+                """,turn,saved,source,retired,turn,unsaved,source);
+            legacy.update("INSERT INTO conversation_model_call(turn_id,sequence,purpose,input_cutoff,message_ids) VALUES(?,1,'INITIAL',1,'[]')",turn);
+            legacy.update("""
+                INSERT INTO conversation_tool_call(turn_id,step,batch_index,call_id,tool,access_version,argument_hash,operation_id,state,receipt,memory_version)
+                VALUES(?,1,0,'historical','memory_search',1,'test',?,'SUCCEEDED',jsonb_build_object('pendingReview',jsonb_build_array(
+                    jsonb_build_object('itemId',?::uuid,'revision',1,'state','PENDING','sourceId',?::uuid,'quote',?::text))),0)
+                """,turn,oldRead,candidate,source,quote);
+            assertTrue(legacy.queryForObject("SELECT conversation_memory_operation_current(?)",Boolean.class,oldRead));
+            var before=legacy.queryForList("SELECT source_id,ordinal,quote FROM memory_search_fragment WHERE owner_id=? ORDER BY source_id,ordinal",owner);
+
+            Flyway.configure().dataSource(scoped).defaultSchema(schema).load().migrate();
+            assertEquals(20,legacy.queryForObject("""
+                SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND left(tablename,7)='memory_'
+                """,Integer.class));
+            assertEquals(before,legacy.queryForList("SELECT source_id,ordinal,quote FROM memory_search_fragment WHERE owner_id=? ORDER BY source_id,ordinal",owner));
+            assertTrue(legacy.queryForObject("SELECT conversation_memory_operation_current(?)",Boolean.class,oldRead));
+            assertEquals(matter,legacy.queryForObject("SELECT matter_id FROM memory_item WHERE id=?",UUID.class,candidate));
+            assertEquals(roles,legacy.queryForObject("SELECT memory_social_roles(?,1)::text",String.class,candidate));
+            assertTrue(legacy.queryForObject("SELECT memory_social_actor_can_update(?,?,1)",Boolean.class,speaker,candidate));
+            assertFalse(legacy.queryForObject("SELECT memory_social_actor_can_update(?,?,1)",Boolean.class,differentSpeaker,candidate));
+            assertEquals("PENDING",legacy.queryForObject("SELECT state FROM memory_revision WHERE item_id=?",String.class,candidate));
+            assertEquals("old-fingerprint",legacy.queryForObject("SELECT fingerprint FROM memory_operation WHERE operation_id=?",String.class,saved));
+            assertEquals("BAD_QUOTE",legacy.queryForObject("SELECT reason FROM memory_operation WHERE operation_id=?",String.class,unsaved));
+            assertEquals(2,legacy.queryForObject("SELECT attempt FROM memory_job WHERE kind='ORGANIZE' AND item_id=?",Integer.class,retired));
+            assertEquals("[]",legacy.queryForObject("""
+                SELECT (prepared_analysis#>'{document,proposals}')::text FROM memory_job WHERE kind='ANALYZE' AND turn_id=?
+                """,String.class,turn));
+            var tasks=new DreamingJobs(new NamedParameterJdbcTemplate(scoped),json,true);
+            var receipt=tasks.receipt(owner,importId);
+            assertEquals("FAILED",receipt.path("status").asString());
+            assertEquals(3,receipt.path("retries").asInt());
+            assertEquals(1,receipt.path("merged").asInt());
+            assertEquals(1,receipt.path("unsaved").asInt());
+            assertEquals(canonical.toString(),receipt.at("/entries/0/itemId").asString());
+            var resumed=tasks.resumeImport(owner,importId);
+            assertEquals("PROCESSING",resumed.path("status").asString());
+            assertEquals(1,resumed.path("reviewedRanges").asInt());
+            assertEquals(1,resumed.path("remainingRanges").asInt());
+            assertEquals("STOPPED",tasks.stopImport(owner,importId).path("status").asString());
+            assertEquals("STOPPED",tasks.resumeImport(owner,importId).path("status").asString());
+            assertEquals("NOT_AVAILABLE",tasks.receipt(owner+"-other",importId).path("status").asString());
+            legacy.update("UPDATE memory_item SET forgotten=true WHERE id=?",canonical);
+            assertEquals(1,tasks.receipt(owner,importId).path("unavailable").asInt());
         } finally {
             jdbc.execute("DROP SCHEMA "+schema+" CASCADE");
         }
