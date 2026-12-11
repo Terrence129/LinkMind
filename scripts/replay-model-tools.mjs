@@ -88,6 +88,8 @@ async function openChat(model) {
 
 async function choose(model) {
     await page.getByLabel('模型', {exact: true}).selectOption({label: `${model.provider} · ${model.model}`});
+    const effort = model.provider === 'OpenAI' ? process.env.LINKMIND_OPENAI_REASONING : process.env.LINKMIND_DEEPSEEK_REASONING;
+    if (effort) await page.getByLabel('思考强度', {exact: true}).selectOption(effort);
 }
 
 async function send(text) {

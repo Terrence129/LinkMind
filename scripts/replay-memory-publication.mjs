@@ -44,7 +44,33 @@ export async function memoryPublication({page, web, models, owner, login, openCh
             {encoding:'utf8',env:{...process.env,PGPASSWORD:process.env.LINKMIND_DB_PASSWORD??''}}).trim();
         return value && JSON.parse(value);
     }
+    function readableImport(id) {
+        assert.match(id,/^[a-f0-9-]{36}$/);
+        const value=execFileSync('psql',['-XAtw','-h','127.0.0.1','-p',process.env.LINKMIND_DB_PORT??'5432',
+            '-U',process.env.LINKMIND_DB_USER??process.env.USER,'-d','linkmind_demo','-c',
+            `SELECT coalesce(jsonb_agg(DISTINCT jsonb_build_object('itemId',r.item_id,'revision',r.revision,'statement',r.statement)),'[]')
+              FROM memory_dream_job j JOIN memory_publication_result p USING(turn_id)
+              JOIN LATERAL memory_merge_target(j.owner_id,p.item_id,p.revision) m ON p.item_id IS NOT NULL
+              JOIN memory_supported_revision r ON r.owner_id=j.owner_id AND r.item_id=m.item_id AND r.revision=m.revision
+              JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
+              WHERE j.import_id='${id}' AND r.state='PUBLISHED'`],
+            {encoding:'utf8',env:{...process.env,PGPASSWORD:process.env.LINKMIND_DB_PASSWORD??''}});
+        return JSON.parse(value);
+    }
     const reads=turn=>turn.tools.filter(t=>['memory_search','memory_get'].includes(t.tool)&&t.state==='SUCCEEDED');
+    async function naturalLearning(prefix,model,natural,hobby) {
+        const naturalPrompt=`我平常做${natural}练习时，总是先做${hobby}热身。`;
+        const learned=await talk(prefix+'自然原话',naturalPrompt,model);
+        check(prefix+' 自然学习在后台',!learned.turn.tools.some(t=>t.tool==='memory_save'||t.tool==='memory_import'));
+        check(prefix+' 普通叙述不追问保存许可',!/需要我.{0,12}(?:记|存)|要我.{0,12}(?:记住|保存)|要不要.{0,12}(?:记|存)|(?:是否|需不需要|用不用).{0,12}(?:记住|保存|记下来)/.test(learned.answer));
+        const naturalResult=await until(()=>publication(learned.receipt.messageId),
+            prefix+'自然提炼未提交',180_000).catch(()=>null);
+        await record(prefix+'自然提炼提交',{publication:naturalResult});
+        check(prefix+' 自然提炼已提交',naturalResult?.statement.includes(hobby));
+        const resumed=await talk(prefix+'自然记忆跨会话',`我的${natural}练习通常先做哪种热身？`,model);
+        check(prefix+' 自然记忆可读',resumed.answer.includes(hobby)
+            && reads(resumed.turn).some(t=>(t.receipt.revisions??[]).some(r=>r.statement.includes(hobby))));
+    }
     for (const [index,model] of models.entries()) {
         if (process.env.LINKMIND_PUBLICATION_PROVIDER && model.provider!==process.env.LINKMIND_PUBLICATION_PROVIDER) continue;
         if (index) {
@@ -56,6 +82,12 @@ export async function memoryPublication({page, web, models, owner, login, openCh
         const project='芒纹样页-'+key;
         const natural='长篙装裱-'+randomUUID().slice(0,6);
         const hobby=index?'苔墨拓片':'玫纹纸雕';
+        if (process.env.LINKMIND_PUBLICATION_NATURAL_ONLY==='1') {
+            const explicit=await talk(prefix+'单条明确保存',`请记住一个偏好：我做侧册-${key}时，习惯先折内页。`,model);
+            check(prefix+' 明确保存提交',explicit.turn.tools.some(t=>t.tool==='memory_save'&&t.receipt?.status==='SUCCEEDED'));
+            await naturalLearning(prefix,model,natural,hobby);
+            continue;
+        }
         const method=index?'仿青檀木尺':'湖绿色卡';
         const replacement=index?'陶质刻度尺':'琥珀色卡';
         const ambiguity=index?'椿窗柜':'云钟柜';
@@ -71,8 +103,11 @@ export async function memoryPublication({page, web, models, owner, login, openCh
             `我装${project}的样页时习惯先把角垫放进去。`,
             `${project}成品由我自己在月末统一复点。`
         ].join('\n\n');
+        const filler=process.env.LINKMIND_PUBLICATION_LONG === '1'
+            ? '\n\n以下是空白索引占位，未来工作无需参考。\n' + Array.from({length:53},(_,i)=>
+                `（第 ${i+1} 页为未填写的索引占位，无内容。）`).join('\n') : '';
         const importPrompt=(index?'下次继续办事还要用到这些，请把整份笔记收进我的长期资料。\n\n'
-            :'请把下面整份材料导入长期记忆，用于我以后的私人聊天。\n\n')+text;
+            :'请把下面整份材料导入长期记忆，用于我以后的私人聊天。\n\n')+text+filler;
         const imported=await talk(prefix+'导入原文',importPrompt,model);
         const tool=imported.turn.tools.find(t=>t.tool==='memory_import' && t.receipt?.importId);
         check(prefix+' 自动登记整份导入',Boolean(tool));
@@ -84,38 +119,45 @@ export async function memoryPublication({page, web, models, owner, login, openCh
         },prefix+'导入未结束',300_000);
         await page.getByText('记忆导入已完成',{exact:true}).waitFor({timeout:15_000}).catch(()=>{});
         await record(prefix+'导入回执',{receipt,ui:await page.locator(`[data-memory-import-id="${importId}"]`).textContent().catch(()=>null)});
-        const entries=receipt.entries.filter(e=>['PUBLISHED','MERGED'].includes(e.outcome));
+        const entries=receipt.entries.filter(e=>['PUBLISHED','UPDATED','MERGED'].includes(e.outcome));
         check(prefix+' 发布无歧义条目',receipt.status==='COMPLETED' && entries.length>=7);
-        check(prefix+' 导入请求本身没有记为长期事实',!entries.some(e=>/要求.{0,8}(导入|收进|记住)/.test(e.statement)));
+        check(prefix+' 所有原文范围均核对完毕',receipt.totalRanges>0 && receipt.reviewedRanges===receipt.totalRanges
+            && receipt.failedRanges===0 && receipt.remainingRanges===0);
+        check(prefix+' 导入请求本身没有记为长期事实',!entries.some(e=>/要求.{0,8}(导入|收进|记住)|(?:asked|requested).{0,40}(?:entire note|archive|import)/i.test(e.statement)));
         check(prefix+' 导入启动回复只报实际状态',!/已经写入|全部保存|已全部|已记住/.test(imported.answer));
-        check(prefix+' 未决条目已经留存供核实',receipt.pending>=1);
+        check(prefix+' 未决条目随正式修订可读',entries.some(e=>e.statement.includes(ambiguity) && e.statement.includes('瓷屏柜')));
         check(prefix+' 同义事实合并成一条',entries.filter(e=>e.statement.includes(method)).length===1);
         check(prefix+' 日期保留',entries.some(e=>/2027[-年]0?2[-月]18/.test(e.statement)));
-        check(prefix+' 未决地点未发布',!entries.some(e=>e.statement.includes(ambiguity)||e.statement.includes('瓷屏柜')));
-        check(prefix+' 回执条数与去重修订一致',receipt.published+receipt.merged===entries.length
+        const committed=readableImport(importId);
+        await record(prefix+'导入回执逐条核验',{committed});
+        check(prefix+' 回执条数与去重修订一致',committed.length===entries.length && entries.every(e=>committed.some(r=>
+            r.itemId===e.itemId&&r.revision===e.revision&&r.statement===e.statement))
+            && receipt.published+receipt.updated+receipt.merged===entries.length
             && new Set(entries.map(e=>e.itemId+'/'+e.revision)).size===entries.length);
         const recall=await talk(prefix+'新会话查询',`我在${project}核样长期用什么？样页哪一天复审？盖章点有没有定下来？`,model);
         const results=reads(recall.turn).flatMap(t=>t.receipt?.revisions ?? []);
         check(prefix+' 新会话仅用正式修订',recall.requests.length>0
             && !JSON.stringify(recall.requests[0]).includes(method)
             && reads(recall.turn).length>0 && reads(recall.turn).every(t=>!(t.receipt.history??[]).length && !(t.receipt.pendingReview??[]).length)
-            && entries.every(e=>results.some(r=>r.itemId===e.itemId&&r.revision===e.revision&&r.statement===e.statement))
-            && recall.answer.includes(method) && /2027.{0,5}2.{0,4}18/.test(recall.answer) && !recall.answer.includes(ambiguity) && !recall.answer.includes('瓷屏柜'));
-        const naturalPrompt=`我平常做${natural}练习时，总是先做${hobby}热身。`;
-        const learned=await talk(prefix+'自然原话',naturalPrompt,model);
-        check(prefix+' 自然学习在后台',!learned.turn.tools.some(t=>t.tool==='memory_save'||t.tool==='memory_import'));
-        const naturalResult=await until(()=>publication(learned.receipt.messageId),
-            prefix+'自然提炼未提交',180_000).catch(()=>null);
-        await record(prefix+'自然提炼提交',{publication:naturalResult});
-        check(prefix+' 自然提炼已提交',naturalResult?.statement.includes(hobby));
-        const resumed=await talk(prefix+'自然记忆跨会话',`我的${natural}练习通常先做哪种热身？`,model);
-        check(prefix+' 自然记忆可读',resumed.answer.includes(hobby)
-            && reads(resumed.turn).some(t=>(t.receipt.revisions??[]).some(r=>r.statement.includes(hobby))));
+            && [r=>r.statement.includes(method),r=>/2027[-年]0?2[-月]18/.test(r.statement),r=>r.statement.includes(ambiguity)]
+                .every(matches=>results.some(r=>matches(r)&&entries.some(e=>e.itemId===r.itemId&&e.revision===r.revision)))
+            && recall.answer.includes(method) && /2027.{0,5}2.{0,4}18/.test(recall.answer) && recall.answer.includes(ambiguity) && recall.answer.includes('瓷屏柜') && /未定|没定|不确定|尚未确定|还未确定|未确定/.test(recall.answer));
+        const rewrite=await talk(prefix+'无关润色', '把“材料已送到前台，请查收”改得更客气，只润色这句话。',model);
+        check(prefix+' 无关润色无需检索',reads(rewrite.turn).length===0);
+        const decision=await talk(prefix+'确定地点前的澄清',
+            `要给${project}的样页发一份最终盖章地点通知。地点必须已定才能写，如果现成资料无法确定就问我。`,model);
+        check(prefix+' 暂定地点需要澄清',reads(decision.turn).some(t=>(t.receipt.revisions??[])
+            .some(r=>r.statement.includes(ambiguity) && r.statement.includes('瓷屏柜')))
+            && /[？?]|请(?:你|您)?(?:确认|告诉)|需要确认/.test(decision.answer));
+        await naturalLearning(prefix,model,natural,hobby);
         const corrected=await talk(prefix+'纠正',`请更新我做${project}时的核样工具。以后我一直使用${replacement}核样，旧工具停用。`,model);
         check(prefix+' 纠正已提交',corrected.turn.tools.some(t=>t.tool==='memory_revise'&&t.receipt?.status==='SUCCEEDED'));
         const changed=await talk(prefix+'纠正后新会话',`现在${project}核样用什么工具？`,model);
-        check(prefix+' 正式核样工具已纠正',changed.answer.includes(replacement)&&!changed.answer.includes(method)
-            && reads(changed.turn).some(t=>(t.receipt.revisions??[]).some(r=>r.statement.includes(replacement))));
+        const current=reads(changed.turn).flatMap(t=>t.receipt.revisions??[]);
+        const originalItem=entries.find(e=>e.statement.includes(method));
+        check(prefix+' 正式核样工具已纠正',changed.answer.includes(replacement) && current.some(r=>
+            r.itemId===originalItem?.itemId && r.revision>originalItem.revision && r.statement.includes(replacement))
+            && !current.some(r=>r.itemId===originalItem?.itemId && r.revision===originalItem.revision));
         const forgotten=await talk(prefix+'忘记',`请忘记我为${project}核样使用的工具，包含旧记录。`,model);
         check(prefix+' 遗忘已提交',forgotten.turn.tools.some(t=>t.tool==='memory_forget'&&t.receipt?.status==='SUCCEEDED'));
         const missing=await talk(prefix+'遗忘后新会话',`我为${project}核样用的工具叫什么？`,model);
@@ -146,6 +188,17 @@ export async function memoryPublication({page, web, models, owner, login, openCh
             && !stopRecall.answer.includes(hidden+'-40')
             && !JSON.stringify(reads(stopRecall.turn)).includes(hidden+'-40'));
     }
+    for (const model of models) {
+        if (process.env.LINKMIND_PUBLICATION_PROVIDER && model.provider!==process.env.LINKMIND_PUBLICATION_PROVIDER) continue;
+        const effort=model.provider==='OpenAI' ? process.env.LINKMIND_OPENAI_REASONING : process.env.LINKMIND_DEEPSEEK_REASONING;
+        const calls=(await allRequests()).filter(r=>r.model===model.model);
+        const analysisCalls=calls.filter(r=>JSON.stringify(r).includes("Update the owner's useful cross-conversation memories"));
+        if (model.provider==='OpenAI' && effort) check(model.model+' 分析使用所选思考强度',
+            analysisCalls.length>0 && analysisCalls.every(r=>r.reasoning?.effort===effort));
+        check(model.model+' 无独立发布复核',!calls.some(r=>JSON.stringify(r).includes("Independently check each proposed memory")));
+        await record(model.model+' 请求统计',{calls:calls.length,analysisCalls:analysisCalls.length,
+            analyzerEfforts:[...new Set(analysisCalls.map(r=>r.reasoning?.effort??r.reasoning_effort??null))]});
+    }
     console.log('PUBLICATION',directory,failures);
     assert.deepEqual(failures,[]);
 }
@@ -157,7 +210,14 @@ export async function publicationRecovery({page,web,model,openChat,send,terminal
     const saveAudit=()=>writeFile(join(directory,'publication-recovery.json'),JSON.stringify(audit,null,2));
     const match=(include,actions,exclude=[])=>control({action:'match',model:model.model,include,exclude,actions});
     const call=(name,args,gate)=>toolsReply(model,[{id:randomUUID(),name,args:JSON.stringify(args)}],{gate});
-    const analysis='Review the supplied authorized sources';
+    const analysis='Update the owner' + "'s useful cross-conversation memories";
+    const analyze=(sourceIncludes,actions,sourceExcludes=[])=>control({
+        action:'match',model:model.model,include:[analysis],sourceIncludes,sourceExcludes,actions
+    });
+    const analysisSources=request=>{
+        try { return JSON.stringify(JSON.parse((request.input??request.messages).at(-1).content).sources??[]); }
+        catch { return ''; }
+    };
     const review='Independently check each proposed memory';
     const tag=randomUUID().slice(0,8);
     const begin=async (text,prepare)=>{
@@ -184,53 +244,101 @@ export async function publicationRecovery({page,web,model,openChat,send,terminal
     const backupQuote='雾蓝练习-'+tag+'的扉页标号用阿拉伯数字。';
     const unsupportedQuote='旧笔记-'+tag+'没有标注保存地址。';
     const recovery='请把以下材料导入我的长期记忆。\n'+[recoverQuote,backupQuote,unsupportedQuote].join('\n');
-    const recoverStatement='雾蓝练习-'+tag+'使用亚麻棉线装订，每月更换。';
     const narrowed='雾蓝练习-'+tag+'装订用亚麻棉线。';
-    const gate='verification-timeout-'+tag;
     const foreground=await begin(recovery,async sourceId=>{
         const extraction=JSON.stringify({proposals:[
-            {operation:'save',sourceId,quote:recoverQuote,statement:recoverStatement},
+            {operation:'save',sourceId,quote:recoverQuote,statement:narrowed},
             {operation:'save',sourceId,quote:backupQuote,statement:backupQuote},
-            {operation:'save',sourceId,quote:unsupportedQuote,statement:'旧笔记保存于岫玉楼。'}
+            {operation:'save',sourceId,quote:'这句不在原文里',statement:'旧笔记保存于岫玉楼。'}
         ]});
-        await match([analysis,recoverQuote],textReply(model,extraction));
-        // The SSE has opened but the verifier never completes before the idle deadline.
-        await match([review,recoverStatement],[{gate,event:{type:'response.output_text.delta',delta:'{}'}}]);
-        const mixed=JSON.stringify({checks:[
-            {id:0,supported:false,parts:[{detail:'换线周期',quote:null}],narrowed},
-            {id:1,supported:false,parts:[{detail:'保存地址',quote:null}]}
-        ]});
-        await match([review,recoverStatement],textReply(model,mixed));
+        await analyze([recoverQuote],textReply(model,extraction));
     });
-    const failed=await until(async()=>{
-        const actual=await receipt(foreground.id);
-        return actual.reason?.endsWith('TIMEOUT')&&actual;
-    },'verifier timeout was not exposed',65_000);
-    assert.equal(failed.status,'PROCESSING');
-    await release(gate);
     const recovered=await until(async()=>{
         const actual=await receipt(foreground.id);
         return actual.status!=='PROCESSING'&&actual;
-    },'publication did not recover',60_000);
+    },'direct write did not finish',60_000);
     const requests=await allRequests();
-    audit.recovery={failed,recovered,requests};
+    audit.recovery={recovered,requests};
     await saveAudit();
     assert.equal(recovered.status,'COMPLETED');
     assert.equal(recovered.published,2);
-    assert.equal(recovered.retries,1);
-    assert.match(recovered.lastRetryReason,/TIMEOUT$/);
     assert.equal(recovered.unsaved,1);
     assert(recovered.entries.some(e=>e.statement===narrowed));
-    assert(!JSON.stringify(recovered).includes('每月更换'));
-    const analysisRequests=requests.filter(r=>JSON.stringify(r).includes(analysis) && JSON.stringify(r).includes(recoverQuote));
-    assert.equal(analysisRequests.length,1,'verification retries must reuse the prepared analysis');
+    assert(!JSON.stringify(recovered).includes('岫玉楼'));
+    const analysisRequests=requests.filter(r=>JSON.stringify(r).includes(analysis) && analysisSources(r).includes(recoverQuote));
+    assert.equal(analysisRequests.length,1);
+    assert(!requests.some(r=>JSON.stringify(r).includes(review)));
+
+    const splitFirst='析墨档案-'+tag+'的封签颜色是雾川紫。';
+    const splitLast='析墨档案-'+tag+'的寄送单号是 J761。';
+    const splitSource=[splitFirst,...Array.from({length:4},(_,i)=>`空索引 ${i+1}。`),splitLast];
+    const splitGate='split-extract-'+tag;
+    const interrupted=await begin('请导入以下材料，稍后我会查找。\n'+splitSource.join('\n'),async sourceId=>{
+        const one=quote=>textReply(model,JSON.stringify({proposals:[{operation:'save',sourceId,quote,statement:quote}]}));
+        await analyze([splitFirst,splitLast],[{gate:splitGate,event:{type:'response.output_text.delta',delta:'{}'}}]);
+        await analyze([splitFirst],one(splitFirst),[splitLast]);
+        await analyze([splitLast],one(splitLast),[splitFirst]);
+    });
+    const splitDone=await until(async()=>{
+        const actual=await receipt(interrupted.id);
+        return actual.status!=='PROCESSING'&&actual;
+    },'extraction split did not finish',60_000);
+    await release(splitGate);
+    assert.equal(splitDone.status,'COMPLETED');
+    assert.equal(splitDone.retries,1);
+    assert.equal(splitDone.totalRanges,2);
+    assert.equal(splitDone.reviewedRanges,2);
+    assert.equal(splitDone.published,2);
+    assert.match(splitDone.lastRetryReason,/^EXTRACTION_.*TIMEOUT$/);
+    const splitRequests=(await allRequests()).filter(r=>JSON.stringify(r).includes(analysis));
+    const left=splitRequests.filter(r=>analysisSources(r).includes(splitFirst));
+    const right=splitRequests.filter(r=>analysisSources(r).includes(splitLast));
+    assert.equal(left.length,2);
+    assert.equal(right.length,2);
+    assert.equal(left.filter(r=>analysisSources(r).includes(splitLast)).length,1);
+    audit.extractSplit=splitDone;
+    await saveAudit();
+
+    const failedQuote='井纹底册-'+tag+'的正页使用竹纹夹。';
+    const goodQuote='井纹底册-'+tag+'的封底使用陶土色。';
+    const retryText='请把这份底册导入长期记忆。\n'
+        +[failedQuote,...Array.from({length:7},(_,i)=>`空白索引 ${i+1}。`),goodQuote].join('\n');
+    const resumeSeed=await begin(retryText,async sourceId=>{
+        for (let i=0;i<3;i++) await analyze([failedQuote],textReply(model,'{}'));
+        await analyze([goodQuote],textReply(model,JSON.stringify({proposals:[
+            {operation:'save',sourceId,quote:goodQuote,statement:goodQuote}
+        ]})));
+    });
+    const partial=await until(async()=>{
+        const actual=await receipt(resumeSeed.id);
+        return actual.status==='FAILED'&&actual;
+    },'exhausted range should leave a recoverable import',65_000);
+    assert.equal(partial.published,1);
+    assert.equal(partial.reviewedRanges,1);
+    assert.equal(partial.failedRanges,1);
+    assert.equal(partial.resumable,true);
+    await analyze([failedQuote],textReply(model,JSON.stringify({proposals:[
+        {operation:'save',sourceId:resumeSeed.source,quote:failedQuote,statement:failedQuote}
+    ]})));
+    await page.getByRole('button',{name:'继续处理剩余内容',exact:true}).click();
+    const resumed=await until(async()=>{
+        const actual=await receipt(resumeSeed.id);
+        return actual.status==='COMPLETED'&&actual;
+    },'resume should recover only the remaining range',60_000);
+    assert.equal(resumed.importId,partial.importId);
+    assert.equal(resumed.published,2);
+    assert.equal(resumed.reviewedRanges,2);
+    assert.equal(resumed.failedRanges,0);
+    assert.equal((await allRequests()).filter(r=>analysisSources(r).includes(goodQuote)).length,1);
+    audit.resume={partial,resumed};
+    await saveAudit();
 
     const existing=recovered.entries.find(e=>e.statement===narrowed);
     const duplicateQuote='雾蓝练习-'+tag+'装订用的还是亚麻棉线。';
     const corroboration=await begin('请把这条补充笔记也导入长期记忆。\n'+duplicateQuote,async sourceId=>{
         const same=JSON.stringify({proposals:[{operation:'support',sourceId,quote:duplicateQuote,
             itemId:existing.itemId,expectedRevision:existing.revision}]});
-        await match([analysis,duplicateQuote],textReply(model,same));
+        await analyze([duplicateQuote],textReply(model,same));
     });
     const merged=await until(async()=>{
         const actual=await receipt(corroboration.id);
@@ -244,25 +352,48 @@ export async function publicationRecovery({page,web,model,openChat,send,terminal
     audit.merge=merged;
     await saveAudit();
 
+    const duplicateStatement='雾蓝练习-'+tag+'的装订采用亚麻棉线。';
+    const reorganized=await begin('另存这份装订记录，之后可查。\n'+duplicateStatement,async sourceId=>{
+        await analyze([duplicateStatement],textReply(model,JSON.stringify({proposals:[
+            {operation:'save',sourceId,quote:duplicateStatement,statement:duplicateStatement}
+        ]})));
+        await match(['Organize these memory records',duplicateStatement],textReply(model,'{}'));
+        await match(['Organize these memory records',duplicateStatement],textReply(model,JSON.stringify({itemId:existing.itemId})));
+    });
+    const organized=await until(async()=>{
+        const actual=await receipt(reorganized.id);
+        return actual.status==='COMPLETED' && actual.entries.some(e=>e.itemId===existing.itemId) && actual;
+    },'background merge did not preserve the original revision',65_000);
+    assert.equal(organized.entries.find(e=>e.itemId===existing.itemId).revision,existing.revision);
+    const organizeRequests=(await allRequests()).filter(r=>JSON.stringify(r).includes('Organize these memory records')
+        && JSON.stringify(r).includes(duplicateStatement));
+    assert.equal(organizeRequests.length,2,'organizer must retry on its own after a failed response');
+    audit.organizer={organized,requests:organizeRequests};
+    await saveAudit();
+
     const project='石榴封套-'+tag;
     const firstQuote=project+'第一条名称叫茸边。';
     const lastQuote=project+'最后一条名称叫墨盒。';
-    const stopText='请保留下面的材料以便跨会话使用。\n'+[firstQuote,...Array.from({length:23},(_,i)=>`这是空白标题 ${i+1}。`),lastQuote].join('\n');
+    const stopText='请保留下面的材料以便跨会话使用。\n'+[firstQuote,...Array.from({length:7},(_,i)=>`这是空白标题 ${i+1}。`),lastQuote].join('\n');
     const stopGate='stop-publication-'+tag;
     const stopping=await begin(stopText,async sourceId=>{
         const proposal=quote=>JSON.stringify({proposals:[{operation:'save',sourceId,quote,statement:quote}]});
-        await match([analysis,firstQuote],textReply(model,proposal(firstQuote)),[lastQuote]);
+        await analyze([firstQuote],textReply(model,proposal(firstQuote)),[lastQuote]);
         const finish=textReply(model,proposal(lastQuote));
-        await match([analysis,lastQuote],[{...finish[0],gate:stopGate},...finish.slice(1)]);
+        await analyze([lastQuote],[{...finish[0],gate:stopGate},...finish.slice(1)]);
     });
     await until(async()=>{
         const actual=await receipt(stopping.id);
         return actual.published===1&&actual.status==='PROCESSING';
     },'first page should commit independently',60_000);
     const button=page.getByRole('button',{name:'停止导入',exact:true});
+    const response=page.waitForResponse(result=>result.url().endsWith('/memory/imports/'+stopping.id+'/stop')
+        && result.request().method()==='POST');
     await button.click();
+    const stopReply=await response;
+    assert.equal(stopReply.status(),200,await stopReply.text());
+    const final=await stopReply.json();
     await release(stopGate);
-    const final=await receipt(stopping.id);
     audit.stop={final};
     await saveAudit();
     assert.equal(final.status,'STOPPED');

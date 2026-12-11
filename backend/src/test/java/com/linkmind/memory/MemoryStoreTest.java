@@ -73,8 +73,7 @@ class MemoryStoreTest {
         return id;
     }
     private JsonNode run(UUID operation,String name,ObjectNode args) {
-        // Storage and concurrency tests start with an independently approved proposal.
-        return transaction.execute(tx->service.executeReviewed(owner,conversation,turn,operation,"memory_"+name,args,()->true,true));
+        return transaction.execute(tx->service.execute(owner,conversation,turn,operation,"memory_"+name,args));
     }
     private JsonNode run(String name,ObjectNode args) {return run(UUID.randomUUID(),name,args);}
     private ObjectNode source(UUID source,String quote) {return json.createObjectNode().put("sourceId",source.toString()).put("quote",quote);}
@@ -84,18 +83,13 @@ class MemoryStoreTest {
         return UUID.fromString(result.path("itemId").asString());
     }
 
-    @Test void publicationNeedsIndependentReviewAndOriginalRangeSurvivesSearchSplits() {
+    @Test void directPublicationKeepsOriginalRangeAcrossSearchSplits() {
         String instruction="请保留原始约束。";
         String full="Keep config.py and the build file unchanged.";
         UUID message=say(instruction+full);
         var args=source(message,full).put("statement","The configuration and build files must stay unchanged");
-        var unreviewed=transaction.execute(tx->service.execute(owner,conversation,turn,UUID.randomUUID(),"memory_save",args));
-        assertEquals("PENDING",unreviewed.path("status").asString());
-        var lookup=item(UUID.fromString(unreviewed.path("itemId").asString()));
-        assertTrue(run("get",lookup).path("revisions").isEmpty());
-        assertTrue(run("get",lookup).path("pendingReview").isEmpty());
-        assertEquals(1,run("get",lookup.deepCopy().put("includePending",true)).path("pendingReview").size());
         UUID approved=saved(run("save",args));
+        assertEquals(1,run("get",item(approved)).path("revisions").size());
         assertEquals(instruction.codePointCount(0,instruction.length()),jdbc.queryForObject(
             "select start_offset from memory_visible_reference where owner_id=? and source_id=? and quote=?",Integer.class,owner,message,full));
         say("Forget the file restriction");
@@ -335,6 +329,43 @@ class MemoryStoreTest {
             assertEquals(1,legacy.queryForObject("SELECT count(*) FROM memory_social_context_dependency WHERE item_id=?",Integer.class,items.get(1)));
             legacy.update("UPDATE memory_item SET forgotten=true WHERE id=?",items.getFirst());
             assertEquals(List.of(items.getLast()),legacy.queryForList("SELECT item_id FROM memory_supported_revision",UUID.class));
+        } finally {
+            jdbc.execute("DROP SCHEMA "+schema+" CASCADE");
+        }
+    }
+
+    @Test void directMemoryUpgradeKeepsOldCandidatesAsHistoryAndClearsThePreparedReview() {
+        var data=(DriverManagerDataSource)context.getBean(DataSource.class);
+        String schema="mem_upgrade_"+UUID.randomUUID().toString().replace("-","");
+        var scoped=new DriverManagerDataSource(data.getUrl()+"?currentSchema="+schema,data.getUsername(),data.getPassword());
+        var legacy=new JdbcTemplate(scoped);
+        UUID candidate=UUID.randomUUID(),origin=UUID.randomUUID();
+        String body="交接地点尚未确定。";
+        jdbc.execute("CREATE SCHEMA "+schema);
+        try {
+            Flyway.configure().dataSource(scoped).defaultSchema(schema).target("40").load().migrate();
+            legacy.update("INSERT INTO conversation(id,owner_id,entry,title) VALUES(?,?,'CHAT','legacy candidate')",conversation,owner);
+            legacy.update("""
+                    INSERT INTO conversation_turn(id,conversation_id,entry,first_sequence,provider,model,configuration,state)
+                    VALUES(?,?,'CHAT',1,'fixture','upgrade','{}','COMPLETED')
+                    """,turn,conversation);
+            legacy.update("""
+                    INSERT INTO conversation_message(id,conversation_id,turn_id,sequence,role,client_message_id,text,model_step)
+                    VALUES(?,?,?,1,'user',gen_random_uuid(),?,1)
+                    """,origin,conversation,turn,body);
+            legacy.update("INSERT INTO memory_item(id,owner_id) VALUES(?,?)",candidate,owner);
+            legacy.update("""
+                    INSERT INTO memory_revision(item_id,revision,base_revision,state,statement,valid_from)
+                    VALUES(?,1,0,'PENDING',?,now())
+                    """,candidate,body);
+            legacy.update("INSERT INTO memory_evidence(item_id,revision,source_id,source_version,quote) VALUES(?,1,?,md5(?),?)",
+                    candidate,origin,body,body);
+            legacy.update("INSERT INTO memory_dream_job(turn_id,owner_id,prepared_review) VALUES(?,?,jsonb_build_object('checks','{}'::jsonb))",turn,owner);
+
+            Flyway.configure().dataSource(scoped).defaultSchema(schema).load().migrate();
+            assertEquals("PENDING",legacy.queryForObject("SELECT state FROM memory_revision WHERE item_id=?",String.class,candidate));
+            assertEquals(0,legacy.queryForObject("SELECT count(*) FROM memory_applicability WHERE item_id=?",Integer.class,candidate));
+            assertNull(legacy.queryForObject("SELECT prepared_review::text FROM memory_dream_job WHERE turn_id=?",String.class,turn));
         } finally {
             jdbc.execute("DROP SCHEMA "+schema+" CASCADE");
         }
@@ -628,6 +659,7 @@ class MemoryStoreTest {
 
     @Test void pendingConfirmationCannotOverrideLaterCorrectionAndAudienceGetsOnlyProjectedField() {
         var audience=UUID.randomUUID();
+        var today=LocalDate.now(java.time.ZoneId.of("Asia/Singapore"));
         jdbc.update("INSERT INTO memory_audience(id,owner_id,label) VALUES(?,?,?)",audience,owner,"test readers");
         UUID source=say("Thursday for scheduling;private explanation.");
         ObjectNode save=source(source,"Thursday for scheduling").put("statement","Thursday for scheduling");
@@ -639,20 +671,17 @@ class MemoryStoreTest {
         assertEquals("SUCCEEDED",grant.path("status").asString());
         assertEquals(grant.path("grantId"),run("list_grants",item(item)).path("grants").get(0).path("grantId"));
         UUID possible=say("Perhaps Monday");
-        var pending=run("revise",source(possible,"Perhaps Monday").put("itemId",item.toString()).put("expectedRevision",1)
-                .put("statement","Perhaps Monday").put("candidate",true));
-        assertEquals("PENDING",pending.path("status").asString());
-        assertEquals(1,run("get",item(item).put("includePending",true)).path("pendingReview").size());
+        UUID tentative=saved(run("save",source(possible,"Perhaps Monday").put("statement","Perhaps Monday")));
+        assertEquals("Perhaps Monday",run("get",item(tentative)).path("revisions").get(0).path("statement").asString());
+        assertTrue(service.disclosed(owner,audience,List.of(tentative),today).isEmpty());
         UUID definite=say("Friday for scheduling;private reason.");
         ObjectNode update=source(definite,"Friday for scheduling").put("itemId",item.toString()).put("expectedRevision",1)
                 .put("statement","Friday for scheduling");
         update.putObject("fields").put("availability","Friday");
         saved(run("revise",update));
-        assertEquals(List.of("Friday"),service.disclosed(owner,audience,List.of(item),LocalDate.now(java.time.ZoneOffset.UTC)));
-        assertEquals("CONFLICT",run("confirm",source(possible,"Perhaps Monday").put("itemId",item.toString())
-                .put("expectedRevision",1).put("candidateRevision",2)).path("status").asString());
+        assertEquals(List.of("Friday"),service.disclosed(owner,audience,List.of(item),today));
         run("revoke",source(authorization,"Tell the group").put("grantId",grant.path("grantId").asString()));
-        assertTrue(service.disclosed(owner,audience,List.of(item),LocalDate.now()).isEmpty());
+        assertTrue(service.disclosed(owner,audience,List.of(item),today).isEmpty());
         assertTrue(run("list_grants",item(item)).path("grants").isEmpty());
     }
     @Test void boundedRelatedRevisionsRespectSourceAndAvailability() {

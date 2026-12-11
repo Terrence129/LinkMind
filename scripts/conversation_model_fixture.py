@@ -209,17 +209,26 @@ class Handler(BaseHTTPRequestHandler):
             rules = self.replay.rules[body["model"]]
             serialized = json.dumps(body, ensure_ascii=False)
             messages = body.get("messages", body.get("input", []))
+            source_text = ""
+            if any("sourceIncludes" in rule for rule in rules):
+                try:
+                    payload = json.loads(messages[-1].get("content", ""))
+                    source_text = json.dumps(payload.get("sources", []), ensure_ascii=False)
+                except (AttributeError, IndexError, TypeError, ValueError):
+                    pass
             rule = next((rule for rule in rules
                          if all(term in serialized for term in rule["include"])
-                         and not any(term in serialized for term in rule.get("exclude", []))), None)
+                         and not any(term in serialized for term in rule.get("exclude", []))
+                         and all(term in source_text for term in rule.get("sourceIncludes", []))
+                         and not any(term in source_text for term in rule.get("sourceExcludes", []))), None)
             if rule:
                 rules.remove(rule)
                 actions = rule["actions"]
-            elif messages and "Independently check each proposed memory" in str(messages[0].get("content", "")):
-                # A distinct background model call; it must never consume a foreground turn plan.
-                data = json.loads(messages[-1]["content"])
-                value = json.dumps({"checks": [{"id": row["id"], "supported": True,
-                    "parts": [{"detail": row["statement"], "quote": row["quotes"][0]}]} for row in data]})
+            elif messages and any(label in str(m.get("content", "")) for m in messages[:1] for label in
+                                  ("Update the owner's useful cross-conversation memories", "Organize these memory records")):
+                # Background calls cannot consume a foreground fixture plan.
+                system = str(messages[0].get("content", ""))
+                value = '{"itemId":null}' if "Organize these memory records" in system else '{"proposals":[]}'
                 if self.path == "/v1/responses":
                     actions = self.responses_default({"input": [{"role": "user", "content": value}]})
                 else:

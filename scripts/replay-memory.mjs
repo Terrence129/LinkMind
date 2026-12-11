@@ -138,7 +138,7 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
         const combined = first + '。' + second + '。';
         const saveCall = (statement, quote) => ({id: randomUUID(), name: 'memory_save',
             args: JSON.stringify({statement, quote, sourceId: null})});
-        await plan(model,toolsReply(model,[saveCall(combined,combined)]));
+        await plan(model,toolsReply(model,[saveCall(combined,first+'；'+second)]));
         await plan(model,toolsReply(model,[saveCall(first,first),saveCall(second,second)]));
         await plan(model,textReply(model,'两个地点都已记下。'));
         const recovered = await completed((await send(combined)).receipt.turnId);
@@ -198,7 +198,7 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
         await openChat(model);
         const stored=await run(model,original,[['memory_save',{quote:original,statement:original,validFrom:monthStart(0)}]],'已记下。');
         const itemId=stored.tools[0].receipt.itemId;
-        const change=(text,rev,from,candidate=false)=>({itemId,expectedRevision:rev,quote:text,statement:text,validFrom:from,candidate});
+        const change=(text,rev,from)=>({itemId,expectedRevision:rev,quote:text,statement:text,validFrom:from});
         await run(model,future,[['memory_revise',change(future,1,monthStart(1))]],'下月开始调整。');
         await ask(monthStart(0),'周三');
         await ask(monthStart(1),'周五');
@@ -206,32 +206,26 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
         await run(model,cancel,[['memory_revise',change(cancel,2,monthStart(1))]],'下月原安排已恢复。');
         await ask(monthStart(1),'周三');
         const perhaps=label+'下月可能是周二';
-        const candidate=await run(model,perhaps,[['memory_revise',change(perhaps,3,monthStart(1),true)]],'暂待核实。');
-        const candidateRevision=candidate.tools[0].receipt.revision;
+        const tentative=await run(model,perhaps,[['memory_save',{statement:perhaps,quote:perhaps,validFrom:monthStart(1)}]],'已记录为暂定。');
+        const tentativeItem=tentative.tools[0].receipt.itemId;
         await openChat(model);
         const edit=await run(model,'帮我校对：欢迎参加。',[],'欢迎参加。');
         assert.equal(edit.tools.length,0);
         const review=await run(model,'请安排下月的'+label,[['memory_search',{query:label,kind:'revisions',targetPeriod:{from:monthStart(1)}}]],'请问周二是否已确定？');
-        assert.equal(review.tools[0].receipt.pendingReview[0].revision,candidateRevision);
-        const confirm='确认下月改周二';
-        const proposal={itemId,candidateRevision,expectedRevision:3,quote:confirm};
-        const decided=await run(model,confirm,[['memory_confirm',proposal]],'已确认。');
+        assert(review.tools[0].receipt.revisions.some(r=>r.itemId===tentativeItem && r.statement===perhaps));
+        const confirm=label+'确认下月改周二';
+        const decided=await run(model,confirm,[['memory_revise',change(confirm,3,monthStart(1))]],'已确认。');
         assert.equal(decided.tools[0].state,'SUCCEEDED');
         await ask(monthStart(1),'周二');
-        const again=await run(model,confirm,[['memory_confirm',proposal]],'此前候选已处理。');
+        const again=await run(model,confirm,[['memory_revise',change(confirm,3,monthStart(1))]],'版本已经变化。');
         assert.equal(again.tools[0].state,'FAILED');
         const oldGuess=label+'上个月可能约周六';
-        const lastMonth=await run(model,oldGuess,[['memory_revise',{
-            ...change(oldGuess,candidateRevision,monthStart(-1),true),validUntil:monthStart(0)}]],'已记录当时的候选。');
-        assert.equal(lastMonth.tools[0].receipt.status,'PENDING');
-        const expiredRevision=lastMonth.tools[0].receipt.revision;
-        const now=await run(model,'现在安排工作坊。',[['memory_get',{itemId,targetPeriod:{from:monthStart(0)}}]],'按当前安排。');
-        assert(!(now.tools[0].receipt.pendingReview ?? []).some(r=>r.revision===expiredRevision));
-        const late=await run(model,'现在才来确认上个月的周六。',[['memory_confirm',{
-            itemId,expectedRevision:candidateRevision,candidateRevision:expiredRevision,quote:'现在才来确认上个月的周六。'}]],'那次候选已经到期。');
-        assert.equal(late.tools[0].state,'FAILED');
-        assert.equal(late.tools[0].receipt.status,'CONFLICT');
-        console.log('PASS current and future dates, withdrawn future change, private pending review, expired candidate and stale confirmation',itemId);
+        const lastMonth=await run(model,oldGuess,[['memory_save',{
+            statement:oldGuess,quote:oldGuess,validFrom:monthStart(-1),validUntil:monthStart(0)}]],'已记录当时的安排。');
+        assert.equal(lastMonth.tools[0].receipt.status,'SUCCEEDED');
+        const now=await run(model,'现在安排工作坊。',[['memory_search',{query:label,kind:'revisions',targetPeriod:{from:monthStart(0)}}]],'按当前安排。');
+        assert(!(now.tools[0].receipt.revisions ?? []).some(r=>r.itemId===lastMonth.tools[0].receipt.itemId));
+        console.log('PASS current and future dates, tentative retrieval, dated history and version conflict',itemId);
     }
     // The providers swap roles to exercise actual wire formats and account continuity.
     for (const [index, author] of models.entries()) {

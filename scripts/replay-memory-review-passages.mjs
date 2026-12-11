@@ -14,7 +14,7 @@ export async function verifyReviewPassages({reviewPages,fixtureCalls,turn,until,
         const label='工单'+kind;
         const primary=label+'移交了样件。', cited=label+'接收台在七楼。', uncited=label+'使用木箱。';
         const independent=label+'另行登记编号。';
-        const claim=label+'的样件用木箱送至七楼。';
+        const claim=label+'的样件已经移交，接收台在七楼。';
         const pages=[];
         reviewPages.set(primary,{cited,independent,claim,pages});
         const inputs=[primary,cited,uncited];
@@ -29,9 +29,6 @@ export async function verifyReviewPassages({reviewPages,fixtureCalls,turn,until,
         if (kind==='otherPage') {
             assert(pages.every(p=>!p.includes(independent)));
             assert.equal(sql(`select reviewed_pages from memory_dream_job where turn_id='${archived.id}'`),'2');
-            const approved=await operate('确认工单交接的结论。','memory_confirm',{itemId:item,candidateRevision:1,
-                expectedRevision:0,sourceId:null,quote:'确认工单交接的结论。'});
-            assert.equal(approved.state,'SUCCEEDED');
         }
         const before=await operate(label+'查看结论。','memory_get',{itemId:item});
         assert(JSON.stringify(before.receipt.revisions).includes(claim));
@@ -43,8 +40,9 @@ export async function verifyReviewPassages({reviewPages,fixtureCalls,turn,until,
         const removed=await operate(label+'撤回指定资料。','memory_forget',{sourceId:src,quote:target});
         assert.equal(removed.state,'SUCCEEDED');
         const after=await operate(label+'重新核对结论。','memory_get',{itemId:item});
-        assert.equal(JSON.stringify(after.receipt).includes(claim),kind==='otherPage');
-        assert.equal((await click(before.turn,before.operation)).status,kind==='otherPage'?200:410);
+        const stillSupported=['uncited','otherPage'].includes(kind);
+        assert.equal(JSON.stringify(after.receipt).includes(claim),stillSupported);
+        assert.equal((await click(before.turn,before.operation)).status,stillSupported?200:410);
         if (kind!=='otherPage') {
             const retained=await operate(label+'查登记要求。','memory_get',{itemId:other});
             assert(JSON.stringify(retained.receipt.revisions).includes(independent),'independently quoted fact must remain available');
