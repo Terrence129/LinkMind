@@ -4,11 +4,11 @@
 
 从普通聊天和持续助手验收同一个结果：用户随口交代一次，换会话办事时助手能主动照顾相关偏好；后来纠正或临时变更，建议随之调整。施工时按依赖从来源与事务接到 02 Runtime，再接后台整理。每一步保留运行证据，按 ChatGPT 官方公开行为设定目标，用 LinkMind 正常入口验证实际结果。[目标与验收](01-memory.md#怎样证明行为和性能接近主流-agent)
 
-**当前实现。** V41–V42 已接入直接写入、按需读取、后台归并和可读回执。V40 的复核与候选流程保留在历史回放记录中。 [现行架构图](01-memory.md#总览) · [一条记忆的生命周期](01-memory.md#一条记忆的生命周期) · [V41–V42 实测](#v41v42-实现与回放)
+**当前实现。** V43 收敛记忆持久化与回执复核，延续直接写入、按需读取和后台归并。旧候选仍按历史回执规则核验。 [现行架构图](01-memory.md#总览) · [一条记忆的生命周期](01-memory.md#一条记忆的生命周期) · [V43 迁移和验收](#v43-存储迁移与验收)
 
 ## 当前 Runtime 接入点
 
-2026-12-10 已从现有 02 Runtime 接入普通会话、持续助手及受限事项读取。V12–V30 增加记忆持久化、来源与授权复核、草稿受众、跨应用参与者和可恢复的后台整理。下表定位当前代码。步骤 1–8 保留实现与验收契约。版本实测见[V41–V42 实现与回放](#v41v42-实现与回放)及[历史验收记录](#本地实施与验收结果)。
+2026-12-10 已从现有 02 Runtime 接入普通会话、持续助手及受限事项读取。V12–V30 增加记忆持久化、来源与授权复核、草稿受众、跨应用参与者和可恢复的后台整理。下表定位当前代码。步骤 1–8 保留实现与验收契约。版本实测见[V43 存储迁移与验收](#v43-存储迁移与验收)及[历史验收记录](#本地实施与验收结果)。
 
 | 从哪里接入 | 现有代码怎样运行 | 记忆接入 | 失败时观察哪里 |
 | --- | --- | --- | --- |
@@ -123,7 +123,7 @@
 2. **一条普通记忆读取路径。** 已提交的明确事实、暂定进展和冲突都用现有查询。保留日期、限定语及每个说法的出处，逐项核验能否向当前读者披露。若复合陈述无法安全拆出获准部分，则不向该受众返回该陈述。纠正、撤权或遗忘在下一次读取和回填生效。
 3. **一个后台整理步骤。** 用现有后台领取和重试机制，对已提交的相关记忆运行 Organizer。写入目标、读回核对，再原子记录归并关系并退役重复条目。用预期版本阻止并发覆盖。整理无需卡住首次读取。
 
-**代码路径。** 普通轮次由 `ConversationStore.finish` 登记分析任务，明确导入由同一 Runtime 执行 `memory_import`。后台 `DreamingWorker` 校验提议使用本任务的获准原文，前台工具和后台变更均进入 `MemoryService.execute`。`memory_save` 和 `memory_revise` 写修订与适用区间，`memory_support` 追加出处并沿用版次。新会话的 `memory_search` 或 `memory_get` 读取适用修订，回填前复核依赖。V42 先限定本轮操作 ID，再核验回执所依赖的来源。 [轮次完成](../../backend/src/main/java/com/linkmind/conversation/ConversationStore.java#L835) · [后台提交](../../backend/src/main/java/com/linkmind/memory/dreaming/DreamingWorker.java#L513) · [事务入口](../../backend/src/main/java/com/linkmind/memory/MemoryService.java#L140) · [回填前校验](../../backend/src/main/java/com/linkmind/conversation/ConversationMemoryMapper.java#L62)
+**代码路径。** 普通轮次由 `ConversationStore.finish` 登记分析任务，明确导入由同一 Runtime 执行 `memory_import`。后台 `DreamingWorker` 校验提议使用本任务的获准原文，前台工具和后台变更均进入 `MemoryService.execute`。`memory_save` 和 `memory_revise` 写修订与适用区间，`memory_support` 追加出处并沿用版次。新会话的 `memory_search` 或 `memory_get` 读取适用修订，回填前复核依赖。先限定本轮操作 ID，V43 一次读入操作和可信会话上下文，再核验回执所依赖的来源。 [轮次完成](../../backend/src/main/java/com/linkmind/conversation/ConversationStore.java#L835) · [后台提交](../../backend/src/main/java/com/linkmind/memory/dreaming/DreamingWorker.java#L513) · [事务入口](../../backend/src/main/java/com/linkmind/memory/MemoryService.java#L140) · [回填前校验](../../backend/src/main/java/com/linkmind/conversation/ConversationMemoryMapper.java#L62)
 
 ### 补齐自动发布与导入回执
 
@@ -132,6 +132,28 @@
 回执从事务结果生成。已保存、已更新或合并的结果按可读条目和修订去重，暂定和冲突随内容展示。跳过的内容记录原因。归并后沿有效引用定位结果，纠正、撤权或遗忘后的原版本标明当前不可读。
 
 **验收。** GPT‑6.1 Terra（high）与 DeepSeek Flash 各从普通聊天保存、自然提炼并导入合成长文。换新会话隔离旧历史和候选，核对明确事实、暂定进展与冲突都经普通查询取回。用“润色文字 → 问进展 → 确定安排”检查何时澄清。对照模型实际载荷、持久修订和回执。用受控回放覆盖重试、续跑、归并失败、叫停、旧提议迟到、纠正、撤权和遗忘，以及旧数据升级。修复后重跑失败路径，再用未参与调试的等义材料验收。
+
+#### V43 存储迁移与验收
+
+| 26 → 20 张记忆表 | V43 落点 |
+| --- | --- |
+| 事项归属、协作依据 | `memory_item.matter_id`、`memory_revision` 的依据类型与来源事件 |
+| 归并关系 | 旧修订保留目标条目和修订，就像 Cookbook 的 `MOVED TO` |
+| 整份撤源、片段遗忘 | `memory_source_exclusion`，分别使用来源和片段的唯一索引 |
+| 分析任务、归并任务 | `memory_job`，分别按轮次或修订领取，沿用失效租约、退避与终态 |
+| 写入回执、导入结果 | `memory_operation`，同一个操作保留幂等指纹、写入结果与导入结果 |
+
+保留独立的适用区间、证据、派生依赖、授权及导入范围。历史候选继续用于校验旧回执，普通检索只读已发布修订。回执复核保留 V42 的操作 ID 和原文点查，集中在一个数据库函数内。导入续跑在同一事务重开任务和失败范围。 [迁移](../../backend/src/main/resources/db/migration/V43__consolidate_memory_storage.sql) · [任务与回执](../../backend/src/main/java/com/linkmind/memory/dreaming/DreamingJobs.java) · [Cookbook Organizer](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/example_data/memory_distill/prompts/organizer_system.md#L14-L23)
+
+**历史数据。** PostgreSQL 15 的空 schema 安装和带数据升级通过。把本地 V42 的一致性副本载入同库隔离 schema，通过普通应用入口应用 Flyway V43。逐项比较 491 个会话、552 个轮次、1921 条消息、667 条有据修订、4197 个可检索片段、636 个可见引用、10 笔授权和 803 个回执的有效性，行数与内容核对一致。迁移后的 248 个分析任务与 233 个归并任务保留原有状态。单独的 V42 样本覆盖历史候选、已提交与待续跑的导入范围、旧归并链接及撤源。停旧后端并验证 V42 备份后，`linkmind_demo.public` 通过普通应用入口升级至 V43。切换前后重复核对相同的会话、消息、引用、授权和回执，结果一致。将切换前备份恢复到临时 schema 后，数据与回执有效性也与升级前一致。 [升级测试](../../backend/src/test/java/com/linkmind/memory/MemoryStoreTest.java)
+
+**受控验收。** 通过导入超时拆段、失败范围续跑、归并失败再试、叫停后隔离迟到结果，以及双协议的纠正、遗忘、原文追溯和回执恢复。Maven `verify` 启用两项规模测试后 42 项全过，前端生产构建通过。 [导入故障回放](../../scripts/replay-memory-publication.mjs) · [记忆生命周期](../../scripts/replay-memory.mjs)
+
+**普通聊天实测。** GPT‑6.1 Terra（high）与 DeepSeek Flash 使用独立账号和新会话。两家各处理 15 个原文范围并保存 9 条，按条目和修订逐条核对回执和可读结果。Flash 的 1 条无效引文报告为未保存。两家均通过明确保存、自然提炼、跨会话读回、暂定事实澄清、纠正、遗忘和叫停。另用摄影和素描材料在普通聊天与持续助手之间切换模型，复验自然学习、纠正和遗忘，保留原会话原话的可见性。用测试群核对同一授权在两群的不同实际载荷，以及撤权后原群后续请求的内容。 [双模型普通聊天回放](../../scripts/replay-memory-publication.mjs) · [不同主题回放](../../scripts/replay-memory-learning.mjs) · [两群授权回放](../../scripts/replay-memory-journey.mjs)
+
+**复测修正。** 项目、物件等主题留在查询正文，主体字段只用于人物或群体。没有指明人物的项目事实保留为无归属项。整条遗忘直接使用查询返回的条目 ID。后台提炼可以明确引用正在比较的记忆修订，Java 校验引用属于本次实际输入。普通轮次形成的派生记忆也保留对该轮实际会话材料的撤回依赖。已复测遗忘旧图案后，后台形成的派生条目在新会话中不可用。 [工具契约](../../backend/src/main/java/com/linkmind/conversation/MemoryTools.java) · [提炼与提交](../../backend/src/main/java/com/linkmind/memory/dreaming/DreamingWorker.java)
+
+**性能对照。** 相同 V42 数据副本中，20 个指定操作回执的单次 SQL 执行从 1182 降到 980 毫秒，缓冲区访问从约 10.5 万降到 7.7 万。1 千、1 万、10 万条历史的受控负载各版共 10 个后台任务都在首次领取完成。十万条下六个任务的总排队和处理耗时为 V42 1.33–6.29 秒、V43 1.05–6.03 秒。各 20 次短事务的保存、修订、读取和撤源 P95 分别为 V42 19.7、14.8、28.5、11.7 毫秒，V43 14.6、15.1、26.4、10.5 毫秒。两版均观测到同一归属的行锁竞争。 V43 在 1 千、1 万、10 万条干扰下，指定修订直查各 20/20 命中，P95 分别为 22、44、439 毫秒。 [负载回放](../../scripts/replay-memory-dreaming-load.mjs)
 
 #### V41–V42 实现与回放
 
@@ -328,6 +350,8 @@ V24 真实生命周期回放使用两个独立账号，分别从 Astra 和 DeepS
 ChatGPT 对照依据采用官方公开行为。本次使用的 OpenAI Responses 和 DeepSeek Chat 均在 LinkMind 中执行；尚无独立 ChatGPT 账号的同条件成绩。[ChatGPT 记忆说明](https://help.openai.com/en/articles/8590148-memory-in-chatgpt) · [Dreaming 行为与评测](https://openai.com/index/chatgpt-memory-dreaming/) · [本机运行方法](../../README.md#回放记忆)
 
 ## 变更记录
+
+**2026-12-11** V43 合并六张记忆表的职责，收敛回执复核函数。补充升级前后数据核查、受控故障和正常聊天验收。
 
 **2026-12-11** 同步 V41–V42 当前实现状态、读写与修订的代码入口、专项回放命令。
 

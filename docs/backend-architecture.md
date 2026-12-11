@@ -95,6 +95,8 @@ OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-ca
 
 **已定。** 考虑到来源、修订和证据会随着使用持续累积，记忆模块的 PostgreSQL 表不声明数据库外键。表间关联由记忆服务在事务内校验，数据库保留主键、必要的唯一约束和查询索引。性能影响以目标环境的完整事务实测为准。[存储结构](demo/01-memory.md#1-怎样定义和持久化一条记忆) · [一致性与性能验证](demo/01-memory.md#4-无数据库外键怎么保证一致性和重试安全)
 
+V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analyzer、Organizer 的任务持久化在 `memory_job`，使用 `memory_import_range` 逐段记录覆盖和失败。`memory_operation` 保存按操作 ID 去重的写入结果及导入结果。`memory_source_exclusion` 以范围区分整份撤源和片段遗忘。归并跳转、事项归属及协作来源归入对应条目或修订。 [实现和升级核查](demo/01-memory-implementation.md#v43-存储迁移与验收)
+
 下表为设计契约，字段及基数见[数据关系图](demo/01-memory.md#数据关系)。
 
 | 记录 | 职责 |
@@ -131,6 +133,8 @@ OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-ca
 评审中仍待确认：PostgreSQL 具体版本、MyBatis 变体与前端框架。双模型继续按下一轮切换、无自动跨供应商重跑来设计。记忆同时用手写样例和自然对话回放验收，导入格式按实际来源确定。普通微信群的接入仍需独立验证。
 
 # 变更记录
+
+**2026-12-11** V43 将记忆表从 26 张减至 20 张，回执复核改为一次加载操作与会话上下文，并保留原文点查和历史回执兼容。
 
 **2026-12-11** V41 按 Claude Cookbook 接入直接写入、按需读取和后台归并。V42 缩小回执复核的原文读取范围。补充现行架构和生命周期入口。
 

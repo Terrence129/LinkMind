@@ -4,7 +4,7 @@
 
 目标是让用户说一次，换个会话仍能把事情接下去。个人背景会改变本次建议时，助手能自然考虑进去。用户已经给足材料时，直接按当前要求完成。用户改口、计划到期或授权撤回，下一次建议也要跟着变。私人秘书还要能从获准的互动中记住与本人有关的人、关系和共同事项，在一对一谈话中接续进展，在不同应用里按实际读者使用必要的事实。本人可以问依据、纠正或忘记。
 
-**记忆主线。** 模型对照获准原文提出变更，Java 校验并写入。提交后的记忆按需读取，后台再归并。暂定和冲突随原有出处保存。这个顺序取自 Claude Cookbook 的 Analyzer 和 Organizer，LinkMind 在现有 Java Runtime 和 PostgreSQL 上实现。下文以 V41–V42 的运行路径为基线。改造前的测量、后续设计建议和本轮实测在各节注明。 [V41–V42 实现与回放](01-memory-implementation.md#v41v42-实现与回放) [Claude Cookbook](https://platform.claude.com/cookbook/managed-agents-cma-dreaming-with-a-dynamic-workflow)
+**记忆主线。** 模型对照获准原文提出变更，Java 校验并写入。提交后的记忆按需读取，后台再归并。暂定和冲突随原有出处保存。这个顺序取自 Claude Cookbook 的 Analyzer 和 Organizer，LinkMind 在现有 Java Runtime 和 PostgreSQL 上实现。下文以 V43 的运行路径为基线。改造前的测量和设计建议在各节注明。 [V43 存储迁移与验收](01-memory-implementation.md#v43-存储迁移与验收) [Claude Cookbook](https://platform.claude.com/cookbook/managed-agents-cma-dreaming-with-a-dynamic-workflow)
 
 ## 目录
 
@@ -36,7 +36,7 @@ ChatGPT 普通聊天是本模块的直接产品对照。用户可以在对话中
 
 ## 总览
 
-**V41–V42 现行架构**
+**V43 现行架构**
 
 ```mermaid
 flowchart TB
@@ -113,14 +113,16 @@ erDiagram
     MEMORY_REVISION ||--o{ MEMORY_APPLICABILITY : "提供区间内使用的陈述"
     MEMORY_REVISION ||--|{ MEMORY_EVIDENCE : "引用证据"
     MEMORY_SOURCE ||--o{ MEMORY_EVIDENCE : "支撑修订"
-    MEMORY_SOURCE ||--o{ MEMORY_FORGET_SCOPE : "按来源版本和片段停止使用"
-    MEMORY_ITEM o|--o{ MEMORY_FORGET_SCOPE : "可由条目遗忘产生"
+    MEMORY_SOURCE ||--o{ MEMORY_SOURCE_EXCLUSION : "按来源版本和片段停止使用"
+    MEMORY_ITEM o|--o{ MEMORY_SOURCE_EXCLUSION : "可由条目遗忘产生"
     MEMORY_REVISION ||--o{ MEMORY_PARTICIPANT : "涉及的人与事项角色"
     MEMORY_ITEM ||--o{ MEMORY_USAGE_GRANT : "约束使用范围"
     MEMORY_SOURCE ||--o{ MEMORY_USAGE_GRANT : "记录授权出处"
 ```
 
 两种索引框表示同一检索入口的两类派生记录，每段只指回一个来源版本或一个条目修订。来源可以有零条证据关系，仍可在获准历史中查到。表间连线表示逻辑引用。已定采用无数据库外键方案，事务和写入回执见第 4 项。[后端存储决策](../backend-architecture.md#记忆设计优先)
+
+V43 将记忆独有表从 26 张收敛到 20 张。事项归属随条目保存，协作依据和归并目标随修订保存。来源排除用同一张表表达整份撤源与指定版本的片段遗忘。后台分析和归并使用同一任务表，导入范围单独记录进度。写入幂等结果和导入逐项结果按操作 ID 汇集，回执读取时继续校验目标修订和出处。会话仍用自有依赖记录追踪用了哪些记忆。下表描述逻辑关系和字段用途。 [迁移 SQL](../../backend/src/main/resources/db/migration/V43__consolidate_memory_storage.sql) · [表结构与迁移验收](01-memory-implementation.md#v43-存储迁移与验收)
 
 | 记录 | 建议字段与用途 |
 | --- | --- |
@@ -491,6 +493,8 @@ Graphiti 的开源 `EntityEdge` 记录关系的两端、事实、来源事件及
 普通聊天、群聊与档案复查按模型分别计分。首次完成与用户恢复后的交付分别记录。各组实际成绩、来源撤回回归和九个设计问题的对应证据见[本地验收记录](01-memory-implementation.md#逐项证据--2026-12-10)。
 
 ## 变更记录
+
+**2026-12-11** V43 合并记忆任务、操作结果及来源排除记录。事项归属、协作依据和归并目标回到条目及修订。补充历史数据兼容和回执复核验收。
 
 **2026-12-11** 按 V41–V42 源码更新架构图和单条记忆生命周期，补明事件日期与适用起点。
 
