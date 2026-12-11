@@ -65,7 +65,7 @@ interface ConversationMemoryMapper {
                 JOIN conversation_tool_call op ON op.operation_id=requested.value::uuid
                 WHERE op.memory_version IS NOT NULL AND EXISTS (SELECT FROM conversation c WHERE c.id=#{conversation})
             )
-            SELECT NOT EXISTS (SELECT FROM material WHERE NOT conversation_memory_operation_current(operation_id))
+            SELECT NOT EXISTS (SELECT FROM material WHERE NOT conversation_memory_operation_current(operation_id) OR NOT wechat_group_memory_current(operation_id))
             """)
     boolean currentOperations(@Param("conversation") UUID conversation, @Param("operations") String operations);
 
@@ -77,7 +77,7 @@ interface ConversationMemoryMapper {
                 JOIN conversation_tool_call op ON op.operation_id=requested.value::uuid
                 WHERE op.memory_version IS NOT NULL
             )
-            SELECT operation_id FROM material WHERE NOT conversation_memory_operation_current(operation_id)
+            SELECT operation_id FROM material WHERE NOT conversation_memory_operation_current(operation_id) OR NOT wechat_group_memory_current(operation_id)
             """)
     List<UUID> unavailableOperations(String operations);
 

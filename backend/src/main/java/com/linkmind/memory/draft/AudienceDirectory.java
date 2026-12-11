@@ -16,7 +16,8 @@ public interface AudienceDirectory {
     @Select("""
             SELECT id,label FROM (
                 SELECT id,label FROM memory_audience WHERE owner_id=#{owner} AND active
-                UNION ALL SELECT id,channel_key||' ('||application||'/'||account_key||')' AS label
+                UNION ALL SELECT id,CASE WHEN application='agent-wechat' THEN '微信群 '||matter_label||' ('||channel_key||')'
+                     ELSE channel_key||' ('||application||'/'||account_key||')' END AS label
                 FROM memory_social_feed WHERE owner_id=#{owner} AND active
             ) a WHERE position(lower(#{query}) in lower(label)) > 0 ORDER BY label,id LIMIT 20
             """)
@@ -24,7 +25,8 @@ public interface AudienceDirectory {
 
     @Select("""
             SELECT id, label FROM memory_audience WHERE owner_id=#{owner} AND active AND id=#{id}
-            UNION ALL SELECT id,channel_key||' ('||application||'/'||account_key||')' AS label
+            UNION ALL SELECT id,CASE WHEN application='agent-wechat' THEN '微信群 '||matter_label||' ('||channel_key||')'
+                     ELSE channel_key||' ('||application||'/'||account_key||')' END AS label
             FROM memory_social_feed WHERE owner_id=#{owner} AND id=#{id} AND active
             """)
     Optional<Audience> get(@Param("owner") String owner, @Param("id") UUID id);

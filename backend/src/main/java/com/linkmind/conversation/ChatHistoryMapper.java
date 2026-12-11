@@ -102,6 +102,7 @@ interface ChatHistoryMapper {
                         WHERE withdrawn.id = m.turn_id AND withdrawn.reason = 'QUEUE_WITHDRAWN')
                 LEFT JOIN conversation_turn t ON t.id = m.turn_id
                 WHERE c.owner_id = #{owner} AND c.entry = 'CHAT'
+                    AND NOT EXISTS (SELECT 1 FROM wechat_thread w WHERE w.owner_conversation_id=c.id)
                     AND (m.id IS NOT NULL OR position(lower(#{query}) in lower(c.title)) &gt; 0)
                 ORDER BY c.id, t.created_at DESC NULLS LAST, m.sequence DESC NULLS LAST
             )

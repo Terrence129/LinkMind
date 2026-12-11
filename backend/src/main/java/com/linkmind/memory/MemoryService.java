@@ -247,6 +247,19 @@ public class MemoryService {
         return new Period(from,until);
     }
 
+    public JsonNode readForGroup(String owner, UUID audience, UUID turn, String tool, JsonNode args,
+                                 java.util.function.BooleanSupplier mayRetry) {
+        if (!Set.of("memory_search", "memory_get").contains(tool)
+                || !"group_reply".equals(db.resourcePurpose(owner, audience))) return status("NOT_AVAILABLE");
+        try {
+            return read(owner, audience, turn, tool, args, mayRetry);
+        } catch (InvalidArgument invalid) {
+            return status("INVALID").put("instruction", invalid.getMessage());
+        } catch (DateTimeException invalid) {
+            return status("INVALID").put("instruction", "Use ISO dates or timestamps.");
+        }
+    }
+
     /** The verified channel adapter binds the audience to its feed before invoking this read. */
     public List<String> groupFields(String owner, UUID feed, String query, UUID item) {
         return db.shared(owner,feed,"group_reply",item,query.isBlank() ? "[]" : terms(query),
@@ -275,7 +288,7 @@ public class MemoryService {
         if (!byId && keywords.equals("[]")) return status("INVALID");
         JsonNode target = args.path("targetPeriod");
         var range=period(target);
-        String named=!byId && args.hasNonNull("namedSubject") ? text(args,"namedSubject",200) : null;
+        String named=audience==null && !byId && args.hasNonNull("namedSubject") ? text(args,"namedSubject",200) : null;
         if (named!=null && !db.userNamedSubject(owner,turn,named))
             return status("INVALID").put("instruction","Use a name quoted from the current user request, or null.");
         String scope=byId || audience!=null ? null : searchSubject(args);
@@ -415,7 +428,7 @@ public class MemoryService {
             result.put("delivery","If the user needs one of the applicable values itself, submit reply_with_source_passage alone with its itemId, revision, sourceId, task date and literal value. A terminal delivery supplies the entire reply.");
         if (audience != null) {
             var records = "history".equals(selector) || (byId && item==null) ? List.<String>of()
-                    : db.shared(owner,audience,"work",item,keywords,from,until);
+                    : db.shared(owner,audience,db.resourcePurpose(owner,audience),item,keywords,from,until);
             add(result,"revisions",records);
             return result;
         }

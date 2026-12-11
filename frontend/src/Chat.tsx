@@ -4,6 +4,7 @@ import {api, ApiError, errorMessage, post} from './api';
 import {RuntimeSettings} from './RuntimeSettings';
 import {EffortPicker, effortLabel, ReasoningDetails} from './Reasoning';
 import {WorkItems} from './WorkItems';
+import {Wechat} from './Wechat';
 import type {AvailableModel, Delivery, History, Message, QueueItem, Quote, StreamEvent, Submission, ToolProgress, Turn, TurnView} from './api';
 
 const reasons: Record<string, string> = {
@@ -801,6 +802,7 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                         <button type="button" disabled={stopping} onClick={() => void confirmStop(pendingStop)}>重试停止</button>
                     </div>}
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
+                    {history?.conversation.entry === 'MAIN' && <Wechat choice={choice}/>}
                     {history?.conversation.entry === 'MAIN' && <WorkItems conversationId={conversationId} models={models}/>}
                     <div className="active-turns">
                         {active.filter(turn => !queuedIds.has(turn.id)).map(turn => <div key={turn.id} className="active-turn" data-turn-id={turn.id}>

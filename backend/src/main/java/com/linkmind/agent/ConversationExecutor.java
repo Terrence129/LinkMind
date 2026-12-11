@@ -1,6 +1,7 @@
 package com.linkmind.agent;
 
 import com.linkmind.action.RoomTools;
+import com.linkmind.channel.WechatTools;
 import com.linkmind.conversation.AgentProfile;
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.ConversationStore;
@@ -747,6 +748,9 @@ public class ConversationExecutor {
                 if (!MemoryTools.READS.contains(name)) throw failure;
                 return store.failedMemoryRead(work,id);
             }
+        }
+        if (WechatTools.DECIDE.equals(name)) {
+            return store.decideWechat(work, step, id, call.raw(), stop == null ? budget.stopped() : stop);
         }
         if (workTools.contains(name)) {
             return store.executeWorkTool(work, step, id, call.raw(), stop == null ? budget.stopped() : stop);

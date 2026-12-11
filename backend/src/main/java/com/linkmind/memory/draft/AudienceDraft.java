@@ -36,7 +36,7 @@ public class AudienceDraft {
         this.models = models;
         this.json = json;
         definitions = List.of(new Definition(RESOLVE,
-                "Look up the owner's registered draft audience by name. A result identifies a local reader, not permission to send.",
+                "Look up an audience registered by the owner, such as a WeChat group or a draft reader. A match supplies the audience ID for an explicit sharing request. A lookup by itself grants no access.",
                 json.readTree("""
                         {"type":"object","properties":{"query":{"type":"string"}},
                          "required":["query"],"additionalProperties":false}

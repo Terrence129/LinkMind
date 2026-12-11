@@ -1,0 +1,314 @@
+package com.linkmind.channel;
+
+import com.linkmind.conversation.ConversationSchema;
+import com.linkmind.conversation.RuntimeSettings;
+import com.linkmind.local.LocalAccess;
+import com.linkmind.model.ModelCatalog;
+import com.linkmind.model.ModelCatalog.Choice;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.databind.JsonNode;
+
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static com.linkmind.channel.WechatClient.segment;
+import static com.linkmind.channel.WechatMapper.Connection;
+import static com.linkmind.channel.WechatMapper.Inbound;
+import static com.linkmind.channel.WechatMapper.WorkNotice;
+import static com.linkmind.channel.WechatMessage.field;
+
+@Service
+class WechatChannel {
+    private static final Logger log = LoggerFactory.getLogger(WechatChannel.class);
+    private final ConversationSchema schema;
+    private final WechatClient client;
+    private final WechatMapper mapper;
+    private final WechatInbox inbox;
+    private final LocalAccess access;
+    private final ModelCatalog models;
+    private final RuntimeSettings runtime;
+    private final String owner;
+    private final String accountSetting;
+    private final AtomicBoolean receiving = new AtomicBoolean();
+    private final AtomicBoolean sending = new AtomicBoolean();
+    private volatile String receiveStatus = "CONNECTING";
+
+    WechatChannel(WechatClient client, WechatMapper mapper, WechatInbox inbox, LocalAccess access,
+                  ModelCatalog models, RuntimeSettings runtime, ConversationSchema schema, @Value("${linkmind.wechat.owner}") String owner,
+                  @Value("${linkmind.wechat.account}") String accountSetting) {
+        this.client = client;
+        this.schema = schema;
+        this.mapper = mapper;
+        this.inbox = inbox;
+        this.access = access;
+        this.models = models;
+        this.runtime = runtime;
+        this.owner = owner;
+        this.accountSetting = accountSetting;
+    }
+
+    boolean configuredFor(String user) {
+        return client.configured() && owner.equals(user) && access.owners().contains(user);
+    }
+
+    String status(String user) {
+        if (!configuredFor(user)) return "UNCONFIGURED";
+        return mapper.connection(user).filter(Connection::enabled).isPresent() ? receiveStatus
+                : ("CURSOR_EXPIRED".equals(receiveStatus) ? receiveStatus : "OFF");
+    }
+
+    public synchronized void enable(String user, Choice choice) {
+        if (!configuredFor(user)) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "微信连接未配置");
+        if (choice.provider() == null || choice.model() == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择支持工具调用的模型");
+        }
+        var route = models.settings(choice);
+        if (route.protocol() == ModelCatalog.Protocol.COMPATIBLE_TEXT) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择支持工具调用的模型");
+        }
+        runtime.snapshot(user, choice, route);
+        if (mapper.connection(user).filter(Connection::enabled).isPresent()) return;
+        try {
+            var selected = directoryAccount(user);
+            long cursor = client.newest(selected.accountId());
+            mapper.enable(new Connection(user, selected.accountId(), selected.ownUsername(),
+                    true, 1, cursor, choice.provider(), choice.model()));
+            receiveStatus = "CONNECTING";
+        } catch (WechatClient.Unavailable failure) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "无法连接 Agent WeChat，请检查本机服务和 CLI 密钥");
+        }
+    }
+
+    Connection directoryAccount(String user) {
+        if (!configuredFor(user)) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "微信连接未配置");
+        var previous = mapper.connection(user);
+        String requested = accountSetting.isBlank() ? previous.map(Connection::accountId).orElse("") : accountSetting;
+        JsonNode selected = null;
+        for (JsonNode item : client.accounts().path("items")) {
+            if (!requested.isBlank() && !requested.equals(field(item, "id"))) continue;
+            if (selected != null) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "请用 LINKMIND_WECHAT_ACCOUNT 指定一个微信账号");
+            }
+            selected = item;
+        }
+        if (selected == null || !selected.path("authenticated").asBoolean(false)
+                || field(selected, "ownUsername").isBlank() || field(selected, "id").isBlank()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "请先在 Agent WeChat 登录");
+        }
+        String account = field(selected, "id");
+        String username = field(selected, "ownUsername");
+        if (previous.filter(c -> !account.equals(c.accountId()) || !username.equals(c.ownUsername())).isPresent()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "已保存的微信账号与当前登录账号不一致");
+        }
+        return previous.orElseGet(() -> new Connection(user, account, username, false, 1, 0, "", ""));
+    }
+
+    public synchronized void disable(String user) {
+        if (!owner.equals(user)) throw WechatInbox.missing();
+        inbox.disable(user, null);
+        receiveStatus = "OFF";
+    }
+
+    public synchronized void scope(String user, UUID thread, String text) {
+        inbox.scope(user, thread, text);
+    }
+
+    @Scheduled(fixedRate = 1500)
+    public void receive() {
+        if (!configuredFor(owner) || !receiving.compareAndSet(false, true)) return;
+        Thread.startVirtualThread(() -> {
+            try {
+                schema.ensureReady();
+                mapper.connection(owner).filter(Connection::enabled).ifPresent(this::stream);
+            } catch (ResponseStatusException failure) {
+                receiveStatus = "MODEL_UNAVAILABLE";
+            } catch (RuntimeException failure) {
+                log.debug("WeChat receiver temporarily unavailable ({})", failure.getClass().getSimpleName());
+                receiveStatus = "DISCONNECTED";
+            } finally {
+                receiving.set(false);
+            }
+        });
+    }
+
+    private void stream(Connection connection) {
+        try {
+            if (!online(connection)) {
+                receiveStatus = "DISCONNECTED";
+                return;
+            }
+            client.stream(connection.accountId(), connection.cursor(), event -> {
+                long cursor = Long.parseLong(field(event, "cursor"));
+                var data = event.path("data");
+                WechatMessage message = null;
+                if (WechatMessage.liveIncoming(event)) {
+                    if (!online(connection)) throw new WechatClient.Unavailable(0);
+                    message = verifiedMessage(connection, field(data, "threadId"), field(data, "messageId"));
+                }
+                inbox.receive(connection, cursor, message);
+            }, () -> {
+                if (mapper.connection(owner).filter(c -> c.enabled() && c.version() == connection.version()).isEmpty()) {
+                    throw new StreamClosed();
+                }
+                receiveStatus = "LISTENING";
+            });
+            receiveStatus = "DISCONNECTED";
+        } catch (StreamClosed closed) {
+            // The Web switch or a new enable generation takes precedence over this stream.
+        } catch (WechatClient.Unavailable failure) {
+            if (failure.status == 410) {
+                inbox.disable(owner, connection.version());
+                receiveStatus = "CURSOR_EXPIRED";
+            } else {
+                receiveStatus = "DISCONNECTED";
+            }
+        }
+    }
+
+    @Scheduled(fixedRate = 2000)
+    public void deliver() {
+        if (!configuredFor(owner) || !schema.isReady() || !sending.compareAndSet(false, true)) return;
+        Thread.startVirtualThread(() -> {
+            try {
+                mapper.connection(owner).ifPresent(connection -> {
+                    for (var item : mapper.unsettled(owner)) reconcile(connection, item);
+                    if (connection.enabled()) {
+                        for (var item : mapper.queued(owner)) dispatch(connection, item);
+                    }
+                    for (var notice : mapper.workNotices(owner)) deliverWorkNotice(connection, notice);
+                });
+            } catch (RuntimeException failure) {
+                log.debug("WeChat delivery temporarily unavailable ({})", failure.getClass().getSimpleName());
+            } finally {
+                sending.set(false);
+            }
+        });
+    }
+
+    private void dispatch(Connection connection, Inbound item) {
+        try {
+            if (!online(connection)) return;
+            WechatMessage current = verifiedMessage(connection, item.threadId(), item.messageId());
+            if (current == null || !item.senderId().equals(current.sender())) {
+                mapper.sendState(item.id(), "CANCELLED", null, null);
+                return;
+            }
+            submit(connection, item);
+        } catch (WechatClient.Unavailable failure) {
+            // A failed eligibility check stays queued. A failed POST is already a claimed send.
+        }
+    }
+
+    private synchronized void submit(Connection connection, Inbound item) {
+        if (!inbox.claimSend(connection, item.id())) return;
+        try {
+            acceptReceipt(item, client.send(connection.accountId(), item.threadId(), item.decisionText(), item.id().toString()));
+        } catch (WechatClient.Unavailable failure) {
+            mapper.sendState(item.id(), "UNKNOWN", null, null);
+        }
+    }
+
+    private void reconcile(Connection connection, Inbound item) {
+        try {
+            if (!sameIdentity(connection, client.read(connection.accountId(), ""))) return;
+            acceptReceipt(item, client.read(connection.accountId(), "/sends/by-idempotency-key?key=" + item.id()));
+        } catch (WechatClient.Unavailable failure) {
+            mapper.sendState(item.id(), "UNKNOWN", null, null);
+        }
+    }
+
+    private void acceptReceipt(Inbound item, JsonNode receipt) {
+        var result = receiptFor(item.threadId(), receipt);
+        mapper.sendState(item.id(), result.state(), result.sendId(), result.serverId());
+    }
+
+    private void deliverWorkNotice(Connection connection, WorkNotice notice) {
+        if ("QUEUED".equals(notice.state())) {
+            if (!connection.enabled()) return;
+            try {
+                if (!online(connection)) return;
+                if (!WechatMessage.friend(notice.threadId(), client.read(connection.accountId(),
+                        "/contacts/" + segment(notice.threadId())))) {
+                    mapper.cancelQueuedWorkNotice(notice.id());
+                    return;
+                }
+                submitWorkNotice(connection, notice);
+            } catch (WechatClient.Unavailable failure) {
+                if (failure.status == 404) mapper.cancelQueuedWorkNotice(notice.id());
+            }
+            return;
+        }
+
+        try {
+            if (!sameIdentity(connection, client.read(connection.accountId(), ""))) return;
+            var result = receiptFor(notice.threadId(),
+                    client.read(connection.accountId(), "/sends/by-idempotency-key?key=" + notice.id()));
+            mapper.workNoticeState(notice.id(), result.state(), result.sendId(), result.serverId());
+        } catch (WechatClient.Unavailable failure) {
+            mapper.workNoticeState(notice.id(), "UNKNOWN", null, null);
+        }
+    }
+
+    private synchronized void submitWorkNotice(Connection connection, WorkNotice notice) {
+        if (!inbox.claimWorkNotice(connection, notice.id())) return;
+        try {
+            var result = receiptFor(notice.threadId(),
+                    client.send(connection.accountId(), notice.threadId(), notice.text(), notice.id().toString()));
+            mapper.workNoticeState(notice.id(), result.state(), result.sendId(), result.serverId());
+        } catch (WechatClient.Unavailable failure) {
+            mapper.workNoticeState(notice.id(), "UNKNOWN", null, null);
+        }
+    }
+
+    private static SendReceipt receiptFor(String thread, JsonNode receipt) {
+        if (!thread.equals(field(receipt, "destination")) || field(receipt, "id").isBlank()) {
+            return new SendReceipt("UNKNOWN", null, null);
+        }
+        String serverId = field(receipt, "serverId");
+        String state = switch (field(receipt, "state")) {
+            case "accepted" -> serverId.isBlank() ? "UNKNOWN" : "ACCEPTED";
+            case "queued", "submitting" -> "DISPATCHED";
+            case "failed" -> "FAILED";
+            case "cancelled" -> "CANCELLED";
+            default -> "UNKNOWN";
+        };
+        return new SendReceipt(state, field(receipt, "id"), serverId.isBlank() ? null : serverId);
+    }
+
+    private record SendReceipt(String state, String sendId, String serverId) {}
+
+    private boolean online(Connection connection) {
+        var status = client.read(connection.accountId(), "");
+        return sameIdentity(connection, status) && status.path("authenticated").asBoolean(false)
+                && "online".equals(field(status, "connection"));
+    }
+
+    private static boolean sameIdentity(Connection connection, JsonNode status) {
+        return connection.accountId().equals(field(status, "id"))
+                && connection.ownUsername().equals(field(status, "ownUsername"));
+    }
+
+    private WechatMessage verifiedMessage(Connection connection, String threadId, String messageId) {
+        if (!WechatMessage.valid(threadId, 1024) || !WechatMessage.valid(messageId, 1024)) return null;
+        String account = connection.accountId();
+        try {
+            var thread = client.read(account, "/threads/" + segment(threadId));
+            var message = client.read(account, "/messages/" + segment(messageId));
+            var verified = WechatMessage.eligible(connection.ownUsername(), threadId, messageId, thread, message);
+            if (verified == null || !"direct".equals(verified.kind())) return verified;
+            var contact = client.read(account, "/contacts/" + segment(verified.sender()));
+            return WechatMessage.friend(verified.sender(), contact) ? verified : null;
+        } catch (WechatClient.Unavailable failure) {
+            if (failure.status == 404) return null;
+            throw failure;
+        }
+    }
+
+    private static final class StreamClosed extends RuntimeException {}
+}

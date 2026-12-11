@@ -241,3 +241,15 @@ button:disabled { cursor: default; opacity: 0.55; }
 .work-activity > div { border-left: 2px solid var(--line); padding: 0.5rem 0.75rem; margin-top: 0.45rem; }
 .work-item .pending-queue h3 { font-size: .9rem; margin: 0 0 8px; }
 .work-delivery { margin-block: 0.6rem; }
+
+.wechat-panel { margin-block: 1rem; border: 1px solid currentColor; border-radius: 0.55rem; padding-inline: 0.75rem; }
+.wechat-panel summary { cursor: pointer; min-height: 44px; padding-block: 0.75rem; }
+.wechat-controls, .wechat-panel form, .wechat-panel label { display: grid; gap: 0.5rem; }
+.wechat-controls { padding-bottom: 0.75rem; }
+.wechat-switch { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem; }
+.wechat-panel button, .wechat-panel select { min-height: 44px; }
+.wechat-panel form button { justify-self: start; }
+.wechat-panel textarea, .wechat-panel select { width: 100%; min-width: 0; font: inherit; }
+.wechat-activity { padding: 0; margin: 0; list-style: none; }
+.wechat-activity li { border-top: 1px solid currentColor; padding-block: 0.65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.wechat-activity p { margin-block: 0.25rem; }

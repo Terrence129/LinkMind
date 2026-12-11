@@ -54,8 +54,12 @@ public class MemoryTools {
 
     List<Definition> forEntry(String entry) {
         if ("CHAT".equals(entry) || "MAIN".equals(entry)) return tools;
-        if ("WORKER".equals(entry)) return tools.stream().filter(tool -> Set.of("memory_get","memory_search").contains(tool.name())).toList();
+        if ("WORKER".equals(entry)) return sharedReadTools();
         return List.of();
+    }
+
+    List<Definition> sharedReadTools() {
+        return tools.stream().filter(tool -> Set.of("memory_get", "memory_search").contains(tool.name())).toList();
     }
 
     private Definition tool(String name, String description, String... keys) {
