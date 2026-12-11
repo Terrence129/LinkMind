@@ -97,26 +97,33 @@ function MemorySources({tool}: {tool: ToolProgress}) {
 
 type ImportReceipt = {
     status: 'PROCESSING' | 'COMPLETED' | 'STOPPED' | 'FAILED';
-    published: number; merged: number; pending: number; unsaved: number; unavailable: number;
+    published: number; merged: number; updated: number; unsaved: number; unavailable: number;
     reviewedPages: number; reason?: string;
+    reviewedRanges: number; remainingRanges: number; failedRanges: number; totalRanges: number;
+    stage?: 'QUEUED' | 'EXTRACTING' | 'SAVING' | 'RETRYING';
+    resumable: boolean;
     entries: {sourceId?: string; itemId?: string; revision?: number; outcome: string; statement?: string; reason?: string}[];
 };
 
 const importStates = {PROCESSING: '正在导入记忆', COMPLETED: '记忆导入已完成', STOPPED: '记忆导入已停止', FAILED: '记忆导入未完成'};
+const importStages = {QUEUED: '等待处理', EXTRACTING: '正在从原文提炼', SAVING: '正在保存结果', RETRYING: '正在准备重试'};
 const importOutcomes: Record<string,string> = {
-    PUBLISHED: '已发布', MERGED: '已合并', PENDING: '待核实', UNSAVED: '未保存', UNAVAILABLE: '已不可读'
+    PUBLISHED: '已保存', UPDATED: '已更新', MERGED: '已合并', PENDING: '待核实', UNSAVED: '未保存', UNAVAILABLE: '已不可读'
 };
 const importReasons: Record<string,string> = {
     SOURCE_UNAVAILABLE: '原文已不可用', EVIDENCE_INSUFFICIENT: '原文依据不足',
     INVALID_EVIDENCE: '无法定位准确原文', INVALID_ADDITIONAL_EVIDENCE: '无法定位补充原文',
     NEEDS_CLARIFICATION: '有影响使用的信息需要核实', INVALID_REVISION: '关联记忆的版本已变化',
     CONFLICT: '关联记忆的版本已变化', NOT_AVAILABLE: '原文或记忆已不可用',
-    SNAPSHOT_CHANGED: '材料有更新，正在重新核对'
+    SNAPSHOT_CHANGED: '材料有更新，正在重新核对',
+    EXTRACTION_TURN_TIMEOUT: '提炼超时', EXTRACTION_STREAM_TIMEOUT: '等待提炼结果超时',
+    VERIFICATION_TURN_TIMEOUT: '核对出处超时', VERIFICATION_STREAM_TIMEOUT: '等待复核结果超时'
 };
 
 function ImportProgress({id, refreshKey}: {id: string; refreshKey: number}) {
     const [receipt, setReceipt] = useState<ImportReceipt | null>(null);
-    const [stopping, setStopping] = useState(false);
+    const [changing, setChanging] = useState<'stop' | 'resume' | null>(null);
+    const [reload, setReload] = useState(0);
     const [error, setError] = useState('');
     const path = `/memory/imports/${id}`;
     useEffect(() => {
@@ -139,30 +146,37 @@ function ImportProgress({id, refreshKey}: {id: string; refreshKey: number}) {
         const focus = () => { clearTimeout(timer); void refresh(); };
         window.addEventListener('focus',focus);
         return () => { request.abort(); clearTimeout(timer); window.removeEventListener('focus',focus); };
-    }, [path, refreshKey]);
-    async function stop() {
-        setStopping(true);
+    }, [path, refreshKey, reload]);
+    async function change(action: 'stop' | 'resume') {
+        setChanging(action);
         try {
-            setReceipt(await post<ImportReceipt>(path + '/stop'));
+            setReceipt(await post<ImportReceipt>(path + '/' + action));
+            setReload(value => value + 1);
             setError('');
         } catch (failure) { setError(errorMessage(failure)); }
-        finally { setStopping(false); }
+        finally { setChanging(null); }
     }
     return <div data-memory-import-id={id}>
         <span role="status">{receipt ? importStates[receipt.status] : '正在读取导入进度'}</span>
         {receipt && <>
-            <p role="status">已发布 {receipt.published} · 已合并 {receipt.merged} · 待核实 {receipt.pending} · 未保存 {receipt.unsaved}
+            {receipt.stage && <p role="status">{importStages[receipt.stage]}</p>}
+            {receipt.totalRanges > 0 && <p>已核对 {receipt.reviewedRanges} / {receipt.totalRanges} 个原文范围
+                {receipt.failedRanges > 0 && ` · ${receipt.failedRanges} 个范围未完成`}</p>}
+            <p role="status">已保存 {receipt.published} · 已更新 {receipt.updated ?? 0} · 已合并 {receipt.merged} · 未保存 {receipt.unsaved}
                 {receipt.unavailable > 0 && ` · 已不可读 ${receipt.unavailable}`}</p>
-            {receipt.reason && <p>{importReasons[receipt.reason] ?? (receipt.status === 'PROCESSING'
-                ? '暂时无法完成复核，正在重试。' : '复核未完成，已保留此前提交的记忆。')}</p>}
+            {receipt.reason && <p>{importReasons[receipt.reason] ?? '部分材料暂未处理完成'}
+                {receipt.status === 'PROCESSING' && '，系统将继续处理。'}</p>}
             {receipt.entries.length > 0 && <details><summary>查看导入结果</summary><ul>
                 {receipt.entries.map((entry, index) => <li key={`${entry.itemId ?? entry.sourceId ?? 'entry'}-${index}`}>
                     {importOutcomes[entry.outcome]}{entry.statement && ` · ${entry.statement}（第 ${entry.revision} 版）`}
                     {entry.reason && ` · ${importReasons[entry.reason] ?? '此条未能提交'}`}
                 </li>)}
             </ul></details>}
-            {receipt.status === 'PROCESSING' && <button type="button" disabled={stopping} onClick={() => void stop()}>
-                {stopping ? '正在停止' : '停止导入'}
+            {receipt.status === 'PROCESSING' && <button type="button" disabled={changing !== null} onClick={() => void change('stop')}>
+                {changing === 'stop' ? '正在停止' : '停止导入'}
+            </button>}
+            {receipt.resumable && <button type="button" disabled={changing !== null} onClick={() => void change('resume')}>
+                {changing === 'resume' ? '正在恢复' : '继续处理剩余内容'}
             </button>}
         </>}
         {error && <p role="status">{error}</p>}
