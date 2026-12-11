@@ -23,6 +23,9 @@ interface MemoryMapper {
         """)
     List<String> alternativePeriods(String owner,String items);
 
+    @Select("SELECT item_id FROM memory_merge_target(#{owner},#{item},1)")
+    UUID mergedItem(String owner, UUID item);
+
     @Insert("INSERT INTO memory_owner(owner_id) VALUES(#{owner}) ON CONFLICT DO NOTHING")
     void ensureOwner(String owner);
 

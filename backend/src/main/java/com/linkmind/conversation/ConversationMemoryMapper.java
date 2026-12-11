@@ -60,18 +60,24 @@ interface ConversationMemoryMapper {
     void markTool(@Param("operation") UUID operation, @Param("version") long version);
 
     @Select("""
-            SELECT NOT EXISTS (
-                SELECT FROM conversation_tool_call op, conversation c
-                WHERE c.id=#{conversation} AND op.operation_id IN (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)))
-                  AND op.memory_version IS NOT NULL AND NOT conversation_memory_operation_current(op.operation_id)
+            WITH material AS MATERIALIZED (
+                SELECT op.operation_id FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)) requested
+                JOIN conversation_tool_call op ON op.operation_id=requested.value::uuid
+                WHERE op.memory_version IS NOT NULL AND EXISTS (SELECT FROM conversation c WHERE c.id=#{conversation})
             )
+            SELECT NOT EXISTS (SELECT FROM material WHERE NOT conversation_memory_operation_current(operation_id))
             """)
     boolean currentOperations(@Param("conversation") UUID conversation, @Param("operations") String operations);
 
+    // Resolve the requested operation IDs before evaluating the receipt validity function.
+    // Evaluating it on the tool table before the join can revalidate other turns on every poll.
     @Select("""
-            SELECT op.operation_id FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)) requested
-            JOIN conversation_tool_call op ON op.operation_id=requested.value::uuid
-            WHERE op.memory_version IS NOT NULL AND NOT conversation_memory_operation_current(op.operation_id)
+            WITH material AS MATERIALIZED (
+                SELECT op.operation_id FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)) requested
+                JOIN conversation_tool_call op ON op.operation_id=requested.value::uuid
+                WHERE op.memory_version IS NOT NULL
+            )
+            SELECT operation_id FROM material WHERE NOT conversation_memory_operation_current(operation_id)
             """)
     List<UUID> unavailableOperations(String operations);
 

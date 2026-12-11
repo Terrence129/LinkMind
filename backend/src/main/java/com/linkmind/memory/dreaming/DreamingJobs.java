@@ -38,6 +38,42 @@ public class DreamingJobs {
                 """, Map.of("turn", turn));
     }
 
+    public void enqueueOrganization(String owner, UUID turn, UUID item, int revision) {
+        if (!enabled) return;
+        jdbc.update("""
+                INSERT INTO memory_organization_job(owner_id,turn_id,item_id,revision)
+                VALUES(:owner,:turn,:item,:revision) ON CONFLICT DO NOTHING
+                """,Map.of("owner",owner,"turn",turn,"item",item,"revision",revision));
+    }
+
+    Set<String> organizerOwners(Set<String> owners) {
+        return enabled ? owners : Set.of();
+    }
+
+    record Range(int start, int end, String version, int failures) {}
+
+    // The Cookbook counts a source as covered from the actual completed analyzer.
+    // LinkMind records the original source bounds and settles coverage with publication.
+    boolean hasRanges(Job job) {
+        return Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS(SELECT FROM memory_import_range WHERE turn_id=:turn)",keys(job),Boolean.class));
+    }
+
+    void insertRange(Job job,Range range,String state) {
+        jdbc.update("""
+                INSERT INTO memory_import_range(turn_id,start_offset,end_offset,source_version,state)
+                VALUES(:turn,:start,:end,:version,:state) ON CONFLICT DO NOTHING
+                """,Map.of("turn",job.turn(),"start",range.start(),"end",range.end(),"version",range.version(),"state",state));
+    }
+
+    Optional<Range> nextRange(Job job) {
+        return jdbc.query("""
+                SELECT start_offset,end_offset,source_version,failures FROM memory_import_range
+                WHERE turn_id=:turn AND state='PENDING' ORDER BY start_offset LIMIT 1
+                """,keys(job),(row,index)->new Range(row.getInt(1),row.getInt(2),row.getString(3),row.getInt(4)))
+                .stream().findFirst();
+    }
+
     /** Reuse the source turn as the queue identity, including after cancellation or replay. */
     public JsonNode startImport(String owner, UUID turn, UUID source, UUID operation) {
         if (!enabled) return json.createObjectNode().put("status","MEMORY_PROCESSING_DISABLED");
@@ -60,14 +96,29 @@ public class DreamingJobs {
                             WHEN j.failed_at IS NOT NULL THEN 'FAILED'
                             WHEN j.completed_at IS NOT NULL THEN 'COMPLETED' ELSE 'PROCESSING' END AS status,
                     j.import_id,j.import_source,j.reviewed_pages,j.last_failure,j.retry_count,j.last_retry_reason,
-                    p.outcome,p.reason,p.source_id,p.item_id,p.revision,r.statement,r.state AS revision_state,
+                    j.claim_id IS NOT NULL AS claimed,j.prepared_review IS NOT NULL AS prepared,
+                    EXISTS (SELECT FROM memory_reference_source s WHERE s.owner_id=j.owner_id
+                        AND s.turn_id=j.turn_id AND s.source_id=j.import_source) AS source_available,
+                    coverage.done,coverage.todo,coverage.failed,coverage.planned,
+                    CASE WHEN p.item_id<>target.item_id AND p.outcome IN ('PUBLISHED','MERGED')
+                         THEN 'MERGED' ELSE p.outcome END AS outcome,
+                    p.reason,p.source_id,coalesce(target.item_id,p.item_id) AS item_id,
+                    coalesce(target.revision,p.revision) AS revision,r.statement,r.state AS revision_state,
                     CASE WHEN r.state='PUBLISHED' THEN EXISTS (
                         SELECT FROM memory_applicability a WHERE a.item_id=r.item_id AND a.revision=r.revision)
-                    WHEN r.state='PENDING' THEN r.current_revision=r.base_revision ELSE false END AS readable
+                    ELSE false END AS readable
                 FROM memory_dream_job j JOIN conversation_turn t ON t.id=j.turn_id
                 JOIN conversation_available c ON c.id=t.conversation_id AND c.owner_id=j.owner_id
-                LEFT JOIN memory_publication_result p USING(turn_id)
-                LEFT JOIN memory_supported_revision r ON r.owner_id=j.owner_id AND r.item_id=p.item_id AND r.revision=p.revision
+                CROSS JOIN LATERAL (
+                    SELECT count(*) FILTER (WHERE state='DONE') AS done,
+                        count(*) FILTER (WHERE state='PENDING') AS todo,
+                        count(*) FILTER (WHERE state='FAILED') AS failed,
+                        count(*) AS planned
+                    FROM memory_import_range WHERE turn_id=j.turn_id AND state<>'SPLIT'
+                ) coverage
+                LEFT JOIN memory_publication_result p ON p.turn_id=j.turn_id
+                LEFT JOIN LATERAL memory_merge_target(j.owner_id,p.item_id,p.revision) target ON p.item_id IS NOT NULL
+                LEFT JOIN memory_supported_revision r ON r.owner_id=j.owner_id AND r.item_id=target.item_id AND r.revision=target.revision
                 WHERE j.owner_id=:owner AND j.import_id=:id
                 ORDER BY CASE p.outcome WHEN 'PUBLISHED' THEN 0 WHEN 'MERGED' THEN 1 ELSE 2 END,p.operation_id
                 """,Map.of("owner",owner,"id",id));
@@ -76,11 +127,17 @@ public class DreamingJobs {
         var result=json.createObjectNode().put("status",job.get("status").toString())
                 .put("importId",id.toString()).put("sourceId",job.get("import_source").toString())
                 .put("reviewedPages",(Integer)job.get("reviewed_pages")).put("retries",(Integer)job.get("retry_count"));
+        result.put("resumable","FAILED".equals(job.get("status")) && Boolean.TRUE.equals(job.get("source_available")));
+        result.put("reviewedRanges",(Long)job.get("done")).put("remainingRanges",(Long)job.get("todo"))
+                .put("failedRanges",(Long)job.get("failed")).put("totalRanges",(Long)job.get("planned"));
+        if ("PROCESSING".equals(job.get("status"))) result.put("stage",Boolean.TRUE.equals(job.get("claimed"))
+                ? Boolean.TRUE.equals(job.get("prepared")) ? "SAVING" : "EXTRACTING"
+                : job.get("last_failure")!=null ? "RETRYING" : "QUEUED");
         if (job.get("last_failure")!=null) result.put("reason",job.get("last_failure").toString());
         if (job.get("last_retry_reason")!=null) result.put("lastRetryReason",job.get("last_retry_reason").toString());
         var entries=result.putArray("entries");
         var seen=new java.util.HashSet<String>();
-        int published=0, merged=0, pending=0, unsaved=0, unavailable=0;
+        int published=0, updated=0, merged=0, unsaved=0, unavailable=0;
         for (var row:rows) {
             if (row.get("outcome")==null) continue;
             String outcome=row.get("outcome").toString();
@@ -88,11 +145,11 @@ public class DreamingJobs {
             if (item!=null && !seen.add(item+"/"+revision)) continue;
             boolean readable=Boolean.TRUE.equals(row.get("readable"));
             if (item!=null && !readable) outcome="UNAVAILABLE";
-            if ("PENDING".equals(outcome) && readable && "PUBLISHED".equals(row.get("revision_state"))) outcome="PUBLISHED";
+            if (readable && "PENDING".equals(outcome)) outcome="PUBLISHED";
             switch (outcome) {
                 case "PUBLISHED" -> published++;
                 case "MERGED" -> merged++;
-                case "PENDING" -> pending++;
+                case "UPDATED" -> updated++;
                 case "UNAVAILABLE" -> unavailable++;
                 default -> unsaved++;
             }
@@ -102,7 +159,7 @@ public class DreamingJobs {
             if (readable) entry.put("itemId",item.toString()).put("revision",(Integer)revision)
                     .put("statement",row.get("statement").toString());
         }
-        return result.put("published",published).put("merged",merged).put("pending",pending)
+        return result.put("published",published).put("updated",updated).put("merged",merged)
                 .put("unsaved",unsaved).put("unavailable",unavailable);
     }
 
@@ -130,6 +187,25 @@ public class DreamingJobs {
                 FROM conversation_turn t JOIN conversation_available c ON c.id=t.conversation_id
                 WHERE j.turn_id=t.id AND c.owner_id=:owner AND j.owner_id=:owner AND j.import_id=:id AND j.completed_at IS NULL
                 """,Map.of("owner",owner,"id",id));
+        return receipt(owner,id);
+    }
+
+    public JsonNode resumeImport(String owner, UUID id) {
+        if (!enabled) return json.createObjectNode().put("status","MEMORY_PROCESSING_DISABLED");
+        var renewed=jdbc.query("""
+                UPDATE memory_dream_job j SET completed_at=NULL,failed_at=NULL,claim_id=NULL,available_at=now(),
+                    page_failures=0,last_failure=NULL
+                FROM conversation_turn t JOIN conversation_available c ON c.id=t.conversation_id
+                WHERE j.turn_id=t.id AND c.owner_id=:owner AND j.owner_id=:owner AND j.import_id=:id
+                    AND j.failed_at IS NOT NULL AND j.stopped_at IS NULL
+                    AND EXISTS (SELECT FROM memory_reference_source s WHERE s.owner_id=j.owner_id
+                        AND s.turn_id=j.turn_id AND s.source_id=j.import_source)
+                RETURNING j.turn_id
+                """,Map.of("owner",owner,"id",id),(r,i)->r.getObject(1,UUID.class));
+        if (!renewed.isEmpty()) jdbc.update("""
+                UPDATE memory_import_range SET state='PENDING',failures=0,reason=NULL
+                WHERE turn_id=:turn AND state='FAILED'
+                """,Map.of("turn",renewed.getFirst()));
         return receipt(owner,id);
     }
 
@@ -247,12 +323,6 @@ public class DreamingJobs {
                 """,Map.of("turn",job.turn(),"claim",job.claim(),"page",page,"version",version,"review",review.toString()))==1;
     }
 
-    boolean renew(Job job) {
-        return jdbc.update("""
-                UPDATE memory_dream_job SET available_at=now()+interval '2 minutes'
-                WHERE turn_id=:turn AND claim_id=:claim AND completed_at IS NULL
-                """,keys(job))==1;
-    }
 
     boolean lockClaim(Job job) {
         return !jdbc.queryForList("""
@@ -288,6 +358,72 @@ public class DreamingJobs {
                     THEN 1 ELSE 2*(1<<LEAST(page_failures,3)) END)
                 WHERE turn_id=:turn AND claim_id=:claim AND completed_at IS NULL
                 """, Map.of("turn", job.turn(), "claim", job.claim(), "reason", reason));
+    }
+
+    void finishImport(Job job, Range range, String usage) {
+        if (range!=null) updateRange(job,range,"DONE",null);
+        settleImport(job,range==null ? 0 : 1,usage,null);
+    }
+
+    void splitImport(Job job, Range range, int middle, String reason) {
+        updateRange(job,range,"SPLIT",reason);
+        insertRange(job,new Range(range.start(),middle,range.version(),0),"PENDING");
+        insertRange(job,new Range(middle,range.end(),range.version(),0),"PENDING");
+        settleImport(job,0,null,reason);
+    }
+
+    void pauseImport(Job job,String reason) {
+        jdbc.update("""
+                UPDATE memory_dream_job SET claim_id=NULL,completed_at=now(),failed_at=now(),
+                    last_failure=:reason,last_retry_reason=:reason,retry_count=retry_count+1
+                WHERE turn_id=:turn AND claim_id=:claim
+                """,Map.of("turn",job.turn(),"claim",job.claim(),"reason",reason));
+    }
+
+    void retryImport(Job job, Range range, String reason, boolean permanent) {
+        boolean exhausted=permanent || !"SNAPSHOT_CHANGED".equals(reason) && range.failures()>=2;
+        updateRange(job,range,exhausted ? "FAILED" : "PENDING",reason);
+        if (exhausted) {
+            settleImport(job,0,null,reason);
+            return;
+        }
+        jdbc.update("""
+                UPDATE memory_dream_job SET claim_id=NULL,last_failure=:reason,last_retry_reason=:reason,
+                    retry_count=retry_count+1, available_at=now()+make_interval(secs=>:delay)
+                WHERE turn_id=:turn AND claim_id=:claim
+                """,Map.of("turn",job.turn(),"claim",job.claim(),"reason",reason,"delay",
+                "SNAPSHOT_CHANGED".equals(reason) ? 1 : 2*(1<<range.failures())));
+    }
+
+    private void settleImport(Job job,int covered,String usage,String failure) {
+        var params=new org.springframework.jdbc.core.namedparam.MapSqlParameterSource(keys(job))
+                .addValue("covered",covered).addValue("usage",usage).addValue("failure",failure);
+        jdbc.update("""
+                WITH coverage AS (
+                    SELECT count(*) FILTER (WHERE state='PENDING') AS remaining,
+                        min(reason) FILTER (WHERE state='FAILED') AS incomplete
+                    FROM memory_import_range WHERE turn_id=:turn
+                )
+                UPDATE memory_dream_job SET claim_id=NULL,available_at=now(),prepared_review=NULL,
+                    reviewed_pages=reviewed_pages+:covered,usage=coalesce(CAST(:usage AS jsonb),usage),
+                    completed_at=CASE WHEN coverage.remaining=0 THEN now() END,
+                    failed_at=CASE WHEN coverage.remaining=0 AND coverage.incomplete IS NOT NULL THEN now() END,
+                    last_failure=coalesce(CAST(:failure AS text),coverage.incomplete),
+                    last_retry_reason=coalesce(CAST(:failure AS text),last_retry_reason),
+                    retry_count=retry_count+CASE WHEN CAST(:failure AS text) IS NULL THEN 0 ELSE 1 END
+                FROM coverage WHERE turn_id=:turn AND claim_id=:claim
+                """,params);
+    }
+
+    private void updateRange(Job job,Range range,String state,String reason) {
+        var params=new org.springframework.jdbc.core.namedparam.MapSqlParameterSource()
+                .addValue("turn",job.turn()).addValue("lo",range.start()).addValue("hi",range.end())
+                .addValue("state",state).addValue("reason",reason);
+        jdbc.update("""
+                UPDATE memory_import_range SET state=:state,reason=:reason,
+                    failures=failures+CASE WHEN CAST(:reason AS text) IS NULL OR :reason='SNAPSHOT_CHANGED' THEN 0 ELSE 1 END
+                WHERE turn_id=:turn AND start_offset=:lo AND end_offset=:hi AND state='PENDING'
+                """,params);
     }
 
     private Map<String, UUID> keys(Job job) { return Map.of("turn", job.turn(), "claim", job.claim()); }

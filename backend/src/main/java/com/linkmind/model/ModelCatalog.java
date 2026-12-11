@@ -260,6 +260,14 @@ public class ModelCatalog {
                     toolParallelism, costUsd, context, capacity, null, reasoningEfforts);
         }
 
+        public Settings forBoundedReview(Choice choice) {
+            var supported=ModelCatalog.reasoningEfforts(choice,this);
+            for (String effort : List.of("none","minimal","low")) {
+                if (supported.contains(effort)) return forSummary().withReasoningEffort(effort);
+            }
+            return forSummary();
+        }
+
         public Settings {
             // V1 turns stored only the endpoint and the idle timeout.
             if (toolParallelism == null || toolParallelism == 0) toolParallelism = 10;

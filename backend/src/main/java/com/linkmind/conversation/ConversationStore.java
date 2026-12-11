@@ -9,7 +9,6 @@ import com.linkmind.conversation.ConversationMapper.ExistingMessage;
 import com.linkmind.conversation.ConversationMapper.QueueItem;
 import com.linkmind.conversation.ConversationMapper.ToolRow;
 import com.linkmind.conversation.ConversationMapper.SummaryRow;
-import com.linkmind.memory.PublicationReview;
 import com.linkmind.model.ModelCatalog;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelCatalog.Settings;
@@ -301,6 +300,11 @@ public class ConversationStore {
     @Transactional
     public JsonNode stopImport(String owner, UUID id) {
         return dreaming.stopImport(owner,id);
+    }
+
+    @Transactional
+    public JsonNode resumeImport(String owner, UUID id) {
+        return dreaming.resumeImport(owner,id);
     }
 
     @Transactional
@@ -1301,24 +1305,12 @@ public class ConversationStore {
         return args;
     }
 
-    @Transactional(readOnly=true)
-    public PublicationReview.Claim memoryReviewInput(Work work,Step step,String callId,JsonNode arguments) {
-        var row=mapper.findTool(work.turnId(),callId).orElseThrow();
-        if (!"PROPOSED".equals(row.state()) || memoryDenial(work,step,row,null)!=null
-                || !Set.of("memory_save","memory_revise","memory_support").contains(row.tool())
-                || !Set.of("CHAT","MAIN").contains(ownedConversation(work.owner(),work.conversationId(),false).entry())) return null;
-        var args=memoryArguments(work,step,row,arguments);
-        if(args==null || args.path("candidate").asBoolean(false)) return null;
-        var claim=memory.proposedClaim(work.owner(),work.turnId(),row.tool(),args,List.of());
-        return claim==null || memory.exactClaim(work.owner(),work.turnId(),args,claim) ? null : claim;
-    }
-
     @Transactional
-    public ToolProgress executeMemory(Work work, Step step, String callId, JsonNode arguments, java.util.function.Supplier<String> budgetStop, PublicationReview.Claim checked, String reviewFailure, String narrowedStatement) {
+    public ToolProgress executeMemory(Work work, Step step, String callId, JsonNode arguments, java.util.function.Supplier<String> budgetStop) {
         works.worker(work.conversationId()).ifPresent(item -> lock(item.mainId()));
         lock(work.conversationId());
         ToolRow row = mapper.findTool(work.turnId(), callId).orElseThrow();
-        return executeMemoryRow(work, step, row, arguments, budgetStop, () -> callInputsCurrent(work, step),checked,reviewFailure,narrowedStatement);
+        return executeMemoryRow(work, step, row, arguments, budgetStop, () -> callInputsCurrent(work, step));
     }
 
     /** Called after a failed read transaction has rolled back. Keep successful siblings usable. */
@@ -1348,12 +1340,12 @@ public class ConversationStore {
         boolean admitted = callInputsCurrent(work, step);
         var results = new java.util.ArrayList<ToolProgress>(calls.size());
         for (int i = 0; i < calls.size(); i++)
-            results.add(executeMemoryRow(work,step,rows.get(i),calls.get(i).arguments(),budgetStop,() -> admitted,null,null,null));
+            results.add(executeMemoryRow(work,step,rows.get(i),calls.get(i).arguments(),budgetStop,() -> admitted));
         return results;
     }
 
     private ToolProgress executeMemoryRow(Work work, Step step, ToolRow row, JsonNode arguments,
-            java.util.function.Supplier<String> budgetStop, java.util.function.BooleanSupplier materialCurrent, PublicationReview.Claim checked, String reviewFailure, String narrowedStatement) {
+            java.util.function.Supplier<String> budgetStop, java.util.function.BooleanSupplier materialCurrent) {
         String denial = memoryDenial(work, step, row, budgetStop.get(), materialCurrent);
         if (!"PROPOSED".equals(row.state())) {
             return denial == null && currentOperations(work, List.of(row.operationId())) ? progress(row) : redacted(row,"MATERIAL_UNAVAILABLE");
@@ -1398,34 +1390,18 @@ public class ConversationStore {
             dependencies.markTool(row.operationId(),before);
             return settle(row,new Outcome(ok ? "SUCCEEDED" : "FAILED",ok ? null : status,result));
         }
-        if (reviewFailure!=null) {
-            var deferred=dreaming.startImport(work.owner(),work.turnId(),UUID.fromString(args.path("sourceId").asString()),row.operationId());
-            if (deferred.hasNonNull("importId")) {
-                dependencies.markTool(row.operationId(),before);
-                return settle(row,new Outcome("SUCCEEDED",null,json.createObjectNode()
-                        .put("status",deferred.path("status").asString()).put("importId",deferred.path("importId").asString())
-                        .put("reason",reviewFailure)));
-            }
-            return settle(row,new Outcome("FAILED",reviewFailure,null));
-        }
-        var claim=checked==null?null:memory.proposedClaim(work.owner(),work.turnId(),row.tool(),args,List.of());
-        boolean supported=checked!=null && checked.equals(claim);
-        if (supported && narrowedStatement!=null) {
-            var narrowed=(tools.jackson.databind.node.ObjectNode)args;
-            narrowed.put("statement",narrowedStatement);
-            narrowed.remove("fields");
-        }
-        JsonNode receipt = memory.executeReviewed(work.owner(), work.conversationId(), work.turnId(), row.operationId(), row.tool(), args,
-                () -> memoryDenial(work,step,row,budgetStop.get(),materialCurrent) == null, supported);
+        JsonNode receipt = memory.execute(work.owner(), work.conversationId(), work.turnId(), row.operationId(), row.tool(), args,
+                () -> memoryDenial(work,step,row,budgetStop.get(),materialCurrent) == null);
         String status = receipt.path("status").asString("FAILED");
-        boolean success = "SUCCEEDED".equals(status) || "PENDING".equals(status);
+        boolean success = "SUCCEEDED".equals(status);
         if (success && Set.of("memory_save","memory_revise").contains(row.tool())
                 && !args.path("quote").asString("").contains(args.path("statement").asString(""))) {
             dependencies.recordRevisionOrigins(work.owner(),UUID.fromString(receipt.path("itemId").asString()),
                     receipt.path("revision").asInt(),step.messageIds(),json.writeValueAsString(step.operations()));
         }
-        if (supported && narrowedStatement!=null && "SUCCEEDED".equals(status))
-            ((tools.jackson.databind.node.ObjectNode)receipt).put("savedStatement",narrowedStatement);
+        if (success && "memory_save".equals(row.tool()))
+            dreaming.enqueueOrganization(work.owner(),work.turnId(),UUID.fromString(receipt.path("itemId").asString()),
+                    receipt.path("revision").asInt());
         long version = MemoryTools.READS.contains(row.tool()) ? before : memory.version(work.owner());
         dependencies.markTool(row.operationId(), version);
         if (success && MemoryTools.READS.contains(row.tool()) && (args.path("targetPeriod").hasNonNull("from") || args.path("targetPeriod").hasNonNull("until"))) {

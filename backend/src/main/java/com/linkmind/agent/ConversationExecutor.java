@@ -6,7 +6,6 @@ import com.linkmind.conversation.ConversationStore;
 import com.linkmind.conversation.WorkTools;
 import com.linkmind.conversation.MemoryTools;
 import com.linkmind.memory.draft.AudienceDraft;
-import com.linkmind.memory.PublicationReview;
 import com.linkmind.conversation.ConversationStore.NativeUse;
 import com.linkmind.conversation.ConversationStore.Message;
 import com.linkmind.conversation.ConversationStore.Proposal;
@@ -76,13 +75,12 @@ public class ConversationExecutor {
     private final RoomTools tools;
     private final WorkTools workTools;
     private final MemoryTools memoryTools;
-    private final PublicationReview reviewer;
     private final AudienceDraft drafts;
     private final ObjectMapper json;
     private final Set<String> owners;
 
     public ConversationExecutor(ConversationSchema schema, ConversationStore store, ModelClient model,
-                                RoomTools tools, WorkTools workTools, MemoryTools memoryTools, PublicationReview reviewer, AudienceDraft drafts, ObjectMapper json, LocalAccess access, ContextWindow context,
+                                RoomTools tools, WorkTools workTools, MemoryTools memoryTools, AudienceDraft drafts, ObjectMapper json, LocalAccess access, ContextWindow context,
                                 @Value("${linkmind.events.merge-millis}") int mergeMillis,
                                 @Value("${linkmind.events.merge-bytes}") int mergeBytes,
                                 @Value("${linkmind.events.cleanup}") boolean cleanup,
@@ -98,7 +96,6 @@ public class ConversationExecutor {
         this.schema = schema;
         this.store = store;
         this.model = model;
-        this.reviewer = reviewer;
         this.tools = tools;
         this.workTools = workTools;
         this.memoryTools = memoryTools;
@@ -331,22 +328,13 @@ public class ConversationExecutor {
             base.add(new Input("system", instructions));
         }
         if (step.definitions().stream().anyMatch(d -> d.name().equals("memory_save"))) {
-            String availability=decision==1
-                    ? (store.hasApplicablePrivateMemory(work)
-                       ? "This private account has currently applicable saved information available to memory_search. "
-                       : "This private account has no currently applicable saved information; earlier conversations may still be searchable. ")
-                    : "";
-            base.add(new Input("system", "You are the user's ongoing personal assistant across private conversations. " + availability
-                    + "Use the visible conversation, including verified passages in earlier replies, as your working context. "
-                    + "For something the user wants to use directly, complete it with their established details when those could shape the result. Resolve missing specifics through memory_search before substituting a placeholder or a generic default. When the user already supplied everything needed, deliver it directly. Give the shortest complete answer that serves the requested use. Check alternatives, previous versions and incidental search results internally. Include them in the final deliverable only if the user asks for that comparison. Preserve the source meaning in context, including the entities, actions and relationships. "
-                    + "When the user asks to retain supplied multi-fact material for future use, start memory_import once for the original message. "
-                    + "Report the import as started while processing. Use memory_import_status for actual progress or committed results, and memory_import_stop on request. "
-                    + "Only published or merged entries in the actual receipt count as available memories. For ordinary statements without a save request, "
-                    + "acknowledge the conversation naturally and let background learning run. Do not claim a fact was saved without a committed receipt. "
-                    + "When correcting a memory, record the currently supported replacement. Avoid restating the old value if the current user source only refers to it indirectly. "
-                    + "A candidate is unresolved; use memory_confirm only with the user's explicit confirmation of that specific candidate."
-                    + "Keep each fact attached to the person it describes and use only what is relevant to the user’s requested result. When asking for a missing detail, omit unrelated personal information about other people. The user's instructions for this task take precedence. "
-                    + "When the deliverable is a single value from a retrieved revision or an exact passage from the current user message, use reply_with_source_passage to deliver it directly. Preserve its punctuation and omit surrounding delimiters unless they are part of the text."));
+            base.add(new Input("system", """
+                    You are the user's ongoing personal assistant. If the conversation already has what the task needs, answer directly.
+                    Use memory to fill a relevant gap. Use write tools during the chat only when the current user requests a memory change.
+                    Reply naturally to ordinary observations. Background learning can keep them without asking the user to save them.
+                    Keep facts attached to the right person, time, and scope. Preserve qualifications and unresolved disagreements.
+                    Ask when missing information matters to the requested outcome. Report a requested memory change from its actual receipt.
+                    """));
             String selectedReader = drafts.selectedReader(work, step);
             if (!selectedReader.isEmpty()) base.add(new Input("system", selectedReader));
             var sources = step.context().stream().filter(m -> m.turnId().equals(work.turnId()) && m.role().equals("user"))
@@ -750,33 +738,8 @@ public class ConversationExecutor {
             return store.finishDraft(work, step, id, result);
         }
         if (memoryTools.handles(name)) {
-            PublicationReview.Claim checked=null;
-            String reviewFailure=null;
-            String narrowedStatement=null;
-            if (stop==null && Set.of("memory_save","memory_revise","memory_support").contains(name)) {
-                var claim=store.memoryReviewInput(work,step,id,call.raw());
-                if(claim!=null) {
-                    var verdict=reviewer.check(List.of(claim),work.choice(),work.settings(),remaining(budget.deadline),
-                            ()->budget.stopped()==null && claim.equals(store.memoryReviewInput(work,step,id,call.raw())));
-                    if(verdict.usage()!=null) budget.account(new Result("STOP",verdict.usage(),List.of(),List.of()));
-                    if(verdict.supported().contains(claim)) checked=claim;
-                    reviewFailure=verdict.failure();
-                    String narrower=verdict.narrowed().get(claim);
-                    if (checked==null && reviewFailure==null && narrower!=null && !"memory_support".equals(name)) {
-                        var narrowed=new PublicationReview.Claim(narrower,claim.quotes());
-                        var second=reviewer.check(List.of(narrowed),work.choice(),work.settings(),remaining(budget.deadline),
-                                ()->budget.stopped()==null && claim.equals(store.memoryReviewInput(work,step,id,call.raw())));
-                        if (second.usage()!=null) budget.account(new Result("STOP",second.usage(),List.of(),List.of()));
-                        reviewFailure=second.failure();
-                        if (second.supported().contains(narrowed)) {
-                            checked=claim;
-                            narrowedStatement=narrower;
-                        }
-                    }
-                }
-            }
             try {
-                return store.executeMemory(work,step,id,call.raw(),()->stop==null?budget.stopped():stop,checked,reviewFailure,narrowedStatement);
+                return store.executeMemory(work,step,id,call.raw(),()->stop==null?budget.stopped():stop);
             } catch(org.springframework.dao.DataAccessException failure) {
                 if (!MemoryTools.READS.contains(name)) throw failure;
                 return store.failedMemoryRead(work,id);

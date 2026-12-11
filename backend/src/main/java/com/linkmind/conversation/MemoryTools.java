@@ -22,23 +22,20 @@ public class MemoryTools {
         var list = new ArrayList<Definition>();
         list.add(tool("memory_search", "Look up a missing fact from prior interactions that would change the answer. "
                 + "Matching uses words in eligible statements and passages. Query the missing fact using wording someone might have used to state it, including synonyms. When the task concerns which fact applies on a particular day, supply that day in targetPeriod on each lookup. Dates in query text do not select versions. "
-                + "Results distinguish applicable memories, past statements and unresolved candidates. Preserve who each statement describes when applying it.",
-                "query", "fallbackQuery", "subject", "namedSubject", "scopeBasis", "kind", "targetPeriod","includePending"));
+                + "Results distinguish applicable memories and past statements. Preserve who each statement describes when applying it.",
+                "query", "fallbackQuery", "subject", "namedSubject", "scopeBasis", "kind", "targetPeriod"));
         list.add(tool("memory_get", "Read an item by itemId, or read a history passage by sourceId and quote. "
                 + "To resolve a reference in a passage, read the neighboring fragment of the same sourceId and sourceVersion by ordinal, with quote null. For more of a long passage use nextOffset.",
-                "itemId", "sourceId", "quote", "sourceVersion", "fragment", "offset", "targetPeriod","includePending"));
+                "itemId", "sourceId", "quote", "sourceVersion", "fragment", "offset", "targetPeriod"));
         list.add(tool("memory_import", "Start an asynchronous import when the user expressly asks you to save a supplied document, notes, or several facts for future use. Select the current user message containing the complete material. Call this tool by itself, without writing an acknowledgement first. Its committed receipt is delivered directly. Do not call individual save tools for the same material.", "sourceId"));
         list.add(tool("memory_import_status", "Read the actual progress and committed results of a memory import. Use a known importId or null to inspect recent imports. Call alone to display progress directly, or use the receipt in your answer when the user asks about specific entries.", "importId"));
         list.add(tool("memory_import_stop", "Stop a memory import on the user's request. Use the known importId, or null if only one import is active. Previously committed results remain. Call this tool by itself, without an acknowledgement first.", "importId"));
-        list.add(tool("memory_save", "Save one fact the user explicitly asked to remember, or a candidate they expressly asked to keep for review. Ordinary statements are learned asynchronously; do not call this tool for them. Classify its relationship to what the user previously established. A new item represents an independent fact. Cite the supporting current user message and an exact quote from the original authorized source. "
-                + "Explicit user requests can be saved now. Ordinary observations may be learned in the background.",
-                "relationship", "statement", "sourceId", "quote", "subject", "subjectMention", "validFrom", "validUntil", "candidate", "fields"));
-        list.add(tool("memory_revise", "Correct an existing memory using the displayed revision and a continuous quote from the current user that supports the subject and replacement, even if it spans sentences. "
-                + "For a change to the same fact, supply the replacement value and its effective start on the same item. Earlier values remain available for their earlier dates automatically. Set validUntil only when the replacement itself ends and the preceding value should resume.", "itemId","expectedRevision","statement","sourceId","quote","subject","subjectMention","validFrom","validUntil","candidate","fields"));
+        list.add(tool("memory_save", "Save one independent fact with its scope, uncertainty, and exact supporting quote from the current source.",
+                "relationship", "statement", "sourceId", "quote", "subject", "subjectMention", "validFrom", "validUntil", "fields"));
+        list.add(tool("memory_revise", "Apply a correction the user requests to an existing memory, using its current revision and the user’s supporting quotation. "
+                + "For the same fact, state its replacement and effective start. Earlier values stay in history. Set validUntil only when the replacement itself ends and the preceding value should resume.", "itemId","expectedRevision","statement","sourceId","quote","subject","subjectMention","validFrom","validUntil","fields"));
         list.add(tool("memory_support", "Add independent evidence to the current revision when the user corroborates an existing fact. "
                 + "Cite an exact quote from one current user passage.", "itemId", "expectedRevision", "sourceId", "quote"));
-        list.add(tool("memory_confirm", "Publish the candidate the user has resolved. Supply the candidate revision and the current revision shown to the user.",
-                "itemId","candidateRevision","expectedRevision","sourceId","quote"));
         list.add(tool("memory_forget", "Stop using the specified fact across conversations. Target an item or the exact source and quote returned by history search.",
                 "itemId","sourceId","quote"));
         list.add(tool("memory_grant", "Authorize use of one shareable field for a verified audience under the user's instruction. Continuous grants cover later revisions of that field.",
@@ -85,7 +82,6 @@ public class MemoryTools {
         if (key.equals("subject")) return json.readTree("""
                 {"type":["string","null"],"enum":["owner","other",null],"description":"Whose situation the fact describes or the query needs to resolve. Use owner for the user's own preferences, belongings or arrangements, other for a different person's or group's, and null for general or ambiguous matters. The speaker may be describing somebody else."}
                 """);
-        if (key.equals("includePending")) return json.readTree("{\"type\":[\"boolean\",\"null\"],\"description\":\"Include unconfirmed suggestions when the owner asks to inspect or confirm them, or a specific unresolved detail would change the current result. Use them only as leads for clarification.\"}");
         if (key.equals("scopeBasis")) return json.readTree("""
                 {"type":["string","null"],"description":"If broadening a personal search to other people, copy the words from the current request that identify the shared matter, comparison, or other people whose details the user needs. A miss on a personal question alone does not broaden its scope. Otherwise null."}
                 """);
@@ -116,8 +112,8 @@ public class MemoryTools {
                 {"type":"string","enum":["all","revisions","history"]}
                 """);
         String type = switch (key) {
-            case "expectedRevision", "candidateRevision", "fragment", "offset" -> "integer";
-            case "continuous", "candidate", "includePending" -> "boolean";
+            case "expectedRevision", "fragment", "offset" -> "integer";
+            case "continuous", "includePending" -> "boolean";
             default -> "string";
         };
         var node = json.createObjectNode();

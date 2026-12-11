@@ -98,8 +98,14 @@ public class ConversationController {
         return requireImport(store.stopImport(owner(request),id));
     }
 
+    @PostMapping("/memory/imports/{id}/resume")
+    JsonNode resumeImport(HttpServletRequest request, @PathVariable UUID id) {
+        return requireImport(store.resumeImport(owner(request),id));
+    }
+
     private JsonNode requireImport(JsonNode receipt) {
         if ("NOT_AVAILABLE".equals(receipt.path("status").asString())) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        if ("MEMORY_PROCESSING_DISABLED".equals(receipt.path("status").asString())) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         return receipt;
     }
 

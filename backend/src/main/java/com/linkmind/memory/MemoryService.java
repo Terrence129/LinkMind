@@ -121,28 +121,6 @@ public class MemoryService {
                 "endOffset",start+characters.length);
     }
 
-    public PublicationReview.Claim proposedClaim(String owner,UUID turn,String tool,JsonNode args,List<String> additional) {
-        if (!Set.of("memory_save","memory_revise","memory_support").contains(tool) || !args.isObject()) return null;
-        try {
-            var origin=evidence(owner,turn,args);
-            if (origin==null) return null;
-            String claim="memory_support".equals(tool)
-                    ? db.publishedStatement(owner,uuid(args,"itemId"),integer(args,"expectedRevision"))
-                    : text(args,"statement",2000);
-            if (claim==null) return null;
-            var quotes=new java.util.ArrayList<String>();
-            quotes.add(origin.quote());
-            quotes.addAll(additional);
-            return new PublicationReview.Claim(claim,quotes);
-        } catch(InvalidArgument invalid) { return null; }
-    }
-
-    public boolean exactClaim(String owner,UUID turn,JsonNode args,PublicationReview.Claim claim) {
-        var origin=evidence(owner,turn,args);
-        return origin!=null && claim.statement().equals(origin.quote())
-                && db.wholeFragment(owner,origin.id(),origin.version(),origin.quote());
-    }
-
     /** Resolve only the authorized fields. An incomplete selection cannot become a draft. */
     @Transactional(readOnly = true)
     public List<String> disclosed(String owner, UUID audience, List<UUID> itemIds, LocalDate targetDate) {
@@ -166,12 +144,6 @@ public class MemoryService {
     @Transactional
     public JsonNode execute(String owner, UUID conversationId, UUID turnId, UUID operationId, String tool, JsonNode args,
                             java.util.function.BooleanSupplier mayRetry) {
-        return executeReviewed(owner,conversationId,turnId,operationId,tool,args,mayRetry,false);
-    }
-
-    @Transactional
-    public JsonNode executeReviewed(String owner, UUID conversationId, UUID turnId, UUID operationId, String tool, JsonNode args,
-                                    java.util.function.BooleanSupplier mayRetry, boolean supported) {
         if (owner == null || args == null || !args.isObject() || operationId == null) return status("INVALID");
         String entry = db.entry(owner, conversationId, turnId);
         if (entry == null) return status("NOT_AVAILABLE");
@@ -210,16 +182,15 @@ public class MemoryService {
                 return result;
             }
             ObjectNode result = switch (tool) {
-                case "memory_save", "memory_revise" -> write(owner,turnId,tool,args,supported);
-                case "memory_support" -> support(owner,turnId,args,supported);
-                case "memory_confirm" -> confirm(owner,turnId,args);
+                case "memory_save", "memory_revise" -> write(owner,turnId,tool,args);
+                case "memory_support" -> support(owner,turnId,args);
                 case "memory_forget" -> forget(owner,turnId,args);
                 case "memory_revoke_source" -> db.revokeSource(owner,uuid(args,"sourceId"),operationId) == 1
                         ? status("SUCCEEDED").put("sourceId",args.path("sourceId").asString()) : status("NOT_AVAILABLE");
                 case "memory_grant", "memory_revoke" -> grant(owner,turnId,tool,args);
                 default -> status("INVALID");
             };
-            if (Set.of("SUCCEEDED","PENDING").contains(result.path("status").asString())) {
+            if ("SUCCEEDED".equals(result.path("status").asString())) {
                 db.changed(owner);
                 db.saveReceipt(owner,operationId,fingerprint,result.toString());
             }
@@ -234,11 +205,6 @@ public class MemoryService {
     /** Trusted ingestion of one observed event. Its matter and source identity come from the event record. */
     @Transactional
     public JsonNode executeObserved(String owner, UUID eventId, UUID operationId,String tool,JsonNode args) {
-        return executeObservedReviewed(owner,eventId,operationId,tool,args,false);
-    }
-
-    @Transactional
-    public JsonNode executeObservedReviewed(String owner, UUID eventId, UUID operationId,String tool,JsonNode args,boolean supported) {
         if (operationId==null || args==null || !args.isObject()) return status("INVALID");
         try {
             lockVersion(owner);
@@ -255,14 +221,11 @@ public class MemoryService {
                 var saved=json.readTree(prior.result());
                 return db.usableReceiptRevision(owner,uuid(saved,"itemId"),integer(saved,"revision")) ? saved : status("NOT_AVAILABLE");
             }
-            JsonNode authorizedArgs = args;
-            if (!"memory_save".equals(tool) && !db.actorCanUpdate(eventId, uuid(args,"itemId"), integer(args,"expectedRevision"))) {
-                if ("memory_support".equals(tool)) return status("NOT_AVAILABLE");
-                authorizedArgs = ((ObjectNode) args).deepCopy().put("candidate", true);
-            }
+            if (!"memory_save".equals(tool) && !db.actorCanUpdate(eventId, uuid(args,"itemId"), integer(args,"expectedRevision")))
+                return status("NOT_AVAILABLE");
             var result = "memory_support".equals(tool)
-                    ? support(owner,eventId,authorizedArgs,supported) : write(owner,eventId,tool,authorizedArgs,supported);
-            if (Set.of("SUCCEEDED","PENDING").contains(result.path("status").asString())) {
+                    ? support(owner,eventId,args) : write(owner,eventId,tool,args);
+            if ("SUCCEEDED".equals(result.path("status").asString())) {
                 if ("memory_save".equals(tool)) db.socialItem(owner,uuid(result,"itemId"),matter);
                 db.changed(owner);
                 db.saveReceipt(owner,operationId,fingerprint,result.toString());
@@ -306,6 +269,7 @@ public class MemoryService {
         if (byId && item==null && !args.hasNonNull("sourceId")) return status("INVALID");
         if (!byId && args.hasNonNull("subject") && !Set.of("owner","other","everyone").contains(args.path("subject").asString("")))
             return status("INVALID").put("instruction","Use owner, other, everyone, or null for the personal default.");
+        if (audience==null && item!=null) item=db.mergedItem(owner,item);
         String keywords = byId ? "[]" : terms(text(args,"query",500));
         if (!byId && keywords.equals("[]")) return status("INVALID");
         JsonNode target = args.path("targetPeriod");
@@ -330,7 +294,7 @@ public class MemoryService {
             String alternate=terms(rewrite);
             if (weak && !alternate.equals("[]") && !alternate.equals(keywords) && db.hasSearchSources(owner,audience,turn) && mayRetry.getAsBoolean()) {
                 var other=lookup(owner,audience,false,null,selector,alternate,args,range,named);
-                for (String key:List.of("revisions","pendingReview","history")) {
+                for (String key:List.of("revisions","history")) {
                     if (other.path(key).isEmpty()) continue;
                     var rows=new LinkedHashSet<JsonNode>();
                     other.path(key).forEach(rows::add);
@@ -359,10 +323,10 @@ public class MemoryService {
             }
         }
         if (audience==null && !result.path("history").isEmpty() && result.path("revisions").isEmpty()
-                && result.path("pendingReview").isEmpty() && request!=null && mayRetry.getAsBoolean()) {
+                && request!=null && mayRetry.getAsBoolean()) {
             includeSourceContext(owner,result,request,target,range,scope,named);
         }
-        if (audience==null && result.path("revisions").isEmpty() && result.path("pendingReview").isEmpty()
+        if (audience==null && result.path("revisions").isEmpty()
                 && (result.path("history").isEmpty() || !"history".equals(selector))) {
             result.put("searchFeedback", "This result contains no published or pending fact. A history passage may simply repeat the question. "
                     + "Use what the evidence supports. An empty lexical match alone does not establish absence.");
@@ -395,7 +359,7 @@ public class MemoryService {
     }
 
     private static boolean independentEvidence(JsonNode result,String request,String selector) {
-        var collections="history".equals(selector) ? List.of("history") : List.of("revisions","pendingReview");
+        var collections="history".equals(selector) ? List.of("history") : List.of("revisions");
         for (String collection:collections) {
             for (var entry:result.path(collection)) {
                 String quote=entry.path("quote").asString("");
@@ -457,9 +421,6 @@ public class MemoryService {
         String subject=byId ? null : searchSubject(args);
         if (!"history".equals(selector) && (!byId || item!=null)) {
             add(result,"revisions",db.revisions(owner,item,keywords,from,until,false,!byId,subject,named));
-            if (!publishedOnly && args.path("includePending").asBoolean(false))
-                add(result,"pendingReview",db.revisions(owner,item,keywords,from,until,true,false,subject,named));
-            else result.putArray("pendingReview");
         }
         if (!publishedOnly && !"revisions".equals(selector) && (!byId || item==null)) {
             UUID source = byId ? uuid(args,"sourceId") : null;
@@ -479,7 +440,7 @@ public class MemoryService {
         rows.forEach(row -> array.add(json.readTree(row)));
     }
 
-    private ObjectNode write(String owner, UUID turn, String tool, JsonNode args,boolean supported) {
+    private ObjectNode write(String owner, UUID turn, String tool, JsonNode args) {
         boolean create = tool.equals("memory_save");
         UUID item = create ? UUID.randomUUID() : uuid(args,"itemId");
         int base = create ? 0 : integer(args,"expectedRevision");
@@ -512,12 +473,12 @@ public class MemoryService {
         var from = date(args,"validFrom",LocalDate.now(zone).atStartOfDay(zone).toOffsetDateTime());
         var until = date(args,"validUntil",null);
         if (until!=null && !until.isAfter(from)) return status("INVALID");
-        boolean exact=statement.equals(source.quote()) && db.wholeFragment(owner,source.id(),source.version(),source.quote());
-        boolean pending = bool(args,"candidate",false) || (!exact && !supported);
+        if (args.path("candidate").asBoolean(false)) return status("INVALID")
+                .put("instruction","Describe supported uncertainty in the statement itself, with its source.");
         db.registerReference(owner,source.id(),source.version(),source.quote());
         if (create) db.create(owner,item);
         int revision = db.nextRevision(item);
-        db.revision(item,revision,base,pending ? "PENDING" : "PUBLISHED",statement,
+        db.revision(item,revision,base,"PUBLISHED",statement,
                 fields.isObject() ? fields.toString() : "{}",from,until);
         db.evidence(item,revision,source.id(),source.version(),source.quote());
         String scope=args.path("subject").asString("");
@@ -525,8 +486,8 @@ public class MemoryService {
         if (Set.of("owner","other").contains(scope) && !mention.isEmpty() && mention.length()<=200 && source.quote().contains(mention)) {
             db.attributeEvidence(item,revision,source.id(),source.version(),source.quote(),scope,mention);
         }
-        if (!pending) publish(item,revision,from,until);
-        return itemResult(pending ? "PENDING" : "SUCCEEDED",item,revision);
+        publish(item,revision,from,until);
+        return itemResult("SUCCEEDED",item,revision);
     }
 
     private void publish(UUID item, int revision, OffsetDateTime from, OffsetDateTime until) {
@@ -537,45 +498,21 @@ public class MemoryService {
         db.setCurrent(item,revision);
     }
 
-    private ObjectNode support(String owner,UUID turn, JsonNode args,boolean supported) {
+    private ObjectNode support(String owner,UUID turn, JsonNode args) {
         UUID item = uuid(args,"itemId");
         int base = integer(args,"expectedRevision");
         if (base<1 || !Integer.valueOf(base).equals(db.current(owner,item))) return status("CONFLICT");
         Evidence source = evidence(owner,turn,args);
         if (source==null) return evidenceFailure(owner,turn,args);
-        if (!supported && !(source.quote().equals(db.publishedStatement(owner,item,base))
-                && db.wholeFragment(owner,source.id(),source.version(),source.quote()))) return status("EVIDENCE_INSUFFICIENT");
         db.registerReference(owner,source.id(),source.version(),source.quote());
         db.evidence(item,base,source.id(),source.version(),source.quote());
         return itemResult("SUCCEEDED",item,base).put("sourceId",source.id().toString()).put("sourceVersion",source.version());
     }
 
-    private ObjectNode confirm(String owner, UUID turn, JsonNode args) {
-        UUID item = uuid(args,"itemId");
-        int revision = integer(args,"candidateRevision");
-        int expected = integer(args,"expectedRevision");
-        String candidate = db.candidate(owner,item,revision);
-        if (candidate == null) return status("NOT_AVAILABLE");
-        var row = json.readTree(candidate);
-        if (!Integer.valueOf(expected).equals(db.current(owner,item)) || row.path("baseRevision").asInt()!=expected)
-            return status("CONFLICT");
-        Evidence confirmation = evidence(owner,turn,args);
-        if (confirmation==null) return evidenceFailure(owner,turn,args);
-        var from = date(row,"validFrom",null);
-        var until = date(row,"validUntil",null);
-        if (until!=null && !until.isAfter(OffsetDateTime.now())) return status("CONFLICT");
-        db.registerReference(owner,confirmation.id(),confirmation.version(),confirmation.quote());
-        db.confirm(item,revision);
-        if (db.evidence(item,revision,confirmation.id(),confirmation.version(),confirmation.quote()) == 1)
-            db.markConfirmation(item,revision,confirmation.id(),confirmation.version(),confirmation.quote());
-        publish(item,revision,from,until);
-        return itemResult("SUCCEEDED",item,revision);
-    }
-
     private ObjectNode forget(String owner, UUID turn, JsonNode args) {
         ObjectNode result = status("SUCCEEDED");
         if (args.hasNonNull("itemId")) {
-            UUID item = uuid(args,"itemId");
+            UUID item = db.mergedItem(owner,uuid(args,"itemId"));
             if (db.current(owner,item) == null) return status("NOT_AVAILABLE");
             db.forgetEvidence(owner,item);
             db.forgetItem(owner,item);
