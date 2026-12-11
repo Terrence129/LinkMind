@@ -36,7 +36,7 @@ public class MemoryTools {
                 + "For the same fact, state its replacement and effective start. Earlier values stay in history. Set validUntil only when the replacement itself ends and the preceding value should resume.", "itemId","expectedRevision","statement","sourceId","quote","subject","subjectMention","validFrom","validUntil","fields"));
         list.add(tool("memory_support", "Add independent evidence to the current revision when the user corroborates an existing fact. "
                 + "Cite an exact quote from one current user passage.", "itemId", "expectedRevision", "sourceId", "quote"));
-        list.add(tool("memory_forget", "Stop using the specified fact across conversations. Target an item or the exact source and quote returned by history search.",
+        list.add(tool("memory_forget", "Forget a whole item, including all revisions, using its itemId from a memory lookup or dateChoices. No date is needed. For a single history passage, use its sourceId and exact quote.",
                 "itemId","sourceId","quote"));
         list.add(tool("memory_grant", "Authorize use of one shareable field for a verified audience under the user's instruction. Continuous grants cover later revisions of that field.",
                 "itemId","expectedRevision","audienceId","field","continuous","sourceId","quote","purpose","expiresAt"));
@@ -65,7 +65,7 @@ public class MemoryTools {
         for (String key : keys) {
             if ("memory_search".equals(name) && "subject".equals(key)) {
                 properties.set(key, json.readTree("""
-                        {"type":["string","null"],"enum":["owner","other","everyone",null],"description":"Whose evidence is relevant? Owner or null retrieves the user's own situation plus unattributed facts. Other selects others' arrangements. Use everyone for shared project records, decisions or outcomes: observations and follow-up actions can come from different contributors. The fact the user asks about a project does not make the user its sole witness."}
+                        {"type":["string","null"],"enum":["owner","other","everyone",null],"description":"Whose evidence is relevant? Owner or null for the user's own situation, preferences or tools, even within a named project. Other for someone else. Everyone for shared records, decisions or outcomes."}
                         """));
             } else {
                 properties.set(key, property(key));
@@ -86,7 +86,7 @@ public class MemoryTools {
                 {"type":["string","null"],"description":"If broadening a personal search to other people, copy the words from the current request that identify the shared matter, comparison, or other people whose details the user needs. A miss on a personal question alone does not broaden its scope. Otherwise null."}
                 """);
         if (key.equals("namedSubject")) return json.readTree("""
-                {"type":["string","null"],"description":"When the CURRENT user request explicitly asks about a named person or group, copy that person's or group's name exactly from the current request. This selects the named subject instead of the broad subject category. Use null for the user's own unnamed arrangements and general questions."}
+                {"type":["string","null"],"description":"Copy an explicitly named person or group when the current question is about them. Use null for the user's own situation. Put project names, objects, places and other topics in query, not here."}
                 """);
         if (key.equals("subjectMention")) return json.readTree("""
                 {"type":["string","null"],"description":"Copy the exact words in the evidence quote referring to the subject (a name, relationship or pronoun). Null if the quote does not identify the subject."}

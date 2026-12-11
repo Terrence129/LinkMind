@@ -162,6 +162,15 @@ interface MemoryMapper {
         """)
     void recordRevisionOrigins(String owner,UUID item,int revision,String context);
 
+    @Select("""
+        SELECT memory_record_conversation_origins(#{owner},#{item},#{revision},
+            coalesce((SELECT m.message_ids FROM conversation_model_call m
+                JOIN conversation_turn t ON t.id=m.turn_id JOIN conversation c ON c.id=t.conversation_id
+                WHERE m.turn_id=#{turn} AND m.purpose='INITIAL' AND c.owner_id=#{owner}
+                ORDER BY m.sequence LIMIT 1),'[]'::jsonb),'[]'::jsonb)
+        """)
+    String recordAnalysisTurnOrigins(String owner,UUID turn,UUID item,int revision);
+
     @Insert("""
         INSERT INTO memory_context_passage(item_id,revision,source_id,source_version,quote,quote_hash,cited)
         SELECT #{item},#{revision},ref."sourceId",ref."sourceVersion",ref.quote,sha256(convert_to(ref.quote,'UTF8')),#{cited}

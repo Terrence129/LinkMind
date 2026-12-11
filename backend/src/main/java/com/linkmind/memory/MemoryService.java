@@ -44,13 +44,14 @@ public class MemoryService {
 
     /** Exact extra quotations are citations. Other text used by a paraphrasing review is a
      * withdrawal dependency only: the service cannot infer which words the reviewer relied on. */
-    public void recordReviewOrigins(String owner, JsonNode proposal, JsonNode receipt, List<Map<String,Object>> revisions,
+    public void recordReviewOrigins(String owner, UUID contextTurn, JsonNode proposal, JsonNode receipt, List<Map<String,Object>> revisions,
                                     List<Map<String,Object>> page, List<Map<String,Object>> cited) {
         UUID item=uuid(receipt,"itemId");
         int revision=integer(receipt,"revision");
         if (!proposal.path("quote").asString("").contains(proposal.path("statement").asString(""))) {
+            if (contextTurn!=null) db.recordAnalysisTurnOrigins(owner,contextTurn,item,revision);
             if (!revisions.isEmpty()) db.recordRevisionOrigins(owner,item,revision,json.writeValueAsString(revisions));
-            db.recordReviewPassages(item,revision,json.writeValueAsString(page),false);
+            if (!page.isEmpty()) db.recordReviewPassages(item,revision,json.writeValueAsString(page),false);
         }
         for(var ref:cited) db.registerReference(owner,UUID.fromString(ref.get("sourceId").toString()),
                 ref.get("sourceVersion").toString(),ref.get("quote").toString());
