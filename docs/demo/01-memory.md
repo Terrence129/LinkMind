@@ -177,7 +177,7 @@ V43 将记忆独有表从 26 张收敛到 20 张。事项归属随条目保存�
 
 **源码依据与适配。** Claude Cookbook 的 Analyzer 对照原始材料核验既有陈述，Organizer 合并重复并保留纠正双方的日期和来源。会话创建示例分别挂载可写偏好库和只读共享库。LinkMind 借鉴证据核对、关系更新及按场合提供资料；跨应用人物映射、逐片段受众和行动委托由 LinkMind 实现。[Analyzer](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/managed_agents/example_data/memory_distill/prompts/analyzer_system.md#L29-L35) · [Organizer](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/managed_agents/example_data/memory_distill/prompts/organizer_system.md#L14-L16) · [读写挂载](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/managed_agents/CMA_remember_user_preferences.ipynb#L552-L568)
 
-**完成标准。** 从本人私聊和获准协作来源学到不同事实；换会话、应用和表达后仍能正确接续，能区分同名人物和已经结束的分工。在同一私聊分别生成本人解释和对外草稿，核对两者实际材料。微信回放另覆盖甲乙两群、群友转述、单次与持续授权、撤回后追问及实际发送。[模拟群协作](03-simulated-group.md) · [真实微信验收](04-real-wechat-demo.md)
+**完成标准。** 从本人私聊和获准协作来源学到不同事实；换会话、应用和表达后仍能正确接续，能区分同名人物和已经结束的分工。在同一私聊分别生成本人解释和对外草稿，核对两者实际材料。微信回放另覆盖甲乙两群、群友转述、单次与持续授权、撤回后追问及实际发送。[模拟群协作](03-simulated-group.md) · [真实微信验收](04-external-interactions.md)
 
 ## 3. 怎样新增、确认和纠正记忆
 
@@ -424,7 +424,7 @@ sequenceDiagram
 
 **源码与复用。** FreeHand 的 FakeResponses 能接收实际 HTTP 请求，测试同时核对第二次请求和文件副作用；可直接作为 OpenAI Responses 回放的模拟端，或移植其配对断言。OpenClaw 的场景以唯一标记核对受限材料没有进入 Dreaming 请求，可沿用这一断言方法。LinkMind 自建中文同义与反例数据、DeepSeek 模拟和真实双模型回放，并同时核对 PostgreSQL、实际载荷与用户回复。 [模拟 HTTP 服务](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/tests/fakes.py#L69) · [往返测试](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/tests/test_runtime.py#L48) · [来源隔离验收场景](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/qa/scenarios/memory/memory-dreaming-provenance.yaml#L1)
 
-**通过口径。** 每步核对对话输入和回复、数据库当前修订或授权状态，以及适配器实际提交的模型请求。预期不成立就记失败，证据缺失就记未验证。整体验收通过需要这组回放和第 1–8 项的完成标准都通过。群权限可以用测试群回放，真实普通微信群按单独的场景验收。[真实微信群验证边界](04-real-wechat-demo.md)
+**通过口径。** 每步核对对话输入和回复、数据库当前修订或授权状态，以及适配器实际提交的模型请求。预期不成立就记失败，证据缺失就记未验证。整体验收通过需要这组回放和第 1–8 项的完成标准都通过。群权限可以用测试群回放，真实普通微信群按单独的场景验收。[真实微信群验证边界](04-external-interactions.md)
 
 ### 怎样证明行为和性能接近主流 Agent
 
