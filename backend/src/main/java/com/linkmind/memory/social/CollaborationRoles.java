@@ -32,8 +32,8 @@ public class CollaborationRoles {
                 .addValue("revision",receipt.path("revision").asInt()).addValue("source",event)
                 .addValue("basis",proposal.path("basis").asString());
         db.update("""
-                INSERT INTO memory_social_basis(item_id,revision,source_id,basis) VALUES(:item,:revision,:source,:basis)
-                ON CONFLICT DO NOTHING
+                UPDATE memory_revision SET basis_source_id=:source,collaboration_basis=:basis
+                WHERE item_id=:item AND revision=:revision AND basis_source_id IS NULL
                 """,key);
         JsonNode participants=proposal.path("participants");
         if (participants.isMissingNode()) return;

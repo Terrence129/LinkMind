@@ -91,7 +91,7 @@ public class MemoryService {
 
     public List<Map<String,Object>> related(String owner, String query) {
         var period = new Period(OffsetDateTime.now(ZoneOffset.UTC).minusYears(100),OffsetDateTime.now(ZoneOffset.UTC).plusYears(100));
-        return maps(db.revisions(owner, null, terms(query), period.from(), period.until(), false, false,null,null));
+        return maps(db.revisions(owner, null, terms(query), period.from(), period.until(), false,null,null));
     }
 
     @SuppressWarnings("unchecked")
@@ -312,7 +312,7 @@ public class MemoryService {
                     if (counts.size()>=2) {
                         UUID anchor=db.characterAnchor(owner,json.writeValueAsString(counts),range.from(),range.until(),subject,named,request==null?"":request);
                         if (anchor!=null && mayRetry.getAsBoolean()) {
-                            var hits=db.revisions(owner,anchor,"[]",range.from(),range.until(),false,true,subject,named);
+                            var hits=db.revisions(owner,anchor,"[]",range.from(),range.until(),true,subject,named);
                             if (!hits.isEmpty()) {
                                 add(result,"revisions",hits);
                                 result.put("queryVariant","characterOverlap");
@@ -328,7 +328,7 @@ public class MemoryService {
         }
         if (audience==null && result.path("revisions").isEmpty()
                 && (result.path("history").isEmpty() || !"history".equals(selector))) {
-            result.put("searchFeedback", "This result contains no published or pending fact. A history passage may simply repeat the question. "
+            result.put("searchFeedback", "This result contains no supported memory. A history passage may simply repeat the question. "
                     + "Use what the evidence supports. An empty lexical match alone does not establish absence.");
         }
         return selectRevisionWindow(owner,audience,args,result);
@@ -383,7 +383,7 @@ public class MemoryService {
         result.path("dateChoices").forEach(row->ambiguous.add(row.path("itemId").asString()));
         omitUnselected(result,"revisions",ambiguous);
         for (var passage:result.path("history")) omitUnselected((ObjectNode)passage,"laterApplicableRevisions",ambiguous);
-        result.put("timeEvidence","These items have different effective revisions. Use memory_get with the matching itemId and the date of the user's task. For the current moment use targetPeriod with both bounds null. The server clock resolves present and relative dates without asking the user. A history passage dates a statement and does not select an applicable version.");
+        result.put("timeEvidence","The itemId stays the same across these versions. For its current value, call memory_get with that itemId and targetPeriod {\"from\":null,\"until\":null}. For a dated task use its interval. To forget the whole item, use its itemId directly.");
         return result;
     }
 
@@ -420,7 +420,7 @@ public class MemoryService {
         }
         String subject=byId ? null : searchSubject(args);
         if (!"history".equals(selector) && (!byId || item!=null)) {
-            add(result,"revisions",db.revisions(owner,item,keywords,from,until,false,!byId,subject,named));
+            add(result,"revisions",db.revisions(owner,item,keywords,from,until,!byId,subject,named));
         }
         if (!publishedOnly && !"revisions".equals(selector) && (!byId || item==null)) {
             UUID source = byId ? uuid(args,"sourceId") : null;

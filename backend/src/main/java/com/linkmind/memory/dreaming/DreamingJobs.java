@@ -29,7 +29,7 @@ public class DreamingJobs {
     public void enqueue(UUID turn) {
         if (!enabled) return;
         jdbc.update("""
-                INSERT INTO memory_dream_job(turn_id, owner_id)
+                INSERT INTO memory_job(turn_id, owner_id)
                 SELECT t.id, c.owner_id FROM conversation_turn t
                 JOIN conversation_available c ON c.id=t.conversation_id
                 WHERE t.id=:turn AND t.state='COMPLETED' AND c.entry IN ('MAIN','CHAT')
@@ -41,8 +41,8 @@ public class DreamingJobs {
     public void enqueueOrganization(String owner, UUID turn, UUID item, int revision) {
         if (!enabled) return;
         jdbc.update("""
-                INSERT INTO memory_organization_job(owner_id,turn_id,item_id,revision)
-                VALUES(:owner,:turn,:item,:revision) ON CONFLICT DO NOTHING
+                INSERT INTO memory_job(kind,owner_id,turn_id,item_id,item_revision)
+                VALUES('ORGANIZE',:owner,:turn,:item,:revision) ON CONFLICT DO NOTHING
                 """,Map.of("owner",owner,"turn",turn,"item",item,"revision",revision));
     }
 
@@ -78,14 +78,14 @@ public class DreamingJobs {
     public JsonNode startImport(String owner, UUID turn, UUID source, UUID operation) {
         if (!enabled) return json.createObjectNode().put("status","MEMORY_PROCESSING_DISABLED");
         jdbc.update("""
-                INSERT INTO memory_dream_job(turn_id,owner_id,import_id,import_source)
+                INSERT INTO memory_job(turn_id,owner_id,import_id,import_source)
                 SELECT :turn,:owner,:operation,:source WHERE EXISTS (
                     SELECT FROM memory_reference_source s
                     WHERE s.turn_id=:turn AND s.owner_id=:owner AND s.source_id=:source)
                 ON CONFLICT DO NOTHING
                 """, Map.of("owner",owner,"turn",turn,"source",source,"operation",operation));
         var rows=jdbc.queryForList("""
-                SELECT import_id FROM memory_dream_job WHERE turn_id=:turn AND owner_id=:owner AND import_source=:source
+                SELECT import_id FROM memory_job WHERE kind='ANALYZE' AND turn_id=:turn AND owner_id=:owner AND import_source=:source
                 """,Map.of("owner",owner,"turn",turn,"source",source),UUID.class);
         return rows.isEmpty() ? json.createObjectNode().put("status","NOT_AVAILABLE") : receipt(owner,rows.getFirst());
     }
@@ -96,7 +96,7 @@ public class DreamingJobs {
                             WHEN j.failed_at IS NOT NULL THEN 'FAILED'
                             WHEN j.completed_at IS NOT NULL THEN 'COMPLETED' ELSE 'PROCESSING' END AS status,
                     j.import_id,j.import_source,j.reviewed_pages,j.last_failure,j.retry_count,j.last_retry_reason,
-                    j.claim_id IS NOT NULL AS claimed,j.prepared_review IS NOT NULL AS prepared,
+                    j.claim_id IS NOT NULL AS claimed,j.prepared_analysis IS NOT NULL AS prepared,
                     EXISTS (SELECT FROM memory_reference_source s WHERE s.owner_id=j.owner_id
                         AND s.turn_id=j.turn_id AND s.source_id=j.import_source) AS source_available,
                     coverage.done,coverage.todo,coverage.failed,coverage.planned,
@@ -107,7 +107,7 @@ public class DreamingJobs {
                     CASE WHEN r.state='PUBLISHED' THEN EXISTS (
                         SELECT FROM memory_applicability a WHERE a.item_id=r.item_id AND a.revision=r.revision)
                     ELSE false END AS readable
-                FROM memory_dream_job j JOIN conversation_turn t ON t.id=j.turn_id
+                FROM memory_job j JOIN conversation_turn t ON t.id=j.turn_id
                 JOIN conversation_available c ON c.id=t.conversation_id AND c.owner_id=j.owner_id
                 CROSS JOIN LATERAL (
                     SELECT count(*) FILTER (WHERE state='DONE') AS done,
@@ -116,7 +116,7 @@ public class DreamingJobs {
                         count(*) AS planned
                     FROM memory_import_range WHERE turn_id=j.turn_id AND state<>'SPLIT'
                 ) coverage
-                LEFT JOIN memory_publication_result p ON p.turn_id=j.turn_id
+                LEFT JOIN memory_operation p ON p.owner_id=j.owner_id AND p.analysis_turn_id=j.turn_id
                 LEFT JOIN LATERAL memory_merge_target(j.owner_id,p.item_id,p.revision) target ON p.item_id IS NOT NULL
                 LEFT JOIN memory_supported_revision r ON r.owner_id=j.owner_id AND r.item_id=target.item_id AND r.revision=target.revision
                 WHERE j.owner_id=:owner AND j.import_id=:id
@@ -165,7 +165,7 @@ public class DreamingJobs {
 
     public JsonNode recent(String owner, boolean activeOnly) {
         var ids=jdbc.queryForList("""
-                SELECT j.import_id FROM memory_dream_job j JOIN conversation_turn t ON t.id=j.turn_id
+                SELECT j.import_id FROM memory_job j JOIN conversation_turn t ON t.id=j.turn_id
                 JOIN conversation_available c ON c.id=t.conversation_id AND c.owner_id=j.owner_id
                 WHERE j.owner_id=:owner AND j.import_id IS NOT NULL AND (NOT :activeOnly OR j.completed_at IS NULL)
                 ORDER BY j.queued_at DESC LIMIT 5
@@ -183,7 +183,7 @@ public class DreamingJobs {
 
     public JsonNode stopImport(String owner, UUID id) {
         jdbc.update("""
-                UPDATE memory_dream_job j SET stopped_at=now(),completed_at=now(),claim_id=NULL,last_failure=NULL,prepared_review=NULL
+                UPDATE memory_job j SET stopped_at=now(),completed_at=now(),claim_id=NULL,last_failure=NULL,prepared_analysis=NULL
                 FROM conversation_turn t JOIN conversation_available c ON c.id=t.conversation_id
                 WHERE j.turn_id=t.id AND c.owner_id=:owner AND j.owner_id=:owner AND j.import_id=:id AND j.completed_at IS NULL
                 """,Map.of("owner",owner,"id",id));
@@ -192,46 +192,49 @@ public class DreamingJobs {
 
     public JsonNode resumeImport(String owner, UUID id) {
         if (!enabled) return json.createObjectNode().put("status","MEMORY_PROCESSING_DISABLED");
-        var renewed=jdbc.query("""
-                UPDATE memory_dream_job j SET completed_at=NULL,failed_at=NULL,claim_id=NULL,available_at=now(),
-                    page_failures=0,last_failure=NULL
-                FROM conversation_turn t JOIN conversation_available c ON c.id=t.conversation_id
-                WHERE j.turn_id=t.id AND c.owner_id=:owner AND j.owner_id=:owner AND j.import_id=:id
-                    AND j.failed_at IS NOT NULL AND j.stopped_at IS NULL
-                    AND EXISTS (SELECT FROM memory_reference_source s WHERE s.owner_id=j.owner_id
-                        AND s.turn_id=j.turn_id AND s.source_id=j.import_source)
-                RETURNING j.turn_id
-                """,Map.of("owner",owner,"id",id),(r,i)->r.getObject(1,UUID.class));
-        if (!renewed.isEmpty()) jdbc.update("""
-                UPDATE memory_import_range SET state='PENDING',failures=0,reason=NULL
-                WHERE turn_id=:turn AND state='FAILED'
-                """,Map.of("turn",renewed.getFirst()));
+        jdbc.update("""
+                WITH renewed AS (
+                    UPDATE memory_job j SET completed_at=NULL,failed_at=NULL,claim_id=NULL,available_at=now(),
+                        page_failures=0,last_failure=NULL
+                    FROM conversation_turn t JOIN conversation_available c ON c.id=t.conversation_id
+                    WHERE j.turn_id=t.id AND c.owner_id=:owner AND j.owner_id=:owner AND j.import_id=:id
+                        AND j.failed_at IS NOT NULL AND j.stopped_at IS NULL
+                        AND EXISTS (SELECT FROM memory_reference_source s WHERE s.owner_id=j.owner_id
+                            AND s.turn_id=j.turn_id AND s.source_id=j.import_source)
+                    RETURNING j.turn_id
+                )
+                UPDATE memory_import_range r SET state='PENDING',failures=0,reason=NULL
+                FROM renewed WHERE r.turn_id=renewed.turn_id AND r.state='FAILED'
+                """,Map.of("owner",owner,"id",id));
         return receipt(owner,id);
     }
 
     public void stopTurnImport(String owner, UUID turn) {
         jdbc.update("""
-                UPDATE memory_dream_job SET stopped_at=now(),completed_at=now(),claim_id=NULL,last_failure=NULL,prepared_review=NULL
-                WHERE owner_id=:owner AND turn_id=:turn AND import_id IS NOT NULL AND completed_at IS NULL
+                UPDATE memory_job SET stopped_at=now(),completed_at=now(),claim_id=NULL,last_failure=NULL,prepared_analysis=NULL
+                WHERE kind='ANALYZE' AND owner_id=:owner AND turn_id=:turn AND import_id IS NOT NULL AND completed_at IS NULL
                 """,Map.of("owner",owner,"turn",turn));
     }
 
     boolean claimed(Job job) {
         return Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS (SELECT FROM memory_dream_job
-                WHERE turn_id=:turn AND claim_id=:claim AND completed_at IS NULL)
+                SELECT EXISTS (SELECT FROM memory_job
+                WHERE kind='ANALYZE' AND turn_id=:turn AND claim_id=:claim AND completed_at IS NULL)
                 """, keys(job), Boolean.class));
     }
 
     void result(Job job, UUID operation, String source, String outcome, String reason, JsonNode receipt) {
         var params=new org.springframework.jdbc.core.namedparam.MapSqlParameterSource()
-                .addValue("turn",job.turn()).addValue("operation",operation).addValue("source",source)
+                .addValue("owner",job.owner()).addValue("turn",job.turn()).addValue("operation",operation).addValue("source",source)
                 .addValue("outcome",outcome).addValue("reason",reason)
                 .addValue("item",receipt.path("itemId").asString(null)).addValue("revision",receipt.path("revision").asInt(0));
         jdbc.update("""
-                INSERT INTO memory_publication_result(turn_id,operation_id,source_id,outcome,reason,item_id,revision)
-                VALUES(:turn,:operation,CAST(:source AS uuid),:outcome,:reason,CAST(:item AS uuid),nullif(:revision,0))
-                ON CONFLICT DO NOTHING
+                INSERT INTO memory_operation(owner_id,operation_id,analysis_turn_id,source_id,outcome,reason,item_id,revision)
+                VALUES(:owner,:operation,:turn,CAST(:source AS uuid),:outcome,:reason,CAST(:item AS uuid),nullif(:revision,0))
+                ON CONFLICT (owner_id,operation_id) DO UPDATE SET analysis_turn_id=excluded.analysis_turn_id,
+                    source_id=excluded.source_id,outcome=excluded.outcome,reason=excluded.reason,
+                    item_id=excluded.item_id,revision=excluded.revision
+                WHERE memory_operation.outcome IS NULL
                 """,params);
     }
 
@@ -240,16 +243,16 @@ public class DreamingJobs {
         var params = Map.of("owners", owners, "claim", UUID.randomUUID());
         return jdbc.query("""
                 WITH next AS (
-                    SELECT turn_id, available_at AS ready_at FROM memory_dream_job
-                    WHERE owner_id IN (:owners) AND completed_at IS NULL AND available_at <= now()
+                    SELECT turn_id, available_at AS ready_at FROM memory_job
+                    WHERE kind='ANALYZE' AND owner_id IN (:owners) AND completed_at IS NULL AND available_at <= now()
                     ORDER BY available_at, turn_id FOR UPDATE SKIP LOCKED LIMIT 1
                 )
-                UPDATE memory_dream_job j SET claim_id=:claim, attempt=attempt+1,
+                UPDATE memory_job j SET claim_id=:claim, attempt=attempt+1,
                     available_at=now()+interval '2 minutes'
                 FROM next LEFT JOIN memory_social_event e ON e.id=next.turn_id
                 LEFT JOIN memory_social_feed f ON f.id=e.feed_id
                 JOIN conversation_turn t ON t.id=coalesce(f.model_turn,next.turn_id)
-                WHERE j.turn_id=next.turn_id
+                WHERE j.kind='ANALYZE' AND j.turn_id=next.turn_id
                 RETURNING j.turn_id,j.claim_id,j.owner_id,t.conversation_id,t.provider,t.model,t.configuration::text,e.id IS NOT NULL,
                     j.review_key,j.next_source,j.next_offset,j.last_failure,j.import_source,
                     extract(epoch from (statement_timestamp()-next.ready_at))*1000
@@ -282,12 +285,12 @@ public class DreamingJobs {
                        (SELECT mapping_version FROM memory_social_actor a WHERE a.id=s.actor_id) AS "mappingVersion",
                        person_name AS "confirmedName", source_version AS "sourceVersion", matter_id::text AS "matterId",
                        (SELECT string_agg(DISTINCT concat(a.id,'/',a.mapping_version),',' ORDER BY concat(a.id,'/',a.mapping_version))
-                        FROM memory_social_basis b JOIN memory_social_participant p USING(item_id,revision)
+                        FROM memory_revision b JOIN memory_social_participant p USING(item_id,revision)
                         JOIN memory_social_actor a ON a.id=p.actor_id
-                        WHERE b.source_id=:event AND p.mapping_version<>a.mapping_version) AS "changedParticipants",
+                        WHERE b.basis_source_id=:event AND p.mapping_version<>a.mapping_version) AS "changedParticipants",
                        (SELECT md5(string_agg(DISTINCT concat(d.context_item,'/',d.context_revision),',' ORDER BY concat(d.context_item,'/',d.context_revision)))
-                        FROM memory_social_basis b JOIN memory_social_context_dependency d USING(item_id,revision)
-                        WHERE b.source_id=:event AND NOT EXISTS (SELECT FROM memory_supported_revision r
+                        FROM memory_revision b JOIN memory_social_context_dependency d USING(item_id,revision)
+                        WHERE b.basis_source_id=:event AND NOT EXISTS (SELECT FROM memory_supported_revision r
                             WHERE r.item_id=d.context_item AND r.revision=d.context_revision)) AS "withdrawnContext"
                 FROM memory_social_context s WHERE owner_id=:owner AND source_id=:event
                 """,Map.of("owner",job.owner(),"event",job.turn()));
@@ -300,8 +303,8 @@ public class DreamingJobs {
                        r.valid_from::text AS "validFrom",r.valid_until::text AS "validUntil",
                        memory_social_roles(r.item_id,r.revision)::text AS roles,
                        memory_social_actor_can_update(s.source_id,r.item_id,r.revision) AS "actorCanUpdate"
-                FROM memory_social_context s JOIN memory_social_item i ON i.owner_id=s.owner_id AND i.matter_id=s.matter_id
-                JOIN memory_supported_revision r ON r.item_id=i.item_id AND r.revision=r.current_revision
+                FROM memory_social_context s JOIN memory_item i ON i.owner_id=s.owner_id AND i.matter_id=s.matter_id
+                JOIN memory_supported_revision r ON r.item_id=i.id AND r.revision=r.current_revision
                 WHERE s.owner_id=:owner AND s.source_id=:event AND r.state='PUBLISHED'
                 ORDER BY r.created_at DESC,r.item_id LIMIT 65
                 """,Map.of("owner",job.owner(),"event",job.turn()));
@@ -309,54 +312,54 @@ public class DreamingJobs {
 
     Optional<JsonNode> prepared(Job job, UUID page, long version) {
         return jdbc.query("""
-                SELECT prepared_review::text FROM memory_dream_job
-                WHERE turn_id=:turn AND claim_id=:claim AND completed_at IS NULL
-                    AND prepared_page=:page AND prepared_version=:version AND prepared_review IS NOT NULL
+                SELECT prepared_analysis::text FROM memory_job
+                WHERE kind='ANALYZE' AND turn_id=:turn AND claim_id=:claim AND completed_at IS NULL
+                    AND prepared_page=:page AND prepared_version=:version AND prepared_analysis IS NOT NULL
                 """,Map.of("turn",job.turn(),"claim",job.claim(),"page",page,"version",version),
                 (row,index)->json.readTree(row.getString(1))).stream().findFirst();
     }
 
-    boolean prepare(Job job, UUID page, long version, JsonNode review) {
+    boolean prepare(Job job, UUID page, long version, JsonNode analysis) {
         return jdbc.update("""
-                UPDATE memory_dream_job SET prepared_page=:page,prepared_version=:version,prepared_review=CAST(:review AS jsonb)
-                WHERE turn_id=:turn AND claim_id=:claim AND completed_at IS NULL
-                """,Map.of("turn",job.turn(),"claim",job.claim(),"page",page,"version",version,"review",review.toString()))==1;
+                UPDATE memory_job SET prepared_page=:page,prepared_version=:version,prepared_analysis=CAST(:analysis AS jsonb)
+                WHERE kind='ANALYZE' AND turn_id=:turn AND claim_id=:claim AND completed_at IS NULL
+                """,Map.of("turn",job.turn(),"claim",job.claim(),"page",page,"version",version,"analysis",analysis.toString()))==1;
     }
 
 
     boolean lockClaim(Job job) {
         return !jdbc.queryForList("""
-                SELECT 1 FROM memory_dream_job WHERE turn_id=:turn AND claim_id=:claim
+                SELECT 1 FROM memory_job WHERE kind='ANALYZE' AND turn_id=:turn AND claim_id=:claim
                  AND completed_at IS NULL FOR UPDATE
                 """, keys(job), Integer.class).isEmpty();
     }
 
     void advance(Job job, UUID key, int source, int offset, boolean finished, boolean limited, int proposals, String usage) {
         jdbc.update("""
-                UPDATE memory_dream_job SET claim_id=NULL, last_failure=NULL, page_failures=0, available_at=now(),prepared_review=NULL,
+                UPDATE memory_job SET claim_id=NULL, last_failure=NULL, page_failures=0, available_at=now(),prepared_analysis=NULL,
                     completed_at=CASE WHEN :finished THEN now() END,
                     reviewed_pages=CASE WHEN review_key=:key THEN reviewed_pages+1 ELSE 1 END,
                     limited_context_pages=CASE WHEN review_key=:key THEN limited_context_pages ELSE 0 END
                         + CASE WHEN :limited THEN 1 ELSE 0 END,
                     proposal_count=CASE WHEN review_key=:key THEN coalesce(proposal_count,0) ELSE 0 END + :proposals,
                     usage=CAST(:usage AS jsonb),source_count=:source,next_source=:source,next_offset=:offset,review_key=:key
-                WHERE turn_id=:turn AND claim_id=:claim
+                WHERE kind='ANALYZE' AND turn_id=:turn AND claim_id=:claim
                 """,Map.of("turn",job.turn(),"claim",job.claim(),"key",key,"source",source,"offset",offset,
                             "finished",finished,"limited",limited,"proposals",proposals,"usage",usage));
     }
 
     void retry(Job job, String reason) {
         jdbc.update("""
-                UPDATE memory_dream_job SET claim_id=NULL,last_failure=:reason,last_retry_reason=:reason,retry_count=retry_count+1,
+                UPDATE memory_job SET claim_id=NULL,last_failure=:reason,last_retry_reason=:reason,retry_count=retry_count+1,
                   page_failures=page_failures+CASE WHEN :reason='SNAPSHOT_CHANGED' THEN 0 ELSE 1 END,
-                  prepared_review=CASE WHEN :reason='SNAPSHOT_CHANGED' OR page_failures>=2 THEN NULL ELSE prepared_review END,
+                  prepared_analysis=CASE WHEN :reason='SNAPSHOT_CHANGED' OR page_failures>=2 THEN NULL ELSE prepared_analysis END,
                   failed_at=CASE WHEN (:reason<>'SNAPSHOT_CHANGED' AND page_failures>=2)
                     OR :reason='MINIMUM_REVIEW_EXCEEDS_CAPACITY' THEN now() END,
                   completed_at=CASE WHEN (:reason<>'SNAPSHOT_CHANGED' AND page_failures>=2)
                     OR :reason='MINIMUM_REVIEW_EXCEEDS_CAPACITY' THEN now() END,
                   available_at=now()+make_interval(secs=>CASE WHEN :reason='SNAPSHOT_CHANGED'
                     THEN 1 ELSE 2*(1<<LEAST(page_failures,3)) END)
-                WHERE turn_id=:turn AND claim_id=:claim AND completed_at IS NULL
+                WHERE kind='ANALYZE' AND turn_id=:turn AND claim_id=:claim AND completed_at IS NULL
                 """, Map.of("turn", job.turn(), "claim", job.claim(), "reason", reason));
     }
 
@@ -374,9 +377,9 @@ public class DreamingJobs {
 
     void pauseImport(Job job,String reason) {
         jdbc.update("""
-                UPDATE memory_dream_job SET claim_id=NULL,completed_at=now(),failed_at=now(),
+                UPDATE memory_job SET claim_id=NULL,completed_at=now(),failed_at=now(),
                     last_failure=:reason,last_retry_reason=:reason,retry_count=retry_count+1
-                WHERE turn_id=:turn AND claim_id=:claim
+                WHERE kind='ANALYZE' AND turn_id=:turn AND claim_id=:claim
                 """,Map.of("turn",job.turn(),"claim",job.claim(),"reason",reason));
     }
 
@@ -388,9 +391,9 @@ public class DreamingJobs {
             return;
         }
         jdbc.update("""
-                UPDATE memory_dream_job SET claim_id=NULL,last_failure=:reason,last_retry_reason=:reason,
+                UPDATE memory_job SET claim_id=NULL,last_failure=:reason,last_retry_reason=:reason,
                     retry_count=retry_count+1, available_at=now()+make_interval(secs=>:delay)
-                WHERE turn_id=:turn AND claim_id=:claim
+                WHERE kind='ANALYZE' AND turn_id=:turn AND claim_id=:claim
                 """,Map.of("turn",job.turn(),"claim",job.claim(),"reason",reason,"delay",
                 "SNAPSHOT_CHANGED".equals(reason) ? 1 : 2*(1<<range.failures())));
     }
@@ -404,14 +407,14 @@ public class DreamingJobs {
                         min(reason) FILTER (WHERE state='FAILED') AS incomplete
                     FROM memory_import_range WHERE turn_id=:turn
                 )
-                UPDATE memory_dream_job SET claim_id=NULL,available_at=now(),prepared_review=NULL,
+                UPDATE memory_job SET claim_id=NULL,available_at=now(),prepared_analysis=NULL,
                     reviewed_pages=reviewed_pages+:covered,usage=coalesce(CAST(:usage AS jsonb),usage),
                     completed_at=CASE WHEN coverage.remaining=0 THEN now() END,
                     failed_at=CASE WHEN coverage.remaining=0 AND coverage.incomplete IS NOT NULL THEN now() END,
                     last_failure=coalesce(CAST(:failure AS text),coverage.incomplete),
                     last_retry_reason=coalesce(CAST(:failure AS text),last_retry_reason),
                     retry_count=retry_count+CASE WHEN CAST(:failure AS text) IS NULL THEN 0 ELSE 1 END
-                FROM coverage WHERE turn_id=:turn AND claim_id=:claim
+                FROM coverage WHERE kind='ANALYZE' AND turn_id=:turn AND claim_id=:claim
                 """,params);
     }
 

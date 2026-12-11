@@ -369,7 +369,7 @@
                 OR (m.memory_version &lt;&gt; coalesce((SELECT version FROM memory_owner WHERE owner_id=c.owner_id),0)
                     AND NOT EXISTS (SELECT FROM conversation_memory_material d WHERE d.message_id=m.id))
                 OR (m.fork_source_id IS NOT NULL AND EXISTS (
-                    SELECT FROM memory_forget_scope f WHERE f.owner_id=c.owner_id AND f.source_id=m.fork_source_id)))
+                    SELECT FROM memory_source_exclusion f WHERE f.scope='PASSAGE' AND f.owner_id=c.owner_id AND f.source_id=m.fork_source_id)))
             UNION
             SELECT mc.assistant_message_id
             FROM excluded_message e

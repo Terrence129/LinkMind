@@ -127,7 +127,7 @@ interface MemoryMapper {
 
     @Select("""
         SELECT EXISTS (SELECT FROM memory_grant WHERE owner_id=#{owner} AND id=#{grant} AND NOT revoked AND (expires_at IS NULL OR expires_at>now())
-          AND NOT EXISTS (SELECT FROM memory_forget_scope f WHERE f.owner_id=#{owner}
+          AND NOT EXISTS (SELECT FROM memory_source_exclusion f WHERE f.scope='PASSAGE' AND f.owner_id=#{owner}
                           AND f.source_id=memory_grant.source_id))
         """)
     boolean activeGrant(String owner, UUID grant);
@@ -146,7 +146,7 @@ interface MemoryMapper {
           AND (CAST(#{after} AS uuid) IS NULL OR g.id>#{after})
           AND EXISTS (SELECT FROM memory_fragment f WHERE f.owner_id=g.owner_id AND f.source_id=g.source_id
                       AND f.source_version=g.source_version)
-          AND NOT EXISTS (SELECT FROM memory_forget_scope f WHERE f.owner_id=g.owner_id AND f.source_id=g.source_id)
+          AND NOT EXISTS (SELECT FROM memory_source_exclusion f WHERE f.scope='PASSAGE' AND f.owner_id=g.owner_id AND f.source_id=g.source_id)
         ORDER BY g.id LIMIT 51
         """)
     List<String> grants(String owner, UUID item, UUID audience, UUID after);
@@ -174,13 +174,13 @@ interface MemoryMapper {
     @Select("SELECT matter_id FROM memory_social_context WHERE owner_id=#{owner} AND source_id=#{source}")
     UUID sourceMatter(String owner,UUID source);
 
-    @Select("SELECT matter_id FROM memory_social_item WHERE owner_id=#{owner} AND item_id=#{item}")
+    @Select("SELECT matter_id FROM memory_item WHERE owner_id=#{owner} AND id=#{item}")
     UUID itemMatter(String owner,UUID item);
 
     @Select("SELECT memory_social_actor_can_update(#{event},#{item},#{revision})")
     boolean actorCanUpdate(UUID event, UUID item, int revision);
 
-    @Insert("INSERT INTO memory_social_item(item_id,owner_id,matter_id) VALUES(#{item},#{owner},#{matter})")
+    @Update("UPDATE memory_item SET matter_id=#{matter} WHERE id=#{item} AND owner_id=#{owner} AND matter_id IS NULL")
     void socialItem(String owner,UUID item,UUID matter);
 
     @Insert("INSERT INTO memory_item(id, owner_id) VALUES(#{item},#{owner})")
@@ -208,16 +208,6 @@ interface MemoryMapper {
         """)
     void attributeEvidence(UUID item,int revision,UUID source,String version,String quote,String scope,String mention);
 
-    @Select("""
-        SELECT jsonb_build_object('statement',statement,'fields',fields,'baseRevision',base_revision,
-                'validFrom',valid_from,'validUntil',valid_until)::text FROM memory_supported_revision
-        WHERE owner_id=#{owner} AND item_id=#{item} AND revision=#{revision} AND state='PENDING'
-        """)
-    String candidate(String owner, UUID item, int revision);
-
-    @Update("UPDATE memory_revision SET state='PUBLISHED' WHERE item_id=#{item} AND revision=#{revision}")
-    void confirm(UUID item, int revision);
-
     @Update("UPDATE memory_item SET current_revision=#{revision} WHERE id=#{item}")
     void setCurrent(UUID item,int revision);
 
@@ -244,46 +234,45 @@ interface MemoryMapper {
     void interval(UUID item,int revision,OffsetDateTime from,OffsetDateTime until);
 
     @Insert("""
-        INSERT INTO memory_revoked_source(owner_id,source_id,operation_id)
-        SELECT DISTINCT owner_id,source_id,CAST(#{operation} AS uuid) FROM memory_fragment WHERE owner_id=#{owner} AND source_id=#{source}
+        INSERT INTO memory_source_exclusion(owner_id,source_id,scope,operation_id,revoked_at)
+        SELECT DISTINCT owner_id,source_id,'SOURCE',CAST(#{operation} AS uuid),now() FROM memory_fragment WHERE owner_id=#{owner} AND source_id=#{source}
         ON CONFLICT DO NOTHING
         """)
     int revokeSource(String owner,UUID source,UUID operation);
 
-    @Update("""
-        UPDATE memory_evidence SET confirmation=true WHERE item_id=#{item} AND revision=#{revision}
-            AND source_id=#{source} AND source_version=#{version} AND quote=#{quote}
-        """)
-    void markConfirmation(UUID item,int revision,UUID source,String version,String quote);
-
-    @Select("SELECT fingerprint, result::text FROM memory_receipt WHERE owner_id=#{owner} AND operation_id=#{operation}")
+    @Select("SELECT fingerprint, result::text FROM memory_operation WHERE owner_id=#{owner} AND operation_id=#{operation} AND fingerprint IS NOT NULL")
     Receipt receipt(String owner,UUID operation);
     record Receipt(String fingerprint,String result) {}
 
-    @Insert("INSERT INTO memory_receipt VALUES(#{owner},#{operation},#{fingerprint},cast(#{result} AS jsonb))")
+    @Insert("""
+        INSERT INTO memory_operation(owner_id,operation_id,fingerprint,result)
+        VALUES(#{owner},#{operation},#{fingerprint},cast(#{result} AS jsonb))
+        ON CONFLICT (owner_id,operation_id) DO UPDATE SET fingerprint=excluded.fingerprint,result=excluded.result
+        WHERE memory_operation.fingerprint IS NULL
+        """)
     void saveReceipt(String owner,UUID operation,String fingerprint,String result);
 
     @Update("UPDATE memory_item SET forgotten=true WHERE id=#{item} AND owner_id=#{owner}")
     void forgetItem(String owner,UUID item);
 
     @Insert("""
-        INSERT INTO memory_forget_scope(owner_id,source_id,source_version,quote)
-        SELECT #{owner},source_id,source_version,quote FROM memory_evidence WHERE item_id=#{item}
+        INSERT INTO memory_source_exclusion(owner_id,source_id,scope,source_version,quote)
+        SELECT #{owner},source_id,'PASSAGE',source_version,quote FROM memory_evidence WHERE item_id=#{item}
         UNION
-        SELECT #{owner},source_id,source_version,quote FROM memory_context_passage WHERE item_id=#{item} AND cited
+        SELECT #{owner},source_id,'PASSAGE',source_version,quote FROM memory_context_passage WHERE item_id=#{item} AND cited
         ON CONFLICT DO NOTHING
         """)
     void forgetEvidence(String owner,UUID item);
 
     @Insert("""
-        INSERT INTO memory_forget_scope(owner_id,source_id,source_version,quote)
-        VALUES(#{owner},#{source},#{version},#{quote}) ON CONFLICT DO NOTHING
+        INSERT INTO memory_source_exclusion(owner_id,source_id,scope,source_version,quote)
+        VALUES(#{owner},#{source},'PASSAGE',#{version},#{quote}) ON CONFLICT DO NOTHING
         """)
     void forgetFragment(String owner,UUID source,String version,String quote);
 
     @Insert("""
-        INSERT INTO memory_forget_scope(owner_id,source_id,source_version,quote)
-        SELECT owner_id,source_id,source_version,quote FROM memory_search_fragment WHERE owner_id=#{owner} AND turn_id=#{turn}
+        INSERT INTO memory_source_exclusion(owner_id,source_id,scope,source_version,quote)
+        SELECT owner_id,source_id,'PASSAGE',source_version,quote FROM memory_search_fragment WHERE owner_id=#{owner} AND turn_id=#{turn}
           AND source_id=(SELECT m.id FROM conversation_message m WHERE m.turn_id=#{turn} AND m.role='user'
                          AND m.model_step IS NOT NULL ORDER BY m.sequence DESC LIMIT 1) ON CONFLICT DO NOTHING
         """)
@@ -335,7 +324,7 @@ interface MemoryMapper {
     boolean searchedPersonalScope(String owner,UUID turn);
 
 
-    List<String> revisions(String owner,UUID item,String terms,OffsetDateTime from,OffsetDateTime until,boolean pending,boolean includeRelated,String subject,String named);
+    List<String> revisions(String owner,UUID item,String terms,OffsetDateTime from,OffsetDateTime until,boolean includeRelated,String subject,String named);
     String latestUserInput(String owner,UUID turn);
 
     UUID characterAnchor(String owner,String characters,OffsetDateTime from,OffsetDateTime until,String subject,String named,String request);

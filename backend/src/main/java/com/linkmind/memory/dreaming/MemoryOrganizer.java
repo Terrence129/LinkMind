@@ -35,17 +35,17 @@ class MemoryOrganizer {
         if (owners.isEmpty()) return false;
         var jobs=jdbc.query("""
                 WITH next AS (
-                    SELECT j.item_id,j.revision FROM memory_organization_job j
-                    LEFT JOIN memory_dream_job d USING(turn_id)
-                    WHERE j.owner_id IN (:owners) AND j.finished_at IS NULL AND j.available_at<=now()
+                    SELECT j.id FROM memory_job j
+                    LEFT JOIN memory_job d ON d.kind='ANALYZE' AND d.turn_id=j.turn_id
+                    WHERE j.kind='ORGANIZE' AND j.owner_id IN (:owners) AND j.completed_at IS NULL AND j.available_at<=now()
                       AND (d.turn_id IS NULL OR d.completed_at IS NOT NULL AND d.stopped_at IS NULL)
                     ORDER BY j.available_at,j.item_id FOR UPDATE OF j SKIP LOCKED LIMIT 1
                 )
-                UPDATE memory_organization_job j SET claim_id=:claim,attempts=attempts+1,
+                UPDATE memory_job j SET claim_id=:claim,attempt=attempt+1,
                     available_at=now()+interval '2 minutes'
                 FROM next, conversation_turn t
-                WHERE j.item_id=next.item_id AND j.revision=next.revision AND t.id=j.turn_id
-                RETURNING j.item_id,j.revision,j.owner_id,j.claim_id,t.provider,t.model,t.configuration::text
+                WHERE j.id=next.id AND t.id=j.turn_id
+                RETURNING j.item_id,j.item_revision,j.owner_id,j.claim_id,t.provider,t.model,t.configuration::text
                 """,Map.of("owners",owners,"claim",UUID.randomUUID()),(row,index)->new Job(
                 row.getObject(1,UUID.class),row.getInt(2),row.getString(3),row.getObject(4,UUID.class),
                 new Choice(row.getString(5),row.getString(6)),row.getString(7)));
@@ -119,8 +119,8 @@ class MemoryOrganizer {
 
     private void finish(Job job, Candidates candidates, UUID target) {
         var locked=jdbc.queryForList("""
-                SELECT 1 FROM memory_organization_job WHERE item_id=:item AND revision=:revision AND claim_id=:claim
-                  AND finished_at IS NULL FOR UPDATE
+                SELECT 1 FROM memory_job WHERE kind='ORGANIZE' AND item_id=:item AND item_revision=:revision
+                  AND claim_id=:claim AND completed_at IS NULL FOR UPDATE
                 """,job.keys());
         if (locked.isEmpty()) return;
         if (memory.lockVersion(job.owner())!=candidates.version()) {
@@ -141,25 +141,26 @@ class MemoryOrganizer {
                     SELECT 1 FROM memory_organizable WHERE owner_id=:owner AND item_id=:target AND revision=1
                     """,args).isEmpty()) throw new IllegalStateException("Merge destination is unavailable");
             jdbc.update("""
-                    INSERT INTO memory_merge(owner_id,item_id,revision,target_item,target_revision)
-                    VALUES(:owner,:item,:revision,:target,1)
+                    UPDATE memory_revision SET merged_into_item=:target,merged_into_revision=1
+                    WHERE item_id=:item AND revision=:revision
                     """,args);
             jdbc.update("DELETE FROM memory_applicability WHERE item_id=:item AND revision=:revision",args);
             jdbc.update("UPDATE memory_item SET current_revision=0 WHERE id=:item AND owner_id=:owner",args);
             jdbc.update("UPDATE memory_owner SET version=version+1 WHERE owner_id=:owner",args);
         }
         jdbc.update("""
-                UPDATE memory_organization_job SET finished_at=now(),claim_id=NULL,failure=NULL
-                WHERE item_id=:item AND revision=:revision AND claim_id=:claim
+                UPDATE memory_job SET completed_at=now(),claim_id=NULL,last_failure=NULL
+                WHERE kind='ORGANIZE' AND item_id=:item AND item_revision=:revision AND claim_id=:claim
                 """,job.keys());
     }
 
     private void retry(Job job, String reason) {
         var args=new org.springframework.jdbc.core.namedparam.MapSqlParameterSource(job.keys()).addValue("reason",reason);
         jdbc.update("""
-                UPDATE memory_organization_job SET claim_id=NULL,available_at=now()+interval '5 seconds',
-                    failure=:reason,finished_at=CASE WHEN attempts>=3 AND :reason<>'SNAPSHOT_CHANGED' THEN now() END
-                WHERE item_id=:item AND revision=:revision AND claim_id=:claim AND finished_at IS NULL
+                UPDATE memory_job SET claim_id=NULL,available_at=now()+interval '5 seconds',last_failure=:reason,
+                    completed_at=CASE WHEN attempt>=3 AND :reason<>'SNAPSHOT_CHANGED' THEN now() END
+                WHERE kind='ORGANIZE' AND item_id=:item AND item_revision=:revision
+                    AND claim_id=:claim AND completed_at IS NULL
                 """,args);
     }
 

@@ -88,7 +88,7 @@ public class CollaborationSources {
             return new Receipt(previous.getFirst(),actor.getFirst());
         }
         if (ev.original()==null) db.update("""
-                INSERT INTO memory_dream_job(turn_id,owner_id) VALUES(:newSource,:owner)
+                INSERT INTO memory_job(turn_id,owner_id) VALUES(:newSource,:owner)
                 """,p);
         bump(owner);
         return new Receipt(saved.getFirst(),actor.getFirst());
@@ -133,11 +133,11 @@ public class CollaborationSources {
 
     private void recheck(MapSqlParameterSource p) {
         db.update("""
-                UPDATE memory_dream_job j SET claim_id=NULL,completed_at=NULL,available_at=now()
-                FROM memory_social_event e WHERE j.owner_id=:owner AND e.id=j.turn_id AND (
+                UPDATE memory_job j SET claim_id=NULL,completed_at=NULL,available_at=now()
+                FROM memory_social_event e WHERE j.kind='ANALYZE' AND j.owner_id=:owner AND e.id=j.turn_id AND (
                     e.actor_id IN (:a,:b) OR EXISTS (
-                        SELECT FROM memory_social_basis b JOIN memory_social_participant p USING(item_id,revision)
-                        WHERE b.source_id=e.id AND p.actor_id IN (:a,:b)))
+                        SELECT FROM memory_revision b JOIN memory_social_participant p USING(item_id,revision)
+                        WHERE b.basis_source_id=e.id AND p.actor_id IN (:a,:b)))
                 """,p);
     }
 
@@ -147,10 +147,10 @@ public class CollaborationSources {
         if (db.update("UPDATE memory_social_feed SET active=false WHERE id=:feed AND owner_id=:owner AND active",
                 Map.of("feed",feed,"owner",owner))>0) {
             db.update("""
-                    UPDATE memory_dream_job j SET claim_id=NULL,completed_at=NULL,available_at=now()
-                    FROM memory_social_context s WHERE j.owner_id=:owner AND s.source_id=j.turn_id
-                      AND EXISTS (SELECT FROM memory_social_basis b JOIN memory_social_context_dependency d USING(item_id,revision)
-                        WHERE b.source_id=s.source_id AND NOT EXISTS (SELECT FROM memory_supported_revision r
+                    UPDATE memory_job j SET claim_id=NULL,completed_at=NULL,available_at=now()
+                    FROM memory_social_context s WHERE j.kind='ANALYZE' AND j.owner_id=:owner AND s.source_id=j.turn_id
+                      AND EXISTS (SELECT FROM memory_revision b JOIN memory_social_context_dependency d USING(item_id,revision)
+                        WHERE b.basis_source_id=s.source_id AND NOT EXISTS (SELECT FROM memory_supported_revision r
                             WHERE r.item_id=d.context_item AND r.revision=d.context_revision))
                     """,Map.of("owner",owner));
             bump(owner);

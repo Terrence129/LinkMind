@@ -46,8 +46,8 @@ public interface AudienceDirectory {
               AND m.role='user' AND c.entry IN ('MAIN','CHAT')
               AND NOT EXISTS (SELECT FROM conversation_message newer WHERE newer.turn_id=m.turn_id
                    AND newer.role='user' AND newer.sequence>m.sequence)
-              AND NOT EXISTS (SELECT FROM memory_revoked_source r WHERE r.owner_id=c.owner_id AND r.source_id=m.id)
-              AND NOT EXISTS (SELECT FROM memory_forget_scope f WHERE f.owner_id=c.owner_id AND f.source_id=m.id)
+              AND NOT EXISTS (SELECT FROM memory_source_exclusion r WHERE r.scope='SOURCE' AND r.owner_id=c.owner_id AND r.source_id=m.id)
+              AND NOT EXISTS (SELECT FROM memory_source_exclusion f WHERE f.scope='PASSAGE' AND f.owner_id=c.owner_id AND f.source_id=m.id)
             """)
     Optional<Selected> selected(String owner, UUID turn, long cutoff);
 

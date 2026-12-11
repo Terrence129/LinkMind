@@ -60,12 +60,11 @@
         WITH matched AS MATERIALIZED (
             SELECT r.*,i.owner_id,i.current_revision,rank.score,a.starts,a.ends
             FROM memory_item i JOIN memory_revision r ON r.item_id=i.id
-            LEFT JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
-            LEFT JOIN memory_social_item si ON si.item_id=i.id AND si.owner_id=i.owner_id
+            JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
             CROSS JOIN LATERAL (
-                SELECT CASE WHEN si.item_id IS NULL THEN r.statement ELSE concat_ws(' ',r.statement,
+                SELECT CASE WHEN i.matter_id IS NULL THEN r.statement ELSE concat_ws(' ',r.statement,
                     (SELECT min(f.matter_label) FROM memory_social_feed f
-                     WHERE f.owner_id=si.owner_id AND f.matter_id=si.matter_id AND f.active),
+                     WHERE f.owner_id=i.owner_id AND f.matter_id=i.matter_id AND f.active),
                     (SELECT string_agg(concat_ws(' ',p.mention,p.role,a.person_name),' ')
                      FROM memory_social_participant p LEFT JOIN memory_social_actor a ON a.id=p.actor_id
                       AND a.owner_id=i.owner_id AND a.mapping_version=p.mapping_version
@@ -75,15 +74,7 @@
             WHERE i.owner_id=#{owner} AND NOT i.forgotten
             <if test="item != null"> AND i.id=#{item} </if>
             <if test="terms != '[]'"> AND rank.score>0 </if>
-            <choose>
-                <when test="pending">
-                    AND r.state='PENDING' AND r.base_revision=i.current_revision
-                    AND (r.valid_until IS NULL OR r.valid_until>#{from}) AND r.valid_from&lt;#{until}
-                </when>
-                <otherwise>
-                    AND r.state='PUBLISHED' AND a.starts&lt;#{until} AND (a.ends IS NULL OR a.ends>#{from})
-                </otherwise>
-            </choose>
+              AND r.state='PUBLISHED' AND a.starts&lt;#{until} AND (a.ends IS NULL OR a.ends>#{from})
         ), first_batch AS MATERIALIZED (
             SELECT * FROM matched ORDER BY score DESC,created_at DESC,item_id,revision LIMIT 24
         ), top_hits AS MATERIALIZED (
@@ -99,8 +90,7 @@
               LIMIT (SELECT 12-count(*) FROM top_hits)) )
         SELECT jsonb_strip_nulls(jsonb_build_object('itemId',r.item_id,'revision',r.revision,
           'expectedRevision',r.current_revision,'baseRevision',r.base_revision,'statement',r.statement,
-          'fields',r.fields,'validFrom',coalesce(r.starts,r.valid_from),
-          'validUntil',CASE WHEN r.starts IS NULL THEN r.valid_until ELSE r.ends END,
+          'fields',r.fields,'validFrom',r.starts,'validUntil',r.ends,
           'state',r.state,'sourceId',r.source_id,'quote',r.quote,
           'collaboration',memory_social_roles(r.item_id,r.revision)))::text
         FROM (
@@ -246,7 +236,7 @@
           AND r.state='PUBLISHED' AND a.starts&lt;#{until} AND (a.ends IS NULL OR a.ends>#{from})
           AND EXISTS (SELECT FROM memory_fragment f WHERE f.owner_id=g.owner_id AND f.source_id=g.source_id
                       AND f.source_version=g.source_version)
-          AND NOT EXISTS (SELECT FROM memory_forget_scope h WHERE h.owner_id=g.owner_id AND h.source_id=g.source_id)
+          AND NOT EXISTS (SELECT FROM memory_source_exclusion h WHERE h.scope='PASSAGE' AND h.owner_id=g.owner_id AND h.source_id=g.source_id)
         <if test="item != null"> AND g.item_id=#{item} </if>
         <if test="terms != '[]'"> AND rank.score>0 </if>
         ORDER BY rank.score DESC,result LIMIT 12
