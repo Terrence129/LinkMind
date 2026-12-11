@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.linkmind.memory.social.CollaborationSourcesMapper">
+    <select id="hasMatter" resultType="boolean">
+        SELECT EXISTS(SELECT FROM memory_social_feed WHERE owner_id=#{owner} AND matter_id=#{matter} AND matter_label=#{label})
+    </select>
+
+    <select id="insertFeed" resultType="java.util.UUID" affectData="true" flushCache="true">
+        INSERT INTO memory_social_feed(id,owner_id,application,account_key,channel_key,matter_id,matter_label,model_turn)
+        SELECT #{id},#{owner},#{app},#{account},#{channel},#{matter},#{label},#{turn} FROM conversation_turn t
+        JOIN conversation_available c ON c.id=t.conversation_id
+        WHERE t.id=#{turn} AND c.owner_id=#{owner} AND c.entry IN ('MAIN','CHAT') AND t.state='COMPLETED'
+        ON CONFLICT(owner_id,application,account_key,channel_key) DO NOTHING RETURNING id
+    </select>
+
+    <select id="upsertActor" resultType="java.util.UUID" affectData="true" flushCache="true">
+        INSERT INTO memory_social_actor(id,owner_id,application,account_key,speaker_key,source_name)
+        SELECT #{newActor},owner_id,application,account_key,#{speaker},#{name} FROM memory_social_feed
+        WHERE id=#{feed} AND owner_id=#{owner} AND active
+        ON CONFLICT(owner_id,application,account_key,speaker_key)
+            DO UPDATE SET speaker_key=excluded.speaker_key RETURNING id
+    </select>
+
+    <select id="hasOriginal" resultType="boolean">
+        SELECT EXISTS(SELECT FROM memory_social_context origin
+        JOIN memory_social_feed f ON f.owner_id=origin.owner_id AND f.matter_id=origin.matter_id
+        WHERE f.id=#{feed} AND origin.source_id=#{origin,jdbcType=OTHER} AND origin.origin_id IS NULL AND origin.body=#{body}
+        AND EXISTS(SELECT FROM memory_fragment v WHERE v.source_id=origin.source_id))
+    </select>
+
+    <select id="insertEvent" resultType="java.util.UUID" affectData="true" flushCache="true">
+        INSERT INTO memory_social_event(id,feed_id,external_message,actor_id,occurred_at,body,origin_id)
+        VALUES(#{newSource},#{feed},#{message},#{actor,jdbcType=OTHER},#{at},#{body},#{origin,jdbcType=OTHER}) ON CONFLICT DO NOTHING RETURNING id
+    </select>
+
+    <select id="findEvent" resultType="java.util.UUID">
+        SELECT id FROM memory_social_event WHERE feed_id=#{feed} AND external_message=#{message} AND actor_id=#{actor,jdbcType=OTHER}
+        AND occurred_at=#{at} AND body=#{body} AND origin_id IS NOT DISTINCT FROM #{origin,jdbcType=OTHER}
+    </select>
+
+    <insert id="enqueueObserved">
+        INSERT INTO memory_job(turn_id,owner_id) VALUES(#{newSource},#{owner})
+    </insert>
+
+    <select id="findPeople" resultType="java.util.UUID">
+        SELECT person_id FROM memory_social_actor WHERE owner_id=#{owner} AND id IN (#{a},#{b})
+    </select>
+
+    <select id="hasOtherName" resultType="boolean">
+        SELECT EXISTS(SELECT FROM memory_social_actor WHERE owner_id=#{owner} AND person_id=#{person} AND person_name&lt;&gt;#{name})
+    </select>
+
+    <update id="link">
+        UPDATE memory_social_actor SET person_id=#{person},person_name=#{name},mapping_version=mapping_version+1
+        WHERE owner_id=#{owner} AND id IN (#{a},#{b}) AND person_id IS DISTINCT FROM #{person}
+    </update>
+
+    <update id="unlink">
+        UPDATE memory_social_actor SET person_id=NULL,person_name=NULL,mapping_version=mapping_version+1
+        WHERE owner_id=#{owner} AND id=#{a} AND person_id IS NOT NULL
+    </update>
+
+    <update id="recheckRoles">
+        UPDATE memory_job j SET claim_id=NULL,completed_at=NULL,available_at=now()
+        FROM memory_social_event e WHERE j.kind='ANALYZE' AND j.owner_id=#{owner} AND e.id=j.turn_id AND (
+            e.actor_id IN (#{a},#{b}) OR EXISTS (
+                SELECT FROM memory_revision b JOIN memory_social_participant p USING(item_id,revision)
+                WHERE b.basis_source_id=e.id AND p.actor_id IN (#{a},#{b})))
+    </update>
+
+    <update id="revokeFeed">
+        UPDATE memory_social_feed SET active=false WHERE id=#{feed} AND owner_id=#{owner} AND active
+    </update>
+
+    <update id="recheckWithdrawnContext">
+        UPDATE memory_job j SET claim_id=NULL,completed_at=NULL,available_at=now()
+        FROM memory_social_context s WHERE j.kind='ANALYZE' AND j.owner_id=#{owner} AND s.source_id=j.turn_id
+          AND EXISTS (SELECT FROM memory_revision b JOIN memory_social_context_dependency d USING(item_id,revision)
+            WHERE b.basis_source_id=s.source_id AND NOT EXISTS (SELECT FROM memory_supported_revision r
+                WHERE r.item_id=d.context_item AND r.revision=d.context_revision))
+    </update>
+
+    <update id="bumpOwnerVersion">
+        UPDATE memory_owner SET version=version+1 WHERE owner_id=#{owner}
+    </update>
+</mapper>

@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.linkmind.memory.dreaming.MemoryOrganizerMapper">
+    <resultMap id="job" type="com.linkmind.memory.dreaming.MemoryOrganizerMapper$ClaimedJob">
+        <constructor>
+            <arg column="item_id" javaType="java.util.UUID"/>
+            <arg column="item_revision" javaType="_int"/>
+            <arg column="owner_id" javaType="string"/>
+            <arg column="claim_id" javaType="java.util.UUID"/>
+            <arg column="provider" javaType="string"/>
+            <arg column="model" javaType="string"/>
+            <arg column="configuration" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="entry" type="com.linkmind.memory.dreaming.MemoryOrganizerMapper$Entry">
+        <constructor>
+            <arg column="item_id" javaType="java.util.UUID"/>
+            <arg column="statement" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <select id="claim" resultMap="job" affectData="true" flushCache="true">
+        WITH next AS (
+            SELECT j.id FROM memory_job j
+            LEFT JOIN memory_job d ON d.kind='ANALYZE' AND d.turn_id=j.turn_id
+            WHERE j.kind='ORGANIZE' AND j.owner_id IN
+                <foreach collection="owners" item="owner" open="(" separator="," close=")">#{owner}</foreach>
+              AND j.completed_at IS NULL AND j.available_at&lt;=now()
+              AND (d.turn_id IS NULL OR d.completed_at IS NOT NULL AND d.stopped_at IS NULL)
+            ORDER BY j.available_at,j.item_id FOR UPDATE OF j SKIP LOCKED LIMIT 1
+        )
+        UPDATE memory_job j SET claim_id=#{claim},attempt=attempt+1,
+            available_at=now()+interval '2 minutes'
+        FROM next, conversation_turn t
+        WHERE j.id=next.id AND t.id=j.turn_id
+        RETURNING j.item_id,j.item_revision,j.owner_id,j.claim_id,t.provider,t.model,t.configuration::text
+    </select>
+
+    <select id="sourceStatement" resultType="string">
+        SELECT statement FROM memory_organizable WHERE owner_id=#{owner} AND item_id=#{item} AND revision=#{revision}
+    </select>
+
+    <select id="targets" resultMap="entry">
+        SELECT target.item_id,target.statement FROM memory_organizable source
+        JOIN memory_organizable target ON target.owner_id=source.owner_id
+        WHERE source.owner_id=#{owner} AND source.item_id=#{item} AND source.revision=#{revision}
+          AND (target.created_at,target.item_id)&lt;(source.created_at,source.item_id)
+          AND target.valid_from=source.valid_from AND target.valid_until IS NOT DISTINCT FROM source.valid_until
+          AND target.scopes=source.scopes
+          AND ARRAY(SELECT DISTINCT lower(e.subject_mention) AS mention FROM memory_evidence e
+                    WHERE e.item_id=target.item_id AND e.revision=target.revision AND e.subject_scope='other' ORDER BY mention)
+            = ARRAY(SELECT DISTINCT lower(e.subject_mention) AS mention FROM memory_evidence e
+                    WHERE e.item_id=source.item_id AND e.revision=source.revision AND e.subject_scope='other' ORDER BY mention)
+          AND (target.statement=source.statement OR target.item_id IN
+              (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{related} AS jsonb))))
+        ORDER BY (target.statement=source.statement) DESC,target.created_at,target.item_id LIMIT 12
+    </select>
+
+    <select id="lockClaim" resultType="int">
+        SELECT 1 FROM memory_job WHERE kind='ORGANIZE' AND item_id=#{item} AND item_revision=#{revision}
+          AND claim_id=#{claim} AND completed_at IS NULL FOR UPDATE
+    </select>
+
+    <insert id="copyEvidence">
+        INSERT INTO memory_evidence(item_id,revision,source_id,source_version,quote,subject_scope,subject_mention)
+        SELECT #{target},1,source_id,source_version,quote,subject_scope,subject_mention
+        FROM memory_evidence e WHERE item_id=#{item} AND revision=#{revision} AND NOT confirmation
+          AND memory_origin_passage_visible(#{owner},e.source_id,e.source_version,e.quote)
+        ON CONFLICT DO NOTHING
+    </insert>
+
+    <select id="readableTarget" resultType="int">
+        SELECT 1 FROM memory_organizable WHERE owner_id=#{owner} AND item_id=#{target} AND revision=1
+    </select>
+
+    <update id="redirectRevision">
+        UPDATE memory_revision SET merged_into_item=#{target},merged_into_revision=1
+        WHERE item_id=#{item} AND revision=#{revision}
+    </update>
+
+    <delete id="removeApplicability">
+        DELETE FROM memory_applicability WHERE item_id=#{item} AND revision=#{revision}
+    </delete>
+
+    <update id="retireItem">
+        UPDATE memory_item SET current_revision=0 WHERE id=#{item} AND owner_id=#{owner}
+    </update>
+
+    <update id="bumpOwnerVersion">
+        UPDATE memory_owner SET version=version+1 WHERE owner_id=#{owner}
+    </update>
+
+    <update id="finish">
+        UPDATE memory_job SET completed_at=now(),claim_id=NULL,last_failure=NULL
+        WHERE kind='ORGANIZE' AND item_id=#{item} AND item_revision=#{revision} AND claim_id=#{claim}
+    </update>
+
+    <update id="retry">
+        UPDATE memory_job SET claim_id=NULL,available_at=now()+interval '5 seconds',last_failure=#{reason,jdbcType=VARCHAR},
+            completed_at=CASE WHEN attempt&gt;=3 AND #{reason,jdbcType=VARCHAR}&lt;&gt;'SNAPSHOT_CHANGED' THEN now() END
+        WHERE kind='ORGANIZE' AND item_id=#{item} AND item_revision=#{revision}
+            AND claim_id=#{claim} AND completed_at IS NULL
+    </update>
+</mapper>

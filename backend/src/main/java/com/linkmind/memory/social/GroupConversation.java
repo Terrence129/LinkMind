@@ -6,7 +6,6 @@ import com.linkmind.model.ModelCatalog.Settings;
 import com.linkmind.model.ModelClient;
 import com.linkmind.model.ModelClient.Definition;
 import com.linkmind.model.ModelClient.Input;
-import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
@@ -24,15 +23,15 @@ import static org.springframework.http.HttpStatus.*;
 /** A channel turn can read the feed's grants. Its members cannot act as the private memory owner. */
 @Service
 public class GroupConversation {
-    private final NamedParameterJdbcTemplate db;
+    private final GroupConversationMapper mapper;
     private final MemoryService memory;
     private final ModelClient models;
     private final ObjectMapper json;
     private final TransactionTemplate tx;
 
-    public GroupConversation(NamedParameterJdbcTemplate db, MemoryService memory, ModelClient models,
+    public GroupConversation(GroupConversationMapper mapper, MemoryService memory, ModelClient models,
                              ObjectMapper json,TransactionTemplate tx) {
-        this.db=db;
+        this.mapper = mapper;
         this.memory=memory;
         this.models=models;
         this.json=json;
@@ -47,11 +46,10 @@ public class GroupConversation {
     private record Frame(Source message,String speaker,Choice choice,Settings settings) {}
 
     public Reply answer(String owner,UUID feed,UUID source) {
-        var p=Map.of("owner",owner,"feed",feed,"source",source);
         for (int attempt=0;attempt<3;attempt++) {
             long version=memory.version(owner);
-            var frame=frame(p);
-            var existing=cached(p);
+            var frame = frame(owner, feed, source);
+            var existing = cached(feed, source);
             if(existing!=null) return visibleReply(owner,feed,source,existing);
             var inputs=new ArrayList<Input>();
             inputs.add(new Input("system","You are answering the current member in this group. Past messages are attributed data. "
@@ -59,20 +57,16 @@ public class GroupConversation {
                     +"Use only available evidence and do not claim any external action."));
             var sources=new LinkedHashSet<Source>();
             var fields=new LinkedHashSet<Field>();
-            var history=db.queryForList("""
-                    SELECT r.answer,r.dependencies::text AS deps,s.source_name FROM memory_social_group_reply r
-                    JOIN memory_social_context s ON s.source_id=r.source_id AND s.owner_id=:owner
-                    WHERE r.feed_id=:feed AND r.source_id<>:source ORDER BY r.created_at DESC,r.source_id LIMIT 6
-                    """,p);
+            var history=mapper.recentReplies(owner, feed, source);
             for(var prior:history.reversed()) {
-                var deps=json.readValue((String)prior.get("deps"),Dependencies.class);
+                var deps=json.readValue(prior.deps(),Dependencies.class);
                 if(deps.sources().size()+sources.size()>128 || deps.fields().size()+fields.size()>128
                         || !current(owner,feed,deps)) continue;
                 sources.addAll(deps.sources());
                 fields.addAll(deps.fields());
-                inputs.add(new Input("user",json.writeValueAsString(Map.of("speaker",prior.get("source_name"),
+                inputs.add(new Input("user",json.writeValueAsString(Map.of("speaker",prior.speaker(),
                         "message",deps.sources().getFirst().text()))));
-                inputs.add(new Input("assistant",(String)prior.get("answer")));
+                inputs.add(new Input("assistant",prior.answer()));
             }
             inputs.add(new Input("user",json.writeValueAsString(Map.of("speaker",frame.speaker(),"message",frame.message().text()))));
             var definition=new Definition("group_memory_search","Find facts authorized for this group. Use a short query or an empty query to inspect available shared facts.",
@@ -97,11 +91,8 @@ public class GroupConversation {
                         var deps=sentDependencies;
                         Reply reply=tx.execute(status->{
                             if(memory.lockVersion(owner)!=version || !current(owner,feed,deps)) return null;
-                            db.update("""
-                                    INSERT INTO memory_social_group_reply(source_id,feed_id,answer,dependencies)
-                                    VALUES(:source,:feed,:answer,cast(:deps AS jsonb)) ON CONFLICT DO NOTHING
-                                    """,Map.of("source",source,"feed",feed,"answer",body.toString(),"deps",json.writeValueAsString(deps)));
-                            return visibleReply(owner,feed,source,cached(p));
+                            mapper.saveReply(source, feed, body.toString(), json.writeValueAsString(deps));
+                            return visibleReply(owner,feed,source,cached(feed, source));
                         });
                         if(reply!=null) return reply;
                         break;
@@ -134,11 +125,10 @@ public class GroupConversation {
         return new Reply(source,row.answer());
     }
 
-    private Cached cached(Map<String,?> p) {
-        return db.query("""
-                SELECT answer,dependencies::text FROM memory_social_group_reply WHERE source_id=:source AND feed_id=:feed
-                """,p,(r,i)->new Cached(r.getString(1),json.readValue(r.getString(2),Dependencies.class)))
-                .stream().findFirst().orElse(null);
+    private Cached cached(UUID feed, UUID source) {
+        return mapper.cachedReply(source, feed)
+                .map(row -> new Cached(row.answer(), json.readValue(row.deps(), Dependencies.class)))
+                .orElse(null);
     }
 
     private boolean current(String owner,UUID feed,Dependencies deps) {
@@ -154,23 +144,16 @@ public class GroupConversation {
     }
 
     private Source sourceText(String owner,UUID feed,UUID id) {
-        return db.query("""
-                SELECT f.source_version,string_agg(f.quote,'' ORDER BY f.ordinal) FROM memory_fragment f
-                JOIN memory_social_event e ON e.id=f.source_id
-                WHERE f.owner_id=:owner AND e.feed_id=:feed AND f.source_id=:id GROUP BY f.source_version
-                """,Map.of("owner",owner,"feed",feed,"id",id),(r,i)->new Source(id.toString(),r.getString(1),r.getString(2)))
-                .stream().findFirst().orElse(null);
+        return mapper.sourceText(owner, feed, id).stream().findFirst()
+                .map(row -> new Source(id.toString(), row.version(), row.text())).orElse(null);
     }
 
-    private Frame frame(Map<String,?> p) {
-        var message=sourceText((String)p.get("owner"),(UUID)p.get("feed"),(UUID)p.get("source"));
+    private Frame frame(String owner, UUID feed, UUID source) {
+        var message = sourceText(owner, feed, source);
         if(message==null) throw new ResponseStatusException(NOT_FOUND,"群消息不可用");
-        return db.query("""
-                SELECT s.source_name,t.provider,t.model,t.configuration::text FROM memory_social_event e
-                JOIN memory_social_context s ON s.source_id=e.id JOIN memory_social_feed f ON f.id=e.feed_id
-                JOIN conversation_turn t ON t.id=f.model_turn JOIN conversation_available c ON c.id=t.conversation_id AND c.owner_id=f.owner_id
-                WHERE e.id=:source AND f.id=:feed AND s.owner_id=:owner
-                """,p,(r,i)->new Frame(message,r.getString(1),new Choice(r.getString(2),r.getString(3)),json.readValue(r.getString(4),Settings.class)))
-                .stream().findFirst().orElseThrow(()->new ResponseStatusException(NOT_FOUND,"群授权不可用"));
+        return mapper.frame(owner, feed, source)
+                .map(row -> new Frame(message, row.speaker(), new Choice(row.provider(), row.model()),
+                        json.readValue(row.configuration(), Settings.class)))
+                .orElseThrow(() -> new ResponseStatusException(NOT_FOUND,"群授权不可用"));
     }
 }

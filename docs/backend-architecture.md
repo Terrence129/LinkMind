@@ -8,7 +8,7 @@
 
 **建议：** Java 21、Spring Boot 4.2.x、Maven Wrapper；Spring MVC + SSE；本机 PostgreSQL 18、MyBatis、Flyway 版本化 SQL。PostgreSQL 已定，具体主版本和 MyBatis 变体仍待确认。模型适配先试 Spring AI 2.1.x 的底层 ChatModel，不让它持有记忆或执行写工具。Spring 官方确认 [Spring AI 2.1 与 Spring Boot 4.2 的配对](https://spring.io/blog/2026/11/20/spring-ai-2-1-0-GA-available-now/)。开工后在目标 Mac 上验证数据库连接、依赖组合和模型流式工具行为，再锁版本。前端框架未定。
 
-PostgreSQL 是 Demo 唯一目标库。记忆的来源、修订、可见范围和证据关系使用常规关系表；只有形状会变的平台附加字段考虑 [JSONB](https://www.postgresql.org/docs/18/datatype-json.html)。MyBatis Mapper 放在各业务包内，记忆检索的范围条件由记忆模块统一约束。 对话持久化通过 `ConversationMapper` 及其 XML 执行，应用层继续管理提交、领取、取消和事件写入的事务。本地开发、联调和集成测试共用现有的 PostgreSQL 数据库 `linkmind_demo`。数据库事务保持简短，模型和微信网络调用不放进事务。首版不引入 JPA、消息队列、Redis、向量库或微服务。
+PostgreSQL 是 Demo 唯一目标库。记忆的来源、修订、可见范围和证据关系使用常规关系表；只有形状会变的平台附加字段考虑 [JSONB](https://www.postgresql.org/docs/18/datatype-json.html)。对话、记忆读写、导入回执、后台任务和协作来源统一通过各业务包里的 MyBatis Mapper 访问数据库。应用层管理事务与锁的顺序。数据源、Flyway 和 MyBatis 类型映射使用底层 JDBC。Maven 验证编译后的业务类只通过 Mapper 执行数据库访问，数据库集成测试可用独立 SQL 校验结果。本地开发、联调和集成测试共用现有的 PostgreSQL 数据库 `linkmind_demo`。数据库事务保持简短，模型和微信网络调用不放进事务。首版不引入 JPA、消息队列、Redis、向量库或微服务。
 
 # 后端边界
 
@@ -133,6 +133,8 @@ V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analy
 评审中仍待确认：PostgreSQL 具体版本、MyBatis 变体与前端框架。双模型继续按下一轮切换、无自动跨供应商重跑来设计。记忆同时用手写样例和自然对话回放验收，导入格式按实际来源确定。普通微信群的接入仍需独立验证。
 
 # 变更记录
+
+**2026-12-11** 将后台记忆、导入回执和协作访问统一迁入 MyBatis Mapper，并在 Maven 测试中防止业务代码重新直接依赖 JDBC。继续使用 V43 schema。
 
 **2026-12-11** V43 将记忆表从 26 张减至 20 张，回执复核改为一次加载操作与会话上下文，并保留原文点查和历史回执兼容。
 

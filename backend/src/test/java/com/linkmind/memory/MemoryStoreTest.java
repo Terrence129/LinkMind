@@ -1,6 +1,7 @@
 package com.linkmind.memory;
 
 import com.linkmind.memory.dreaming.DreamingJobs;
+import com.linkmind.memory.dreaming.DreamingJobsMapper;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
@@ -14,7 +15,6 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -49,13 +49,18 @@ class MemoryStoreTest {
             flyway.schemas(schema);
         }
         flyway.load().migrate();
-        context=new AnnotationConfigApplicationContext();
-        context.registerBean(DataSource.class,()->data);
-        context.register(Class.forName("com.linkmind.persistence.MyBatisConfiguration"));
-        context.refresh();
+        context=mapperContext(data);
         service=new MemoryService(context.getBean(MemoryMapper.class),json,"Asia/Singapore");
         jdbc=new JdbcTemplate(data);
         transaction=new TransactionTemplate(new DataSourceTransactionManager(data));
+    }
+
+    private static AnnotationConfigApplicationContext mapperContext(DataSource data) {
+        var mapperContext = new AnnotationConfigApplicationContext();
+        mapperContext.registerBean(DataSource.class, () -> data);
+        mapperContext.scan("com.linkmind.persistence");
+        mapperContext.refresh();
+        return mapperContext;
     }
     @AfterAll static void close() { if (context!=null) context.close(); }
 
@@ -484,22 +489,24 @@ class MemoryStoreTest {
             assertEquals("[]",legacy.queryForObject("""
                 SELECT (prepared_analysis#>'{document,proposals}')::text FROM memory_job WHERE kind='ANALYZE' AND turn_id=?
                 """,String.class,turn));
-            var tasks=new DreamingJobs(new NamedParameterJdbcTemplate(scoped),json,true);
-            var receipt=tasks.receipt(owner,importId);
-            assertEquals("FAILED",receipt.path("status").asString());
-            assertEquals(3,receipt.path("retries").asInt());
-            assertEquals(1,receipt.path("merged").asInt());
-            assertEquals(1,receipt.path("unsaved").asInt());
-            assertEquals(canonical.toString(),receipt.at("/entries/0/itemId").asString());
-            var resumed=tasks.resumeImport(owner,importId);
-            assertEquals("PROCESSING",resumed.path("status").asString());
-            assertEquals(1,resumed.path("reviewedRanges").asInt());
-            assertEquals(1,resumed.path("remainingRanges").asInt());
-            assertEquals("STOPPED",tasks.stopImport(owner,importId).path("status").asString());
-            assertEquals("STOPPED",tasks.resumeImport(owner,importId).path("status").asString());
-            assertEquals("NOT_AVAILABLE",tasks.receipt(owner+"-other",importId).path("status").asString());
-            legacy.update("UPDATE memory_item SET forgotten=true WHERE id=?",canonical);
-            assertEquals(1,tasks.receipt(owner,importId).path("unavailable").asInt());
+            try (var migrated = mapperContext(scoped)) {
+                var tasks = new DreamingJobs(migrated.getBean(DreamingJobsMapper.class), json, true);
+                var receipt=tasks.receipt(owner,importId);
+                assertEquals("FAILED",receipt.path("status").asString());
+                assertEquals(3,receipt.path("retries").asInt());
+                assertEquals(1,receipt.path("merged").asInt());
+                assertEquals(1,receipt.path("unsaved").asInt());
+                assertEquals(canonical.toString(),receipt.at("/entries/0/itemId").asString());
+                var resumed=tasks.resumeImport(owner,importId);
+                assertEquals("PROCESSING",resumed.path("status").asString());
+                assertEquals(1,resumed.path("reviewedRanges").asInt());
+                assertEquals(1,resumed.path("remainingRanges").asInt());
+                assertEquals("STOPPED",tasks.stopImport(owner,importId).path("status").asString());
+                assertEquals("STOPPED",tasks.resumeImport(owner,importId).path("status").asString());
+                assertEquals("NOT_AVAILABLE",tasks.receipt(owner+"-other",importId).path("status").asString());
+                legacy.update("UPDATE memory_item SET forgotten=true WHERE id=?",canonical);
+                assertEquals(1,tasks.receipt(owner,importId).path("unavailable").asInt());
+            }
         } finally {
             jdbc.execute("DROP SCHEMA "+schema+" CASCADE");
         }

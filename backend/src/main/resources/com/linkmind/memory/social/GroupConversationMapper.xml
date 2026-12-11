@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.linkmind.memory.social.GroupConversationMapper">
+    <resultMap id="history" type="com.linkmind.memory.social.GroupConversationMapper$HistoryRow">
+        <constructor>
+            <arg column="answer" javaType="string"/>
+            <arg column="deps" javaType="string"/>
+            <arg column="source_name" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="reply" type="com.linkmind.memory.social.GroupConversationMapper$ReplyRow">
+        <constructor>
+            <arg column="answer" javaType="string"/>
+            <arg column="deps" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="source" type="com.linkmind.memory.social.GroupConversationMapper$SourceRow">
+        <constructor>
+            <arg column="source_version" javaType="string"/>
+            <arg column="body" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="frame" type="com.linkmind.memory.social.GroupConversationMapper$FrameRow">
+        <constructor>
+            <arg column="source_name" javaType="string"/>
+            <arg column="provider" javaType="string"/>
+            <arg column="model" javaType="string"/>
+            <arg column="configuration" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <select id="recentReplies" resultMap="history">
+        SELECT r.answer,r.dependencies::text AS deps,s.source_name FROM memory_social_group_reply r
+        JOIN memory_social_context s ON s.source_id=r.source_id AND s.owner_id=#{owner}
+        WHERE r.feed_id=#{feed} AND r.source_id&lt;&gt;#{source} ORDER BY r.created_at DESC,r.source_id LIMIT 6
+    </select>
+
+    <insert id="saveReply">
+        INSERT INTO memory_social_group_reply(source_id,feed_id,answer,dependencies)
+        VALUES(#{source},#{feed},#{answer},cast(#{deps} AS jsonb)) ON CONFLICT DO NOTHING
+    </insert>
+
+    <select id="cachedReply" resultMap="reply">
+        SELECT answer,dependencies::text AS deps FROM memory_social_group_reply WHERE source_id=#{source} AND feed_id=#{feed}
+    </select>
+
+    <select id="sourceText" resultMap="source">
+        SELECT f.source_version,string_agg(f.quote,'' ORDER BY f.ordinal) AS body FROM memory_fragment f
+        JOIN memory_social_event e ON e.id=f.source_id
+        WHERE f.owner_id=#{owner} AND e.feed_id=#{feed} AND f.source_id=#{id} GROUP BY f.source_version
+    </select>
+
+    <select id="frame" resultMap="frame">
+        SELECT s.source_name,t.provider,t.model,t.configuration::text FROM memory_social_event e
+        JOIN memory_social_context s ON s.source_id=e.id JOIN memory_social_feed f ON f.id=e.feed_id
+        JOIN conversation_turn t ON t.id=f.model_turn JOIN conversation_available c ON c.id=t.conversation_id AND c.owner_id=f.owner_id
+        WHERE e.id=#{source} AND f.id=#{feed} AND s.owner_id=#{owner}
+    </select>
+</mapper>
