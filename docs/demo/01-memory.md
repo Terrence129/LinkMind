@@ -4,11 +4,11 @@
 
 目标是让用户说一次，换个会话仍能把事情接下去。个人背景会改变本次建议时，助手能自然考虑进去。用户已经给足材料时，直接按当前要求完成。用户改口、计划到期或授权撤回，下一次建议也要跟着变。私人秘书还要能从获准的互动中记住与本人有关的人、关系和共同事项，在一对一谈话中接续进展，在不同应用里按实际读者使用必要的事实。本人可以问依据、纠正或忘记。
 
-ChatGPT 的公开行为用来定义体验目标。Anthropic Cookbook 等公开源码说明可以怎样实现；LinkMind 的权限、持久化和工具调用规则由本项目负责。以下均为设计和验收要求，实际效果见[本地实施与验收结果](01-memory-implementation.md#本地实施与验收结果)。
+**记忆主线。** 模型对照获准原文提出变更，Java 校验并写入。提交后的记忆按需读取，后台再归并。暂定和冲突随原有出处保存。这个顺序取自 Claude Cookbook 的 Analyzer 和 Organizer，LinkMind 在现有 Java Runtime 和 PostgreSQL 上实现。下文以 V41–V42 的运行路径为基线。改造前的测量、后续设计建议和本轮实测在各节注明。 [V41–V42 实现与回放](01-memory-implementation.md#v41v42-实现与回放) [Claude Cookbook](https://platform.claude.com/cookbook/managed-agents-cma-dreaming-with-a-dynamic-workflow)
 
 ## 目录
 
-[ChatGPT 行为目标](#chatgpt-式记忆怎样体现在一次真实任务里) · [总览](#总览) · [主流产品行为](#主流产品实际怎样接续一件事) · [Anthropic 源码](#anthropic-哪些源码能直接指导实现) · [其他参考项目](#其他-reference-项目解决哪一段) · [性能对照](#怎样证明行为和性能接近主流-agent)
+[ChatGPT 行为目标](#chatgpt-式记忆怎样体现在一次真实任务里) · [现行架构](#总览) · [一条记忆的生命周期](#一条记忆的生命周期) · [主流产品行为](#主流产品实际怎样接续一件事) · [Anthropic 源码](#anthropic-哪些源码能直接指导实现) · [其他参考项目](#其他-reference-项目解决哪一段) · [性能对照](#怎样证明行为和性能接近主流-agent)
 
 1. [怎样定义和持久化一条记忆](#1-怎样定义和持久化一条记忆)
 2. [怎样记住本人，以及与本人有关的人和事](#2-怎样记住本人以及与本人有关的人和事)
@@ -36,29 +36,40 @@ ChatGPT 普通聊天是本模块的直接产品对照。用户可以在对话中
 
 ## 总览
 
+**V41–V42 现行架构**
+
 ```mermaid
 flowchart TB
-    Entry["Web 对话或受信渠道事件"]
-    Records["conversation · 原始记录<br/>消息、会话、轮次与工具结果"]
-    Notes["memory · 长期记忆<br/>条目、修订、证据与授权"]
-    Views["memory · 整理视图<br/>可重建的主题摘要与索引"]
-    Context["agent · 注入上下文<br/>本次调用可用的历史、记忆与工具结果"]
-    ModelCall["model · OpenAI 或 DeepSeek"]
-    Dreaming["Dreaming<br/>回查获准来源并核对当前修订"]
+    Web["React Web<br/>普通聊天、持续助手与导入回执"]
+    Runtime["共享 Java Runtime<br/>保存轮次、执行工具、回填实际结果"]
+    Chat["对话模型<br/>判断何时查、写或澄清"]
+    Jobs["持久化后台任务<br/>普通轮次、导入原文范围"]
+    Analyze["Analyzer<br/>按获准原文提出记忆变更"]
+    Write["MemoryService 写入<br/>身份、出处、权限和版本校验"]
+    Read["MemoryService 读取<br/>按读者、用途和适用时间筛选"]
+    Store[("PostgreSQL<br/>会话原文、记忆修订、证据、授权与回执")]
+    Organize["Organizer<br/>归并重复记忆，保留出处与旧引用"]
+    Receipt["导入回执<br/>原文处理进度与实际可读修订"]
 
-    Entry --> Records
-    Records -->|"用来源引用支撑"| Notes
-    Records -.->|"后台整理"| Dreaming
-    Records -->|"选取有权使用的近期历史"| Context
-    Notes -->|"模型调用工具后，回填此场合可用的修订"| Context
-    Notes -.->|"派生"| Views
-    Views -.->|"校验依赖与可见范围后按需读取"| Context
-    Context --> ModelCall
-    Dreaming -.->|"提交有出处的记忆提议"| Notes
-    Dreaming -.->|"生成或重建"| Views
+    Web --> Runtime
+    Runtime <-->|"模型请求与工具往返"| Chat
+    Runtime -->|"明确保存、纠正、补证或遗忘"| Write
+    Runtime <-->|"按需查询与复核后回填"| Read
+    Runtime -->|"轮次结束或明确导入"| Jobs
+    Runtime -->|"叫停或续跑"| Jobs
+    Store -->|"获准来源和相关修订"| Analyze
+    Jobs --> Analyze
+    Analyze --> Write
+    Write -->|"事务提交"| Store
+    Store --> Read
+    Store -->|"提交后整理"| Organize
+    Organize -->|"归并并核对后退役重复条目"| Store
+    Jobs --> Receipt
+    Store --> Receipt
+    Receipt --> Web
 ```
 
-借鉴 Anthropic 的四层结构，`conversation` 保存原始记录，`memory` 保存长期记忆并维护可重建的视图，`agent` 在每次模型调用前组装上下文。模型理解意图、提议记忆或选择工具。Java 服务核验身份、权限和版本，PostgreSQL 保存消息和记忆。虚线表示后台整理与派生路径。[Anthropic 记忆架构](https://www.anthropic.com/research/components-of-agent-memory) · [模型与后端职责](../../AGENTS.md#do-not-hardcode-agent-behavior)
+模型由 Runtime 按账户配置调用 OpenAI 或 DeepSeek。分析和整理沿用 Cookbook 的职责划分，后台与对话写入共用 Java 事务和 PostgreSQL。整理失败可单独重试，已提交的记忆可以先取用。历史 `PENDING` 保留为原操作记录，普通检索读取已提交的适用修订。主题摘要或额外索引仍按召回和延时实测决定。 [前台写入](../../backend/src/main/java/com/linkmind/conversation/ConversationStore.java#L1309) · [后台任务](../../backend/src/main/java/com/linkmind/memory/dreaming/DreamingWorker.java#L101) · [Organizer](../../backend/src/main/java/com/linkmind/memory/dreaming/MemoryOrganizer.java#L34)
 
 ## 1. 怎样定义和持久化一条记忆
 
@@ -75,7 +86,7 @@ flowchart TB
 | 跨会话沿用偏好，随时间更新 | **ChatGPT 官方行为与评测。** OpenAI 分别评价能否沿用有用上下文、遵守偏好和约束、随时间更新答案。公开材料未披露生产库的表、键及版本算法。[Dreaming 官方说明](https://openai.com/index/chatgpt-memory-dreaming/) | 用“换会话仍记得、例外到期、纠正后用新值”作为用户验收。下表是本项目的数据设计。 |
 | 同一份记忆在新会话可读，能追查变更 | **Anthropic Cookbook 客户端源码。** 创建会话时，示例把指定 store ID 和读写权限传入 `resources`。`memory_text` 在指定 store 按路径找到条目，再以 memory ID 取正文；`written_by_session` 按 store 和写入会话列举版本。**托管 API 契约。** 当前读取返回最新版本，变更生成独立历史版本。公开客户端展示了调用过程，内部数据库布局未披露。[挂载代码](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/managed_agents/CMA_remember_user_preferences.ipynb#L552-L568) · [读正文](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/managed_agents/memory_distill_utils.py#L457-L466) · [按会话读版本](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/managed_agents/memory_distill_utils.py#L487-L494) · [版本契约](https://platform.claude.com/docs/en/managed-agents/memory#audit-memory-changes) | 用稳定条目 ID 贯穿会话，分别提供当前读取和历史追溯。写入会话只能说明变更发生在哪里；要回答“哪句原话支持这版结论”，还需保存修订到来源的关系。 |
 | 不同会话按同一归属读取 | **LangGraph 开源存储实现。** `InMemoryStore` 用 `_data[namespace][key]` 写入和按键读取，搜索时先按 namespace 前缀筛选。把用户 ID 放入 namespace 是调用方的选择。这段内存实现只证明寻址方式，跨进程持久性需单独验证。[按键读写](https://github.com/langchain-ai/langgraph/blob/869a1d2560e93954ea1e7476fd74f07fcd520512/libs/checkpoint/langgraph/store/memory/__init__.py#L398-L422) · [按前缀搜索](https://github.com/langchain-ai/langgraph/blob/869a1d2560e93954ea1e7476fd74f07fcd520512/libs/checkpoint/langgraph/store/memory/__init__.py#L261-L267) | Java 从可信身份取得 owner，跨会话读取同一 owner 的条目；会话 ID 用于定位原话。群内片段授权由第 2 项校验。 |
-| 查回一条记忆历次修改的内容 | **Mem0 开源持久层。** SQLite 的 `history` 行有独立主键，另存 `memory_id`、旧值、新值、事件、时间和操作者。`get_history(memory_id)` 按该 ID 过滤并依时间排序。[历史表结构](https://github.com/mem0ai/mem0/blob/cae3d8cda89437863e047a311688d7f44cceef60/mem0/memory/storage.py#L101-L121) · [历史查询](https://github.com/mem0ai/mem0/blob/cae3d8cda89437863e047a311688d7f44cceef60/mem0/memory/storage.py#L227-L239) | 沿用“同一条目串起变更”。候选、已经生效的修订和旧版可同时存在，因此在 PostgreSQL 显式保存当前指针，读当前值时不能简单取最后写入的一行。 |
+| 查回一条记忆历次修改的内容 | **Mem0 开源持久层。** SQLite 的 `history` 行有独立主键，另存 `memory_id`、旧值、新值、事件、时间和操作者。`get_history(memory_id)` 按该 ID 过滤并依时间排序。[历史表结构](https://github.com/mem0ai/mem0/blob/cae3d8cda89437863e047a311688d7f44cceef60/mem0/memory/storage.py#L101-L121) · [历史查询](https://github.com/mem0ai/mem0/blob/cae3d8cda89437863e047a311688d7f44cceef60/mem0/memory/storage.py#L227-L239) | 沿用“同一条目串起变更”。当前修订和可追溯的旧版可同时存在，因此在 PostgreSQL 显式保存当前指针，读当前值时不能简单取最后写入的一行。 |
 
 Hindsight 的后台整理把多份来源事实归纳成 observation，保留支撑它的来源 ID 和变更历史。LinkMind 让归纳与证据分别落在修订和证据关系中；证据的发言者、材料的归属人与生成修订的操作者分别记录。Graphiti 的事实边区分现实有效时间与系统登记失效的时间；本设计分别用适用区间和写入记录表达这两个问题。[Hindsight 整理引擎](https://github.com/vectorize-io/hindsight/blob/main/hindsight-api-slim/hindsight_api/engine/consolidation/consolidator.py) · [W3C 来源与派生模型](https://www.w3.org/TR/prov-dm/) · [Graphiti 事实与时间字段](https://github.com/getzep/graphiti/blob/73499b82056de97cb3359e1bd84c98696c7ef39b/graphiti_core/edges.py#L69-L96)
 
@@ -114,9 +125,9 @@ erDiagram
 | 记录 | 建议字段与用途 |
 | --- | --- |
 | `memory_source` 来源 | `id`、`owner_id`、`source_kind`、`source_ref`、`source_version`、`fragment_locator`、`speaker_ref`、`visibility_scope`、`occurred_at`、`revoked_at`。引用现有消息 ID 或外部资源版本，记录可信发言者或产生记录的系统。源被编辑时重新核验证据；指定旧版无法回查时标明不可用。 |
-| `memory_item` 条目 | `id`、`owner_id`、`current_revision_no`、`state`、`created_at`。当前指针标识最近发布的修订，供纠正和并发核对。只有候选时可为空。有定时变更时，另按目标日期确定该次可用的值。 |
-| `memory_revision` 修订 | `item_id`、`revision_no`、`statement`、`kind`、`subject_ref`、`review_state`、`created_at`、可选 `valid_until`。建议分别记录事项范围及可选生效起点 `valid_from`；`created_at` 记录入库时间。另记形成依据（直接陈述、转述或综合归纳）、生成操作引用和发布状态。`kind` 可供描述和索引；写入和工具选择无需业务分类。跨场合可见性另按使用授权核验。已有条目的候选另存 `base_revision_no`。 |
-| `memory_applicability` 已发布的适用区间（建议） | 同一条目的 ID、修订号、适用起止。对已发布且匹配的主体和范围，以目标日期选取修订。未来变更提交时在同一事务截断旧区间并建立新区间，保留原修订及证据。候选不建立区间。 |
+| `memory_item` 条目 | `id`、`owner_id`、`current_revision_no`、`state`、`created_at`。当前指针标识最近发布的修订，供纠正和并发核对。只有遗留候选的旧条目在迁移前可以没有当前指针。有定时变更时，另按目标日期确定该次可用的值。 |
+| `memory_revision` 修订 | `item_id`、`revision_no`、`statement`、`kind`、`subject_ref`、`created_at`、可选 `valid_until`。建议分别记录事项范围及可选生效起点 `valid_from`；`created_at` 记录入库时间。另记形成依据（直接陈述、转述或综合归纳）和生成操作引用。暂定和冲突属于修订内容，分别保存适用条件、各方说法和证据。`kind` 可供描述和索引；写入和工具选择无需业务分类。跨场合可见性另按使用授权核验。变更提议携带读取时的基准版本。 |
+| `memory_applicability` 已发布的适用区间（建议） | 同一条目的 ID、修订号、适用起止。对已发布且匹配的主体和范围，以目标日期选取修订。未来变更提交时在同一事务截断旧区间并建立新区间，保留原修订及证据。区间表达该记录何时适用，暂定或冲突记录仍须按其限定用语读取。 |
 | 修订的参与者（建议） | 以修订关联可定位的人、组织、设备、文档或事项及其在这条事实里的角色。关系可以涉及多方。保留模型提出的自然语言陈述和来源，服务端核验已有对象引用；身份未解析时只保留源内称谓。 |
 | `memory_evidence` 证据 | `item_id`、`revision_no`、`source_id`、`support_kind`、可选 `source_locator`。区分可独立支撑该陈述、需要合用及待核验的证据，标明支持或冲突；转发可追到同一原始出处。 |
 | `memory_usage_grant` 使用授权 | 所属条目、事项、受信受众或目标资源、允许的用途与内容范围、覆盖的修订范围、授权出处、撤回状态、可选有效期。记录授权是否明确覆盖同一范围内的后续修订。 |
@@ -130,7 +141,7 @@ erDiagram
 
 **交给 Runtime 的材料。** 对“下个月的读书会排哪天”，模型在需要时提出查询及目标时间范围；Java 校验范围格式和可信场合。对有时间边界的事实，第 5 项查询用目标时间与已发布区间匹配。问题覆盖多个区间时分别带上日期；目标时间含糊时可带上有权使用的条件性答案。回填只含此场合可用的陈述和必要的适用条件，内部另记实际用了哪一版和哪项授权。群授权只覆盖某一版本时，任何日期查询都须满足这项限制。已经被纠错、撤回或失去证据的材料不能因查询旧日期自动恢复。
 
-**完成标准（待实测）。** 在真实 PostgreSQL 保存上述通常偏好和临时例外，验证两条记录可追溯到同一来源。本人换会话后，当周查询能取到适用例外，下周查询只取到通常偏好。纠正为周五后再写入一个待核实候选，重启后当前读取仍返回周五；有权追溯时能分别查到周四旧版和周五新版的原话。换另一用户按同一条目 ID 查询，不能取得陈述或出处。另做三个回放：同义重述后核对条目数、修订数和独立来源数；固定同一请求日分别查询定时变更前后，再在生效前改口，核对旧计划退出；纠正被误记的第三方偏好后换会话订餐，核对模型实际请求中已排除错误陈述。自然对话中模型能否主动想起这条记忆，另由第 9 项检验。
+**完成标准（待实测）。** 在真实 PostgreSQL 保存上述通常偏好和临时例外，验证两条记录可追溯到同一来源。本人换会话后，当周查询能取到适用例外，下周查询只取到通常偏好。纠正为周五后放行基于旧版本的后台提议，重启后当前读取仍返回周五；有权追溯时能分别查到周四旧版和周五新版的原话。换另一用户按同一条目 ID 查询，不能取得陈述或出处。另做三个回放：同义重述后核对条目数、修订数和独立来源数；固定同一请求日分别查询定时变更前后，再在生效前改口，核对旧计划退出；纠正被误记的第三方偏好后换会话订餐，核对模型实际请求中已排除错误陈述。自然对话中模型能否主动想起这条记忆，另由第 9 项检验。
 
 ## 2. 怎样记住本人，以及与本人有关的人和事
 
@@ -168,38 +179,40 @@ erDiagram
 
 ## 3. 怎样新增、确认和纠正记忆
 
-用户用自然语言表达。模型决定直接回复、澄清、查询还是提出修改。ChatGPT Dreaming 从普通对话提炼记忆，Dots 在自己的会话中使用这些记忆并形成新记忆。LinkMind 的后台整理（第 8 项）和对话工具共用 `save`，用户可以在同一个对话页追溯、纠正或忘掉条目。[ChatGPT Dreaming](https://openai.com/index/chatgpt-memory-dreaming/) · [Dots 记忆说明](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot#memory)
+用户用自然语言交代，模型判断何时保存、补充出处、纠正或澄清。一次变更只需带上陈述、适用范围、出处以及已有条目的基准版本。同一事实再次出现就补出处。明确纠正更新当前值，保留旧版与生效时间。
 
-| 操作 | 调用和结果 |
+### 一条记忆的生命周期
+
+以普通私聊里的“我通常周四晚上方便参加读书会”为例。
+
+| 环节 | 当前行为 |
 | --- | --- |
-| 新增 `save` | 模型提出陈述、范围和来源，Runtime 绑定操作标识。本人明确要求保存或导入时，该请求已表达本次保存意图。每条陈述经原文复核并通过既有权限检查后自动发布。获准使用的本人私聊原话能直接支撑、只影响私聊建议且无未决冲突的日常偏好可自动生效。证据不足或有冲突时只存候选。 |
-| 确认 `confirm` | 模型提出候选引用、确认来源，以及有当前修订时本人看到的预期版本。核对候选基准与当前修订后才能生效。 |
-| 纠正 `revise` | 模型提出条目 ID、预期版本、新陈述及证据。追加修订，按用户所说的起始时间更新适用区间，再按第 2 项的有效授权判断可用范围。 |
+| 提炼 | 获准轮次完成后，Analyzer 从相关原文和已有记忆判断是否值得保留。提议应保留“通常”“读书会”以及原话出处。本人明确说“记住这条”时，对话模型可当场调用 `memory_save`。 |
+| 写入 | Java 核对可信身份、来源版本、真实引文和权限。首次写入保存条目 ID、第 1 版、适用区间和证据，成功后返回真实回执。 |
+| 取用 | 新会话要安排读书会时，模型可调用 `memory_search`，也可用 `memory_get` 按条目 ID 读取。Java 按实际读者、用途和目标日期选有效版本及可见出处，模型据此建议周四。 |
+| 更新 | 同义重述用 `memory_support` 补出处，沿用原版。明确说“从下月起改周二”时，用 `memory_revise` 按原条目 ID 和预期版本提交第 2 版。下月前仍用周四，下月起用周二。预期版本已过时就返回冲突，重新读当前状态再判断。 |
 
-协作来源可支持当事人自己的分工和交接。服务端验证来源可用于该事项后，由模型提议补充证据、修订分工、结束约定或暂存冲突；同一消息里的第三方说法按其实际出处处理。既有授权内更新可以正常提交。
+“这周只能周六”可以作为有期限的例外；两份来源仍冲突时，保留说法与出处。澄清发生在确实需要定下安排的本轮任务。已约好的未来活动日期写入记忆陈述，能从现在开始查到；只有偏好或事实本身在未来才生效时，才填写相应的适用起点。 [证据与版次](../../backend/src/main/java/com/linkmind/memory/MemoryService.java#L443-L509) · [查询筛选与回填](../../backend/src/main/java/com/linkmind/memory/MemoryService.java#L403) · [分析提示](../../backend/src/main/java/com/linkmind/memory/dreaming/DreamingWorker.java#L35)
 
 ### 明确导入与自然记忆的发布体验
 
-普通聊天由模型判断哪些信息值得保留。明确导入时，模型处理用户指定的整份材料，合并重复事实，保留主体、时间、转述关系和适用范围。两种入口共用发布规则。清楚的条目独立生效，只有会影响实际使用且无法从材料消解的歧义才需要向本人提一个具体问题。用户可随时纠正或忘记。这里对齐 ChatGPT 公开的自然记忆体验，批量导入回执属于 LinkMind 自身设计。[OpenAI 记忆说明](https://help.openai.com/en/articles/8590148-memory-faq)
+明确保存和纠正在当前对话提交。普通聊天完成后可后台提炼，明确导入按获准原文范围处理。三个入口共用一套写入事务。模型在提出变更时核对原文，Java 校验来源版本、真实引文、身份、授权、基准修订和遗忘状态。提交即具备被检索的资格，取消独立模型复核和逐条 `PENDING` → `PUBLISHED` 流程。 [Cookbook Analyzer](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/example_data/memory_distill/prompts/analyzer_system.md#L25-L34)
 
-用户可继续聊天或查看导入进度。回执按实际提交结果区分已发布、已合并、处理中和未保存，保留未完成的原因。只有已提交且可从正式记忆入口读取的内容才能报告为已记住。用户叫停本次导入后保留已提交结果，停止剩余发布和重试。
+| 原文情况 | 保存与使用 |
+| --- | --- |
+| “下周可能在滨海湾见，地点还没定。” | 存为“提过滨海湾，地点待定”。换会话问进展，按原有确定程度回答。 |
+| 两份获准材料给了不同地点。 | 保留各自说法、日期和出处。只有本轮必须定地点且材料无法解开冲突时才问。 |
+| 本人后来明确指定了最终地点。 | 按生效时间更新当前修订，旧说法仍可按权限追溯。 |
+| 原文只支持较窄的说法，或完全无法找到依据。 | 有依据就收窄，缺少依据就跳过。 |
 
-**当前入口。** 在普通私聊中贴入材料并明确要求供以后使用，模型选择导入工具，回执确认任务已登记。用户可以在同一条回执看逐条结果、停止导入，也可以在聊天里询问进度或叫停。前台继续可聊，后台按原文分段提炼与发布。已停止的任务保留提交过的修订。纠正或遗忘后再打开原回执时，已失效的修订标为不可读。单次采用聊天消息支持的长度上限。[实现与验收](01-memory-implementation.md#补齐自动发布与导入回执)
-
-**适时确认。** OpenClaw 的 `memory promote` 把候选预览和正式应用分开，LangGraph 的 `interrupt` 保存待决状态，收到输入后继续。LinkMind 用候选保存原话出处和基准版本，保留原来的当前修订。相关私聊可按需读取待核实候选，只有答案会影响本轮结果时才向本人澄清。收到答复后由模型提出 `confirm`，普通对话可以继续。[OpenClaw 候选预览](https://docs.openclaw.ai/cli/memory#memory-promote) · [LangGraph Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)
-
-**避免旧候选覆盖新版本。** Claude Memory Stores 用 `content_sha256` 防止覆盖并发修改，Claude Organizer 遇到未决冲突时保留双方出处。LinkMind 在提炼时记录实际读到的 `base_revision_no`，在确认事务内同时核对候选基准和本人看到的版本。若候选基于 v1 而当前已到 v2，拒绝旧写入，按当前版本和最新证据重新核对。仅在仍有影响使用的歧义时向本人澄清。纠正后的旧版只供有权追溯。[Claude 更新前置条件](https://platform.claude.com/docs/en/managed-agents/memory#safe-content-edits-optimistic-concurrency) · [Claude Organizer 源码](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/example_data/memory_distill/prompts/organizer_system.md#L16)
-
-**源码与复用。** Mem0 的默认推断写入先按归属查相关旧记忆，把旧 ID 映射成临时编号，再把旧记忆、新消息和近期消息送给模型抽取。此版本随后做文本哈希去重并生成新 UUID。可借鉴限定可引用条目和组织模型输入的做法；普通 add 路径无法直接充当 revise。LinkMind 自建候选、本人确认、证据校验和基于预期版本的切换。 [抽取输入](https://github.com/mem0ai/mem0/blob/cae3d8cda89437863e047a311688d7f44cceef60/mem0/memory/main.py#L918) · [去重和新增](https://github.com/mem0ai/mem0/blob/cae3d8cda89437863e047a311688d7f44cceef60/mem0/memory/main.py#L1015)
-
-**完成标准。** 本人自然表达的日常偏好可自动写入，有出处，在新私聊可用。临时陈述保持原范围。候选可追溯，仅在相关私聊中作为待核实线索使用。测试旧候选、直接纠正、来源撤回和重复确认，证明它们的结果与数据库当前修订一致。
+**导入回执。** 聊天可以继续。回执分别显示处理了多少原文、实际存了什么。失败范围可在原回执续跑，叫停保留已提交结果并拦下迟到写入。已归并结果指向可读修订，原结果失效时显示当前不可读。复用现有任务、锁和回执。 [实现与验收](01-memory-implementation.md#补齐自动发布与导入回执)
 
 ## 4. 无数据库外键怎么保证一致性和重试安全
 
 无数据库外键时，仍要防止坏引用、并发覆盖和重试重复写入。数据库保留主键、非空、单表检查和唯一约束，确保 `(item_id, revision_no)` 唯一，证据按修订和来源去重。索引支持按用户和事项查询、按来源反查、按群查授权。记忆服务在事务中核验记录存在、同归属且来源有效，读取时排除断开的引用。[PostgreSQL 约束](https://www.postgresql.org/docs/current/ddl-constraints.html)
 
 1. **去重。** 沿用 Os-general 的 `ExecutionService.submit` 和 `ExecutionMapper.insert`。写入以可信归属、发起者和操作标识建唯一键，用 `INSERT ... ON CONFLICT DO NOTHING` 认领。请求指纹覆盖操作、目标、预期版本、陈述、适用起止、授权范围和证据引用等影响结果的参数。撞键时比较指纹，同键异内容返回冲突。[PostgreSQL INSERT](https://www.postgresql.org/docs/15/sql-insert.html)
-2. **锁定顺序。** 采用第 8 项的归属人变更序号时，所有相关写入先锁序号行，再按稳定顺序 `FOR SHARE` 锁定并核验来源，再锁条目。删源按同样顺序 `UPDATE` 来源的 `revoked_at`，并处理证据和授权。`FOR SHARE` 与该更新互斥。`revise`、`confirm` 以预期版本为条件切换 `current_revision_no`，不匹配就回滚。模型和渠道调用放在事务外。[PostgreSQL 行级锁](https://www.postgresql.org/docs/15/explicit-locking.html#LOCKING-ROWS)
+2. **锁定顺序。** 沿用现有归属人变更序号，相关写入先锁序号行，再按稳定顺序 `FOR SHARE` 锁定并核验来源，再锁条目。删源按同样顺序 `UPDATE` 来源的 `revoked_at`，并处理证据和授权。`FOR SHARE` 与该更新互斥。版次更新以预期版本为条件切换 `current_revision_no`，不匹配就回滚。模型和渠道调用放在事务外。[PostgreSQL 行级锁](https://www.postgresql.org/docs/15/explicit-locking.html#LOCKING-ROWS)
 3. **提交和恢复。** 认领、修订、证据、当前指针、适用区间和回执放在同一事务，提交前失败全部回滚。像 Stripe 一样用原请求键找回结果。LinkMind 重试时复核指纹和权限，返回原条目及版本。[Stripe 幂等请求](https://docs.stripe.com/api/idempotent_requests)
 
 前台操作 ID 取自 Runtime 执行工具前持久化的操作记录，后台取自持久化的整理任务及其提议。模型无需生成去重键。供应商调用 ID 只配对当次工具消息。若在记忆提交后、向模型回填前中断，恢复轮先沿原轮读取操作和回执，在当前权限内续答。重试须绑定原操作引用，再核对原始来源、目标及指纹。模型换调用 ID 不产生新的写入资格；针对同一来源的恢复提议若无法还原原操作，仅报告可核实的状态。本人后来提出新的纠正时，登记新的操作。禁止仅凭文字或参数相同就合并两次独立指示。
@@ -214,7 +227,7 @@ erDiagram
 
 每轮先把当前消息、仍可使用的近期对话和必要的身份、场合信息交给模型。首次请求提供记忆工具的用途说明，不附加私人画像、记忆目录或按话题预取的条目。浏览器用 `POST /api/conversations/{id}/turns` 提交客户端消息 ID、文本和提供方选项，用 `GET /api/turns/{id}/events` 订阅。`conversation` 核验会话归属、保存消息和轮次，`agent` 从可信会话和渠道信息确定本轮场合。记忆查询在 Java 服务内完成。[对话 API](02-conversation-models.md#入口与接口边界)
 
-1. **查记忆。** 本轮模型决定是否查询，以及需要了解哪个事实、事项或时间范围。信息够用时直接继续；缺少可能改变本轮结果的个人或协作事实时，模型主动用自然语言 `search`，或按已知条目 `get`。用户无需提醒它查询。模型依据当前目标、受众和尚待决定的事判断。用户已经指定本次选择时，沿用当前指示；与既有偏好不同也不自动改写长期记忆。话题、关键词或固定轮次均不触发后端预取。两种入口都按第 2 项的规则筛选归属、所问时间适用的已发布修订、有效证据和授权，再按事项和文本相关性取有限结果。本人私聊按需查询候选时明确标注待核实。越权按 ID 查询时，响应不暴露条目是否存在。Mem0 的 `_search_vector_store` 把相同 filters 传给向量和关键词检索，在候选上计分。若同义措辞的召回不足，可把同样的排序用在授权集合内。[Letta 核心记忆](https://docs.letta.com/v1-sdk/memory/memory-blocks) · [Letta 归档检索](https://docs.letta.com/v1-sdk/memory/archival-memory) · [AgentScope Java 接口源码](https://github.com/agentscope-ai/agentscope-java/blob/8db848e3126d4962ce914c1aec846bfd23f97018/agentscope-core/src/main/java/io/agentscope/core/memory/LongTermMemory.java#L71-L110) · [Mem0 候选检索源码](https://github.com/mem0ai/mem0/blob/cae3d8cda89437863e047a311688d7f44cceef60/mem0/memory/main.py#L1642-L1674)
+1. **查记忆。** 本轮模型决定是否查询，以及需要了解哪个事实、事项或时间范围。信息够用时直接继续；缺少可能改变本轮结果的个人或协作事实时，模型主动用自然语言 `search`，或按已知条目 `get`。用户无需提醒它查询。模型依据当前目标、受众和尚待决定的事判断。用户已经指定本次选择时，沿用当前指示；与既有偏好不同也不自动改写长期记忆。话题、关键词或固定轮次均不触发后端预取。两种入口都按第 2 项的规则筛选归属、所问时间适用的已发布修订、有效证据和授权，再按事项和文本相关性取有限结果。相关修订同时返回适用条件、暂定或冲突说明，以及该受众可读取的依据。越权按 ID 查询时，响应不暴露条目是否存在。Mem0 的 `_search_vector_store` 把相同 filters 传给向量和关键词检索，在候选上计分。若同义措辞的召回不足，可把同样的排序用在授权集合内。[Letta 核心记忆](https://docs.letta.com/v1-sdk/memory/memory-blocks) · [Letta 归档检索](https://docs.letta.com/v1-sdk/memory/archival-memory) · [AgentScope Java 接口源码](https://github.com/agentscope-ai/agentscope-java/blob/8db848e3126d4962ce914c1aec846bfd23f97018/agentscope-core/src/main/java/io/agentscope/core/memory/LongTermMemory.java#L71-L110) · [Mem0 候选检索源码](https://github.com/mem0ai/mem0/blob/cae3d8cda89437863e047a311688d7f44cceef60/mem0/memory/main.py#L1642-L1674)
 2. **组装模型请求。** 像 FreeHand 从本地 `agent.items` 构造 `input` 一样，LinkMind 由 `agent` 组装当前消息、可用历史和获准的记忆或工具结果，再交给提供方适配器转换和发送。有权限但无相关结果、查询失败、权限拒绝分别处理。回填前由后端再次核对具体片段的有效性与可见性。查询结果仍需判断：同主题但对象不同、过期或无助于当前选择的片段可以完全不用。适用的偏好可以体现在成稿里，仅在说明依据有帮助或用户追问时提及。例如可用时段可以作为建议，只有本人确认出席才能作为出席承诺。审计记录轮次、条目、版本和结果标识，云模型联调用合成内容并说明发送的数据范围。[FreeHand 请求构造器](https://github.com/microsoft/FreeHand/blob/a60d2bf/src/freehand/runtime/providers.py#L304)
 3. **续接与切换。** OpenAI Responses 的 `previous_response_id` 会续接前序上下文。若撤回或版本更新使旧上下文失效，从现有获准内容组装新请求链。切换 OpenAI 或 DeepSeek 时同样从产品侧组装。[OpenAI 会话状态](https://developers.openai.com/api/docs/guides/conversation-state)
 
@@ -235,6 +248,16 @@ ChatGPT 公开说明，历史背景可能改善回答时才会查找，相关偏
 
 **规模验收。** 在同一账号逐步增加合成干扰记忆，例如一千、一万、十万段，保留完全相同的目标问题与正确片段集合。这些数字仅是实验负载。混入同主题不同人、旧修订、临时例外、重复转述和完全无解的题。逐档比较纯文本、混合召回与可选重排，记录候选中必需片段的召回率、最终回填的相关片段比例、多段证据齐全率、空结果误用率、最终任务正确率、回填 token 和 P95 延时。相同措辞换受众时验证越权片段为零。另用自然程度相近的隐含需求和无关任务验证模型应查时会查、无需时能直接回答；这一层单独计分。
 
+### 提示词与 Runtime 的职责
+
+沿用 FreeHand 的工具循环。模型判断是否查询、保存、纠正或澄清，理解事实的归属、范围、时间和确定程度。Runtime 在完整工具调用到达后校验参数并执行，用同一个调用 ID 回填实际结果。Java 用可信状态核验身份、实际受众、授权、引文位置、来源版本、基准修订和任务状态。授权有明确依据，调用参数或模型解释不能扩大授权。自然语言的含义和工具选择继续由模型判断，等义说法使用同一套规则。 [FreeHand 工具循环](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/src/freehand/runtime/agent.py#L1811-L1836)
+
+- **系统提示**说明任务目标和记忆使用原则。让模型根据眼前任务决定是否取用，保留原话的限定；报告写入结果时依据实际回执。
+- **工具说明**描述用途、输入及返回值。字段格式放在参数契约，共享规则只说明一次。错误由对应工具结果告知原因和可行的下一步。
+- **后台分析**对照获准原文及相关记忆，提出带出处的变更。导入补充范围要求，协作补充必要的发言者与事项背景。技术失败由任务状态驱动恢复。继续执行[直接写入和后台归并](#用-dreaming-主动提炼)的完整流程。
+
+扩大检索时，模型根据当前请求判断是否有关联的其他人物或共同事项。服务端核验可见范围。复测现有 `scopeBasis` 的原样引用要求对等义请求的影响，同时验证越权请求与越权回填都被拦住。 [当前范围检查](../../backend/src/main/java/com/linkmind/memory/MemoryService.java#L313-L322)
+
 ### 两种检索结果怎样回到 Runtime
 
 ```mermaid
@@ -242,9 +265,7 @@ flowchart TD
     Turn["当前任务与可见近期对话"] --> Model["模型判断还需要什么"]
     Model -->|当前材料足够| Reply["直接完成本轮任务"]
     Model -->|提议查询| Scope["Java 绑定可信身份、实际读者和用途"]
-    Scope --> Facts["搜索适用修订及其例外"]
-    Scope -->|"本人侧查询修订"| Pending["另查相关待核实候选"]
-    Pending --> Check
+    Scope --> Facts["搜索适用修订、例外及冲突"]
     Scope --> History["搜索获准的历史片段"]
     Facts --> Check["回填前复核版本、来源、授权及遗忘标记"]
     History --> Check
@@ -255,7 +276,7 @@ flowchart TD
 
 模型可用同一 `search` 指明要找的材料（`revisions` 或 `history`），省略时可在两种获准集合中检索。返回结果显式区分陈述修订与历史原文。身份、场合授权和实际收件人始终来自可信状态。切换读者后重新组装请求。
 
-本人在普通私聊或持续助手主会话按需查修订时，`search` 还可在独立的 `pendingReview` 列表返回与问题相关、仍可核实的候选。这样，模型即使事先不知道存在争议，也有机会发现。每项带候选引用、待核实陈述、所依据的基准修订（可空）、当前展示版本及可见依据。模型可在影响本次决定时问本人一句，收到答复后用候选引用和展示版本提出 `confirm`。服务端绑定本人答复的来源，复核候选状态、来源和版本。候选不参与已发布事实排序、排期或群内回答；历史单独查询、对外草稿、群和 Worker 均不返回此列表。
+普通记忆查询直接返回相关的暂定或冲突修订。读取冲突时逐个核验说法及证据的可见范围，避免通过措辞或标记泄露不可见的一方。若剩余可见信息不足以支持结论，按可确认到的程度回答。本人提供新依据后，模型可提出修订，并按当前版本提交。历史原文查询沿用单独的授权和来源口径。
 
 ### 从一句话到工具回填
 
@@ -310,7 +331,7 @@ flowchart TD
 
 ## 7. 怎样让用户确认「确实记住了」
 
-模型可以提议写入，实际结果由事务回执决定。FreeHand 先执行工具，再用原 `call_id` 回填结果。Claude Memory Tool 的 `_create` 先写文件，再返回成功。LinkMind 让 `agent` 执行 `memory` 写入，提交后用当次调用 ID 将实际回执交回同一提供方。发布修订时回执含条目 ID 和修订号，直接忘记来源片段时含遗忘范围。候选、拒绝、冲突和失败各自回填实际结果。[FreeHand 工具执行循环](https://github.com/microsoft/FreeHand/blob/a60d2bf/src/freehand/runtime/agent.py#L1811) · [Claude Memory Tool 写入源码](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/tool_use/memory_tool.py#L174)
+模型可以提议写入，实际结果由事务回执决定。FreeHand 先执行工具，再用原 `call_id` 回填结果。Claude Memory Tool 的 `_create` 先写文件，再返回成功。LinkMind 让 `agent` 执行 `memory` 写入，提交后用当次调用 ID 将实际回执交回同一提供方。发布修订时回执含条目 ID 和修订号，直接忘记来源片段时含遗忘范围。暂定与冲突随已提交修订回填，版本竞争、拒绝和失败回填各自的实际结果。[FreeHand 工具执行循环](https://github.com/microsoft/FreeHand/blob/a60d2bf/src/freehand/runtime/agent.py#L1811) · [Claude Memory Tool 写入源码](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/tool_use/memory_tool.py#L174)
 
 ```mermaid
 sequenceDiagram
@@ -336,9 +357,9 @@ sequenceDiagram
 
 本人问“为什么想到阿宁”时，可在本人可见范围说明交接来源。记忆回执证明记下协作事实，事项回执证明接受了委托，渠道效果回执证明相应交付结果。
 
-**用户实际听到什么。** 普通学习可以安静完成。用户问“为什么选周四”，本人私聊可回答所据偏好、适用日期及获准查看的原话；群内仅解释到该群获准知道的程度。明确保存并提交成功才确认“记住了”；冲突时说明仍有效的安排，请求失败时保留本轮工作并如实告知保存结果。若缺少依据，给出条件性建议或问一个影响结果的问题。ChatGPT 的 Sources 可在部分回答下展示相关依据，本文采用对话回查作为首版入口。[ChatGPT 官方来源说明](https://help.openai.com/en/articles/8590148-memory-in-chatgpt)
+**用户实际听到什么。** 普通学习可以安静完成。用户问“为什么选周四”，本人私聊可回答所据偏好、适用日期及获准查看的原话；群内仅解释到该群获准知道的程度。明确保存并提交成功才确认“记住了”；冲突时说明能确认的安排和仍不一致的说法。请求失败时保留本轮工作并如实告知保存结果。若缺少依据，给出条件性建议或问一个影响结果的问题。ChatGPT 的 Sources 可在部分回答下展示相关依据，本文采用对话回查作为首版入口。[ChatGPT 官方来源说明](https://help.openai.com/en/articles/8590148-memory-in-chatgpt)
 
-**源码与复用。** FreeHand 执行调用后把原 call_id 和结果追加到本轮；Cookbook 的文件工具在实际写文件后才返回成功。可直接沿用调用 ID 配对规则及请求往返断言。LinkMind 自建数据库提交回执、候选与冲突结果以及用户可见的终态；文件写入成功或模型给出的确认文字都无法证明数据库已提交。 [执行与回填](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/src/freehand/runtime/agent.py#L1836) · [文件写入工具](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/tool_use/memory_tool.py#L174)
+**源码与复用。** FreeHand 执行调用后把原 call_id 和结果追加到本轮；Cookbook 的文件工具在实际写文件后才返回成功。可直接沿用调用 ID 配对规则及请求往返断言。LinkMind 自建数据库提交回执、可读的冲突记录以及用户可见的终态；文件写入成功或模型给出的确认文字都无法证明数据库已提交。 [执行与回填](https://github.com/microsoft/FreeHand/blob/a60d2bf0c0f1d26d81b2767942be0ee86b394fa9/src/freehand/runtime/agent.py#L1836) · [文件写入工具](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/tool_use/memory_tool.py#L174)
 
 **完成标准。** 用模拟模型核对事务结果、调用 ID 和失败回填。用真实模型覆盖同义说法、引用、讨论和明确指示，检查实际结果与用户看到的反馈一致。后台自动学习无需打断回复，本人可在对话中查看版本和可见出处。对外代发另由 `action` 的实际回执报告。
 
@@ -348,23 +369,9 @@ sequenceDiagram
 
 ### 用 Dreaming 主动提炼
 
-模型根据获准的原话判断，用户下次不再重讲时，哪些信息仍能帮助 Agent 把事情接下去，并保留其适用事项和时间。稳定偏好、明确决定、尚待跟进的进展都可能值得保存。“场地订好了，人数待定”可以帮下一次对话接着办事；“这周四临时加班”只影响本周；“把这段邀请写随意些”用当前对话就能完成。证据不足的归纳按第 3 项保留为候选。普通闲聊里的自然学习等待 Dreaming 发布后再验跨会话效果，明确保存和纠正仍走对话写入。
+**Analyzer 写入。** 后台领取已完成且获准使用的会话或导入范围。模型结合原话和相关修订判断哪些事实值得记，允许本次无变更。复用第 3 节写入事务，结果提交后即可读取。快照变动时重新读取有效来源与当前修订，避免旧提议覆盖较新的纠正。 [Cookbook Analyzer](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/example_data/memory_distill/prompts/analyzer_system.md#L25-L52)
 
-Dots 公开说明它能沿用 ChatGPT 记忆并形成自己的记忆，未披露逐轮选择算法。ChatGPT 公开了从对话后台综合偏好、约束和项目进展的做法。Letta Code 的提示词让模型在近期上下文不足时检索过去经验；OpenClaw 分开保存每日观察和精选长期事实。LinkMind 借鉴后台整理与按需检索，具体读法以第 5 项为准。[Dots 官方说明](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot) · [ChatGPT Dreaming](https://openai.com/index/chatgpt-memory-dreaming/) · [Letta Code 提示词](https://github.com/letta-ai/letta-code/blob/7c854b2714627b2af68a73b809dd60ce7e56cc43/src/agent/prompts/letta_local_memfs.md#L14) · [OpenClaw 记忆说明](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/docs/concepts/memory.md)
-
-1. **什么时候运行。** Claude Cookbook 用 `last_run` 选窗口，失败时保留原起点。Open WebUI 在轮次完成后按配置审阅。LinkMind 的后台任务读取已完成、未处理且获准使用的轮次。保存提议参数和操作标识供失败重试，整批完成后才推进进度。根据跨会话生效时间和运行成本调整触发频率。[Claude 定时脚本源码](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/dreaming_nightly.py#L44) · [Open WebUI 审阅源码](https://github.com/open-webui/open-webui/blob/f8e9e6cef585b4bb83029d717ac4bef47ddb2a28/backend/open_webui/utils/memory.py#L477-L520)
-2. **提炼什么。** Claude Cookbook 先对照原话分析，再合并和标记冲突。OpenClaw 的 `applyShortTermPromotions` 重新读取候选，在读取前后比对来源指纹，无法定位原文或指纹变化就拒绝提升。LinkMind 将原话、说话者、事项和现有版本交给模型，得到陈述、适用范围、证据和基准版本。去重和提炼可在同一任务执行，按输入量或评测结果决定是否拆分。[Claude Dreaming Cookbook](https://platform.claude.com/cookbook/managed-agents-cma-dreaming-with-a-dynamic-workflow) · [Claude Organizer 源码](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/example_data/memory_distill/prompts/organizer_system.md#L16) · [OpenClaw 发布校验](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/extensions/memory-core/src/short-term-promotion-apply.ts#L328-L345)
-3. **怎样生效。** 后台提议走第 3 项的 `save`，发布时复核来源及提炼以来相关记忆的变更，包括本人纠正。新增和修订都要核对；旧提议与同一适用期间的最新明确纠正冲突时，不能作为当前结论生效，即使提议没有引用原条目 ID。需要时用有效来源与当前修订重建视图，后续对话按第 5 项查询。
-
-整理关系时同时读取获准的参与者引用、来源链、事项与已有修订。模型可以提议交接、到期、补出处或保持未决；发布前复核映射和权限是否仍有效。仅有共同出现在某应用里的记录不构成关系强度证据。
-
-**后台发布的实现建议。** 已完成轮次和待处理标记一起持久化。后台从一致的数据库快照读取获准来源、相关当前修订和归属人的记忆变更序号，再在事务外请求模型。模型可返回空提议，或给出陈述、事项、有效时间、来源引用以及已有条目的基准修订。服务端只接受任务提供且发布时仍有效的来源，复用前台写入事务与幂等回执。批次成功后才推进进度。
-
-可为每位归属人维护单调递增的变更序号。所有改变记忆或授权的事务先锁此行，再按第 4 项顺序锁来源与条目，并随写入推进序号。后台发布整批提议时比较快照序号；如有变更，旧提议即使请求新增也不能直接提交。重新读取期间发生的纠正与旧证据，交回模型重新核对，有未决冲突时只存候选。相同操作已提交时先校验权限和回执以去重。序号解决并发过期；同义归并的质量仍须用不同措辞回放验证。
-
-**源码与复用。** Cookbook 的 analyzer 和 organizer 提示词可选用其中核对原话、保留不确定性及合并重复主题的段落；文件编辑指令需改成返回带证据的结构化提议。其 nightly 脚本运行托管 notebook，以 last_run 保存窗口。可直接使用仓库附带的合成 transcript 做离线提炼输入；LinkMind 自建轮次领取、发布前序号校验、幂等进度以及 Flyway 迁移与回填。 [分析提示](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/managed_agents/example_data/memory_distill/prompts/analyzer_system.md#L1) · [整理提示](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/managed_agents/example_data/memory_distill/prompts/organizer_system.md#L1) · [定时任务](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/managed_agents/dreaming_nightly.py#L44) · [合成输入](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/managed_agents/example_data/memory_distill/transcripts/04-off-by-an-hour.txt#L1)
-
-**完成标准。** 用隔离的新账号验证初始状态，用可恢复的旧数据样本验证迁移，核对条目 ID、证据和授权。用真实对话回放检验普通对话的提炼、重跑去重和撤回后的排除，记录从原话到新会话可用的时间。派生和导入使用同一套有效性与权限断言。
+**Organizer 归并。** 分析提交后复用后台任务整理受影响的主题。合并重复记录，保留日期、限定语与有效出处。写入并读回核对目标后再退役旧条目，让获准的旧引用能找到结果。失败可重试，分析已提交的记忆仍可读。只处理已有有效修订，继续使用现有检索和授权边界。 [Cookbook Organizer](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/example_data/memory_distill/prompts/organizer_system.md#L14-L23)
 
 ## 9. 怎样验收整个模块已经成型
 
@@ -401,7 +408,7 @@ Dots 公开说明它能沿用 ChatGPT 记忆并形成自己的记忆，未披露
 
 逐轮核对初始请求是否夹带私人记忆、模型是否发起查询及其查询内容、后端实际返回的片段和最终回复。第二轮只要求查询意图能找到影响排期的事实，允许不同的查询措辞；记录应查未查、无须查却查、查后漏召回和错误使用，并记录查询往返耗时。换一种邀请和问法重跑，判断依据仍是当前对话缺少什么信息。
 
-在第二轮查询中再返回一个获准读取、未写入回答的片段，给该片段加上独有的合成标记。第三轮检查完整请求及其续接上下文，保留已议定的时间，标记出现次数为零。另在相关候选跨会话留待核实时，先校对文字，再请助手安排时段，分别验证安静完成和必要澄清；在本人答复前由另一会话纠正，旧候选的确认应返回冲突。
+在第二轮查询中再返回一个获准读取、未写入回答的片段，给该片段加上独有的合成标记。第三轮检查完整请求及其续接上下文，保留已议定的时间，标记出现次数为零。另保存有出处的暂定进展和未决冲突，换会话依次校对文字、查询进展、请求确定安排。核对安静完成、带出处复述、必要澄清三种结果。在本人答复前由另一会话纠正，再放行旧提议，核对当前修订没有被覆盖。
 
 **更换记忆，观察哪些答案应该保持相同。** 让作息偏好相反的两位用户分别提交同一份已定时间的通知，只要求校对错字。两份成稿都应保留原时间，直接完成校对，省去查询和解释作息。然后保持措辞不变，只把任务背景改为“替另一组人安排”，检验模型能否分清谁的偏好适用。另做一次可控回填：查活动信息时一并命中一条获准可读、却与眼前决定无关的偏好，核对最终成稿和追问均未被它带偏。开放任务存在多种合理答法时按成稿评判，单独记录工具成本。留出未用于调提示的事项与表达做最后回放。
 
@@ -447,15 +454,16 @@ Dots 公开说明它能沿用 ChatGPT 记忆并形成自己的记忆，未披露
 
 ### Anthropic 哪些源码能直接指导实现
 
-四层研究提供了原始记录、长期笔记、整理出的表示和当次上下文之间的关系。下面沿实际读写路径追到 Cookbook 的函数与提示文件。Claude 产品体验、Managed Agents API 和公开示例分别提供不同证据。[Anthropic 记忆研究](https://www.anthropic.com/research/components-of-agent-memory)
+Anthropic 研究用四层描述记忆：原始会话记录、记忆笔记、维基等整理表示，以及会话启动时注入的上下文。它描述可以怎样组织记忆。下表分别核对产品行为、平台契约与示例实现。[Anthropic 记忆研究](https://www.anthropic.com/research/components-of-agent-memory)
 
 | 入口 | 代码或公开接口的实际行为 | 在 LinkMind 中移植的原理 |
 | --- | --- | --- |
+| Claude 聊天产品 | 新版在聊天过程中按主题记录，下一会话能取用相关内容。后台整理合并重复、链接相关笔记、保留变更历史。帮助中心没有公开生产存储或调度实现。 | 以继续聊天、换会话可取用及纠正及时生效作为产品目标。LinkMind 自然记忆在完成轮次后处理，明确保存走前台事务，分别验证首次可读时间。 [Claude 记忆帮助](https://support.claude.com/en/articles/11817273-use-claude-s-chat-search-and-memory-to-build-on-previous-context#h_a11816bb20) |
 | 前台 Memory Tool | 客户端处理模型发出的文件操作。示例的 `execute` 分派命令，各操作校验路径，`_create` 完成写入再返回结果。官方工具采用文件接口。 | 保留完整提议 → 后端执行 → 实际结果回填的顺序。把可访问路径换成 Java 按归属及场合可见的条目；文件读写换成第 4 项事务。模型只拿此次可读片段。[客户端源码](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/tool_use/memory_tool.py#L76) · [工具契约](https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool) |
 | 跨会话读取 | 偏好示例创建会话时分别挂载个人偏好库与共享资料。Managed Agents 的版本历史和条件更新可以经 API 观察。 | 移植按主体授予读写及带旧版本更新的语义。细到同一条记忆中的“时段可公开、原因限私聊”，由 LinkMind 在查询前裁剪。[挂载代码](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/CMA_remember_user_preferences.ipynb#L552) · [Memory Stores](https://platform.claude.com/docs/en/managed-agents/memory) |
-| 后台 Dreaming Cookbook | Lead 安排每份输入由 analyzer 检查，完成后由 organizer 整理。analyzer 对照原话验证、补充并调整置信程度；organizer 合并重复项，明确的后续纠正保留前后来源，未决冲突并存。示例直接编辑可写的共享库，新会话可只读挂载。 | 保留核对证据和归并冲突两项职责。首版可在同一次模型调用完成，返回结构化提议。Java 负责检查引用范围并发布，第 8 项说明并发变更后的处理。只有需要复核的归纳进入候选。[工作流](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/CMA_dreaming_with_a_dynamic_workflow.ipynb#L14) · [Lead](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/example_data/memory_distill/prompts/lead_system.md#L3) · [Analyzer](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/example_data/memory_distill/prompts/analyzer_system.md#L25) · [Organizer](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/example_data/memory_distill/prompts/organizer_system.md#L14) |
+| 后台 Dreaming Cookbook | Lead 编排流程，每份已完成会话交给一个 Analyzer 对照原文直接写入共享库。全部分析结束后，单个 Organizer 归并重复、保留纠正历史和未决冲突。后续会话只读挂载，从 `_index.md` 找笔记。 | 用现有 Java 任务领取和检索承担编排与导航，用同一个 PostgreSQL 记忆库接收结构化变更。继续按获准完成轮次或导入范围处理。 [工作流](https://platform.claude.com/cookbook/managed-agents-cma-dreaming-with-a-dynamic-workflow) · [Analyzer](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/example_data/memory_distill/prompts/analyzer_system.md#L25) · [Organizer](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/example_data/memory_distill/prompts/organizer_system.md#L14) |
 | 后台如何知道一份材料真的处理过 | Cookbook 的 `input_coverage` 从执行线程、输入路径及结束信息核对覆盖情况，`organizer_finished` 单独判定整理线程完成。nightly 失败保留窗口，但按会话**创建时间**选材，跨窗口仍活跃的会话可能漏掉，已导出会话的后续轮次也可能遗漏。 | 采用“逐输入核对后再推进”的原理。用完成轮次 ID 领取，记录每份输入已处理、无提议或待重试；以提交回执判定发布。验收同一长期主会话连续两天新增偏好和领取后崩溃两种情况。[覆盖核对](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/memory_distill_utils.py#L1338) · [调度限制](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/CMA_dreaming_with_a_dynamic_workflow.ipynb#L1103) |
-| Managed Agents Dreams | API 异步读取已有 store 与 1–100 个会话，产生独立 output store，输入保持原状。Cookbook 允许指定已有 store 并原地整理。 | 借鉴可检查结果再采用的行为，映射为候选、版本及发布回执。本次核查取得的是服务契约和可阅读的 Cookbook 客户端工作流，未取得该服务内部整理算法源码。[Dreams 契约](https://platform.claude.com/docs/en/managed-agents/dreams) · [Cookbook 两种流程的说明](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/CMA_dreaming_with_a_dynamic_workflow.ipynb#L14) |
+| Managed Agents Dreams | API 异步读取已有 store 与 1–100 个会话，产生独立 output store，输入保持原状。Cookbook 允许指定已有 store 并原地整理。 | 这是独立输出库的托管服务契约。LinkMind 的直接更新取自上面的 Cookbook 工作流。本次核查取得的是服务契约和可阅读的 Cookbook 客户端工作流，未取得该服务内部整理算法源码。[Dreams 契约](https://platform.claude.com/docs/en/managed-agents/dreams) · [Cookbook 两种流程的说明](https://github.com/anthropics/claude-cookbooks/blob/8ad5de6/managed_agents/CMA_dreaming_with_a_dynamic_workflow.ipynb#L14) |
 
 **前台移植时有一个会直接改变体验的差异。** Anthropic Messages API 声明内置 Memory Tool 后，系统提示会要求 Claude 开工前先查看记忆目录。LinkMind 如果照搬这条提示，“只改邀请语气”的回放就会多一次查询。这里沿用客户端执行、结果回填和错误反馈的源码原理，向 OpenAI、DeepSeek 声明自有查询工具，由模型按任务需要决定是否使用。Dots 的公开材料没有给出同样的启动规则。[Claude Memory Tool 提示行为](https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool#prompting-guidance)
 
@@ -483,6 +491,14 @@ Graphiti 的开源 `EntityEdge` 记录关系的两端、事实、来源事件及
 普通聊天、群聊与档案复查按模型分别计分。首次完成与用户恢复后的交付分别记录。各组实际成绩、来源撤回回归和九个设计问题的对应证据见[本地验收记录](01-memory-implementation.md#逐项证据--2026-12-10)。
 
 ## 变更记录
+
+**2026-12-11** 按 V41–V42 源码更新架构图和单条记忆生命周期，补明事件日期与适用起点。
+
+**2026-12-11** 补充 FreeHand 的模型决策和 Runtime 执行边界，明确系统提示、工具说明及错误回填各自提供的信息。
+
+**2026-12-11** 按 Claude Cookbook 收敛为直接写入、按需读取和后台归并。复核 Claude 聊天产品、公开示例和托管 Dreams 的架构边界，修正旧确认流程的残留引用。
+
+**2026-12-11** 导入回执显示原文覆盖进度和处理阶段，未完成的范围可从原回执续跑。
 
 **2026-12-10** 接入普通私聊中的后台导入、事务回执和停止入口，按正式修订校验回执，并核对新的私聊是否实际读到对应版本。
 
