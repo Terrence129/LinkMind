@@ -41,6 +41,7 @@ public class ConversationStore {
     public static final String SOURCE_TOOL = "read_conversation_source";
     public static final String VERBATIM_TOOL = "reply_with_source_passage";
     private final Definition verbatim;
+    private final Definition agentProfile;
     private final Tool source;
     private final ConversationMapper mapper;
     private final ObjectMapper json;
@@ -78,6 +79,7 @@ public class ConversationStore {
         this.drafts = drafts;
         this.mapper = mapper;
         this.json = json;
+        this.agentProfile = AgentProfile.definition(json);
         this.source = new Tool(new Definition(SOURCE_TOOL,
                 "Read one authorized original message referenced by the historical summary. "
                 + "Use the exact short reference shown in the summary, such as S12. Use for exact wording and citations.",
@@ -514,19 +516,20 @@ public class ConversationStore {
             if (entry.equals("CHAT") || entry.equals("MAIN")) {
                 declared.addAll(drafts.definitions());
                 declared.add(verbatim);
+                declared.add(agentProfile);
             }
             definitions = List.copyOf(declared);
         }
         List<Message> context = mapper.listModelContext(work.conversationId(), work.turnId(), cutoff);
         List<ToolProgress> facts = configured.isEmpty() || !access.allowed() ? List.of()
                 : mapper.listTools(work.conversationId()).stream()
-                        .filter(row -> !isMemoryOperation(row.tool()) && !VERBATIM_TOOL.equals(row.tool()))
+                        .filter(row -> !isTurnScopedTool(row.tool()))
                         .filter(row -> !row.turnId().equals(work.turnId()) && row.accessVersion() == access.version())
                         .filter(row -> row.state().equals("SUCCEEDED") || row.state().equals("UNKNOWN"))
                         .map(this::progress).filter(fact -> sourceStillVisible(fact,context)).toList();
         if (access.allowed()) {
             var inherited = chats.inheritedFacts(work.conversationId()).stream()
-                    .filter(row -> !isMemoryOperation(row.tool()) && !VERBATIM_TOOL.equals(row.tool()) && !SOURCE_TOOL.equals(row.tool()))
+                    .filter(row -> !isTurnScopedTool(row.tool()) && !SOURCE_TOOL.equals(row.tool()))
                     .map(this::progress).toList();
             if (!inherited.isEmpty()) {
                 var combined = new java.util.ArrayList<>(inherited);
@@ -1019,7 +1022,7 @@ public class ConversationStore {
         var access = mapper.toolAccess(parent);
         for (ToolRow fact : permittedFacts) {
             if (access.allowed() && fact.accessVersion() == access.version()
-                    && !workTools.contains(fact.tool()) && !isMemoryOperation(fact.tool()) && !SOURCE_TOOL.equals(fact.tool()) && !VERBATIM_TOOL.equals(fact.tool())
+                    && !workTools.contains(fact.tool()) && !isTurnScopedTool(fact.tool()) && !SOURCE_TOOL.equals(fact.tool())
                     && Set.of("SUCCEEDED", "UNKNOWN").contains(fact.state())
                     && (edit ? prefixTurns.contains(fact.turnId()) && !fact.turnId().equals(anchor.turnId())
                     : exact.contains(fact.operationId()))) chats.saveFact(child.id(), fact.operationId());
@@ -1150,6 +1153,10 @@ public class ConversationStore {
         return memoryTools.handles(name) || drafts.handles(name);
     }
 
+    private boolean isTurnScopedTool(String name) {
+        return isMemoryOperation(name) || VERBATIM_TOOL.equals(name) || AgentProfile.TOOL_NAME.equals(name);
+    }
+
     private void recordReplyDependencies(UUID reply, java.util.Collection<UUID> messages, List<UUID> operations) {
         String inputs = json.writeValueAsString(messages);
         String toolsUsed = json.writeValueAsString(operations);
@@ -1233,14 +1240,32 @@ public class ConversationStore {
     }
 
     private String memoryDenial(Work work, Step step, ToolRow row, String stop, java.util.function.BooleanSupplier materialCurrent) {
+        String denial = internalToolDenial(work, step, row, stop, materialCurrent);
+        if (denial != null) return denial;
+        if (!MemoryTools.READS.contains(row.tool()) && mapper.hasUnseenInput(work.conversationId(),work.turnId(),step.number())) return "NEW_INPUT";
+        return null;
+    }
+
+    private String internalToolDenial(Work work, Step step, ToolRow row, String stop, java.util.function.BooleanSupplier materialCurrent) {
         if (stop != null) return stop;
         if (!mapper.isRunning(work.turnId())) return "CANCELLED_BY_USER";
         if (steerThrough(work.turnId()) > step.cutoff()) return "NEW_INPUT";
         if (!chats.available(work.conversationId()) || !materialCurrent.getAsBoolean()) return "MATERIAL_UNAVAILABLE";
         if (works.worker(work.conversationId()).filter(item -> item.closed() || !validGrant(item)).isPresent()) return "WORK_ACCESS_CHANGED";
         if (row.definitionVersion() == null || step.definitions().stream().noneMatch(def -> def.name().equals(row.tool()))) return "TOOL_NOT_DECLARED";
-        if (!MemoryTools.READS.contains(row.tool()) && mapper.hasUnseenInput(work.conversationId(),work.turnId(),step.number())) return "NEW_INPUT";
         return null;
+    }
+
+    @Transactional
+    public ToolProgress readAgentProfile(Work work, Step step, String callId, JsonNode args,
+                                         java.util.function.Supplier<String> budgetStop) {
+        lock(work.conversationId());
+        var row = mapper.findTool(work.turnId(), callId).orElseThrow();
+        String denial = internalToolDenial(work, step, row, budgetStop.get(), () -> callInputsCurrent(work, step));
+        if (!"PROPOSED".equals(row.state())) return denial == null ? progress(row) : redacted(row, denial);
+        if (denial != null) return settle(row, new Outcome("SKIPPED", denial, null));
+        if (!args.isObject() || !args.isEmpty()) return settle(row, new Outcome("SKIPPED", "TOOL_ARGUMENTS", null));
+        return settle(row, new Outcome("SUCCEEDED", null, AgentProfile.facts(json, work.choice())));
     }
 
     @Transactional

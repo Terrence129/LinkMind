@@ -1,6 +1,7 @@
 package com.linkmind.agent;
 
 import com.linkmind.action.RoomTools;
+import com.linkmind.conversation.AgentProfile;
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.ConversationStore;
 import com.linkmind.conversation.WorkTools;
@@ -729,6 +730,8 @@ public class ConversationExecutor {
     private ToolProgress execute(Work work, Step step, ParsedCall call, ExecutionBudget budget, String stop) {
         String id = call.proposal().id();
         String name = call.proposal().name();
+        if (AgentProfile.TOOL_NAME.equals(name))
+            return store.readAgentProfile(work, step, id, call.raw(), () -> stop == null ? budget.stopped() : stop);
         if (ConversationStore.VERBATIM_TOOL.equals(name))
             return store.deliverPassage(work,step,id,call.raw(),()->stop==null ? budget.stopped() : stop);
         if (drafts.handles(name)) {

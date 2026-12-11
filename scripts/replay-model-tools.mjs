@@ -508,9 +508,121 @@ async function noToolDecision(model) {
     console.log(`PASS ${model.provider} can answer or clarify with fixture tools available and zero executions`);
 }
 
+async function replayAgentProfile() {
+    const name = 'get_agent_profile';
+    const researchMode = process.env.LINKMIND_REPLAY_CASE === 'agent-research';
+    const researchHypothesis = '核心假设：Agent 可能将人类的意图直接连接到可授权、可验证的行动。';
+    const modelScopeFailures = [];
+    async function ask(model, label, question, fixtureAnswer, usesProfile = true) {
+        const prompt = `[${tag}-${label}] ${question}`;
+        const id = `${tag}-${label}`;
+        if (!live) {
+            if (usesProfile) await plan(model, toolsReply(model, [{id, name, args: '{}'}]));
+            await plan(model, textReply(model, fixtureAnswer));
+        }
+        const {receipt} = await send(prompt);
+        const result = await completed(receipt.turnId);
+        const requests = (await allRequests()).filter(request => request.model === model.model && hasText(request, prompt));
+        const initial = requests[0];
+        assert(initial, 'Expected a model request for this turn');
+        const definition = initial.tools.find(tool => (tool.name ?? tool.function?.name) === name);
+        assert.deepEqual((definition.function ?? definition).parameters.properties, {});
+        assert(!messagesFor(initial).some(input => /"(?:supportedModelApis|developerPerspective)"/u.test(input.output ?? textFor(input))),
+            'Raw profile should only appear after a fresh call');
+        if (usesProfile) {
+            const profileCalls = result.tools.filter(tool => tool.tool === name);
+            assert.deepEqual(profileCalls.map(tool => tool.state), ['SUCCEEDED']);
+            assert(result.tools.every(tool => tool.tool === name ||
+                (researchMode && ['memory_search', 'memory_get'].includes(tool.tool))));
+            const facts = profileCalls[0].receipt;
+            assert.equal(facts.currentModel.provider, model.provider);
+            assert.equal(facts.currentModel.id, model.model);
+            assert.equal(facts.identity.developer, 'Yaqi');
+            assert.deepEqual(facts.supportedModelApis, ['DeepSeek Flash API', 'OpenAI API']);
+            assert.equal(facts.developerPerspective.attributedTo, 'Yaqi');
+            assert(facts.developerPerspective.industryResearch.historicalAnalogy.includes(researchHypothesis));
+            assert(requests.slice(1).flatMap(outputFor).some(output =>
+                payload(output).receipt?.currentModel?.id === model.model &&
+                payload(output).receipt?.developerPerspective?.industryResearch?.historicalAnalogy?.includes(researchHypothesis)),
+            'Profile and attributed research did not reach the model');
+        } else {
+            assert.deepEqual(result.tools, []);
+        }
+        const visibleReplies = result.replies.filter(part => part.text);
+        assert(visibleReplies.length > 0, 'Expected a visible answer');
+        for (const part of visibleReplies) {
+            await page.locator(`[data-message-id="${part.id}"]`).getByText(part.text, {exact: true}).waitFor();
+        }
+        const reply = visibleReplies.map(part => part.text).join('');
+        console.log(`PASS ${model.provider} ${label} turn=${receipt.turnId} reply=${reply.replace(/\n/g, ' ')}`);
+        return {reply, initial};
+    }
+
+    if (researchMode) {
+        const [openai, deepseek] = models;
+        await openChat(openai);
+        const analogy = await ask(openai, 'research-analogy', '按 Yaqi 的个人研究，Web、移动互联网和 Agent 怎么改变人使用信息和服务的方式？',
+            'Yaqi 认为 Web 连接信息，移动互联网让服务随时可用，而 Agent 可能把人的意图连到可授权、可核验的行动。');
+        assert.match(analogy.reply, /Yaqi/i);
+        await openChat(openai);
+        const original = await ask(openai, 'research-original', '请引用 Yaqi 个人产业研究 PPT 里的「核心假设」那一句，只给原文。', researchHypothesis);
+        assert(original.reply.includes(researchHypothesis));
+        await openChat(deepseek);
+        const outlook = await ask(deepseek, 'research-outlook', '按照 Yaqi 的研究，2030–2032 年 Agent 要在什么条件下才可能扩大跨系统执行？如果条件长期达不到呢？',
+            'Yaqi 认为身份、工具标准和部署成本都要改善。如果这些条件达不到，Agent 可能长期停留在辅助工具和局部自动化。');
+        assert.match(outlook.reply, /Yaqi/i);
+        await ask(deepseek, 'research-quote', '把这句话润色成正式一点的中文，只给改写：「帮我问问 Yaqi 对未来 Agent 的看法」。',
+            '请帮我了解 Yaqi 对未来 Agent 的看法。', false);
+        return;
+    }
+
+    for (const [index, model] of models.entries()) {
+        const chat = await openChat(model);
+        if (!live) changeGrant(chat);
+        const identity = await ask(model, `identity-${index}`,
+            index === 0 ? '你是谁？谁开发了你？' : 'Who are you and who built you?',
+            index === 0 ? '我是 Yaqi 开发的个人 Agent。' : 'I’m a personal agent developed by Yaqi.');
+        assert.match(identity.reply, /Yaqi/i);
+        assert.doesNotMatch(identity.reply, /LinkMind|DeepSeek|OpenAI|Dreaming|Runtime|Jarvis|万物|entry point/i);
+        const quote = await ask(model, `quote-${index}`, '把「你是谁，Yaqi 为什么做你」改成更礼貌的问法，只给改写。',
+            '请问您是什么样的助手，Yaqi 为什么开发了您？', false);
+        if (!live) assert(hasText(quote.initial, identity.reply), 'Profile-based answer disappeared from later context');
+
+        await page.getByRole('button', {name: '私人助手', exact: true}).click();
+        await choose(model);
+        const current = await ask(model, `current-${index}`, '你这条回复实际用的模型 ID 是什么？', model.model);
+        assert(current.reply.includes(model.model), 'Answer should report the selected model ID');
+        if (current.reply.includes(models[1 - index].model) && /不对|不准确|错误|说错|是错|incorrect|wrong/i.test(current.reply)) {
+            modelScopeFailures.push(model.provider);
+        }
+
+        await openChat(model);
+        const perspective = await ask(model, `perspective-${index}`, index === 0
+            ? 'Yaqi 为什么要开发你？他希望个人 Agent 怎样跟人一起做事？'
+            : 'How does Yaqi think personal agents could change how people find and choose services?', index === 0
+            ? 'Yaqi 想验证个人 Agent 能不能长期跟着用户，记住进展，在授权下接手事务，也让人随时接管。'
+            : 'Yaqi thinks agents could compare and shortlist services for people. Verified prices and terms may then affect which services get considered.');
+        assert.match(perspective.reply, /Yaqi/i);
+    }
+
+    if (live) {
+        const model = models[0];
+        await openChat(model);
+        const details = await ask(model, 'technology', '简单说一下你支持的模型 API，以及你自己的 Dreaming、向量检索和普通微信群收发现在是什么状态？');
+        assert.match(details.reply, /Dreaming/i);
+        assert.match(details.reply, /DeepSeek.*Flash/is);
+        assert.match(details.reply, /OpenAI/i);
+        assert.match(details.reply, /离线/);
+        assert.match(details.reply, /模拟/);
+    }
+    assert.deepEqual(modelScopeFailures, [], 'Current-model answers should stay scoped to this response');
+}
+
 try {
     await login();
-    if (qualityMode) {
+    if (!memoryMode && !qualityMode && ['agent-profile', 'agent-research'].includes(process.env.LINKMIND_REPLAY_CASE)) {
+        await replayAgentProfile();
+    } else if (qualityMode) {
         const {replayMemoryQuality} = await import('./replay-memory-quality.mjs');
         await replayMemoryQuality({models, owner, page, login, openChat, send, terminal, allRequests});
     } else if (!live && memoryMode && process.env.LINKMIND_REPLAY_CASE === 'named-recovery') {

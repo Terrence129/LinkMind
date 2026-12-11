@@ -359,6 +359,7 @@
                 SELECT 1 FROM jsonb_array_elements_text(mc.tool_result_ids) AS used(id)
                 JOIN conversation_tool_call tc ON tc.operation_id=used.id::uuid
                 WHERE tc.memory_version IS NULL
+                  AND tc.tool &lt;&gt; 'get_agent_profile'
                   AND (NOT c.fixture_tools_allowed OR tc.access_version &lt;&gt; c.fixture_tools_version)
             )
             UNION

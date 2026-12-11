@@ -39,6 +39,7 @@ const reasons: Record<string, string> = {
 };
 
 const toolNames: Record<string, string> = {
+    get_agent_profile: '读取助手资料',
     lookup_rooms: '会议室查询', reserve_room: '模拟预订', read_conversation_source: '读取原文', reply_with_source_passage: '直接回复原文',
     memory_import: '导入记忆', memory_import_stop: '停止导入', memory_import_status: '查看导入进度',
     memory_search: '查找记忆', memory_get: '查看记忆', memory_save: '保存记忆',
