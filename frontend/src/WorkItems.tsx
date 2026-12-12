@@ -7,9 +7,11 @@ import {usePolling} from './usePolling';
 import {Icon} from './WorkspaceControls';
 
 export function workStateLabel(item: WorkItem) {
+    if (item.reading && !item.reading.current) return '来源已失效';
     if (item.state === 'COMPLETED') return '已交付';
     if (item.state === 'PAUSED') return '已暂停';
     if (item.state === 'WITHDRAWN') return '已撤回';
+    if (item.reading?.awaitingReview) return '等待应用操作确认';
     if (item.state === 'WAITING' && item.wakeAt && !item.question)
         return '将在 ' + new Date(item.wakeAt).toLocaleString('zh-CN', {hour12: false}) + ' 继续';
     if (item.state === 'WAITING') return item.question ? '等你答复' : '等待后续事件';
@@ -144,6 +146,11 @@ export function WorkCard({item, model, update, openActivity}: {
 
     return <article className="work-item" data-work-id={item.id} data-work-version={item.version}>
         <header><strong>{item.title}</strong><span className="muted" data-work-state={item.state} role="status">{workStateLabel(item)}</span></header>
+        {item.reading && <p className="muted" data-reading-progress>
+            {new Date(item.reading.from).toLocaleString('zh-CN')} 至 {new Date(item.reading.until).toLocaleString('zh-CN')}
+            {' · '}{item.reading.finished ? '扫描结束' : '已获取'} {item.reading.messages} 条 · {item.reading.batches} 批
+            {item.reading.partial && ' · 存在记录缺口'} · 仅本次读取
+        </p>}
         {openActivity && <button type="button" className="work-activity-link" onClick={() => openActivity(item.id)}>在活动中查看<Icon name="chevron"/></button>}
         <ReasoningDetails parts={item.reasoning ?? []}/>
         {item.deliveries.map(delivery => <div key={delivery.id} className="work-delivery" data-work-delivery={delivery.kind}

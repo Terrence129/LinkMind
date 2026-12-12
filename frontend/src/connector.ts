@@ -8,13 +8,16 @@ export type Connection = {
     tools: Tool[]; allowed: string[]; automatic: string[]; error?: string;
 };
 export type Change = {connection: Connection; authorizationUrl?: string};
+export type Confirmation = {id: string; question: string; message: string};
 export type Request = {
+    confirmation?: Confirmation;
     id: string; conversationId: string; kind: 'CALL' | 'CONNECT' | 'WATCH'; name: string; reason: string;
     appId?: string; endpoint?: string; spec?: string; compatibleIds?: string[]; connectionId?: string; tool?: string;
     arguments?: object; createdAt: string; intervalSeconds?: number;
 };
 export type Watch = {id: string; connectionId: string; tool: string; intervalSeconds: number; status: string; detail?: string};
 export type Snapshot = {
+    delivery?: {email: string; revision: string | null};
     connections: Connection[]; requests: Request[]; watches: Watch[];
     history: {id: string; connectionId: string | null; tool: string; status: string; createdAt: string; detail?: string}[];
 };

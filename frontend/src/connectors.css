@@ -90,7 +90,7 @@
 .cx .settings-row > .cx-address { max-width: 65%; text-align: right; }
 
 /* MCP fields and the protocol selector use the same controls as the rest of Settings. */
-.settings-dialog .cx :is(input[type="search"], input[type="password"], input[type="url"]) {
+.settings-dialog .cx :is(input[type="search"], input[type="password"], input[type="email"], input[type="url"]) {
   width: 280px; max-width: 100%; height: var(--settings-control-height); margin: 0; padding: 0 12px; flex: none;
   border: 1px solid transparent; border-radius: 10px; background: var(--fill); color: var(--ink); font-size: 13.5px;
   transition: border-color .12s ease, box-shadow .12s ease, background-color .12s ease; }
@@ -127,6 +127,8 @@
 .cx .cx-tool summary { padding: 6px 0; cursor: pointer; color: var(--muted); }
 .cx .cx-tool details:last-child, .cx .cx-tool details[open] { padding-bottom: 10px; }
 .cx .cx-tool summary:hover { color: var(--ink); }
+.cx-confirmation pre { margin: 12px 0; font: inherit; line-height: 1.6; }
+.cx-confirmation strong { display: block; font-weight: 500; }
 .cx .cx-log { padding: 14px 20px; }
 .cx .cx-log > * + * { margin-top: 8px; }
 .cx pre { white-space: pre-wrap; font: 12.5px/1.6 var(--mono); margin: 8px 0 0; padding: 12px; border-radius: 10px; background: var(--fill); }

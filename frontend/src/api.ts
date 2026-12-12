@@ -49,6 +49,7 @@ export type Message = {
     text: string; revision?: string; modelStep: number | null; clientMessageId: string | null;
 };
 export type Turn = Choice & {
+    retryAttempt?: number;
     id: string; conversationId: string; state: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED';
     reason: string | null; cursor: number; resumedFrom?: string | null; reasoningEffort?: string | null;
 };
@@ -72,6 +73,7 @@ export type Transition = Pick<Turn, 'state' | 'reason'>;
 export type StreamEvent = {sequence: number} & (
     | {kind: 'message'; payload: Message}
     | {kind: 'delta'; payload: {messageId: string; sequence: number; text: string}}
+    | {kind: 'retry'; payload: {attempt: number; delayMs: number}}
     | {kind: 'accepted'; payload: {step: number; messageIds: string[]}}
     | {kind: 'tool'; payload: ToolProgress}
     | {kind: 'reasoning'; payload: ReasoningPart}
@@ -87,6 +89,7 @@ export type WorkSource = {application: string; label: string; observeAll: boolea
     available: boolean; replyScope: string | null};
 export type WorkItem = {
     wakeAt?: string | null;
+    reading?: {from: string; until: string; batches: number; messages: number; finished: boolean; partial: boolean; current: boolean; awaitingReview: boolean} | null;
     id: string; title: string; state: 'ACTIVE' | 'WAITING' | 'PAUSED' | 'COMPLETED' | 'WITHDRAWN';
     version: number; question: string | null; eventKey: string | null; turnState: Turn['state']; reason: string | null;
     activeTurnId?: string | null; provider: string; model: string; reasoningEffort?: string | null; reasoning?: ReasoningPart[];

@@ -1,3 +1,4 @@
+import {reasons} from './turnReasons';
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {FormEvent, KeyboardEvent, ReactNode} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
@@ -12,43 +13,11 @@ import {ActionMenu, Icon} from './WorkspaceControls';
 import type {SettingsSection} from './SettingsDialog';
 import type {AvailableModel, Choice, Delivery, History, Message, QueueItem, Quote, StreamEvent, Submission, ToolProgress, Turn, TurnView} from './api';
 
-const reasons: Record<string, string> = {
-    CANCELLED_QUEUED: '已取消排队',
-    CANCELLED_BY_USER: '已停止生成',
-    EMPTY_RESPONSE: '模型返回了空回复',
-    STREAM_CLOSED: '连接提前关闭，已保留收到的内容',
-    EXECUTION_ERROR: '后端执行失败，本轮没有完成',
-    MEMORY_READ_UNAVAILABLE: '这次记忆查询暂时无法完成',
-    STREAM_TIMEOUT: '等待模型回复超时',
-    OUTPUT_TRUNCATED: '达到模型输出上限，可以降低思考强度后重试。',
-    MODEL_CONNECTION_LOST: '模型连接中断',
-    MODEL_STEER_UNCERTAIN: '连接中断，改向是否送达尚未确认。',
-    MODEL_UNAVAILABLE: '该模型配置已不可用',
-    MODEL_AUTH: '模型服务拒绝了凭据',
-    MODEL_KEY_MISSING: '请在后端配置此模型的 API Key',
-    MODEL_RATE_LIMIT: '模型服务限流，请稍后再试',
-    INVALID_STREAM: '模型返回了无法读取的响应',
-    UNSUPPORTED_OUTPUT: '模型返回了当前不支持的内容',
-    MODEL_INCOMPLETE: '模型未完成回复',
-    MODEL_RESPONSE_FAILED: '模型服务返回了失败状态',
-    MODEL_HTTP_ERROR: '模型服务暂时无法处理请求',
-    TOOL_CALL_CONFLICT: '模型重复使用了有冲突的工具调用标识',
-    TURN_TIMEOUT: '本轮已达到执行时限',
-    DRAFT_UNAVAILABLE: '这次未能生成草稿。请检查受众和选段后重试。',
-    TURN_STEP_LIMIT: '本轮已达到执行步数上限',
-    TURN_COST_LIMIT: '本轮已达到估算费用上限',
-    TURN_USAGE_UNKNOWN: '模型未返回完整用量，已暂停以核对费用',
-    WORKER_INTERRUPTED: '执行进程中断，已保留回复和回执',
-    CONTEXT_FULL: '本轮材料超出模型窗口。可缩短输入，或选择窗口更大的模型。',
-    CONTEXT_CHANGED: '生成期间材料授权发生变化。请核对后继续对话。',
-    MATERIAL_UNAVAILABLE: '所选工具回执已不可用。可以移除回执后继续编辑这条消息。',
-};
-
 const toolNames: Record<string, string> = {
     connector_search: '查找应用工具', connector_describe: '查看工具说明', connector_request: '请求连接应用',
     connector_call: '提交应用操作', connector_watch: '申请持续关注',
-    get_agent_profile: '读取助手资料',
-    find_conversations: '查找会话', read_channel: '查阅外部记录', propose_message: '提交消息请求',
+    get_agent_profile: '读取助手资料', get_release_notes: '查看版本更新', get_engineering_notes: '查阅私人技术档案',
+    resume_turn: '继续已中断的任务', find_conversations: '查找会话', read_channel: '查阅外部记录', propose_message: '提交消息请求',
     propose_channel_action: '提交应用操作', decide_reply: '处理来信',
     lookup_rooms: '会议室查询', reserve_room: '模拟预订', read_conversation_source: '读取原文', reply_with_source_passage: '直接回复原文',
     memory_import: '导入记忆', memory_import_stop: '停止导入', memory_import_status: '查看导入进度',
@@ -60,12 +29,23 @@ const toolNames: Record<string, string> = {
 const memoryReadTools = new Set(['memory_search', 'memory_get', 'memory_list']);
 
 function toolStatus(tool: ToolProgress) {
-    const name = toolNames[tool.tool] ?? '工具调用';
+    const operation = tool.tool === 'connector_call' || tool.tool.startsWith('connector_op_');
+    const name = operation ? '应用操作' : toolNames[tool.tool] ?? '工具调用';
     if (tool.tool === 'read_channel' && tool.reason === 'MATERIAL_UNAVAILABLE') return '记录已撤回或读取权限已变化';
     switch (tool.state) {
         case 'DISPATCHED': return tool.tool === 'lookup_rooms' ? '正在查询会议室' : `${name}已派发，等待回执`;
         case 'SUCCEEDED':
-            if (tool.tool === 'connector_call') return '已收到操作回复，请核对执行状态';
+            if (operation) {
+                if (tool.reason === 'MATERIAL_UNAVAILABLE') return '应用权限已变化，回执不可用';
+                switch (tool.receipt?.status) {
+                    case 'REVIEW': case 'PENDING': return '应用操作等待你确认';
+                    case 'FAILED': return '应用操作失败，请查看最近操作';
+                    case 'CONFLICT': return '已有相同操作等待处理';
+                    case 'UNKNOWN': return '应用操作结果待核对，请勿重复提交';
+                    case 'RETURNED': return '应用已返回结果';
+                    default: return '已收到操作回复，请核对执行状态';
+                }
+            }
             if (tool.reason === 'MATERIAL_UNAVAILABLE') return '本次查询的记忆已不可用';
             if (tool.receipt?.status === 'PENDING') return '已记为候选，等待核实';
             if (tool.receipt?.revision && ['memory_save','memory_revise','memory_confirm','memory_support'].includes(tool.tool)) {
@@ -248,7 +228,11 @@ function mergeEvent(history: History, turnId: string, event: StreamEvent): Histo
                 messages = [...messages, event.payload];
             }
             break;
+        case 'retry':
+            transition = {retryAttempt: event.payload.attempt};
+            break;
         case 'accepted': {
+            transition = {retryAttempt: undefined};
             const {step, messageIds} = event.payload;
             messages = messages.map(message => messageIds.includes(message.id) ? {...message, modelStep: step} : message);
             break;
@@ -437,8 +421,9 @@ function messageStatus(message: Message, turn?: Turn) {
 
 export type ChatModelContext = {conversationId: string; choice?: AvailableModel; locked: boolean};
 
-export function Chat({conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, sidebarButton,
+export function Chat({releaseIntro, releasePrompt, clearPrompt, conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, sidebarButton,
     openSettings, selectedModel, onSelectModel, onModelContext, organize, organizationVersion, openWorkActivity}: {
+    releaseIntro: ReactNode; releasePrompt?: string; clearPrompt: () => void;
     conversationId: string; owner: string; models: AvailableModel[]; onActivity: () => void;
     openWorkActivity: (workId: string) => void;
     navigate: (conversation: string, message?: string | null) => void; focusMessage: string | null; focusRevision: number; sidebarButton: ReactNode;
@@ -479,6 +464,12 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
     const scroller = useRef<HTMLDivElement>(null);
     const thread = useRef<HTMLElement>(null);
     const editor = useRef<HTMLTextAreaElement>(null);
+    useEffect(() => {
+        if (!releasePrompt || pending || draft.trim()) return;
+        setDraft(releasePrompt);
+        clearPrompt();
+        editor.current?.focus();
+    }, [releasePrompt, pending, draft]);
     const composer = useRef<HTMLFormElement>(null);
     const followTail = useRef(true);
     const [showLatest, setShowLatest] = useState(false);
@@ -905,6 +896,7 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                         <button type="button" disabled={stopping} onClick={() => void confirmStop(pendingStop)}>重试停止</button>
                     </div>}
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
+                    {mainEntry && !active.length && !draft && releaseIntro}
                     {mainEntry && <WorkItems conversationId={conversationId} models={models} openActivity={openWorkActivity}/>}
                     {mainEntry && <Notices main={conversationId}/>}
                     {(mainEntry || ordinaryChat) && <ConnectorRequests conversationId={conversationId} changed={changed}/>}
@@ -925,6 +917,7 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                 <div className="active-turns">
                     {active.filter(turn => !queuedIds.has(turn.id)).map(turn => <div key={turn.id} className="active-turn" data-turn-id={turn.id}>
                         <span role="status">{turn.state === 'QUEUED' ? '排队中'
+                            : turn.retryAttempt ? '模型暂时不可用，正在第 ' + turn.retryAttempt + ' 次重试'
                             : history?.tools?.some(tool => tool.turnId === turn.id && tool.state === 'DISPATCHED') ? '正在执行工具'
                             : reasoningParts.some(part => part.turnId === turn.id && !part.outcome) ? '正在思考'
                             : messages.some(message => message.turnId === turn.id && message.role === 'assistant') ? '正在生成'
@@ -967,6 +960,8 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                     </ol>
                 </section>}
                 {feedback && <p className="composer-notice form-error" role="alert">{feedback}</p>}
+                {releasePrompt && (pending || draft.trim()) && <p className="muted">
+                    已保留原消息。清空后可填入版本问题。 <button onClick={clearPrompt}>取消填入</button></p>}
                 <form className="composer" ref={composer} onSubmit={handleSend}>
                     <label htmlFor="message" className="sr-only">消息</label>
                     <textarea id="message" ref={editor} placeholder="输入消息…" value={draft} maxLength={20000} rows={1} enterKeyHint="send"

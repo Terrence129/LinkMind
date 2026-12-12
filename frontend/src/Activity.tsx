@@ -1,3 +1,4 @@
+import {reasons} from './turnReasons';
 import {useLayoutEffect, useRef, useState} from 'react';
 import type {ReactNode} from 'react';
 import {api, errorMessage} from './api';
@@ -107,7 +108,7 @@ export function Activity({selection, open, onAssistant, onSettings, onChanged, s
                     : work.data && (work.data.length ? <ul className="activity-list" aria-label="委托事项">
                         {work.data.map(item => <li key={item.id}><button type="button" className="activity-row"
                             onClick={() => open({tab: 'watching', work: item.id})}>
-                            <span><strong>{item.title}</strong><small>{item.sources?.length ? item.sources.map(source => source.title).join('、') : '未添加应用来源'}</small></span>
+                            <span><strong>{item.title}</strong><small>{item.reading ? '一次性历史读取 · ' + item.reading.messages + ' 条' : item.sources?.length ? item.sources.map(source => source.title).join('、') : '未添加应用来源'}</small></span>
                             <small>{workStateLabel(item)}</small><Icon name="chevron"/>
                         </button></li>)}
                     </ul> : <Empty action={<button type="button" onClick={onAssistant}>打开私人助手</button>}>向私人助手交代一件事后，就可以在这里为它添加关注来源。</Empty>))}
@@ -134,7 +135,7 @@ function WatchDetail({id, models, open, onSettings, onChanged}: {
         </div>
         <Wait data={item} error={error} retry={refresh}/>
         {item && <>
-            <section className="activity-sources" aria-label="关注来源">
+            {!item.reading && <section className="activity-sources" aria-label="关注来源">
                 <header><h2>关注来源</h2>
                     {isOpen(item) && !editor && <button type="button" onClick={() => setEditor('new')}><Icon name="plus"/>添加来源</button>}
                 </header>
@@ -150,7 +151,7 @@ function WatchDetail({id, models, open, onSettings, onChanged}: {
                 {editor && <SourceEditor key={editor === 'new' ? 'new' : editor.threadId} item={item}
                     source={editor === 'new' ? undefined : editor} onSettings={onSettings} onClose={() => setEditor(undefined)}
                     onSaved={result => {update(result); setEditor(undefined);}} onFailure={refresh}/>}
-            </section>
+            </section>}
             <WorkCard item={item} model={modelFor(item, models)} update={update}/>
         </>}
     </>;
@@ -333,6 +334,9 @@ function RecordDetail({id, close, open, onChanged}: {id: string; close: () => vo
             <p className="activity-body">{item.text}</p>
             {item.threadId !== null && <>
                 <h2>{recordState(item)}</h2>
+                {!!item.retries && <p className="muted">模型重试了 {item.retries} 次</p>}
+                {item.reason && ['FAILED','INTERRUPTED'].includes(item.turnState) &&
+                    <p className="muted">{item.turnState === 'INTERRUPTED' ? '已中断，进度已保留' : '未完成'} · {reasons[item.reason] ?? item.reason}</p>}
                 {item.decisionText && <p className="activity-body">{item.decisionText}</p>}
                 {item.canAnswer && <ChannelQuestion item={item} key={item.turn} onAnswered={() => {
                     setData({...item, decision: null, decisionText: null, turnState: 'QUEUED', canAnswer: false});

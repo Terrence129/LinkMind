@@ -3,12 +3,12 @@ import {errorMessage, post} from './api';
 
 export type Grants = {connection: string; version: number; archiveRead: boolean; receiveReplies: boolean;
     canInitiate: boolean; mediaRead: boolean; directSend: boolean; recordMemory: boolean};
-export type ResourceAccess = {id: string; history: boolean; observeAll: boolean};
+export type ResourceAccess = {id: string; history: boolean; observeAll: boolean; ownerRequests: boolean};
 export type ChannelThread = {id: string; title: string; kind: 'direct' | 'group'; guidance: string; ownerLinked: boolean};
 export type ChannelStatus = {status: string; enabled: boolean; directoryStatus: 'LOADING' | 'READY' | 'PARTIAL' | 'UNAVAILABLE' | 'UNCONFIGURED';
-    permissions: Grants | null; overrides: ResourceAccess[]; account: string | null; threads: ChannelThread[]};
+    permissions: Grants | null; overrides: ResourceAccess[]; account: string | null; ownerSubject: string | null; threads: ChannelThread[]};
 export type ChannelRecord = {id: string; turn: string; text: string; decision: string | null; decisionText: string | null;
-    sendState: string | null; turnState: string; canAnswer: boolean; receivedAt: string; application: string; label: string;
+    reason?: string | null; retries?: number; sendState: string | null; turnState: string; canAnswer: boolean; receivedAt: string; application: string; label: string;
     threadId: string; threadTitle: string; threadKind: ChannelThread['kind']; workId: string | null; workTitle: string | null};
 
 const receipts: Record<string, string> = {
@@ -18,6 +18,17 @@ const receipts: Record<string, string> = {
 
 export function channelRecordStatus(item: ChannelRecord) {
     if (item.decision === 'ASK') return item.canAnswer ? '等待你的答复' : '请示已失效';
+    if (item.decision === 'PRIVATE') {
+        if (item.sendState) return '仅回本人私聊 · ' + (receipts[item.sendState] ?? '等待核对');
+        return ['FAILED','INTERRUPTED','CANCELLED'].includes(item.turnState) ? '私下处理未完成' : '已转交私人助手';
+    }
+    if (item.sendState && ['FAILED', 'INTERRUPTED'].includes(item.turnState)) {
+        const status = item.turnState === 'INTERRUPTED' ? '任务中断' : '任务未完成';
+        const delivery = item.sendState === 'ACCEPTED' ? '平台已接受提示消息'
+            : '进度通知' + (receipts[item.sendState] ?? '等待核对');
+        return status + ' · ' + delivery;
+    }
+    if (item.decision === 'OWNER' && item.sendState) return '回复原群 · ' + (receipts[item.sendState] ?? '等待核对');
     if (item.sendState) return receipts[item.sendState] ?? '等待核对';
     if (item.decision === 'OBSERVE') return '仅记录来件';
     if (item.decision === 'IGNORE') return '已略过';

@@ -38,7 +38,7 @@ export function WechatSettings({active, choice}: {active: boolean; choice?: Choi
 
     const grants = status?.permissions;
     const access = thread && (status?.overrides.find(value => value.id === thread.id)
-        ?? {id: thread.id, history: false, observeAll: false});
+        ?? {id: thread.id, history: false, observeAll: false, ownerRequests: false});
 
     async function change(path: string, body?: unknown) {
         if (!status || mutation.current) return;
@@ -73,6 +73,7 @@ export function WechatSettings({active, choice}: {active: boolean; choice?: Choi
                 <div className="settings-label">
                     <strong>连接微信账号</strong>
                     <small>{status?.account ? "Agent 账号 · " + status.account : "使用 Agent WeChat 当前登录的账号。"}</small>
+                    {status?.ownerSubject && <small style={{overflowWrap: 'anywhere'}}>已验证本人 · {status.ownerSubject}</small>}
                     <small role="status">{working ? '正在保存…' : status ? statuses[status.status] : loadError ? '暂时无法读取状态' : '正在读取微信状态…'}</small>
                     {status?.status !== 'UNCONFIGURED' && status && !status.enabled && !choice &&
                         <small>选择可用模型后即可开启连接。</small>}
@@ -87,7 +88,7 @@ export function WechatSettings({active, choice}: {active: boolean; choice?: Choi
             {grant('mediaRead', '读取媒体和文章', '限已授权的历史。允许读取附件信息、已缓存的文本和文章正文。')}
             {grant('receiveReplies', '接待新消息', '回复好友和群内真实点名。本人配对和事项另按各自范围生效。')}
             {grant('canInitiate', '主动联系好友和群', '允许助手提出对外操作，默认每次由你核对。')}
-            {grants.canInitiate && grant('directSend', '按本人指示直接发文字', '允许私人助手向该账号的好友和群发送文字、引用和点名，无需逐条审核。全体提醒、转发与附件仍需审核。')}
+            {grants.canInitiate && grant('directSend', '按本人指示直接发文字', '私人入口发起的文字、引用和点名无需逐条审核。本群内对你的直接答复不受此项影响。群里另行要求的主动发送、全体提醒、转发与附件仍需审核。')}
             {grant('recordMemory', '允许从群聊提炼记忆', '仅限符合记忆规则的群来信。单独查询历史不会触发提炼。')}
         </div>}
         {status?.enabled && grants?.canInitiate && <Upload key={grants.connection} connection={grants.connection}/>}
@@ -109,6 +110,11 @@ export function WechatSettings({active, choice}: {active: boolean; choice?: Choi
                     <Permission name="授权此会话读取历史" checked={access.history} disabled={working}
                         hint="允许私人助手及本会话按需回看此处记录。关闭后仍保留账号级授权。"
                         onChange={() => updateAccess({history: !access.history})}/>
+                    {thread.kind === 'group' && <Permission name="本人 @ 助手时直接在本群回复"
+                        checked={access.ownerRequests} disabled={working || !status.ownerSubject}
+                        hint={!status.ownerSubject ? '先在与 Agent 的好友私聊里完成本人配对。' :
+                            '本群可接待时，你本人 @ 助手可使用已授权的个人工具。回答会直接发到本群，包括你要求查看的邮件等私人内容，所有群成员可见。解绑后关闭。'}
+                        onChange={() => updateAccess({ownerRequests: !access.ownerRequests})}/>}
                     {thread.kind === 'group' && <Permission name="让关注事项接收普通群消息" checked={access.observeAll} disabled={working}
                         hint="仅对已关注本群的事项生效。未被点名时只观察。"
                         onChange={() => updateAccess({observeAll: !access.observeAll})}/>}
@@ -249,7 +255,7 @@ function WechatOwnerLink({thread, enabled, onChanged}: {thread: ChannelThread; e
             <div className="settings-label">
                 <strong>关联我的微信</strong>
                 <small>{thread.ownerLinked ? '已连接你的私人助手。对话、记忆和委托事项与网页同步。'
-                    : '关联后，这个私聊会接入你的私人助手，也会收到事项请示和结果。'}</small>
+                    : '关联后，助手能在群聊里识别你。这个私聊用于私人对话、请示和结果回送。'}</small>
             </div>
             {(enabled || thread.ownerLinked) && <button type="button" className={`settings-button${thread.ownerLinked ? ' danger' : ''}`}
                 disabled={saving} onClick={() => void changeLink()}>

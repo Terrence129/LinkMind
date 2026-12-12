@@ -2,7 +2,7 @@ import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {ReactNode, Ref} from 'react';
 import {api, errorMessage} from './api';
 import {usePolling} from './usePolling';
-import type {App, Change, Connection, Request, Snapshot} from './connector';
+import type {App, Change, Confirmation, Connection, Request, Snapshot} from './connector';
 import {dateTime, frequency, logStatus, requestTitle, status} from './connector';
 import {Icon} from './WorkspaceControls';
 import {Directory, Manage, ServiceMark, Setup} from './ConnectorSetup';
@@ -92,7 +92,7 @@ export function ConnectorRequests({conversationId, changed, onCount}: {
 function RequestCard({item, review}: {item: Request; review: () => void}) {
     return <article className="settings-card settings-row cx-request">
         <div className="settings-label">
-            <strong>{requestTitle[item.kind]} · {item.name}</strong>
+            <strong>{item.confirmation ? '服务请求确认' : requestTitle[item.kind]} · {item.name}</strong>
             <small>{item.reason}</small>
         </div>
         <button className="cx-button" onClick={review}>查看请求</button>
@@ -102,6 +102,9 @@ function RequestCard({item, review}: {item: Request; review: () => void}) {
 function Review({request, data, act, open}: {
     request: Request; data: Snapshot; act: (action: string, connection?: Connection) => void; open: (view: View) => void;
 }) {
+    const prompt = request.confirmation;
+    const promptTitle = useRef<HTMLHeadingElement>(null);
+    useLayoutEffect(() => { promptTitle.current?.focus(); }, [prompt?.id]);
     const connect = request.kind === 'CONNECT';
     const account = data.connections.find(item => item.id === request.connectionId);
     const matches = data.connections.filter(item => request.compatibleIds?.includes(item.id) && item.status !== 'INVALID');
@@ -154,7 +157,17 @@ function Review({request, data, act, open}: {
                 <button className={'settings-button' + (matches.length ? '' : ' ink')} onClick={() =>
                     open({page: 'add', requestId: request.id})}>{matches.length ? '连接另一账号' : '检查并连接'}</button>
             </div>
-        </> : <>
+        </> : prompt ? <section key={prompt.id} className="cx-confirmation" aria-labelledby="cx-confirmation-title">
+            <h3 id="cx-confirmation-title" ref={promptTitle} tabIndex={-1}>服务请求额外确认</h3>
+            <p>请核对上方账号、地址和参数。下方内容由外部服务提供。</p>
+            <pre dir="auto">{prompt.message}</pre>
+            <strong dir="auto">{prompt.question}</strong>
+            <div className="settings-actions">
+                <button type="button" className="settings-button" onClick={() => act('cancel')}>不允许</button>
+                <button type="button" className="settings-button ink" disabled={account?.status !== 'READY'}
+                    onClick={() => act('approve')}>仅允许本次</button>
+            </div>
+        </section> : <>
             {!account ? <p role="alert">该账号已断开，不能继续操作。</p> :
                 <p>{request.kind === 'WATCH' ? '确认后，助手会按上面的参数定期查询。可在应用连接中停止关注。' :
                     '确认后将向此账号的服务提交上述参数一次。如果超时，请先核对实际结果，避免重复提交。'}</p>}
@@ -283,12 +296,12 @@ export function Connectors({children, initialRequest, finish}: {
         else exit();
     }
 
-    async function submit(route: string, fields: object, done: (result: Change) => void) {
+    async function submit<T = Change>(route: string, fields: object, done: (result: T) => void) {
         if (inFlight.current) return;
         inFlight.current = true;
         setBusy(true); setProblem(''); setNotice('');
         try {
-            const result = await api<Change>(path + route, {method: 'POST', headers: {'Content-Type':'application/json'},
+            const result = await api<T>(path + route, {method: 'POST', headers: {'Content-Type':'application/json'},
                 body: JSON.stringify(fields)}, 60000);
             done(result);
         } catch (failure) {
@@ -316,8 +329,14 @@ export function Connectors({children, initialRequest, finish}: {
     }
     function act(action: string, connection?: Connection) {
         if (!request) return;
-        const fields = connection ? {connectionId: connection.id, version: connection.version} : {};
-        void submit('/requests/' + request.id + '/' + action, fields, () => {
+        const fields = connection ? {connectionId: connection.id, version: connection.version} :
+            {confirmationId: request.confirmation?.id};
+        void submit<{confirmation?: Confirmation}>('/requests/' + request.id + '/' + action, fields, result => {
+            if (result.confirmation) {
+                setData(previous => previous && {...previous, requests: previous.requests.map(item =>
+                    item.id === request.id ? {...item, confirmation: result.confirmation} : item)});
+                return;
+            }
             setData(previous => previous && {...previous, requests: previous.requests.filter(item => item.id !== request.id)});
             exit('已处理应用请求。');
         });
@@ -365,6 +384,21 @@ export function Connectors({children, initialRequest, finish}: {
                     {view.page === 'add' && <Setup connect={body => void submit('/connect', body, show)} app={view.app} request={request}/>}
                     {view.page === 'review' && request && <Review request={request} data={data} act={act} open={open}/>}
                     {view.page === 'detail' && !detail && <p role="status">此连接已断开或不可用。</p>}
+                    {home && data.delivery && <details className="settings-card settings-disclosure">
+                        <summary>默认收件邮箱{data.delivery.email && ' · 已设置'}</summary>
+                        <form key={data.delivery.revision} className="cx-stack" onSubmit={event => {
+                            event.preventDefault();
+                            const email = String(new FormData(event.currentTarget).get('email') ?? '').trim();
+                            void submit('/delivery-preference', {email, revision: data.delivery?.revision}, () =>
+                                setNotice(email ? '已保存收件偏好。' : '已清除收件偏好。'));
+                        }}>
+                            <label className="settings-row">收件邮箱
+                                <input type="email" name="email" maxLength={254} defaultValue={data.delivery.email}/>
+                            </label>
+                            <small>私人助手按需读取。此地址未验证归属，发信仍需核对。留空保存可清除。</small>
+                            <button type="submit" className="settings-button">保存收件偏好</button>
+                        </form>
+                    </details>}
                     {home && !data.connections.length && <p className="settings-card settings-empty">
                         还没有连接。选择「添加应用」，从目录选择服务或接入自定义服务。
                     </p>}

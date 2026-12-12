@@ -11,6 +11,7 @@ import {ActionMenu, Icon} from './WorkspaceControls';
 import {Activity, activityLocation, type ActivityLocation} from './Activity';
 import {usePolling} from './usePolling';
 import './styles.css';
+import {useReleases} from './Releases';
 import './activity.css';
 
 type Session = {owner: string};
@@ -125,6 +126,8 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
     const [main, setMain] = useState<Conversation | null>(null);
     const [conversations, setConversations] = useState<Conversation[]>([]);
     const [models, setModels] = useState<AvailableModel[]>([]);
+    const releases = useReleases();
+    const [releasePrompt, setReleasePrompt] = useState<string>();
     const [selected, setSelected] = useState(locationChat);
     const [activity, setActivity] = useState(activityLocation);
     const attention = usePolling<{pending: number}>('/activity/attention', true, 5000);
@@ -411,6 +414,7 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
                 </div>
             </nav>
             <footer className="sidebar-footer">
+                {releases.entry}
                 <div className="sidebar-footer-row">
                     <button type="button" className="nav-action settings-entry" aria-haspopup="dialog"
                         onClick={() => setSettingsSection('general')}><Icon name="gear"/>设置</button>
@@ -429,7 +433,8 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
             {error && <div className="workspace-error" role="alert">{error}</div>}
             {!current && !activity && <div className="workspace-loading" role="status">正在打开工作区…</div>}
             {current && <div className="workspace-chat" hidden={Boolean(activity)}>
-                <Chat key={current} conversationId={current} owner={owner} models={models}
+                <Chat key={current} releaseIntro={!activity && !mobileSidebar ? releases.intro : null}
+                    releasePrompt={main?.id === current ? releasePrompt : undefined} clearPrompt={() => setReleasePrompt(undefined)} conversationId={current} owner={owner} models={models}
                     onActivity={() => {setRevision(value => value + 1); attention.refresh();}}
                     navigate={navigate} focusMessage={focusMessage} focusRevision={focusRevision}
                     selectedModel={choices[current]} onSelectModel={selectModel} onModelContext={setChatModel}
@@ -441,6 +446,16 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
                 onChanged={attention.refresh} onSettings={() => setSettingsSection('connections')}
                 onAssistant={() => {if (main) navigate(main.id);}}/>}
         </main>
+        {releases.dialog(destination => {
+            setOverlayOpen(false);
+            if (destination === 'activity') openActivity({tab: 'pending'});
+            else setSettingsSection(destination);
+        }, text => {
+            if (main) {
+                setReleasePrompt(text);
+                navigate(main.id, null, true);
+            }
+        })}
         <HistorySearch shown={showSearch} open={navigate} close={() => setShowSearch(false)}
             create={() => void create()} settings={() => setSettingsSection('general')} revision={revision}
             conversations={main ? [main, ...conversations] : conversations}/>

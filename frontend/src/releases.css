@@ -1,0 +1,73 @@
+.release-entry { width:100%; margin-bottom:3px; }
+.release-entry span { margin-left:auto; font:12px var(--mono); color:var(--muted); }
+.release-entry i { width:6px; height:6px; border-radius:50%; background:var(--accent); }
+.release-intro { margin:24px 0 10px; padding:16px 20px; border:1px solid var(--hair); border-radius:16px;
+    background:linear-gradient(125deg, color-mix(in srgb, var(--accent) 6%,var(--bg)), var(--bg)); }
+.release-intro p { margin:6px 0; color:var(--soft); line-height:1.7; }
+.release-intro .icon-button { float:right; font-size:20px; }
+.release-link { background:none; border:0; color:var(--accent); padding:4px 0; font-weight:550; font-size:14px; }
+.release-link:hover { text-decoration:underline; }
+.release-dialog { width:min(1020px,94vw); height:min(830px,90dvh); max-width:100vw; max-height:100dvh;
+    color:var(--ink); background:var(--bg); padding:0; border:1px solid var(--line); border-radius:20px; box-shadow:var(--shadow); }
+.release-dialog::backdrop { background:var(--scrim); }
+.release-dialog.expanded { width:100vw; height:100dvh; border-radius:0; }
+.release-shell { height:100%; display:flex; flex-direction:column; }
+.release-shell > header { display:flex; align-items:center; padding:13px 18px 13px 24px; border-bottom:1px solid var(--hair); gap:8px; }
+.release-shell > header strong { font-size:18px; letter-spacing:-.03em; margin-right:auto; }
+.release-shell .icon-button { font-size:22px; }
+.release-switch { padding:3px; display:flex; background:var(--fill); border-radius:10px; margin-right:10px; }
+.release-switch button:not([class]) { background:none; border:0; font-size:13px; min-height:28px; padding:3px 12px; color:var(--muted); }
+.release-switch button[aria-pressed=true]:not([class]) { color:var(--ink); background:var(--raised); box-shadow:0 1px 3px #0002; font-weight:600; }
+.release-grid { display:grid; flex:1; min-height:0; grid-template-columns:230px minmax(0,1fr); }
+.release-grid nav { padding:22px 12px 16px; background:var(--side); border-right:1px solid var(--hair); overflow:auto; }
+.release-grid nav > select, .release-grid nav > input[type=search] { width:100%; margin-bottom:10px; font-size:13px; }
+.release-grid nav > select:only-of-type, .release-grid nav > select:nth-of-type(2) { display:none; }
+.release-list small { display:block; color:var(--muted); margin:0 10px 12px; font-size:12px; font-weight:550; }
+.release-list button:not([class]) { text-align:left; display:block; border:0; padding:9px 10px; width:100%; color:var(--soft); background:none; font-size:13px; }
+.release-list button[aria-current=true]:not([class]) { background:var(--fill-strong); color:var(--ink); font-weight:600; }
+.release-list b { font:600 15px var(--mono); }
+.release-list time { display:block; margin-top:4px; font-size:12px; font-weight:400; color:var(--muted); }
+.release-list em, .release-meta em { font:500 11px var(--sans); background:var(--fill-strong); color:var(--soft); padding:2px 6px; border-radius:5px; margin-left:10px; }
+.release-grid article { overflow:auto; scroll-behavior:auto; overscroll-behavior:contain; overflow-wrap:anywhere; line-height:1.85;
+    font-size:15px; padding:42px max(6%, (100% - 730px)/2) 68px; color:var(--soft); }
+.release-grid article:focus-visible { outline-offset:-3px; }
+.release-meta { font:500 13px var(--mono); color:var(--muted); }
+.release-meta span { margin:0 4px; }
+.release-grid h1, .release-grid h2, .release-grid h3 { color:var(--ink); line-height:1.45; letter-spacing:-.025em; }
+.release-grid h1 { font-size:clamp(24px,3.2vw,32px); margin:12px 0; }
+.release-grid h2 { font-size:20px; margin:30px 0 10px; border-top:1px solid var(--hair); padding-top:26px; }
+.release-grid h3 { font-size:17px; margin:24px 0 8px; }
+.release-grid p { margin:10px 0; }
+.release-grid .release-summary { font-size:16px; margin-bottom:15px; }
+.release-ask { display:inline-flex; align-items:center; gap:7px; font-size:13px; font-weight:550; border:1px solid var(--hair);
+    color:var(--ink); background:var(--raised); border-radius:24px; padding:6px 14px; }
+.release-ask:hover { background:var(--hover); }
+.release-ask svg { width:16px; height:16px; }
+.release-grid article :is(ul,ol) { padding-left:22px; }
+.release-grid li { margin-bottom:9px; }
+.release-grid code { font: .9em/1.65 var(--mono); }
+.release-grid :not(pre) > code { padding:2px 4px; background:var(--fill); border-radius:4px; }
+.release-table, .release-grid pre { overflow:auto; }
+.release-table table { border-collapse:collapse; font-size:14px; width:100%; }
+.release-table :is(th,td) { border-bottom:1px solid var(--hair); padding:8px; text-align:left; vertical-align:top; }
+.release-table th { background:var(--side); }
+.release-code { background:#0d1117; color:#e6edf3; border-radius:12px; overflow:hidden; margin:20px 0; }
+.release-code > div { display:flex; align-items:center; justify-content:space-between; padding:6px 16px; font:12px var(--mono); color:#b5bdca; background:#ffffff0d; }
+.release-code > div > button:not([class]) { padding:3px 6px; font-size:12px; min-height:24px; color:inherit; background:transparent; border-color:#ffffff40; }
+.release-code pre { margin:0; padding:16px; }
+.release-grid figure { margin:20px 0; border:1px solid var(--hair); border-radius:12px; overflow:hidden; }
+.release-grid figure img { width:100%; display:block; background:white; padding:16px; max-height:510px; object-fit:contain; }
+.release-grid details { padding:8px 14px; font-size:13px; cursor:pointer; }
+@media(max-width:720px) {
+    .release-dialog { width:100vw; height:100dvh; border:0; border-radius:0; }
+    .release-shell > header { padding:12px; gap:4px; }
+    .release-shell > header strong { font-size:16px; }
+    .release-switch { margin-right:0; }
+    .release-switch button:not([class]) { padding-inline:7px; font-size:12px; }
+    .release-shell .expand-release, .release-list { display:none; }
+    .release-grid { display:flex; flex-direction:column; }
+    .release-grid nav { flex:none; padding:10px 16px; display:grid; grid-template-columns:1fr 1fr; gap:6px; border:0; }
+    .release-grid nav > select:only-of-type, .release-grid nav > select:nth-of-type(2) { display:block; grid-column:1/-1; }
+    .release-grid nav > select, .release-grid nav > input[type=search] { margin-bottom:0; }
+    .release-grid article { padding:24px 20px 45px; flex:1; }
+}
