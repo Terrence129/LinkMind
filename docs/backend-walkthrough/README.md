@@ -2,7 +2,7 @@
 
 **从这里开始。** 先想象你在普通聊天里发出“帮我把这段话改短”。浏览器点了发送，数据库保存了消息，模型接收了输入，页面开始出现文字。这是四个不同的时刻。关掉浏览器、重复点击、模型断线，各自可能发生在两个时刻之间。这些时间差解释了后端为什么需要消息 ID、轮次、工具回执和可重放的事件。
 
-本导读以仓库 `backend/` 下的 45 个受版本控制的文件为范围。前五章按文件和源码顺序解释 28 个 Java 文件里的 462 个显式方法及构造方法，含接口、重载、内部类和匿名拦截器。第六章覆盖其余 17 个构建、配置、映射和迁移文件。Java 自动为 record 生成的访问器按字段名直接读，例如 `receipt.turnId()` 就是取出这份回执里的轮次 ID。
+先看[后端目录与职责](../backend-architecture.md#目录与配置)。追一条消息时，从 [session](../../backend/src/main/java/com/linkmind/conversation/session/) 进入 [turn](../../backend/src/main/java/com/linkmind/conversation/turn/)，再跟进 [agent](../../backend/src/main/java/com/linkmind/agent/) 的执行循环。需要确认材料来源时看 [conversation/context](../../backend/src/main/java/com/linkmind/conversation/context/)，要看最终交给模型的输入则读 [agent/context](../../backend/src/main/java/com/linkmind/agent/context/)。
 
 | 想弄懂什么 | 去哪一章 |
 | --- | --- |
@@ -35,7 +35,7 @@
 
 ### 2. 数据库先承诺“收到了”，浏览器拿到两个 ID
 
-`ConversationStore.submit` 锁定这段会话，查询这个 clientMessageId 是否出现过。第一次发送会分配消息序号，创建 QUEUED 轮次、冻结本轮配置，写用户消息及 message 事件。事务意味着这组写入一起成功或一起回滚。假设数据库已提交而浏览器没收到响应，原样重发得到原来的两个 ID；内容变了却沿用同一发送标识，会得到 409。
+`SessionService.submit` 锁定这段会话，查询这个 clientMessageId 是否出现过。第一次发送会分配消息序号，创建 QUEUED 轮次、冻结本轮配置，写用户消息及 message 事件。事务意味着这组写入一起成功或一起回滚。假设数据库已提交而浏览器没收到响应，原样重发得到原来的两个 ID；内容变了却沿用同一发送标识，会得到 409。
 
 ```json
 {
@@ -48,19 +48,19 @@ HTTP 202 表示后端接受了提交。用 messageId 定位那段文字，用 tu
 
 ### 3. 后台领到工作，模型才第一次看见这句话
 
-`ConversationScheduler.poll → ConversationStore.claim` 领取一轮，写执行者和租约。租约好比一份有到期时间的占用记录，进程退出后不会永远占着会话。事务提交后才开始后面的网络工作；模型慢慢生成时，页面可以继续提交请求。
+`ConversationScheduler.poll → TurnQueue.claim` 领取一轮，写执行者和租约。租约好比一份有到期时间的占用记录，进程退出后不会永远占着会话。事务提交后才开始后面的网络工作；模型慢慢生成时，页面可以继续提交请求。
 
 `run → ModelStep.decide → prepare → decision → ContextWindow.plan → startRequest → ModelClient.generate` 是首次模型调用的主线。prepare 取有权读取的历史和本次允许用的工具；plan 决定要不要压缩较早的完整轮次；startRequest 留下实际发送材料的记录；generate 才发起网络调用。该次请求获得接收确认后，后端标出哪些用户消息已经被模型接收。[执行器](04-execution.md#conversationexecutor) · [上下文规划器](04-execution.md#contextwindow) · [模型客户端](05-model.md#modelclient)
 
 ### 4. 文字一段段到，浏览器关页也能接着读
 
-供应商例如先返回“明早”，再返回“十点开会。”。协议解析器取出文字交给正文缓冲，第一段尽快写，后面的短段可以合并。`ConversationStore.delta` 在同一事务里更新助手消息并追加 delta 事件。更新消息是为了刷新时一次读回整段；另存事件是为了告诉正在看的页面“刚增加了哪几个字”。
+供应商例如先返回“明早”，再返回“十点开会。”。协议解析器取出文字交给正文缓冲，第一段尽快写，后面的短段可以合并。`ModelRequests.delta` 在同一事务里更新助手消息并追加 delta 事件。更新消息是为了刷新时一次读回整段；另存事件是为了告诉正在看的页面“刚增加了哪几个字”。
 
 浏览器订阅 `GET /api/turns/{轮次ID}/events` 时，读的是后端已经保存的事件。假设最后读到序号 7，重新连上可以从 7 之后继续；超过已清理范围会收到 409，需要重读快照。模型正常结束且没有后续输入时，finish 将轮次改为 COMPLETED 并保存 terminal 事件。已追平终态游标再订阅，接口返回 204。[增量缓冲](04-execution.md#streambuffer) · [订阅方法和错误处理](02-conversation.md#设置订阅和错误响应)
 
 ## 第二次读，给同一条路径加一道难题
 
-**你发完话又改了主意。** QUEUE 给新输入排独立轮；STEER 面向指定的运行轮，普通流可停止旧调用、带新要求再次决策，受支持的原生连接还可在同一连接里改向；INTERRUPT_AND_SEND 同时处理旧轮已显示的前缀与新输入。端点接受了改向请求，和后继响应确认接管新输入，是两个时间点。若这时进程掉线，V11 留下的待确认字段会影响能否恢复。[投递与事务](02-conversation.md#conversationstore) · [网络改向](05-model.md#modelclient) · [迁移 V11](../../backend/src/main/resources/db/migration/V11__native_steer_receipt.sql)
+**你发完话又改了主意。** QUEUE 给新输入排独立轮；STEER 面向指定的运行轮，普通流可停止旧调用、带新要求再次决策，受支持的原生连接还可在同一连接里改向；INTERRUPT_AND_SEND 同时处理旧轮已显示的前缀与新输入。端点接受了改向请求，和后继响应确认接管新输入，是两个时间点。若这时进程掉线，V11 留下的待确认字段会影响能否恢复。[投递与事务](02-conversation.md#会话事务) · [网络改向](05-model.md#modelclient) · [迁移 V11](../../backend/src/main/resources/db/migration/V11__native_steer_receipt.sql)
 
 **模型决定先查房间。** 只在启用房间验收工具、身份与授权均符合条件的场景读这条分支。下面用 Responses 的字段名展示最小片段，省略外层事件与其他请求字段。工具定义的 description 和 parameters 来自后端；call_id 和参数字符串来自模型；操作 ID、权限检查与实际回执由后端掌握。
 

@@ -1,29 +1,28 @@
 # LinkMind
 
-## Scope
+## 大道至简 · Simplicity first
 
-- Keep the frontend and Spring Boot backend independently buildable in one Git repository.
-- Stay within the request. Add frameworks, connector infrastructure, or packages only for a concrete need.
-- Keep secrets, private exports, databases, and transcripts out of Git. Commit safe defaults and environment-variable placeholders.
+Choose the simplest solution that fully meets current needs. Every added layer must solve a concrete problem.
 
-## Complete delivery
-
-- Describe the complete user outcome in plans, progress updates, and handoffs. Cover the end-to-end workflow, relevant edge cases, failure handling, and acceptance criteria for the agreed scope.
-- Organize implementation steps by dependency. Deliver the complete workflow within the agreed scope and verify it from the normal entry point before marking it complete.
+Organize code by capability. Keep related behavior, persistence and internal types together. Expose only what other packages need.
 
 ## Do not hardcode agent behavior
 
-- Let the model interpret the conversation and decide whether to answer, clarify, or propose an action. Avoid keyword or regex routing, prompt decision trees, and demo-specific branches.
-- Enforce identity, visibility, authorization, and execution rules in the backend using trusted context and structured state. Honor existing grants for in-scope memory updates. Model proposals cannot expand a grant.
-- Use demos as acceptance cases. With the same context and authorization, equivalent wording should produce equivalent behavior.
+- The model decides whether to answer, clarify or propose an action. No keyword or regex routing, prompt decision trees or demo-specific branches.
+- The backend enforces identity, visibility, permissions and execution from trusted state. Honor existing memory grants within scope. Model proposals cannot expand them.
+- Treat demos as acceptance tests. Equivalent wording should yield equivalent behavior under the same context and permissions.
 
-## Research and reuse
+## Keep the runtime business-agnostic
 
-- Investigate before recommending a design or asking the user. Start with named projects, otherwise consult established open-source implementations or primary sources. Check relevant code in `../reference/`.
-- Benchmark user-facing behavior against OpenAI Dots and, where relevant, other mainstream agents. Verify it through official documentation or reproducible interaction. Cite what users observe, what source code implements, and what that implies for LinkMind. Identify hosted-only features, examples, and remaining unknowns.
-- Prefer compatible code, libraries, or supported APIs. If adaptation is needed, explain the gap and label proposals and assumptions. Design from scratch only on explicit request. Ask only about unresolved choices requiring user judgment.
+- Run every session through the same turn loop. Keep tool names, business decisions, channel protocols and replay fixtures out of the loop.
+- Let each provider declare its context, tool contract and execution constraints. Recheck trusted inputs and permissions at dispatch. Preserve evidence through cancellation and recovery.
 
-## Project decisions
+## Design references
 
-- Read relevant sections of `docs/product-decisions.md` for scope, behavior, and demo acceptance, or `docs/backend-architecture.md` for backend boundaries, persistence, models, channels, and configuration. Read both when the task spans both.
-- Update the owning section only on a confirmed decision or requested documentation change. Label proposals and unverified results, and add a short changelog entry for material changes.
+- Start with named projects and relevant code in `../reference/`. Benchmark user-visible behavior against OpenAI Dots. Distinguish observed behavior, source evidence and LinkMind proposals.
+- Prefer reuse. Design from scratch only on explicit request.
+
+## Project boundaries
+
+- Keep the frontend and Spring Boot backend independently buildable in one repository.
+- [Product decisions](docs/product-decisions.md) govern scope, behavior and demo acceptance. [Backend architecture](docs/backend-architecture.md) governs implementation boundaries. Record only confirmed decisions or requested edits in the relevant document.

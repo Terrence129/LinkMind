@@ -36,6 +36,17 @@
 
 允许模型按需规划、反思、验证和分工。普通问答无需先做意图分类，也不强制每轮规划、检索、派 Worker 或再调一个模型判定完成。结构化控件可以直接表达用户选择，例如暂停指定事项。自然语言里的“先停一下”指向哪个对象，由模型结合上下文判断。
 
+### Keep the runtime business-agnostic
+
+运行时负责把一次执行安全地推进到可核对的结果。业务模块提供材料、能力和执行约束。新增工具、渠道或回放场景时，主循环、模型单步和调度代码应保持不变。模型仍然决定是否行动以及怎样组织答复。
+
+| 对象 | 归属和寿命 |
+| --- | --- |
+| Session | 独立历史、参与者和可见范围。主会话、普通聊天、Worker 和每个外部对话各有自己的会话 |
+| Input | 由真实入口确定来源、发送者、引用和去重标识。历史回补不触发回复 |
+| Turn | 在一个会话里消费输入，持有租约、预算、模型请求和执行回执。等待、取消和恢复均可追溯 |
+| Work | 跨轮次保留的委托、授权、唤醒与交付。不会随单次执行结束而自动完成 |
+
 ### 对标依据
 
 | 参照 | 可核验的行为或实现 | LinkMind 采用的判断 |
@@ -52,13 +63,14 @@
 
 ### 共享执行核心
 
-普通聊天 A、B 各有独立历史。私人助手主会话长期存在，可接下持续委托。每件委托有独立的 Worker 会话。三者共享执行机制，各自获得允许使用的上下文和能力。外部消息先经过渠道身份、来源和授权校验，历史回补只入库。当前微信边界见[外部交互](04-external-interactions.md)和[微信验收](04-wechat.md)。
+普通聊天 A、B 各有独立历史。私人助手主会话长期存在，可接下持续委托。每件委托有独立的 Worker 会话。三者共享执行机制，各自获得允许使用的上下文和能力。外部消息先经过渠道身份、来源和授权校验，历史回补只入库。当前微信边界见[外部交互](04-external-interactions.md)和[Channel 与微信接入](04-channel.md#微信接入现状)。
 
 ```mermaid
 flowchart TD
     A[普通聊天] --> Q[持久输入与轮次队列]
     B[私人主会话] --> Q
     C[事项 Worker] --> Q
+    D[外部目标会话] --> Q
     Q --> S[领取轮次并检查执行状态]
     S --> X[按当前授权组装上下文]
     X --> M[模型请求]
@@ -73,11 +85,11 @@ flowchart TD
     T -.->|接单事务成功| C
 ```
 
-[ConversationScheduler](../../backend/src/main/java/com/linkmind/agent/ConversationScheduler.java) 领取轮次、续租和回收失联任务。[ConversationExecutor.run](../../backend/src/main/java/com/linkmind/agent/ConversationExecutor.java) 根据模型响应、用户操作和可信状态推进轮次。[ModelStep](../../backend/src/main/java/com/linkmind/agent/ModelStep.java) 处理单步请求、流式输出、改向与有限重试。[ExecutionBudget](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java) 计量墙钟和用量，[RequestContext](../../backend/src/main/java/com/linkmind/agent/RequestContext.java) 组装请求，[ToolCallParser](../../backend/src/main/java/com/linkmind/agent/ToolCallParser.java) 校验完整参数并计算指纹，[ToolDispatcher](../../backend/src/main/java/com/linkmind/agent/ToolDispatcher.java) 依据执行约束派发。[ToolCapability](../../backend/src/main/java/com/linkmind/agent/ToolCapability.java) 把策略、执行函数和可选批处理绑定在一起。[RuntimeCapabilities](../../backend/src/main/java/com/linkmind/agent/RuntimeCapabilities.java) 注册记忆、事项、群通知、草稿和直接交付等能力。[ToolBindings](../../backend/src/main/java/com/linkmind/agent/ToolBindings.java) 查找唯一处理器，保留既有外部操作的派发与结算适配。模型决定是否调用，后端核验每次操作。
+[ConversationScheduler](../../backend/src/main/java/com/linkmind/agent/ConversationScheduler.java) 领取轮次、续租和回收失联任务。[ConversationExecutor.run](../../backend/src/main/java/com/linkmind/agent/ConversationExecutor.java) 根据模型响应、用户操作和可信状态推进轮次。[ModelStep](../../backend/src/main/java/com/linkmind/agent/ModelStep.java) 处理单步请求、流式输出、改向与有限重试。[ExecutionBudget](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java) 计量墙钟和用量，[RequestContext](../../backend/src/main/java/com/linkmind/agent/context/RequestContext.java) 组装请求，[ToolCallParser](../../backend/src/main/java/com/linkmind/agent/tool/ToolCallParser.java) 校验完整参数并计算指纹，[ToolDispatcher](../../backend/src/main/java/com/linkmind/agent/tool/ToolDispatcher.java) 依据执行约束派发。[AgentTool](../../backend/src/main/java/com/linkmind/agent/tool/AgentTool.java) 将本步可见的定义、策略、执行函数和批处理放在一起。[ToolRegistry](../../backend/src/main/java/com/linkmind/agent/tool/ToolRegistry.java) 绑定本步唯一的处理器，拒绝未声明的提议。各业务模块保留派发前授权检查与结算事务。
 
 ### 一条消息归入哪次执行
 
-从 [Web 提交入口](../../backend/src/main/java/com/linkmind/conversation/ConversationController.java#L128) 发送 `POST /api/conversations/{id}/turns`。身份由服务端会话确定。提交事务分配顺序、保存输入并返回归属，提交以后执行器才可请求模型。收到提交确认只说明消息已保存。
+从 [Web 提交入口](../../backend/src/main/java/com/linkmind/conversation/ConversationController.java#L157) 发送 `POST /api/conversations/{id}/turns`。身份由服务端会话确定。提交事务分配顺序、保存输入并返回归属，提交以后执行器才可请求模型。收到提交确认只说明消息已保存。
 
 | 标识 | 表示什么 | 不能混用的边界 |
 | --- | --- | --- |
@@ -88,7 +100,7 @@ flowchart TD
 | callId / operationId | 模型调用与本地操作记录 | 换调用 ID 不能绕过未知结果保护 |
 | workId / version | 跨轮存续的委托和当前版本 | 结束一个 Turn 不会自动完成或撤回委托 |
 
-当前 Java 内部的 `ConversationStore.Work` 是领取的轮次执行数据。文中“事项”专指有 `workId` 的长期委托。一个会话最多一个运行轮次，不同会话在执行槽内并行，给前台保留执行能力。
+领取轮次得到 `Turn`。文中“事项”专指有 `workId` 的长期委托。一个会话最多一个运行轮次，不同会话在执行槽内并行，给前台保留执行能力。
 
 ### 一次决策如何结束
 
@@ -179,9 +191,9 @@ flowchart LR
 4. **决定与执行。** 根据最新获准历史决定自然转述、提出问题或说明无需动作的依据。明确的逐字要求由后端按指定原文核验。草稿和评估任务无发送权限。派发前复核最新输入、指令版本、目标、授权和事项状态。发生相关变化时重新判断，不能继续发旧稿。
 5. **结算与续聊。** 将目标轮次、操作 ID、实际成稿及可得平台证据关联到指令。对话历史区分草稿、待核对和实际发出内容。把可见结果回传原发起方，必要时更新关联事项。发起轮已结束也能查回结果，回传不能被当成新外发命令。等待外部或本人答复时释放执行资源。
 
-**实现入口。** [查群与提议](../../backend/src/main/java/com/linkmind/conversation/NoticeTools.java) → [本人核对与入队](../../backend/src/main/java/com/linkmind/conversation/NoticeService.java) → [群会话上下文](../../backend/src/main/java/com/linkmind/conversation/ConversationContext.java) → [派发和回查](../../backend/src/main/java/com/linkmind/channel/WechatChannel.java)。提议使用来源消息和目标去重。本人核对前不生成群轮次。每次入队保留独立轮次和指令版本。目标会话不能自行取得新一轮主动发送权限。详情及异常路径见[微信专项](04-wechat.md#从私人助手主动通知微信群)。
+**实现入口。** [查群与提议](../../backend/src/main/java/com/linkmind/conversation/notice/NoticeTools.java) → [本人核对与入队](../../backend/src/main/java/com/linkmind/conversation/notice/NoticeService.java) → [群会话上下文](../../backend/src/main/java/com/linkmind/conversation/context/ConversationContext.java) → [派发和回查](../../backend/src/main/java/com/linkmind/channel/wechat/WechatChannel.java)。提议使用来源消息和目标去重。本人核对前不生成群轮次。每次入队保留独立轮次和指令版本。目标会话不能自行取得新一轮主动发送权限。详情及异常路径见[微信专项](04-channel.md#从私人助手主动通知微信群)。
 
-内部指令、本人答复、外部来信、经授权的事件或定时唤醒都要保留真实来源。自然语言内容不能把一种来源升级成另一种。可复用 [Superagent 投递前复查](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/executor/dsh.ts#L329-L343) 的稳定输入 ID 和临投递校验。LinkMind 还要在对外派发时检查实际读者与执行权。[通知全流程和竞争处理](04-external-interactions.md#主动通知怎样进入目标会话) · [微信现状与缺口](04-wechat.md#从私人助手主动通知微信群)
+内部指令、本人答复、外部来信、经授权的事件或定时唤醒都要保留真实来源。自然语言内容不能把一种来源升级成另一种。可复用 [Superagent 投递前复查](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/executor/dsh.ts#L329-L343) 的稳定输入 ID 和临投递校验。LinkMind 还要在对外派发时检查实际读者与执行权。[通知全流程和竞争处理](04-external-interactions.md#主动通知怎样进入目标会话) · [微信现状与缺口](04-channel.md#从私人助手主动通知微信群)
 
 ### 模型此刻需要知道什么
 
@@ -196,13 +208,19 @@ flowchart LR
 | 主题知识、详细修订、旧对话、其他事项 | 暴露可用的查询入口，模型按需要获取获准片段 | 每次寒暄都搜索记忆或附带全部历史事项 |
 | 可用工具 | 根据入口、模型能力和真实授权提供契约 | 按输入关键词预选业务工具，或把工具可见当成执行许可 |
 
-**现状。** [ConversationContext](../../backend/src/main/java/com/linkmind/conversation/ConversationContext.java) 在准备模型步骤的事务内取得受众、角色说明和背景，助手私聊与普通私聊可使用本人背景，Worker 与外部会话不继承。新决策重新准备，派发前再查授权。主助手默认看到当前授权版本下最多六件开放事项，优先展示有待答问题的事项，长问题截取前 180 个字符并标注截断。模型可以用 [search_work](../../backend/src/main/java/com/linkmind/conversation/WorkSearch.java) 按标题或目标查找，也可传空查询分页浏览，每页最多 12 件，含已完成项。需要详情时用 read_work。此限制只作用于自动附加的事项清单，不会删除对话历史。
+**现状。** [ConversationContext](../../backend/src/main/java/com/linkmind/conversation/context/ConversationContext.java) 在准备模型步骤的事务内取得受众、角色说明和背景，助手私聊与普通私聊可使用本人背景，Worker 与外部会话不继承。新决策重新准备，派发前再查授权。主助手默认看到当前授权版本下最多六件开放事项，优先展示有待答问题的事项，长问题截取前 180 个字符并标注截断。模型可以用 [search_work](../../backend/src/main/java/com/linkmind/conversation/work/WorkSearch.java) 按标题或目标查找，也可传空查询分页浏览，每页最多 12 件，含已完成项。需要详情时用 read_work。此限制只作用于自动附加的事项清单，不会删除对话历史。
 
-**提示词审查。** 保留职责、工具用途、证据含义及不确定性处理。现有主助手提示倾向为相似的新委托分别接单。目标是让模型结合已有事项和上下文区分强调、修改和独立委托。相同文字既可能是引用，也可能被用户明确采纳。后端仅从可信来源确定发言者与授权。已有授权内的记忆更新沿用原范围，模型提议不能扩大范围。详见[记忆设计](01-memory.md)。
+**提示词审查。** 保留职责、工具用途、证据含义及不确定性处理。模型结合已有事项和上下文区分强调、修改和独立委托。相同文字既可能是引用，也可能被用户明确采纳。后端仅从可信来源确定发言者与授权。已有授权内的记忆更新沿用原范围，模型提议不能扩大范围。详见[记忆设计](01-memory.md)。
+
+### 一步内哪些材料可以复用
+
+身份与场合、近期历史、获准的私人背景、事项要求、渠道环境、工具回执及定义按来源独立供给。目标会话收到指令后以自己的身份和历史重新组装。来源只能补充本次允许使用的材料，不能把来源会话的权限一起传过去。
+
+每个模型步骤记录可见消息标识、来源及授权版本和最终发出的工具定义。[输入快照](../../backend/src/main/java/com/linkmind/conversation/context/InputGuard.java#L50) 在内存中保留本次所用消息的标识、来源轮次、顺序、角色和正文摘要。[ModelRequests](../../backend/src/main/java/com/linkmind/conversation/turn/ModelRequests.java) 与工具共用[可见性查询](../../backend/src/main/resources/com/linkmind/conversation/ConversationMapper.xml)，数据库只返回校验结果。请求前与派发时用数据库当前事实检查旧输入是否仍然有效，避免每个工具都把整段历史正文读回 Java。记忆修订或撤回、受众变化、渠道资料失效以及用户改向都须保留原有拦截语义。跨步重新取材，前一步的快照不能替代授权。
 
 ### 长历史和模型切换
 
-每次请求，包括工具续接，都要重新组装。[ContextWindow](../../backend/src/main/java/com/linkmind/agent/ContextWindow.java) 按实际路由估算正文、工具定义和协议开销，预留输出与余量。容量未知时明确配置缺口，不能任意假设窗口大小。
+每次请求，包括工具续接，都要重新组装。[ContextWindow](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java) 按实际路由估算正文、工具定义和协议开销，预留输出与余量。容量未知时明确配置缺口，不能任意假设窗口大小。
 
 1. 先保留最新要求、关键约束、未闭合调用与结果配对。只压缩已闭合的早期范围。摘要是派生材料，不能单独授予权限。
 2. 摘要使用获准路由、无工具请求，记录来源区间、指纹、访问版本、受众、模型及用量。发布前和模型派发前重新核对。来源修改、撤回或受众变化时排除失效摘要及依赖内容。
@@ -216,9 +234,11 @@ flowchart LR
 
 ### 新增一个工具，需要改哪里
 
-**本地工具。** 有界查询实现 [LocalReadTool](../../backend/src/main/java/com/linkmind/conversation/LocalReadTool.java)，需要在同一数据库事务内写入的能力实现 [LocalTool](../../backend/src/main/java/com/linkmind/conversation/LocalTool.java)。业务模块提供 Spring 组件、定义、可用范围、执行和测试。主循环无需添加工具名判断。写入须单独调用，账号锁先于主会话和 Worker 锁。两类工具都不能在持锁期间请求网络。
+**共同入口。** 实现 `AgentTool.Provider` 或在业务组件中声明同类型的 Spring Bean。每个会话按可信范围生成自己的工具快照。最终发给模型的列表还会受摘要与剩余预算限制。若模型提出列表之外的名字，记录 TOOL_NOT_DECLARED，不尝试其他处理器。[ChannelCapabilities](../../backend/src/main/java/com/linkmind/conversation/channel/ChannelCapabilities.java)、[ConnectorCapabilities](../../backend/src/main/java/com/linkmind/connector/execution/ConnectorCapabilities.java) 和 [WorkTools](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java) 分别提供渠道、应用连接和事项工具。[RoomTools](../../backend/src/main/java/com/linkmind/replay/RoomTools.java) 只在 replay 或 model-integration 模式加载。
 
-[注册表](../../backend/src/main/java/com/linkmind/conversation/LocalToolRegistry.java) 检查重名和可用范围。派发时重新核对身份、入口、输入、授权版本和本步实际声明的完整定义。例如 search_work 的查询与偏移量来自模型，主会话和所有者来自服务端。get_agent_profile 按真实读者筛选资料，当前模型来自本轮配置。跨事务的网络操作和需要成批处理的写入保留各自的派发、结算与恢复规则。参见[从请求到回执](../backend-walkthrough/02-conversation.md#本地能力与记忆)。
+**本地工具。** 有界查询实现 [LocalReadTool](../../backend/src/main/java/com/linkmind/conversation/tool/LocalReadTool.java)，需要在同一数据库事务内写入的能力实现 [LocalTool](../../backend/src/main/java/com/linkmind/conversation/tool/LocalTool.java)。业务模块提供 Spring 组件、定义、可用范围、执行和测试。主循环无需添加工具名判断。写入须单独调用，账号锁先于主会话和 Worker 锁。两类工具都不能在持锁期间请求网络。
+
+[注册表](../../backend/src/main/java/com/linkmind/agent/tool/ToolRegistry.java) 检查重名和可用范围。派发时重新核对身份、入口、输入、授权版本和本步实际声明的完整定义。例如 search_work 的查询与偏移量来自模型，主会话和所有者来自服务端。get_agent_profile 按真实读者筛选资料，当前模型来自本轮配置。跨事务的网络操作和需要成批处理的写入保留各自的派发、结算与恢复规则。参见[从请求到回执](../backend-walkthrough/02-conversation.md#本地能力与记忆)。
 
 | 契约 | 能力模块负责 | Runtime 与可信后端负责 |
 | --- | --- | --- |
@@ -258,7 +278,7 @@ flowchart LR
 | 已派发，回执丢失 | 结果待核对 | 通过原操作或外部记录查证，禁止自动等价重发 |
 | 渠道返回成功 | 仅声明回执能证明的送达层级 | 对方收到、已读或业务目标达成需要相应证据 |
 
-[导入回执](../../backend/src/main/java/com/linkmind/conversation/MemoryOperations.java)允许外层操作成功而内部任务仍在处理甚至已失败。Runtime 将回执送回模型，要求按证据说明状态并处理用户的其他要求。
+[导入回执](../../backend/src/main/java/com/linkmind/conversation/memory/MemoryOperations.java)允许外层操作成功而内部任务仍在处理甚至已失败。Runtime 将回执送回模型，要求按证据说明状态并处理用户的其他要求。
 
 ### 派发和回填
 
@@ -271,9 +291,9 @@ flowchart LR
 | 当前路径 | 要保留的能力 | 调整建议与反例 |
 | --- | --- | --- |
 | 导入、查进度和停止的回执返回模型 | 导入后立即反馈、可停止和查看实际结果 | 验收“记下来并分析”，只有确认语算失败，处理中不能说已全部记住 |
-| [forgetCommands](../../backend/src/main/java/com/linkmind/agent/RuntimeCapabilities.java) 注册相邻 memory_forget 的批处理 | 一批遗忘操作的一致性和逐项结果 | 由记忆模块声明批处理，混合其他操作时不越序、不丢回执 |
-| [SelectedDraftCommand](../../backend/src/main/java/com/linkmind/agent/SelectedDraftCommand.java) 可在模型停止后补做草稿 | 用户明确指定的选段和受众 | 明确的界面命令独立处理并去重。自然语言里的讨论、引用、取消不能误生成或发送 |
-| [最后一步](../../backend/src/main/java/com/linkmind/agent/ToolDispatcher.java) 仅声明能直接交付或原子收尾的工具 | 资源耗尽时不启动无法收尾的新工作 | 依据是否仍需模型续接、是否能原子提交决定。最后一步已具备合法完整的事项报告时允许提交，不能绕过授权、取消和硬截止时间 |
+| [memoryCapabilities](../../backend/src/main/java/com/linkmind/conversation/memory/MemoryTools.java#L178) 注册相邻 memory_forget 的批处理 | 一批遗忘操作的一致性和逐项结果 | 混合其他操作时不越序、不丢回执 |
+| [SelectedDraftCommand](../../backend/src/main/java/com/linkmind/conversation/memory/SelectedDraftCommand.java) 可在模型停止后补做草稿 | 用户明确指定的选段和受众 | 明确的界面命令独立处理并去重。自然语言里的讨论、引用、取消不能误生成或发送 |
+| [最后一步](../../backend/src/main/java/com/linkmind/agent/tool/ToolDispatcher.java) 仅声明能直接交付或原子收尾的工具 | 资源耗尽时不启动无法收尾的新工作 | 依据是否仍需模型续接、是否能原子提交决定。最后一步已具备合法完整的事项报告时允许提交，不能绕过授权、取消和硬截止时间 |
 
 ## 4 Agent Autonomy
 
@@ -348,9 +368,9 @@ flowchart LR
 | 汇报 | report_work_update 发布阶段进展，持续委托保持开放。report_work 提交结果，仍有待处理轮次时不能提前关单。hand_back_work_input 将超出委托范围的定向输入交回主助手 |
 | 交付 | 事项变化与可见结果共同提交，页面从授权后的记录读取。推送前重启仍可找回同一份结果。外部通知另查渠道回执，不能用站内发布证明外部送达 |
 
-[工具定义](../../backend/src/main/java/com/linkmind/conversation/WorkTools.java) · [接单与报告](../../backend/src/main/java/com/linkmind/conversation/WorkService.java) · [事项卡片](../../frontend/src/WorkItems.tsx)
+[工具定义](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java) · [接单与报告](../../backend/src/main/java/com/linkmind/conversation/work/WorkService.java) · [事项卡片](../../frontend/src/WorkItems.tsx)
 
-[WorkWakeups](../../backend/src/main/java/com/linkmind/conversation/WorkWakeups.java) 从持久记录领取到期事件和通知结果。到期事件消费、事项输入去重和排队在同一事务中提交。结果按指令 ID 和状态回传，有待答问题时先保留事件。未知状态可以后续更新为已接受，不能重新触发原发送。执行中断保留原有手动恢复入口，不自动重做副作用。
+[WorkWakeups](../../backend/src/main/java/com/linkmind/conversation/work/WorkWakeups.java) 从持久记录领取到期事件和通知结果。到期事件消费、事项输入去重和排队在同一事务中提交。结果按指令 ID 和状态回传，有待答问题时先保留事件。未知状态可以后续更新为已接受，不能重新触发原发送。执行中断保留原有手动恢复入口，不自动重做副作用。
 
 **建议。** 需要主助手协调的变化保留可查询、可去重的进展，模型结合用户约定判断是否主动说明。普通工具增量不逐条唤醒主模型。用户要求“只在需要决定时提醒”，日常进展仍能在事项查看。定时唤醒、主动调查与真实渠道能力须按各自接入证据验收，不能从一次受控事件推定已具备。
 
@@ -364,11 +384,11 @@ flowchart LR
 | 撤回 | 阻止后续领取、未派发操作和过期交付。已发生的外部效果继续核对，不承诺撤销 |
 | 崩溃恢复 | 读取事项、当前轮次、待答问题、已登记输入和操作回执，区分等待与失联。恢复不得重新执行已确认的外部操作 |
 
-[控制接口](../../backend/src/main/java/com/linkmind/conversation/ConversationController.java#L209) 对应事项 ID、版本、操作 ID 和动作。涉及主会话及 Worker 的事务采用一致锁顺序。旧版本冲突时先读回当前状态，不能把旧指令静默应用到另一轮。甲与乙的输入、预算、思考、报告和终态相互隔离。
+[控制接口](../../backend/src/main/java/com/linkmind/conversation/ConversationController.java#L238) 对应事项 ID、版本、操作 ID 和动作。涉及主会话及 Worker 的事务采用一致锁顺序。旧版本冲突时先读回当前状态，不能把旧指令静默应用到另一轮。甲与乙的输入、预算、思考、报告和终态相互隔离。
 
 ### Worker 写完正文却没有提交报告
 
-**现状。** [finish](../../backend/src/main/java/com/linkmind/conversation/ConversationStore.java) 处理 Worker 正常结束的正文时，如果事项仍为 ACTIVE 且没有其他运行或排队轮次，保留正文并将本轮标为 INTERRUPTED，原因是 WORK_REPORT_MISSING。[事项卡片](../../frontend/src/WorkItems.tsx) 显示“执行已结束，尚未提交结果”，可继续原事项。主助手能看到原因。只有正式提交才产生交付，异常、停止和撤回保留各自原因。
+**现状。** [finish](../../backend/src/main/java/com/linkmind/conversation/turn/TurnCompletion.java) 处理 Worker 正常结束的正文时，如果事项仍为 ACTIVE 且没有其他运行或排队轮次，保留正文并将本轮标为 INTERRUPTED，原因是 WORK_REPORT_MISSING。[事项卡片](../../frontend/src/WorkItems.tsx) 显示“执行已结束，尚未提交结果”，可继续原事项。主助手能看到原因。只有正式提交才产生交付，异常、停止和撤回保留各自原因。
 
 **目标。** 借鉴 [Superagent 对缺失报告的处理](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/executor/dsh.ts#L655-L671)，最后一轮结束时检查是否还有实际执行者、后继输入、有效等待或已提交报告。仅凭 ACTIVE 和 COMPLETED 两个字段不足以断言失联。
 
@@ -430,7 +450,7 @@ flowchart LR
 | 在途交互与事项 | `--inflight`、`--delivery`，再用各自的 `-live` 版本 | 初始请求、输入实际纳入点、工具配对、目标轮次、版本和唯一交付。分别记录纯思考、已有正文和工具在途 |
 | 模型与上下文 | `--catalog`、`--live`、`--compact-live` | 路由、档位、压缩来源、切换前后可见材料、实际回答、用量和失败原因 |
 | 记忆与复合目标 | `--memory`、`--memory-live`、`--memory-quality-live`，另回放本章复合请求 | 当前授权、来源、实际导入范围、清单完整性、纠正是否生效，逐项记录遗漏 |
-| 真实渠道 | [模拟微信回放](../../scripts/replay-wechat.py)与[普通微信群](04-wechat.md)分开验收 | 原群、实际发送身份、外部回执、撤权和重复事件。真实模型加模拟渠道只能证明模型与受控链路 |
+| 真实渠道 | [模拟微信回放](../../scripts/replay-wechat.py)与[普通微信群](04-channel.md#真实微信群验收)分开验收 | 原群、实际发送身份、外部回执、撤权和重复事件。真实模型加模拟渠道只能证明模型与受控链路 |
 
 **如何判分。** 确定性协议断言次数、归属、顺序和终态。模型行为按目标满足、事实准确、约束遵守、纠错及必要澄清逐项评审。保留失败和未验证样本，列出缺失证据。权限泄漏、重复副作用、谎报完成或遗漏明确要求都要单独报告，不能被平均分掩盖。
 
@@ -438,7 +458,18 @@ flowchart LR
 
 **调整依赖。** 先以现有入口记录对照结果，明确轮次、工具和事项各自能证明的状态。工具回执和上下文边界明确后，再从循环里移出具体业务分支，接入通用反馈和 Worker 收尾。每次变更用相同案例及保留题复验。保留已有双模型、停止、恢复和隔离能力，最终以用户从提交到拿到结果的完整路径验收。
 
+### 运行时边界验收
+
+1. 新增一个此前不存在的工具和一个上下文来源，仅注册业务组件。检查请求实际可见的定义、执行和逐项回执。重名、未声明、定义变化、越权均不得调用原处理器或回退到测试工具。
+2. 同一轮混合并行读、顺序写、相邻批处理、要求单独调用的操作与末步交付。核对顺序、原子性、预算以及断线恢复后的回执，已派发但结果不明时不能盲重发。
+3. 用长历史和多次工具调用核对数据库读取。每步只装载一次可见历史正文。请求和派发之间撤权、失效引用或追加纠正，确认旧提议被拦截，重新组装后看不到无权材料。
+4. 普通聊天、私人助手、事项唤醒、外部来信和跨会话指令经过同一执行循环。目标群按自己的语境组织通知，来源会话只拿到允许回传的证据。模拟渠道与本人真实群验证分别记录。
+
 ### 本轮实现验证
+
+- 2026-12-12　完成本次边界调整后，从浏览器向真实模型提交随机合成题。首次 Flash 复合题答对 147，但多写了原数 49，严格格式计分未通过。回放改为汇总各题的答案错误，保留原断言和预算上限。重新运行的 DeepSeek Flash 五题均通过。GPT-6.1 Terra high 仅跑一次复合题，先核实模型再回答，两次请求共 4,322 个输入 token、63 个输出 token。样本有限，不能推断长期稳定性。
+- 随后收紧了输入快照和工具定义校验，用本地回放复验，未追加真实模型调用。[数据库回归](../../backend/src/test/java/com/linkmind/conversation/context/InputGuardDatabaseTest.java) 写入 200 条消息，验证摘要前缀、输入截止点、增量改向和原文变更。修改末条消息后，引用它的请求失效，前 100 条的摘要仍有效。[工具分派测试](../../backend/src/test/java/com/linkmind/agent/tool/ToolDispatcherTest.java) 覆盖模型请求发出后提供方修改参数定义的情况。尚未测量端到端延迟收益。
+- 使用本机模拟渠道验证指令、审核、私下请示、撤权、结果不明、目标群语境和 Worker 回传。应用连接使用本机模拟服务验证授权、回执、断开和事项唤醒。未向真实微信发送消息。
 
 - 2026-12-12 执行循环拆分后，用 `LINKMIND_REPLAY_CASE=runtime-eval` 和 `--live` 经浏览器提交合成问题。DeepSeek Flash 通过直接回答、引用隔离、复合要求、英文改述、纠正五例，共八次请求。GPT-6.1 Terra high 仅跑复合要求一例，先查当前模型再给出结果，两次请求共 3,963 个输入 token 和 65 个输出 token。样本只证明这次短任务的结果。Channel 接入及后续事务精简后，使用双协议夹具重跑十例，并用模拟渠道复查群通知，未追加真实模型费用。
 
@@ -456,9 +487,11 @@ flowchart LR
 | 模拟通知 | `python3 scripts/replay-wechat.py --notices --browser`。仅连接本机模拟渠道，检查手机宽度下的审批、请示、原文、草稿、群语境、回执与 Worker 回传 |
 | 受控泛化回放 | `LINKMIND_REPLAY_CASE=runtime-eval ./scripts/run-conversation-replay.sh --tools`。使用随机数量和两种协议验证评分逻辑，预设模型行为不能用作真实模型成绩 |
 | 本人实测模型 | 在本机为回放进程提供两家 API 密钥，运行 `LINKMIND_OPENAI_MODEL=gpt-6.1-terra LINKMIND_DEEPSEEK_MODEL=deepseek-flash LINKMIND_REPLAY_CASE=runtime-eval ./scripts/run-conversation-replay.sh --live`。Flash 运行五题，Terra high 默认只跑 compound 一题，每轮最多两步、每次输出上限 1024 token。可用 `LINKMIND_TERRA_CASE` 选择 direct、quoted、compound、paraphrase 或 correction 中的一题。额度限制不保证实际账单金额 |
-| 本人实测微信 | 按[真实微信群验收](04-wechat.md#主动通知与跨会话验收)从私人助手开始，分别核对群内实收与平台记录 |
+| 本人实测微信 | 按[真实微信群验收](04-channel.md#主动通知与跨会话验收)从私人助手开始，分别核对群内实收与平台记录 |
 
 ## 变更记录
+
+- 2026-12-12　统一会话、输入、轮次与事项的语义，补齐业务能力注册、上下文快照和运行时边界验收。
 
 - 2026-12-12　分离轮次调度、主循环和单步请求。统一事务内读写工具的声明与校验，事项和记忆操作分别由 WorkService 和 MemoryOperations 处理。
 

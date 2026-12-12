@@ -66,10 +66,10 @@ flowchart TD
 
 | 问题 | 当前源码可以确认的行为 | 本次需要验证或增加的能力 |
 | --- | --- | --- |
-| 记住我 | [对话模型](../../backend/src/main/java/com/linkmind/agent/RequestContext.java)处理明确变更；[完成轮次](../../backend/src/main/java/com/linkmind/conversation/ConversationStore.java)可触发[后台提炼](../../backend/src/main/java/com/linkmind/memory/dreaming/DreamingWorker.java#L35)。 | 无需明确保存也能跨多次交流形成可解释的认识。测说完立即换会话和稍后换会话两种结果。 |
-| 了解一件事 | [Organizer](../../backend/src/main/java/com/linkmind/memory/dreaming/MemoryOrganizer.java#L62)分开处理等义归并和单条修订的主题、检索提示与背景级别。 | 验证同名主题区分、关系和变化原因，以及主题拆分后各自的出处。 |
-| 想起与审阅 | [读取工具](../../backend/src/main/java/com/linkmind/conversation/MemoryTools.java#L24)提供搜索、点读和清单。[查询](../../backend/src/main/resources/com/linkmind/memory/MemoryMapper.xml#L66)按当前适用修订分页。 | 验证隐含约束、主题发现和可纠正的整体概述。当前清单每页最多 12 条，不能代表全部可回查经历。 |
-| 接续委托 | [对话编排](../../backend/src/main/java/com/linkmind/conversation/ConversationStore.java)与[受众草稿](../../backend/src/main/java/com/linkmind/memory/draft/AudienceDraft.java)提供接入点。 | 提醒过期、跨应用身份、真实读者、委托及发送结果均需单独验收。 |
+| 记住我 | [记忆工具](../../backend/src/main/java/com/linkmind/conversation/memory/MemoryOperations.java)处理明确变更；[完成轮次](../../backend/src/main/java/com/linkmind/conversation/turn/TurnCompletion.java)可触发[后台提炼](../../backend/src/main/java/com/linkmind/memory/dreaming/DreamingWorker.java#L35)。 | 无需明确保存也能跨多次交流形成可解释的认识。测说完立即换会话和稍后换会话两种结果。 |
+| 了解一件事 | [MemoryOrganizer.choose](../../backend/src/main/java/com/linkmind/memory/dreaming/MemoryOrganizer.java#L94)分开处理等义归并和单条修订的主题、检索提示与背景级别。 | 验证同名主题区分、关系和变化原因，以及主题拆分后各自的出处。 |
+| 想起与审阅 | [读取工具](../../backend/src/main/java/com/linkmind/conversation/memory/MemoryTools.java#L25)提供搜索、点读和清单。[查询](../../backend/src/main/resources/com/linkmind/memory/MemoryMapper.xml#L66)按当前适用修订分页。 | 验证隐含约束、主题发现和可纠正的整体概述。当前清单每页最多 12 条，不能代表全部可回查经历。 |
+| 接续委托 | [事项收件与唤醒](../../backend/src/main/java/com/linkmind/conversation/work/WorkInbox.java)与[受众草稿](../../backend/src/main/java/com/linkmind/memory/draft/AudienceDraft.java)提供接入点。 | 提醒过期、跨应用身份、真实读者、委托及发送结果均需单独验收。 |
 
 ## 1. 怎样定义和持久化一条记忆
 
@@ -111,7 +111,7 @@ flowchart TD
 
 **跟进。** 已有授权内可更新分工和进展，群友不能替本人修改偏好。只有受托事项才持续关注。时地可对接，录播需本人决定。取消录播就撤下过期待办，若用户正在答复则告知变化。重复事件不重复提醒或发送。断连标明未覆盖时段，恢复先核对缺口和回执。记忆纠正不会自动修改已发邀请或日程。
 
-[外部协作](04-external-interactions.md)负责连接与关注范围，[对话与任务](02-agent-runtime.md)负责接单、恢复和回执。记忆提供相关背景与出处。工作会话只获得该事项获准的材料，不能继承主会话全部私聊。模拟群只验证受控协作。真实微信的收发另按[普通微信群验收](04-wechat.md#真实微信群验收)取证。
+[外部协作](04-external-interactions.md)负责连接与关注范围，[对话与任务](02-agent-runtime.md)负责接单、恢复和回执。记忆提供相关背景与出处。工作会话只获得该事项获准的材料，不能继承主会话全部私聊。模拟群只验证受控协作。真实微信的收发另按[普通微信群验收](04-channel.md#真实微信群验收)取证。
 
 ## 3. 怎样新增、确认和纠正记忆
 
@@ -148,7 +148,7 @@ flowchart TD
 
 ### 提示词与 Runtime 的职责
 
-**现有入口。** [本人私聊](../../backend/src/main/java/com/linkmind/conversation/ConversationContext.java)默认提供[基本认识](../../backend/src/main/java/com/linkmind/memory/PersonalContext.java)。浏览器用 `POST /api/conversations/{id}/turns` 提交客户端消息 ID、文本和提供方选项，用 `GET /api/turns/{id}/events` 订阅。`conversation` 核验会话归属、保存消息和轮次，`agent` 从可信会话和渠道信息确定本轮场合。记忆查询在 Java 服务内完成。[对话 API](02-agent-runtime.md#一条消息归入哪次执行)
+**现有入口。** [本人私聊](../../backend/src/main/java/com/linkmind/conversation/context/ConversationContext.java)默认提供[基本认识](../../backend/src/main/java/com/linkmind/memory/PersonalContext.java)。浏览器用 `POST /api/conversations/{id}/turns` 提交客户端消息 ID、文本和提供方选项，用 `GET /api/turns/{id}/events` 订阅。`conversation` 核验会话归属、保存消息和轮次，`agent` 从可信会话和渠道信息确定本轮场合。记忆查询在 Java 服务内完成。[对话 API](02-agent-runtime.md#一条消息归入哪次执行)
 
 **目标。** 每次交付前复核账号、实际读者、用途、版本和适用期。已核验的本人私聊在首个回答请求中提供有效的精简认识、当前消息、可用近期对话和工具说明。续接去重，换模型重新组装。无资料、整理不可用或依赖失效时省略受影响部分，仍可按权限查找。身份不明不得回退到本人权限。
 
@@ -193,7 +193,7 @@ flowchart TD
 
 **下一次请求生效。** 先持久化来源版本和片段范围，再异步清索引。读取、原文展开、重建、导入和 Dreaming 发布均复核排除记录。来源变更重验定位与引用链，无法拆分就排除整段。本人仍可阅读原会话；清除原文及副本由来源模块另行确认。“这次别写原因”只约束本次成稿。
 
-**无关答复。** 保留背景接触记录。仅在普通本人私聊首个请求完成、单条输入输出、无工具和无恢复时，[独立校验](../../backend/src/main/java/com/linkmind/conversation/IndependentReply.java)可证明整句回显（允许仅调整空白）或完整的二元算式结果能从当前输入复现。此时无需继承背景依赖。含额外解释、翻译或自由改写的答复仍保守处理。
+**无关答复。** 保留背景接触记录。仅在普通本人私聊首个请求完成、单条输入输出、无工具和无恢复时，[独立校验](../../backend/src/main/java/com/linkmind/conversation/turn/IndependentReply.java)可证明整句回显（允许仅调整空白）或完整的二元算式结果能从当前输入复现。此时无需继承背景依赖。含额外解释、翻译或自由改写的答复仍保守处理。
 
 **派生内容同步退出。** 按来源、修订和授权排除受影响的基本认识、主题关联、摘要、历史答复、工具结果、提醒和草稿。解除身份映射也要重验。排队中的模型与渠道请求在交付前复核，缺必要材料就暂停相关动作并解释。已交付按实际状态记录，不能承诺从外部设备删除。 参考 OpenClaw 的[来源追踪](https://docs.openclaw.ai/concepts/memory-provenance)和[遗忘与清理顺序](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/extensions/memory-core/src/memory-forget-kernel.ts#L44) · [会话标记存储](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/extensions/memory-core/src/memory-session-tombstones.ts#L22)。
 
@@ -211,7 +211,7 @@ flowchart TD
 
 聊天完成、后台开始、原文已读、发布成功分别展示。只有提交回执能证明写入，失效回执不可泄露原内容。
 
-从[对话活动](../../backend/src/main/java/com/linkmind/conversation/MemoryActivity.java)和[前端记忆提示](../../frontend/src/MemoryIndicator.tsx)核对展示，再换会话检查对应修订是否真正可读。明确保存成功后应立即可查。自然交流结束后立即追问，分别记录来自近期对话、跨会话历史、已提交修订还是缺失；答对一次不能证明后台已保存。
+从[对话活动](../../backend/src/main/java/com/linkmind/conversation/memory/MemoryActivity.java)和[前端记忆提示](../../frontend/src/MemoryIndicator.tsx)核对展示，再换会话检查对应修订是否真正可读。明确保存成功后应立即可查。自然交流结束后立即追问，分别记录来自近期对话、跨会话历史、已提交修订还是缺失；答对一次不能证明后台已保存。
 
 ## 8. 数据增长后怎样迁移和整理
 

@@ -77,7 +77,7 @@ LinkMind 从登录后的工作区进入。路由、列表、搜索及内容锚�
 | 同轮有读取与已提交变更 | 一个「已读取并更新记忆」胶囊，展开列出两类条目 | 使用同轮的实际回执聚合。流式重放、刷新、恢复及重复事件得到同样的条目，避免重复胶囊或重复计数。 |
 | 空查、权限不足、失败、待核实、等待后台导入 | 按现有状态给出反馈，已经完成且可见的其他条目仍可展示 | 无成功业务效果时无成功标签。批量导入保留独立进度和真实提交回执，后台全局活动不归到无关回复。 |
 
-**已有依据。** `History.tools` 与 SSE 工具事件都带 `turnId`、`operationId` 和状态。当前 `ToolProgress.receipt` 的前端类型只有通用状态、修订等字段，现有 `GET /turns/{turn}/memory-sources/{operation}` 查的是已成功的读取操作的**出处**，并复核其是否仍可用。出处数量不能代替记忆条目数，写入正文也不能从它推导。实现时先复用既有回执、读取路由和权限校验，必要时为同轮新增经授权的最小展示摘要和明细查询。前端控件不读取模型回复来猜状态，也不把原始工具回执整份交给界面。 [前端事件类型](../frontend/src/api.ts) · [现有聊天渲染和出处入口](../frontend/src/Chat.tsx) · [出处授权查询](../backend/src/main/java/com/linkmind/conversation/ConversationStore.java) · [记忆操作与回执](../backend/src/main/java/com/linkmind/memory/MemoryService.java)
+**已有依据。** `History.tools` 与 SSE 工具事件都带 `turnId`、`operationId` 和状态。当前 `ToolProgress.receipt` 的前端类型只有通用状态、修订等字段，现有 `GET /turns/{turn}/memory-sources/{operation}` 查的是已成功的读取操作的**出处**，并复核其是否仍可用。出处数量不能代替记忆条目数，写入正文也不能从它推导。实现时先复用既有回执、读取路由和权限校验，必要时为同轮新增经授权的最小展示摘要和明细查询。前端控件不读取模型回复来猜状态，也不把原始工具回执整份交给界面。 [前端事件类型](../frontend/src/api.ts) · [现有聊天渲染和出处入口](../frontend/src/Chat.tsx) · [出处授权查询](../backend/src/main/java/com/linkmind/conversation/session/ConversationHistory.java) · [记忆操作与回执](../backend/src/main/java/com/linkmind/memory/MemoryService.java)
 
 **展开和失效。** 默认收起。桌面悬停可预览，鼠标移入浮层可继续阅读，点击或键盘可打开和关闭。手机点按打开，可点外部关闭。浮层以胶囊为锚，根据视口换边或限宽，长列表在浮层内滚动。展开时重新检查当前用户、会话、读者和来源。切换会话或关闭时取消或忽略旧请求。撤权、忘记、撤源后再次展开，服务端返回当前允许的内容或不可用状态，界面清除过期正文，并提供现有相应反馈。刷新历史仍从同一操作记录判断归属。 [LinkMind 记忆权限与失效](backend-architecture.md#记忆设计优先)
 
@@ -103,7 +103,7 @@ LinkMind 从登录后的工作区进入。路由、列表、搜索及内容锚�
 ## 实现入口
 
 - 聊天、私人助手和活动共享工作区。侧栏、快速切换、消息定位与归档沿用已登录会话接口。模型选择和运行中的发送方式在输入区操作。「活动」提供待我处理、正在关注和记录，应用连接仍使用同一个设置弹窗。 [工作区](../frontend/src/main.tsx) · [活动](../frontend/src/Activity.tsx) · [设置](../frontend/src/SettingsDialog.tsx)
-- 历史、轮次查询和 SSE 的公开工具进度用 `memoryActivity` 标明可展示的实际操作及数量。`GET /api/turns/{id}/memory-activity` 在同一个已授权轮次下重新核对当前可用性，仅返回明细所需的正文和出处。遗忘条目只显示通用执行结果。新增、修订和实际补充证据取提交回执，已有记录继续使用同一投影，无需修改数据库结构。 [服务端投影](../backend/src/main/java/com/linkmind/conversation/MemoryActivity.java) · [聊天胶囊](../frontend/src/MemoryIndicator.tsx)
+- 历史、轮次查询和 SSE 的公开工具进度用 `memoryActivity` 标明可展示的实际操作及数量。`GET /api/turns/{id}/memory-activity` 在同一个已授权轮次下重新核对当前可用性，仅返回明细所需的正文和出处。遗忘条目只显示通用执行结果。新增、修订和实际补充证据取提交回执，已有记录继续使用同一投影，无需修改数据库结构。 [服务端投影](../backend/src/main/java/com/linkmind/conversation/memory/MemoryActivity.java) · [聊天胶囊](../frontend/src/MemoryIndicator.tsx)
 - 用 `LINKMIND_REPLAY_CASE=memory-activity ./scripts/run-conversation-replay.sh --memory` 验证两种受控模型协议下的真实数据库提交、实时与历史一致性、跨用户拒绝、重复与失效。FreeHand 移植保留 MIT 许可来源。 [回放](../scripts/replay-memory.mjs) · [FreeHand 许可](../frontend/LICENSE.FreeHand)
 
 ## 外部应用交互目标

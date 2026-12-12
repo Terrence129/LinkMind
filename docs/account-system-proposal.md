@@ -35,7 +35,7 @@
 
 建议引入稳定的 LinkMind 用户 ID。邮箱、登录方式和第三方账号可以变动，业务数据仍由同一个内部 ID 持有。采用 OIDC 时，用经过验证的 `(issuer, subject)` 定位外部身份，再映射到内部用户 ID。`conversation.owner_id` 可沿用，写入和查询使用服务端解析出的身份。消息、轮次和事件继续按现有会话或轮次 ID 关联。 [OIDC 标识规则](https://openid.net/specs/openid-connect-core-1_0.html#ClaimStability) · [对话表结构](../backend/src/main/resources/db/migration/V1__conversations.sql)
 
-后台领取从持久化的轮次及账号状态判断可运行性。现有同一会话最多一个运行中轮次的约束继续适用。账号停用、授权撤回等变化应在适用的领取或实际外部操作前检查。对话访问、Agent 工具可见性和外部动作授权分别校验。正式注册只建立账号，工具权限由业务授权决定。 [轮次查询与领取](../backend/src/main/resources/com/linkmind/conversation/ConversationMapper.xml) · [当前工具可见性](../backend/src/main/java/com/linkmind/action/RoomTools.java) · [对话存储](../backend/src/main/java/com/linkmind/conversation/ConversationStore.java)
+后台领取从持久化的轮次及账号状态判断可运行性。现有同一会话最多一个运行中轮次的约束继续适用。账号停用、授权撤回等变化应在适用的领取或实际外部操作前检查。对话访问、Agent 工具可见性和外部动作授权分别校验。正式注册只建立账号，工具权限由业务授权决定。 [轮次查询与领取](../backend/src/main/resources/com/linkmind/conversation/ConversationMapper.xml) · [当前工具可见性](../backend/src/main/java/com/linkmind/agent/tool/ToolRegistry.java) · [对话存储](../backend/src/main/java/com/linkmind/conversation/session/SessionService.java)
 
 ## 如何迁移旧数据和停用旧入口
 
@@ -43,7 +43,7 @@
 2. **先演练映射和冲突。** 核对涉及的会话及关联记录数量，保留原会话、消息、轮次和事件 ID。目标账号已有 `MAIN` 时，在迁移前显式选定保留为主会话的一条，并确定另一条历史如何继续访问。无冲突时可以只更新受影响会话的归属字段。对仍排队或运行的轮次，先按商定规则完成、暂停或取消，避免切换期间以旧身份继续派发。
 3. **切换并验收。** 把正式账号接到 Web、SSE 和轮次领取，失效旧会话，退出临时登录路径。核对迁移前后会话与消息数量，并验证其他账号无权访问。如果切换失败，按事先验证的备份和回退流程恢复账号映射与服务状态，避免留下部分迁移的数据。
 
-当前 `MAIN` 由数据库的 `conversation_private_main` 部分唯一索引约束。迁移范围以实际环境的持久化记录为准，额外核对运行环境中以用户名标识的工具授权或配置，逐项确认其目标和范围。 [归属约束](../backend/src/main/resources/db/migration/V1__conversations.sql) · [工具配置](../backend/src/main/java/com/linkmind/action/RoomTools.java)
+当前 `MAIN` 由数据库的 `conversation_private_main` 部分唯一索引约束。迁移范围以实际环境的持久化记录为准，额外核对运行环境中以用户名标识的工具授权或配置，逐项确认其目标和范围。 [归属约束](../backend/src/main/resources/db/migration/V1__conversations.sql) · [工具配置](../backend/src/main/java/com/linkmind/replay/RoomTools.java)
 
 ## 技术选型需要决定什么
 
