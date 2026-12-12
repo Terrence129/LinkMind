@@ -22,7 +22,7 @@ public class ChannelTools {
     private final Definition decision;
     private final Definition plain;
 
-    ChannelTools(ObjectMapper json,List<Features> features) {
+    public ChannelTools(ObjectMapper json,List<Features> features) {
         capabilities=features.stream().collect(Collectors.toUnmodifiableMap(Features::application,f -> f));
         plain=new Definition(DECIDE, """
                 Ordinary final text replies to this conversation. Use ASK with a private question for

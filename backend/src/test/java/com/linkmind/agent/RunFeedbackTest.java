@@ -1,9 +1,11 @@
 package com.linkmind.agent;
 
-import com.linkmind.conversation.Session.Message;
-import com.linkmind.conversation.Turn;
-import com.linkmind.conversation.Turn.Step;
-import com.linkmind.conversation.Turn.ToolProgress;
+import com.linkmind.agent.tool.AgentTool;
+import com.linkmind.agent.tool.ToolDispatcher;
+import com.linkmind.conversation.session.Session.Message;
+import com.linkmind.conversation.turn.Turn.Step;
+import com.linkmind.conversation.turn.Turn.ToolProgress;
+import com.linkmind.conversation.turn.Turn;
 import com.linkmind.model.ModelClient.Input;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;

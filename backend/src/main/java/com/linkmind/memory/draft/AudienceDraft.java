@@ -1,11 +1,11 @@
 package com.linkmind.memory.draft;
 
-import com.linkmind.conversation.Turn;
-import com.linkmind.conversation.Turn.Step;
+import com.linkmind.conversation.turn.Turn.Step;
+import com.linkmind.conversation.turn.Turn;
 import com.linkmind.memory.MemoryService;
-import com.linkmind.model.ModelClient;
 import com.linkmind.model.ModelClient.Definition;
 import com.linkmind.model.ModelClient.Input;
+import com.linkmind.model.ModelClient;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ResponseStatusException;

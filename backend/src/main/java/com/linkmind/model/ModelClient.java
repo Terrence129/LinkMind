@@ -2,6 +2,9 @@ package com.linkmind.model;
 
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelCatalog.Settings;
+import com.linkmind.model.chat.ChatProtocol;
+import com.linkmind.model.responses.ResponsesProtocol;
+import com.linkmind.model.responses.ResponsesSocket;
 import jakarta.annotation.PreDestroy;
 import org.springframework.stereotype.Component;
 import org.springframework.beans.factory.annotation.Value;
@@ -489,38 +492,38 @@ public class ModelClient {
         void accept(String block, String text);
     }
 
-    interface Protocol {
+    public interface Protocol {
         Object request(String model, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens, boolean preview);
         Stream stream(Settings settings, Predicate<String> delta, Reasoning reasoning);
     }
 
-    abstract static class Stream {
+    public abstract static class Stream {
         private final Predicate<String> delta;
         private final Reasoning reasoning;
-        boolean visibleText;
-        JsonNode usage;
+        protected boolean visibleText;
+        protected JsonNode usage;
 
-        Stream(Predicate<String> delta, Reasoning reasoning) {
+        protected Stream(Predicate<String> delta, Reasoning reasoning) {
             this.delta = delta;
             this.reasoning = reasoning;
         }
 
-        void thought(String block, String text) {
+        protected void thought(String block, String text) {
             if (block.length() > 256 || text.indexOf(0) >= 0 || block.indexOf(0) >= 0) throw new InvalidEvent();
             reasoning.accept(block, text);
         }
 
-        abstract Result event(JsonNode event);
+        protected abstract Result event(JsonNode event);
 
-        Result done() {
+        protected Result done() {
             return Result.failure("INVALID_STREAM", usage);
         }
 
-        JsonNode usage() {
+        protected JsonNode usage() {
             return usage;
         }
 
-        Result text(String text) {
+        protected Result text(String text) {
             if (text.indexOf(0) >= 0) {
                 throw new InvalidEvent();
             }
@@ -549,5 +552,5 @@ public class ModelClient {
         }
     }
 
-    static final class InvalidEvent extends RuntimeException {}
+    public static final class InvalidEvent extends RuntimeException {}
 }

@@ -1,0 +1,20 @@
+package com.linkmind.conversation.work;
+
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+/** Read-only facts needed to bind a turn to its delegation and grant. */
+public interface WorkAccess {
+    String entry(UUID id);
+    Optional<Item> worker(UUID id);
+    Optional<UUID> origin(UUID turn, int step);
+    List<UUID> liveTurns(UUID id);
+
+    record Item(UUID id, UUID mainId, UUID workerId, String title, String goal, long grantVersion, long version,
+                String state, String question, String eventKey, UUID lastTurnId, String pausedFrom, String provider, String model,
+                String turnState, String reason, UUID activeTurnId, String reasoningEffort, OffsetDateTime wakeAt) {
+        public boolean closed() { return state.equals("WITHDRAWN") || state.equals("COMPLETED"); }
+    }
+}

@@ -1,7 +1,12 @@
 package com.linkmind.connector;
 
 import com.linkmind.connector.ConnectorMapper.Account;
-import com.linkmind.connector.ConnectorTransport.Tool;
+import com.linkmind.connector.catalog.AppCatalog;
+import com.linkmind.connector.oauth.ConnectorOAuth;
+import com.linkmind.connector.oauth.ConnectorVault;
+import com.linkmind.connector.protocol.ConnectorHttp;
+import com.linkmind.connector.protocol.ConnectorTransport.Tool;
+import com.linkmind.connector.protocol.ConnectorTransport;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
@@ -38,17 +43,17 @@ public class Connections {
         this.tx=tx;
     }
 
-    static String required(String value,int length) {
+    public static String required(String value,int length) {
         if (value==null || value.isBlank() || value.length()>length || value.indexOf(0)>=0)
             throw new IllegalArgumentException("请检查必填项和内容长度");
         return value.strip();
     }
 
-    static void check(boolean condition) {
+    public static void check(boolean condition) {
         if (!condition) throw new IllegalArgumentException("请检查连接、授权范围与当前版本");
     }
 
-    static IllegalArgumentException missing() {
+    public static IllegalArgumentException missing() {
         return new IllegalArgumentException("目标已失效或不可用，请刷新后重试");
     }
 
@@ -62,7 +67,7 @@ public class Connections {
         return db.accounts(owner).stream().map(this::view).toList();
     }
 
-    String credential(Account a) {
+    public String credential(Account a) {
         return switch(a.auth()) {
             case "TOKEN" -> vault.open(context(a.owner(),a.id()),a.secret());
             case "OAUTH" -> oauth.token(a.owner(),a.secret());
@@ -204,7 +209,7 @@ public class Connections {
         return new Result(view(save(a,"REVIEW",tools,"[]","[]",a.secret(),null)),null);
     }
 
-    Result invalidate(Account a,String error) {
+    public Result invalidate(Account a,String error) {
         return new Result(view(save(a,"INVALID","[]","[]","[]",a.secret(),error)),null);
     }
 
@@ -218,12 +223,12 @@ public class Connections {
         });
     }
 
-    static String key(View account,int index) {
+    public static String key(View account,int index) {
         return account.id()+":"+account.version()+":"+index;
     }
 
     // Ported from OpenClaw findToolSearchCatalogEntry. A bare name is never an authority.
-    Target resolve(String owner,String id,boolean lock) {
+    public Target resolve(String owner,String id,boolean lock) {
         String[] parts=required(id,100).split(":",-1);
         check(parts.length==3);
         UUID connection=UUID.fromString(parts[0]);

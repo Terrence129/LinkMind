@@ -1,10 +1,12 @@
 package com.linkmind.channel;
 
-import com.linkmind.conversation.ChannelTurns;
+import com.linkmind.channel.activity.ActivityController;
+import com.linkmind.channel.activity.ActivityMapper;
 import com.linkmind.conversation.ConversationSchema;
-import com.linkmind.conversation.NoticeMapper;
-import com.linkmind.conversation.NoticeService;
-import com.linkmind.conversation.WorkView;
+import com.linkmind.conversation.channel.ChannelTurns;
+import com.linkmind.conversation.notice.NoticeMapper;
+import com.linkmind.conversation.notice.NoticeService;
+import com.linkmind.conversation.work.WorkView;
 import com.linkmind.local.LocalAccess;
 import com.linkmind.model.ModelCatalog.Choice;
 import jakarta.servlet.http.HttpServletRequest;

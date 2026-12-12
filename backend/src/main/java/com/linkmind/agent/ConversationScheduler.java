@@ -1,9 +1,9 @@
 package com.linkmind.agent;
 
 import com.linkmind.conversation.ConversationSchema;
-import com.linkmind.conversation.Turn;
-import com.linkmind.conversation.TurnJournal;
-import com.linkmind.conversation.TurnQueue;
+import com.linkmind.conversation.turn.Turn;
+import com.linkmind.conversation.turn.TurnJournal;
+import com.linkmind.conversation.turn.TurnQueue;
 import com.linkmind.local.LocalAccess;
 import com.linkmind.model.ModelClient;
 import jakarta.annotation.PreDestroy;

@@ -1,14 +1,17 @@
 package com.linkmind.agent;
 
-import com.linkmind.conversation.Turn;
-import com.linkmind.conversation.Turn.NativeUse;
-import com.linkmind.conversation.Turn.Step;
-import com.linkmind.conversation.Turn.ToolProgress;
-import com.linkmind.conversation.TurnCompletion;
-import com.linkmind.conversation.TurnQueue;
-import com.linkmind.model.ModelClient;
+import com.linkmind.agent.context.RequestContext;
+import com.linkmind.agent.tool.ToolCallParser;
+import com.linkmind.agent.tool.ToolDispatcher;
+import com.linkmind.conversation.turn.Turn.NativeUse;
+import com.linkmind.conversation.turn.Turn.Step;
+import com.linkmind.conversation.turn.Turn.ToolProgress;
+import com.linkmind.conversation.turn.Turn;
+import com.linkmind.conversation.turn.TurnCompletion;
+import com.linkmind.conversation.turn.TurnQueue;
 import com.linkmind.model.ModelClient.Input;
 import com.linkmind.model.ModelClient.Result;
+import com.linkmind.model.ModelClient;
 import com.linkmind.model.ModelFailure;
 import org.springframework.stereotype.Component;
 

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.linkmind.conversation.ConversationMapper">
-    <resultMap id="conversation" type="com.linkmind.conversation.Session">
+    <resultMap id="conversation" type="com.linkmind.conversation.session.Session">
         <constructor>
             <idArg column="id" javaType="java.util.UUID"/>
             <arg column="entry" javaType="string"/>
@@ -10,7 +10,7 @@
         </constructor>
     </resultMap>
 
-    <resultMap id="message" type="com.linkmind.conversation.Session$Message">
+    <resultMap id="message" type="com.linkmind.conversation.session.Session$Message">
         <constructor>
             <idArg column="id" javaType="java.util.UUID"/>
             <arg column="turn_id" javaType="java.util.UUID"/>
@@ -22,7 +22,7 @@
         </constructor>
     </resultMap>
 
-    <resultMap id="snapshot" type="com.linkmind.conversation.Turn$Snapshot">
+    <resultMap id="snapshot" type="com.linkmind.conversation.turn.Turn$Snapshot">
         <constructor>
             <idArg column="id" javaType="java.util.UUID"/>
             <arg column="conversation_id" javaType="java.util.UUID"/>
@@ -145,7 +145,7 @@
           AND EXISTS (SELECT 1 FROM conversation_available v WHERE v.id = c.id)
     </select>
 
-    <resultMap id="reasoningPart" type="com.linkmind.conversation.Turn$ReasoningPart">
+    <resultMap id="reasoningPart" type="com.linkmind.conversation.turn.Turn$ReasoningPart">
         <constructor>
             <idArg column="turn_id" javaType="java.util.UUID"/>
             <arg column="call_sequence" javaType="_int"/>

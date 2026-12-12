@@ -1,0 +1,45 @@
+package com.linkmind.conversation.work;
+
+import com.linkmind.channel.ChannelMapper;
+import com.linkmind.conversation.ConversationMapper.QueueItem;
+import com.linkmind.conversation.turn.Turn.ReasoningPart;
+import com.linkmind.conversation.turn.Turn.ToolProgress;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.UUID;
+
+public record WorkView(UUID id, String title, String state, long version, String question, String eventKey,
+                           String turnState, String reason, UUID activeTurnId, List<Delivery> deliveries,
+                           List<ToolProgress> receipts, List<Activity> activity,
+                           List<InputStatus> inputs, List<QueueItem> queue, String provider, String model,
+                           String reasoningEffort, List<ReasoningPart> reasoning, List<ChannelMapper.WatchSource> sources,
+                           List<ChannelMapper.WatchEvent> questionSources, OffsetDateTime wakeAt) {
+    public record Delivery(UUID id, long version, String kind, String text, OffsetDateTime createdAt) {}
+    public record InputStatus(String sourceId, String text, UUID turnId, String status) {}
+    public record Activity(UUID id, UUID turnId, String text) {}
+    public enum WorkAction { STEER, QUEUE, INTERRUPT_AND_SEND, PAUSE, RESUME }
+    public record WorkCommand(UUID operationId, Long version, WorkAction action, String text, UUID targetTurnId) {}
+    public record WorkReply(UUID operationId, long version, String text) {}
+    public record WorkEvent(String eventKey, String eventId, String text) {}
+
+    public static WorkRejection workConflict() {
+        return workConflict("事项已变化，请读取最新进展后再操作");
+    }
+
+    public static WorkRejection workConflict(String text) {
+        return new WorkRejection(HttpStatus.CONFLICT, text);
+    }
+
+    public static WorkRejection workError(String text) {
+        return new WorkRejection(HttpStatus.BAD_REQUEST, text);
+    }
+
+    public static final class WorkRejection extends ResponseStatusException {
+        WorkRejection(HttpStatus status, String message) {
+            super(status, message);
+        }
+    }
+}

@@ -1,7 +1,9 @@
 package com.linkmind.conversation;
 
-import com.linkmind.conversation.Session.Message;
-import com.linkmind.conversation.Turn.Snapshot;
+import com.linkmind.conversation.session.Session.Message;
+import com.linkmind.conversation.session.Session;
+import com.linkmind.conversation.turn.Turn.Snapshot;
+import com.linkmind.conversation.turn.Turn;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 

@@ -2,7 +2,6 @@ package com.linkmind.model;
 
 import com.linkmind.conversation.RuntimeSettings.Capacity;
 import com.linkmind.conversation.RuntimeSettings.Context;
-
 import java.math.BigDecimal;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -151,7 +150,7 @@ public class ModelCatalog {
                 ? URI.create("wss://api.openai.com/v1/responses") : null;
     }
 
-    static List<String> reasoningEfforts(Choice choice, Settings route) {
+    public static List<String> reasoningEfforts(Choice choice, Settings route) {
         // A compatible protocol alone does not establish model capabilities.
         if (route.protocol() == Protocol.DEEPSEEK_CHAT && "DeepSeek".equals(choice.provider())
                 && DEEPSEEK_MODELS.contains(choice.model()) && DEEPSEEK_CHAT.equals(route.url())) {

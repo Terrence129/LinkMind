@@ -1,9 +1,8 @@
 package com.linkmind.agent;
 
-import com.linkmind.conversation.Turn;
+import com.linkmind.conversation.turn.Turn;
 import com.linkmind.model.ModelClient.Result;
 import com.linkmind.model.ModelFailure;
-
 import java.math.BigDecimal;
 import java.util.concurrent.TimeUnit;
 
@@ -15,7 +14,7 @@ public final class ExecutionBudget {
     private boolean missingUsage;
     boolean retriedContinuation;
 
-    ExecutionBudget(Turn turn) {
+    public ExecutionBudget(Turn turn) {
         this.turn = turn;
         this.deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(turn.settings().turnSeconds());
     }

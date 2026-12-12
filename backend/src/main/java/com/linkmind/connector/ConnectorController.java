@@ -1,5 +1,7 @@
 package com.linkmind.connector;
 
+import com.linkmind.connector.catalog.AppCatalog;
+import com.linkmind.connector.execution.ConnectorActions;
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.local.LocalAccess;
 import jakarta.servlet.http.HttpServletRequest;

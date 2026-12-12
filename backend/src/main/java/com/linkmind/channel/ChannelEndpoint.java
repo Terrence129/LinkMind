@@ -1,9 +1,8 @@
 package com.linkmind.channel;
 
 import com.linkmind.model.ModelCatalog.Choice;
-
 /** Connection controls for the selected local transport. History and sending are separate grants. */
-interface ChannelEndpoint {
+public interface ChannelEndpoint {
     String application();
     boolean configuredFor(String owner);
     String status(String owner);

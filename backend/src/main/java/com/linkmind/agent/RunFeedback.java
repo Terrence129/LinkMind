@@ -1,8 +1,8 @@
 package com.linkmind.agent;
 
-import com.linkmind.conversation.Turn.Step;
+import com.linkmind.agent.tool.ToolDispatcher;
+import com.linkmind.conversation.turn.Turn.Step;
 import com.linkmind.model.ModelClient.Input;
-
 import java.util.List;
 import java.util.UUID;
 

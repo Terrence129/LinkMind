@@ -1,5 +1,6 @@
 package com.linkmind.channel;
 
+import com.linkmind.channel.archive.ArchiveMapper;
 import com.linkmind.local.LocalAccess;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;

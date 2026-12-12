@@ -1,6 +1,10 @@
 package com.linkmind.connector;
 
 import com.linkmind.connector.ConnectorMapper.Account;
+import com.linkmind.connector.catalog.AppCatalog;
+import com.linkmind.connector.catalog.ConnectorDirectory;
+import com.linkmind.connector.oauth.ConnectorVault;
+import com.linkmind.connector.protocol.ConnectorHttp;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
 

@@ -1,9 +1,10 @@
 package com.linkmind.channel;
 
-import com.linkmind.conversation.ChannelTurns;
-import com.linkmind.conversation.NoticeMapper;
-import com.linkmind.conversation.NoticeService;
-import com.linkmind.conversation.SessionService;
+import com.linkmind.channel.archive.ArchiveMapper;
+import com.linkmind.conversation.channel.ChannelTurns;
+import com.linkmind.conversation.notice.NoticeMapper;
+import com.linkmind.conversation.notice.NoticeService;
+import com.linkmind.conversation.session.SessionService;
 import com.linkmind.memory.MemoryService;
 import com.linkmind.memory.social.CollaborationSources;
 import com.linkmind.model.ModelCatalog.Choice;
@@ -21,9 +22,9 @@ import java.util.UUID;
 import static com.linkmind.channel.ChannelMapper.*;
 
 @Service
-class ChannelInbox {
+public class ChannelInbox {
     /** The adapter verifies platform identity, direction, membership and addressing before admission. */
-    interface Incoming {
+    public interface Incoming {
         String thread();
         String kind();
         String title();
@@ -34,8 +35,8 @@ class ChannelInbox {
         OffsetDateTime occurredAt();
         boolean addressed();
     }
-    record Peer(String id, String kind, String title) {}
-    record DirectoryPage(String kind,List<Peer> peers,boolean complete) {}
+    public record Peer(String id, String kind, String title) {}
+    public record DirectoryPage(String kind,List<Peer> peers,boolean complete) {}
 
     private static final String LINK_PREFIX = "LinkMind-";
     private final ChannelMapper mapper;
@@ -179,7 +180,7 @@ class ChannelInbox {
                 message.id(), message.sender(), message.sender(), message.occurredAt(), message.text(), null)));
     }
 
-    static boolean linkCode(String text) {
+    public static boolean linkCode(String text) {
         if (!text.startsWith(LINK_PREFIX) || text.length() != LINK_PREFIX.length() + 36) return false;
         try {
             String uuid = text.substring(LINK_PREFIX.length());
@@ -292,11 +293,11 @@ class ChannelInbox {
         return false;
     }
 
-    static ResponseStatusException missing() {
+    public static ResponseStatusException missing() {
         return new ResponseStatusException(HttpStatus.NOT_FOUND, "找不到会话或请示");
     }
 
-    static ResponseStatusException inactive() {
+    public static ResponseStatusException inactive() {
         return new ResponseStatusException(HttpStatus.CONFLICT, "请先开启应用连接");
     }
 }
