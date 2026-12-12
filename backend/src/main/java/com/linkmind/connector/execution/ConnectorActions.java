@@ -9,6 +9,7 @@ import com.linkmind.connector.catalog.ConnectorDirectory;
 import com.linkmind.connector.protocol.ConnectorHttp;
 import com.linkmind.connector.protocol.McpApproval;
 import com.linkmind.connector.oauth.ConnectorVault;
+import com.linkmind.connector.oauth.ConnectorOAuth;
 import com.linkmind.connector.protocol.ConnectorTransport;
 import com.linkmind.conversation.connector.ConnectorInbox;
 import com.linkmind.conversation.turn.Turn;
@@ -273,7 +274,7 @@ public class ConnectorActions {
         check(reviewed || t.automatic());
         var a=t.account();
         AtomicBoolean sent=new AtomicBoolean();
-        String state,detail,result=null;
+        String state,detail,result=null,invalid=null;
         // DNS, OAuth refresh, schema checks and provider latency never occupy the DB transaction.
         long start=System.nanoTime();
         try (var permit=reviewed ? null : limits.acquire(a.id(),http.endpoint(a.endpoint()).getHost().toLowerCase(Locale.ROOT))) {
@@ -310,15 +311,18 @@ public class ConnectorActions {
         } catch (ConnectorTransport.NotFound missing) {
             state="FAILED";
             detail="服务返回 HTTP 404，请核对资源标识和接口地址，不能据此推断记录不存在";
-        } catch (ConnectorTransport.AuthRequired | ConnectorTransport.Changed stale) {
+        } catch (ConnectorOAuth.TokenFailure temporary) {
             state="FAILED";
-            detail="服务权限或工具定义已变化，请重新核对连接";
-            connections.invalidate(a,detail);
+            detail=temporary.getMessage();
+        } catch (ConnectorOAuth.AuthorizationLost | ConnectorTransport.AuthRequired | ConnectorTransport.Changed stale) {
+            state="FAILED";
+            detail=stale.getMessage();
+            invalid=detail;
         } catch (RuntimeException failure) {
             state=sent.get() && reviewed?"UNKNOWN":"FAILED";
             detail="UNKNOWN".equals(state)?"提交后未收到可靠回执，请先回查，勿重复提交":"无法执行，请核对连接及指令";
         }
-        String status=state, message=detail, receipt=result;
+        String status=state, message=detail, receipt=result, invalidReason=invalid;
         return tx.execute(s->{
             var current=db.lock(op.owner(),op.connection()).filter(row->"READY".equals(row.status()) && row.version()==op.revision());
             boolean valid=current.isPresent();
@@ -328,7 +332,9 @@ public class ConnectorActions {
             }
             int count=db.transition(op.id(),sent.get()?"DISPATCHED":op.state(),status,message,valid?receipt:null,reviewed);
             var saved=db.operation(op.owner(),op.id()).orElseThrow(Connections::missing);
-            if (count==1 && valid && !reviewed) db.read(op.id(),a.id(),a.version());
+            // Record this failure before retiring other operations on the same grant.
+            if (count==1 && valid && invalidReason!=null) connections.invalidate(a,invalidReason);
+            else if (count==1 && valid && !reviewed) db.read(op.id(),a.id(),a.version());
             return saved;
         });
     }
@@ -386,6 +392,14 @@ public class ConnectorActions {
             });
         } catch (RuntimeException error) {
             tx.executeWithoutResult(s->{
+                if (error instanceof ConnectorOAuth.AuthorizationLost || error instanceof ConnectorTransport.AuthRequired) {
+                    db.lock(op.owner(),op.connection()).filter(a->a.version()==op.revision() && "READY".equals(a.status()))
+                            .ifPresent(a->{
+                                db.sampled(op.id(),tick,"STOPPED",error.getMessage(),op.lastHash(),null,0);
+                                connections.invalidate(a,error.getMessage());
+                            });
+                    return;
+                }
                 boolean active=inbox.watching(op) && !(error instanceof McpApproval || error instanceof ConnectorTransport.Changed
                         || error instanceof ConnectorTransport.AuthRequired);
                 db.sampled(op.id(),tick,active?"RETRYING":"STOPPED",active?"检查中断，等待重试":error instanceof McpApproval?"服务需要本人确认，已停止自动查询":"事项暂停、结束或权限已变更",

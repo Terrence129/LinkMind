@@ -40,6 +40,34 @@ class ConnectorOAuthDiscovery {
         this.config = config;
     }
 
+    private Map<String,Map<String,String>> options=Map.of();
+
+    // Only trusted local configuration may supply extra front-channel parameters.
+    @Value("${linkmind.connectors.authorization-options:[]}")
+    void configureOptions(String config) {
+        var rules=json.readTree(config);
+        if (!rules.isArray()) throw invalid();
+        var result=new java.util.HashMap<String,Map<String,String>>();
+        for (var rule:rules) {
+            var issuer=rule.path("issuer").asString("");
+            var params=rule.path("parameters");
+            if (issuer.isBlank() || !params.isObject()) throw invalid();
+            var values=new java.util.HashMap<String,String>();
+            for (var key:params.propertyNames()) {
+                var value=params.path(key);
+                if (!List.of("access_type","prompt").contains(key) || !value.isString()
+                        || value.asString().isBlank() || value.asString().length()>128) throw invalid();
+                values.put(key,value.asString());
+            }
+            if (result.put(issuer,Map.copyOf(values))!=null) throw invalid();
+        }
+        options=Map.copyOf(result);
+    }
+
+    Map<String,String> authorizationOptions(Server server) {
+        return options.getOrDefault(server.issuer(),Map.of());
+    }
+
     Server discover(String endpoint, String redirect) {
         URI uri = http.endpoint(endpoint);
         var preset = configured(endpoint);

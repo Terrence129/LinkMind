@@ -33,7 +33,7 @@ public class ConnectorTransport {
     }
 
     public static final class AuthRequired extends IllegalArgumentException {
-        public AuthRequired() { super("服务拒绝访问，请核对账号、认证和资源权限"); }
+        public AuthRequired() { super("服务拒绝访问，请在「设置 → 应用连接」核对账号和资源权限，必要时重新认证"); }
     }
 
     public static final class NotFound extends IllegalArgumentException {

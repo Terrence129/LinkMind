@@ -66,7 +66,7 @@ public class ConnectorDirectory {
             String label=a.name()+" "+a.account();
             if (!"READY".equals(a.status())) {
                 int score=score(query,label.toLowerCase(Locale.ROOT));
-                if (score>0) hits.add(new Hit(score,json.createObjectNode().put("account",label).put("status",a.status())));
+                if (score>0) hits.add(new Hit(score,json.createObjectNode().put("account",label).put("status",a.status()).put("detail",a.error())));
                 continue;
             }
             var grants=new HashSet<>(a.allowed());

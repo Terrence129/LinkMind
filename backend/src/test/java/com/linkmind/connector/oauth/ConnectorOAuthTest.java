@@ -44,12 +44,19 @@ class ConnectorOAuthTest {
         return map;
     }
 
+    private long now=1000;
+    private String options="[]";
+
     private ConnectorOAuth client(String config) {
         var discovery = new ConnectorOAuthDiscovery(http,json,config);
-        return new ConnectorOAuth(discovery,http,new ConnectorVault(Base64.getEncoder().encodeToString(new byte[32]),"unused"),store,json,ORIGIN);
+        discovery.configureOptions(options);
+        return new ConnectorOAuth(discovery,http,new ConnectorVault(Base64.getEncoder().encodeToString(new byte[32]),"unused"),store,json,ORIGIN) {
+            @Override long now() { return now; }
+        };
     }
 
     private static final class Provider extends ConnectorHttp {
+        Response override;
         boolean mismatchedIssuer;
         boolean pkce=true;
         int registrations;
@@ -89,6 +96,7 @@ class ConnectorOAuthTest {
                     var form=fields(body);
                     assertEquals(URL,form.get("resource"));
                     exchanges++;
+                    if (override!=null) return override;
                     if (afterSend!=null) afterSend.run();
                     if ("authorization_code".equals(form.get("grant_type"))) {
                         assertEquals("code+with spaces",form.get("code"));
@@ -167,6 +175,70 @@ class ConnectorOAuthTest {
         assertEquals(2,http.exchanges);
         oauth.revoke("a",REF);
         assertThrows(IllegalArgumentException.class,()->oauth.token("a",REF));
+    }
+
+    private ConnectorOAuth connected() {
+        var oauth=client("");
+        var query=fields(URI.create(oauth.start("a",URL,REF)).getRawQuery());
+        oauth.finish("a",query.get("state"),"code+with spaces",ISSUER);
+        return oauth;
+    }
+
+    @Test void consentOptionsAreIssuerScopedAndCannotOverridePkce() {
+        options="""
+                [{"issuer":"https://login.example/users","parameters":{"access_type":"offline","prompt":"consent"}}]
+                """;
+        var query=fields(URI.create(client("").start("a",URL,REF)).getRawQuery());
+        assertEquals("offline",query.get("access_type"));
+        assertEquals("consent",query.get("prompt"));
+        assertEquals("tasks.read",query.get("scope"));
+        store.revoke("a",REF);
+        options=options.replace(ISSUER,ISSUER+"/other");
+        assertFalse(client("").start("b",URL,"other").contains("access_type"));
+        options=options.replace("prompt","code_challenge");
+        assertThrows(IllegalArgumentException.class,()->client(""));
+    }
+
+    @Test void legacyGrantWarnsThenExpiresWithoutSendingAnEmptyRefresh() {
+        http.override=Provider.ok("""
+                {"access_token":"access","token_type":"Bearer","expires_in":60}
+                """);
+        var oauth=connected();
+        assertTrue(oauth.warning("a",REF).contains("续期"));
+        assertEquals("access",oauth.token("a",REF));
+        now+=60;
+        assertThrows(ConnectorOAuth.AuthorizationLost.class,()->oauth.warning("a",REF));
+        assertTrue(assertThrows(ConnectorOAuth.AuthorizationLost.class,()->oauth.token("a",REF))
+                .getMessage().contains("重新认证"));
+        assertEquals(1,http.exchanges);
+    }
+
+    @Test void refreshSurvivesTwoExpiriesWithNoReplacementRefreshToken() {
+        var oauth=connected();
+        now+=10;
+        assertNull(oauth.warning("a",REF));
+        http.override=Provider.ok("""
+                {"access_token":"second","token_type":"Bearer","expires_in":60}
+                """);
+        assertEquals("second",oauth.token("a",REF));
+        now+=61;
+        http.override=null;
+        assertEquals("next-grant",oauth.token("a",REF));
+        assertEquals(3,http.exchanges);
+    }
+
+    @Test void transientFailureRetainsGrantAndRevocationHasSafeGuidance() {
+        var oauth=connected();
+        now+=10;
+        http.override=new ConnectorHttp.Response(503,Map.of(),"bad gateway");
+        assertThrows(ConnectorOAuth.TokenFailure.class,()->oauth.token("a",REF));
+        http.override=new ConnectorHttp.Response(400,Map.of(),"""
+                {"error":"invalid_grant","error_description":"sensitive"}
+                """);
+        var lost=assertThrows(ConnectorOAuth.AuthorizationLost.class,()->oauth.token("a",REF));
+        assertFalse(lost.getMessage().contains("sensitive"));
+        assertTrue(lost.getMessage().contains("应用连接"));
+        assertEquals(1,store.record.version());
     }
 
     @Test void concurrentReadsShareOneRefresh() throws Exception {

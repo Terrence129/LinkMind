@@ -25,6 +25,16 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 /** OAuth code + PKCE. Each attempt is bound to the owner, draft reference, resource, issuer and redirect. */
 @Component
 public class ConnectorOAuth {
+    public static final class AuthorizationLost extends IllegalArgumentException {
+        private AuthorizationLost() {
+            super("应用授权已过期或已撤销，请到「设置 → 应用连接」选择对应账号并重新认证");
+        }
+    }
+
+    public static final class TokenFailure extends IllegalArgumentException {
+        private TokenFailure(String message) { super(message); }
+    }
+
     private record Pending(Server server, String redirect, String verifier) {
         @Override public String toString() { return "Pending[redacted]"; }
     }
@@ -64,6 +74,7 @@ public class ConnectorOAuth {
         var query = new HashMap<>(Map.of("response_type","code", "client_id",server.client().clientId(),
                 "redirect_uri",redirect, "state",state, "code_challenge",digest(verifier),
                 "code_challenge_method","S256", "resource",server.endpoint()));
+        query.putAll(discovery.authorizationOptions(server));
         if (!server.scope().isBlank()) query.put("scope",server.scope());
         return server.authorize() + "?" + form(query);
     }
@@ -73,17 +84,26 @@ public class ConnectorOAuth {
     }
 
     public String finish(String owner, String state, String code, String issuer) {
-        if (state == null || state.length()!=43) throw expired();
-        var row = store.claim(owner, digest(state)).orElseThrow(ConnectorOAuth::expired);
+        if (state == null || state.length()!=43) throw invalidAttempt();
+        var row = store.claim(owner, digest(state)).orElseThrow(ConnectorOAuth::invalidAttempt);
         var attempt = decrypt(owner,row,Pending.class);
         var server = attempt.server();
         if ((issuer != null || server.requireIssuer()) && !server.issuer().equals(issuer)
-                || !attempt.redirect().equals(redirect)) throw expired();
+                || !attempt.redirect().equals(redirect)) throw invalidAttempt();
         if (code == null || code.isBlank() || code.length()>8192)
             throw new IllegalArgumentException("未完成授权，请重新连接");
         request(owner, row, server, Map.of("grant_type","authorization_code", "redirect_uri",redirect,
                 "code",code, "code_verifier",attempt.verifier()), "");
         return row.reference();
+    }
+
+    // No network or refresh on a settings or directory lookup.
+    public String warning(String owner, String reference) {
+        var row=store.active(owner,reference).orElseThrow(ConnectorOAuth::expired);
+        var token=decrypt(owner,row,Tokens.class);
+        if (!token.refresh().isBlank() || token.expires()==Long.MAX_VALUE) return null;
+        if (token.expires()<=now()) throw expired();
+        return "本次授权未提供续期凭据，到期后将无法访问。请重新认证并允许离线访问（如服务支持）";
     }
 
     public String token(String owner, String returnId) {
@@ -100,7 +120,12 @@ public class ConnectorOAuth {
         var attempt = new CompletableFuture<Boolean>();
         var ongoing = refreshing.putIfAbsent(key,attempt);
         if (ongoing!=null) {
-            if (!ongoing.join()) throw expired();
+            try {
+                if (!ongoing.join()) throw expired();
+            } catch (java.util.concurrent.CompletionException failed) {
+                if (failed.getCause() instanceof RuntimeException cause) throw cause;
+                throw failed;
+            }
             return decrypt(owner,store.active(owner,returnId).orElseThrow(ConnectorOAuth::expired),Tokens.class).access();
         }
         try {
@@ -110,6 +135,9 @@ public class ConnectorOAuth {
                         "refresh_token",token.refresh()), token.refresh());
             attempt.complete(true);
             return access;
+        } catch (RuntimeException failure) {
+            attempt.completeExceptionally(failure);
+            throw failure;
         } finally {
             attempt.complete(false);
             refreshing.remove(key,attempt);
@@ -134,20 +162,33 @@ public class ConnectorOAuth {
             form.put("client_id",client.clientId());
             if ("client_secret_post".equals(client.method())) form.put("client_secret",client.clientSecret());
         }
-        var response = http.send("POST",server.token(),headers,form(form));
-        if (response.status()!=200) throw expired();
         JsonNode body;
+        int status;
         try {
-            body = json.readTree(response.body());
-        } catch (RuntimeException malformed) {
-            throw expired();
+            var response = http.send("POST",server.token(),headers,form(form));
+            status=response.status();
+            body=json.readTree(response.body());
+        } catch (RuntimeException failure) {
+            throw unavailable();
+        }
+        if (body==null || !body.isObject()) throw unavailable();
+        if (status!=200) {
+            if (status==400 || status==401) {
+                switch (body.path("error").asString("")) {
+                    case "invalid_grant" -> throw expired();
+                    case "invalid_client", "unauthorized_client", "invalid_scope", "invalid_request" ->
+                        throw new TokenFailure("授权服务拒绝请求，请核对 OAuth 客户端配置和授权范围");
+                }
+            }
+            throw unavailable();
         }
         var access = body.path("access_token").asString("");
-        var refresh = body.path("refresh_token").asString(previous);
+        var refresh = body.path("refresh_token").asString("");
+        if (refresh.isBlank()) refresh=previous;
         long lifetime = body.path("expires_in").asLong(-1L);
         if (!"Bearer".equalsIgnoreCase(body.path("token_type").asString("")) || access.isBlank()
                 || access.length()>16000 || refresh.length()>65536 || access.chars().anyMatch(c -> c<33 || c>=127)
-                || body.has("expires_in") && (lifetime<1 || lifetime>Integer.MAX_VALUE)) throw expired();
+                || body.has("expires_in") && (lifetime<1 || lifetime>Integer.MAX_VALUE)) throw unavailable();
         var next = new Tokens(server,access,refresh,lifetime<0 ? Long.MAX_VALUE : now()+lifetime);
         String cipher = vault.seal(context(owner,row.reference(),row.version()+1), json.writeValueAsString(next));
         if (store.save(owner,row.reference(),row.version(),cipher)!=1) throw expired();
@@ -166,7 +207,7 @@ public class ConnectorOAuth {
         return "oauth:" + owner.length() + ":" + owner + ":" + ref + ":" + version;
     }
 
-    private static long now() { return Instant.now().getEpochSecond(); }
+    long now() { return Instant.now().getEpochSecond(); }
 
     private String nonce() {
         byte[] bytes = new byte[32];
@@ -188,7 +229,15 @@ public class ConnectorOAuth {
         return values.entrySet().stream().map(e -> e.getKey()+"="+encode(e.getValue())).collect(Collectors.joining("&"));
     }
 
-    private static IllegalArgumentException expired() {
-        return new IllegalArgumentException("OAuth 授权已过期、已撤销或与当前请求不符，请重新连接");
+    private static IllegalArgumentException invalidAttempt() {
+        return new IllegalArgumentException("本次授权请求已失效或不匹配，请重新发起认证");
+    }
+
+    private static TokenFailure unavailable() {
+        return new TokenFailure("授权服务暂时不可用或响应异常，本次未执行，请稍后重试");
+    }
+
+    private static AuthorizationLost expired() {
+        return new AuthorizationLost();
     }
 }

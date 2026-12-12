@@ -72,9 +72,24 @@ public class Connections {
     }
 
     public View view(Account a) {
+        String error=a.error();
+        if ("OAUTH".equals(a.auth()) && Set.of("READY","REVIEW","PAUSED").contains(a.status())) {
+            try {
+                error=oauth.warning(a.owner(),a.secret());
+            } catch (ConnectorOAuth.AuthorizationLost lost) {
+                return new View(a.id(),a.name(),a.account(),a.endpoint(),a.auth(),a.spec()==null?"MCP":"OPENAPI",
+                        "INVALID",a.version(),List.of(),List.of(),List.of(),lost.getMessage());
+            }
+        }
+        return grant(a,error);
+    }
+
+    // Resolve versioned grants independently of token lifetime. Dispatch obtains the
+    // current credential so even a mid-turn expiry produces a typed operation receipt.
+    private View grant(Account a,String error) {
         return new View(a.id(),a.name(),a.account(),a.endpoint(),a.auth(),a.spec()==null?"MCP":"OPENAPI",
                 a.status(),a.version(),definitions(a),
-                List.of(json.readValue(a.allowed(),String[].class)),List.of(json.readValue(a.automatic(),String[].class)),a.error());
+                List.of(json.readValue(a.allowed(),String[].class)),List.of(json.readValue(a.automatic(),String[].class)),error);
     }
 
     // Read current grant versions first. A stale snapshot cannot authorize dispatch.
@@ -92,7 +107,8 @@ public class Connections {
                 for (var row:rows) {
                     if (!"READY".equals(row.status())) continue;
                     var view=view(row);
-                    if (row.tools().length()<=262144) readyViews.put(new SchemaKey(owner,row.id(),row.version()),view);
+                    if (!"READY".equals(view.status())) continue;
+                    if (view.error()==null && row.tools().length()<=262144) readyViews.put(new SchemaKey(owner,row.id(),row.version()),view);
                     hits.add(view);
                 }
                 break;
@@ -179,6 +195,8 @@ public class Connections {
             JsonNode data=transport.call(a.endpoint(),credential(a),a.spec(),tool,input.arguments(),current);
             current.run();
             return new ProbeResult("RETURNED","服务有响应，请与已知记录逐项核对。",data);
+        } catch (ConnectorOAuth.AuthorizationLost | ConnectorOAuth.TokenFailure failure) {
+            return new ProbeResult("FAILED",failure.getMessage(),null);
         } catch (ConnectorTransport.AuthRequired denied) {
             return new ProbeResult("DENIED","服务拒绝访问，请核对账号与资源权限。",null);
         } catch (ConnectorTransport.NotFound absent) {
@@ -196,11 +214,13 @@ public class Connections {
                 check(Set.of("REVIEW","PAUSED","READY").contains(a.status()));
                 var allowed=names(change.allowed());
                 var automatic=names(change.automatic());
-                var tools=view(a).tools();
+                var current=view(a);
+                if ("INVALID".equals(current.status())) throw new IllegalArgumentException(current.error());
+                var tools=current.tools();
                 check(!allowed.isEmpty() && allowed.containsAll(automatic));
                 check(tools.stream().map(Tool::name).toList().containsAll(allowed));
                 check(tools.stream().filter(Tool::readOnly).map(Tool::name).toList().containsAll(automatic));
-                if ("READY".equals(a.status()) && allowed.equals(view(a).allowed()) && automatic.equals(view(a).automatic()))
+                if ("READY".equals(a.status()) && allowed.equals(current.allowed()) && automatic.equals(current.automatic()))
                     return new Result(view(a),null);
                 var saved=save(a,"READY",a.tools(),json.writeValueAsString(allowed),json.writeValueAsString(automatic),a.secret(),null);
                 return new Result(view(saved),null);
@@ -235,6 +255,11 @@ public class Connections {
             List<Tool> found=transport.discover(a.endpoint(),credential(a),a.spec());
             check(!found.isEmpty() && found.stream().map(Tool::name).distinct().count()==found.size());
             tools=json.writeValueAsString(found);
+        } catch (ConnectorOAuth.AuthorizationLost lost) {
+            return invalidate(a,lost.getMessage());
+        } catch (ConnectorOAuth.TokenFailure temporary) {
+            if (!"DRAFT".equals(a.status())) throw temporary;
+            return invalidate(a,temporary.getMessage());
         } catch (ConnectorTransport.AuthRequired auth) {
             return invalidate(a,"服务拒绝访问，请核对账号或重新授权");
         } catch (RuntimeException failure) {
@@ -272,7 +297,7 @@ public class Connections {
         check(parts.length==3);
         UUID connection=UUID.fromString(parts[0]);
         Account row=(lock?db.lock(owner,connection):db.account(owner,connection)).orElseThrow(Connections::missing);
-        var a=view(row);
+        var a=grant(row,row.error());
         int index=Integer.parseInt(parts[2]);
         check("READY".equals(a.status()) && index>=0 && index<a.tools().size() && key(a,index).equals(id));
         Tool tool=a.tools().get(index);

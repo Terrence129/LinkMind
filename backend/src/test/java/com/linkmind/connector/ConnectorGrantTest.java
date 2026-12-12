@@ -4,6 +4,8 @@ import com.linkmind.connector.ConnectorMapper.Account;
 import com.linkmind.connector.catalog.AppCatalog;
 import com.linkmind.connector.catalog.ConnectorDirectory;
 import com.linkmind.connector.oauth.ConnectorVault;
+import com.linkmind.connector.oauth.ConnectorOAuth;
+import com.linkmind.connector.oauth.ConnectorOAuthMapper;
 import com.linkmind.connector.protocol.ConnectorHttp;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
@@ -74,6 +76,30 @@ class ConnectorGrantTest {
             assertEquals(1,end.path("tools").size());
             assertFalse(end.has("nextOffset"));
         } finally { http.close(); }
+    }
+
+    @Test void missingAuthorizationShowsRecoveryInsteadOfOfferingTools() {
+        var id=UUID.randomUUID();
+        grant(id,1,"personal",true);
+        var original=rows.get(id);
+        rows.put(id,new Account(id,"user","Service","personal",original.endpoint(),"OAUTH","ref",null,
+                "READY",1,original.tools(),original.allowed(),"[]",null));
+        var store=(ConnectorOAuthMapper) Proxy.newProxyInstance(ConnectorOAuthMapper.class.getClassLoader(),
+                new Class<?>[]{ConnectorOAuthMapper.class},(proxy,method,args)->{
+                    assertEquals("active",method.getName());
+                    assertArrayEquals(new Object[]{"user","ref"},args);
+                    return Optional.empty();
+                });
+        var oauth=new ConnectorOAuth(null,null,null,store,json,"https://example.org");
+        var service=new Connections(mapper,null,null,null,oauth,null,json,null);
+        var view=service.list("user").getFirst();
+        assertEquals("INVALID",view.status());
+        assertTrue(view.tools().isEmpty());
+        assertTrue(view.error().contains("重新认证"));
+        var directory=new ConnectorDirectory(service,new AppCatalog(null,json,""),json,false);
+        var hit=directory.search("user","Service",0).path("tools").path(0);
+        assertEquals(view.error(),hit.path("detail").asString());
+        assertFalse(hit.has("id"));
     }
 
     @Test void credentialsAreBoundToTheExactOwnerAndConnection() {

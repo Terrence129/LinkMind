@@ -16,6 +16,7 @@ class Provider:
     def __init__(self, fixture, url):
         self.issuer = fixture
         self.endpoint = fixture + '/mcp'
+        self.failure = None
         self.redirect = url + '/api/connectors/oauth/callback'
         self.code, self.refresh, self.access = (str(uuid4()) for _ in range(3))
         self.grants = []
@@ -82,7 +83,17 @@ class Provider:
                                 refresh_token=self.refresh, expires_in=5)))
         else:
             assert form['grant_type'] == 'refresh_token' and form['refresh_token'] == self.refresh
-            h.reply(encode(dict(token_type='Bearer', access_token=self.access, expires_in=3600)))
+            if self.failure:
+                status, error = self.failure
+                body = encode(dict(error=error, error_description="private-provider-detail"))
+                h.send_response(status)
+                h.send_header('Content-Type','application/json')
+                h.send_header('Content-Length',str(len(body)))
+                h.end_headers()
+                h.wfile.write(body)
+                return
+            # Omit the refresh token and keep exercising renewal on subsequent calls.
+            h.reply(encode(dict(token_type='Bearer', access_token=self.access, expires_in=10)))
 
     def mcp(self, h, request):
         assert h.headers['Authorization'] == 'Bearer ' + self.access and request['jsonrpc'] == '2.0'
@@ -188,21 +199,37 @@ def replay(api, provider):
                                      automatic=['case_status']))['connection']
     assert active['status'] == 'READY'
     provider.key = active['id']+':'+str(active['version'])+':0'
-    history = 'conversations/'+api('conversations',{})['id']
-    turn = api(history+'/turns',dict(clientMessageId=str(uuid4()),text='查询工单 21',provider='DeepSeek',model='replay'))
-    end = monotonic()+20
-    while monotonic()<end:
-        current = api(history+'/messages')
-        status = next(t['state'] for t in current['turns'] if t['id']==turn['turnId'])
-        if status not in ('RUNNING','QUEUED'):
-            break
-        sleep(.1)
-    assert status == 'COMPLETED' and len(provider.calls)==1 and len(provider.prompts)==2, status
-    assert 'controlled-case-21-open' in json.dumps(provider.prompts[-1])
+    def submit():
+        provider.prompts.clear()
+        history = 'conversations/'+api('conversations',{})['id']
+        turn = api(history+'/turns',dict(clientMessageId=str(uuid4()),text='查询工单 21',provider='DeepSeek',model='replay'))
+        end = monotonic()+20
+        while monotonic()<end:
+            current = api(history+'/messages')
+            status = next(t['state'] for t in current['turns'] if t['id']==turn['turnId'])
+            if status not in ('RUNNING','QUEUED'):
+                break
+            sleep(.1)
+        assert status == 'COMPLETED' and len(provider.prompts)==2, status
+        return current
+
+    current=submit()
+    assert len(provider.calls)==1 and 'controlled-case-21-open' in json.dumps(provider.prompts[-1])
+    for failure,expected,detail in [((503,'temporarily_unavailable'),'READY','稍后重试'),
+                                    ((400,'invalid_grant'),'INVALID','重新认证')]:
+        provider.failure=failure
+        current=submit()
+        receipt=json.dumps(provider.prompts[-1],ensure_ascii=False)
+        row=next(a for a in api('connectors')['connections'] if a['id']==draft['id'])
+        assert row['status']==expected and len(provider.calls)==1, row['status']
+        assert detail in receipt and 'private-provider-detail' not in receipt, expected
+        if expected=='INVALID':
+            assert detail in row['error'] and not row['tools']
+    print('PASS: refresh without rotation, 503 retains grants, invalid_grant disables tools, safe model receipt')
     visible = json.dumps([provider.prompts,current,api('connectors'),api('connectors/activity')])
     for secret in [provider.code,provider.refresh,provider.access,query['state']]:
         assert secret not in visible
     assert not provider.sessions
-    api(path+'disconnect',dict(version=active['version']))
+    api(path+'disconnect',dict(version=row['version']))
     assert all(a['id']!=draft['id'] for a in api('connectors')['connections'])
     print('PASS: loopback DCR, PKCE, callback owner and replay isolation, refresh, MCP discovery, scoped SSE call, redaction, disconnect')
