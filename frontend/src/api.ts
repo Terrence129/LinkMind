@@ -36,7 +36,7 @@ export function errorMessage(failure: unknown) {
 
 export type Choice = {provider: string; model: string};
 export type AvailableModel = Choice & {cloud?: boolean; reasoningEfforts?: string[]};
-export type Conversation = {id: string; entry: 'CHAT' | 'MAIN'; title: string};
+export type Conversation = {id: string; entry: 'CHAT' | 'MAIN'; title: string; updatedAt?: string};
 export type Delivery = 'STEER' | 'QUEUE' | 'INTERRUPT_AND_SEND';
 export type Submission = Choice & {
     clientMessageId: string; text: string; draftSelection?: {reader: string; start: number; end: number};
@@ -58,7 +58,12 @@ export type ToolProgress = {
     reason: string | null;
     receipt: {rooms?: {name: string; hour: number; seats: number}[]; reserved?: boolean; reader?: string; draft?: string;
         status?: string; revision?: number; importId?: string} | null;
+    memoryActivity?: {kind: MemoryActivityKind; count: number} | null;
 };
+export type MemoryActivityKind = 'READ' | 'ADD' | 'UPDATE' | 'FORGET';
+export type MemoryCitation = {sourceId: string; quote: string; revision: number | null; pending: boolean};
+export type MemoryActivityEntry = {id: string; operationId: string; kind: MemoryActivityKind;
+    text: string; sources: MemoryCitation[]};
 export type ReasoningPart = {turnId: string; call: number; block: string; text: string; outcome: string | null};
 export type TurnView = {turn: Turn; replies: Message[]; tools: ToolProgress[]; reasoning?: ReasoningPart[]};
 export type History = {conversation: Conversation; messages: Message[]; turns: Turn[]; tools?: ToolProgress[];
@@ -78,7 +83,10 @@ export type Quote = {messageId: string; revision: string; start: number; end: nu
 
 export type WorkAction = 'STEER' | 'QUEUE' | 'INTERRUPT_AND_SEND' | 'PAUSE' | 'RESUME';
 export type WorkCommand = {operationId: string; version: number; action: WorkAction; text?: string; targetTurnId?: string};
+export type WorkSource = {application: 'wechat'; threadId: string; title: string; kind: 'direct' | 'group';
+    available: boolean; replyScope: string | null};
 export type WorkItem = {
+    wakeAt?: string | null;
     id: string; title: string; state: 'ACTIVE' | 'WAITING' | 'PAUSED' | 'COMPLETED' | 'WITHDRAWN';
     version: number; question: string | null; eventKey: string | null; turnState: Turn['state']; reason: string | null;
     activeTurnId?: string | null; provider: string; model: string; reasoningEffort?: string | null; reasoning?: ReasoningPart[];
@@ -87,6 +95,8 @@ export type WorkItem = {
     activity?: {id: string; turnId: string; text: string}[];
     inputs?: {sourceId: string; turnId: string | null; text: string; status: 'APPLIED' | 'QUEUED' | 'NOT_APPLIED' | 'RECEIVED'}[];
     queue?: QueueItem[];
+    sources?: WorkSource[];
+    questionSources?: {id: string; threadId: string; threadTitle: string}[];
 };
 
 export type SearchHit = {

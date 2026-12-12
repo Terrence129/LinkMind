@@ -1,11 +1,14 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
-import type {FormEvent} from 'react';
+import type {FormEvent, KeyboardEvent, ReactNode} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
-import {RuntimeSettings} from './RuntimeSettings';
-import {EffortPicker, effortLabel, ReasoningDetails} from './Reasoning';
+import {effortLabel, ReasoningDetails} from './Reasoning';
 import {WorkItems} from './WorkItems';
-import {Wechat} from './Wechat';
-import type {AvailableModel, Delivery, History, Message, QueueItem, Quote, StreamEvent, Submission, ToolProgress, Turn, TurnView} from './api';
+import {Notices} from './Notices';
+import {ModelControl} from './ModelControl';
+import {MemoryIndicator} from './MemoryIndicator';
+import {ActionMenu, Icon} from './WorkspaceControls';
+import type {SettingsSection} from './SettingsDialog';
+import type {AvailableModel, Choice, Delivery, History, Message, QueueItem, Quote, StreamEvent, Submission, ToolProgress, Turn, TurnView} from './api';
 
 const reasons: Record<string, string> = {
     CANCELLED_QUEUED: '已取消排队',
@@ -48,12 +51,14 @@ const toolNames: Record<string, string> = {
     memory_support: '补充记忆出处', memory_revoke_source: '停用记忆来源', memory_list_grants: '查看记忆授权',
     memory_grant: '授权使用记忆', memory_revoke: '撤回记忆授权', resolve_audience: '查找草稿受众', compose_draft: '起草',
 };
+const memoryReadTools = new Set(['memory_search', 'memory_get', 'memory_list']);
 
 function toolStatus(tool: ToolProgress) {
     const name = toolNames[tool.tool] ?? '工具调用';
     switch (tool.state) {
         case 'DISPATCHED': return tool.tool === 'lookup_rooms' ? '正在查询会议室' : `${name}已派发，等待回执`;
         case 'SUCCEEDED':
+            if (tool.reason === 'MATERIAL_UNAVAILABLE') return '本次查询的记忆已不可用';
             if (tool.receipt?.status === 'PENDING') return '已记为候选，等待核实';
             if (tool.receipt?.revision && ['memory_save','memory_revise','memory_confirm','memory_support'].includes(tool.tool)) {
                 return `${name}已完成 · 第 ${tool.receipt.revision} 版`;
@@ -395,9 +400,16 @@ function messageStatus(message: Message, turn?: Turn) {
     return '已收到 · 等待模型';
 }
 
-export function Chat({conversationId, owner, models, onActivity, navigate, focusMessage, goHome}: {
+export type ChatModelContext = {conversationId: string; choice?: AvailableModel; locked: boolean};
+
+export function Chat({conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, sidebarButton,
+    openSettings, selectedModel, onSelectModel, onModelContext, organize, organizationVersion, openWorkActivity}: {
     conversationId: string; owner: string; models: AvailableModel[]; onActivity: () => void;
-    navigate: (conversation: string, message?: string | null) => void; focusMessage: string | null; goHome: () => void;
+    openWorkActivity: (workId: string) => void;
+    navigate: (conversation: string, message?: string | null) => void; focusMessage: string | null; focusRevision: number; sidebarButton: ReactNode;
+    openSettings: (section: SettingsSection) => void;
+    selectedModel?: Choice; onSelectModel: (choice: Choice) => void; onModelContext: (context: ChatModelContext) => void;
+    organize: (action: 'archive' | 'unarchive' | 'delete') => void; organizationVersion: number;
 }) {
     const storageKey = `linkmind.pending.${owner}.${conversationId}`;
     const {history, error, reconnecting, reload, replaceTurn, changed} = useHistory(owner, conversationId);
@@ -412,8 +424,7 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
     const [forking, setForking] = useState(false);
     const forkRequest = useRef<{signature: string; operationId: string} | null>(null);
     const selection = useRef<HTMLTextAreaElement>(null);
-    const didFocus = useRef<string | null>(null);
-    const [choiceIndex, setChoiceIndex] = useState<number | null>(null);
+    const didFocus = useRef<number | null>(null);
     const [requiredToolResult, setRequiredToolResult] = useState<string | undefined>(pending?.requiredToolResult);
     const [sending, setSending] = useState(false);
     const stopKey = `linkmind.stop.${owner}.${conversationId}`;
@@ -426,16 +437,20 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
     const queueLock = useRef(false);
     const [stopping, setStopping] = useState(false);
     const [resuming, setResuming] = useState<string | null>(null);
-    const [settingsOpen, setSettingsOpen] = useState(false);
     const rendered = useRef<History | null>(null);
     const stopLock = useRef(false);
     const [feedback, setFeedback] = useState('');
     const submitLock = useRef(false);
     const scroller = useRef<HTMLDivElement>(null);
+    const thread = useRef<HTMLElement>(null);
+    const editor = useRef<HTMLTextAreaElement>(null);
+    const composer = useRef<HTMLFormElement>(null);
     const followTail = useRef(true);
+    const [showLatest, setShowLatest] = useState(false);
     const latestTurn = history?.turns.at(-1);
     const previousChoice = models.findIndex(model => latestTurn?.model === model.model && latestTurn?.provider === model.provider);
-    const selected = choiceIndex ?? Math.max(0, previousChoice);
+    const preferredChoice = models.findIndex(model => selectedModel?.model === model.model && selectedModel.provider === model.provider);
+    const selected = preferredChoice >= 0 ? preferredChoice : Math.max(0, previousChoice);
     const choice = models[selected];
     const [effortChoice, setEffortChoice] = useState<Record<string, string>>({});
     const modelKey = choice ? choice.provider + '/' + choice.model : '';
@@ -456,8 +471,18 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
     const running = active.find(turn => turn.state === 'RUNNING');
     const reasoningParts = history?.reasoning ?? [];
     const reasoningAnchors = new Map<string, string>();
+    const finalMessages = new Map<string, string>();
+    const finalAssistant = new Map<string, string>();
     for (const message of messages) {
         if (!reasoningAnchors.has(message.turnId)) reasoningAnchors.set(message.turnId, message.id);
+        finalMessages.set(message.turnId, message.id);
+        if (message.role === 'assistant') finalAssistant.set(message.turnId, message.id);
+    }
+    const toolsByTurn = new Map<string, ToolProgress[]>();
+    for (const tool of history?.tools ?? []) {
+        const tools = toolsByTurn.get(tool.turnId);
+        if (tools) tools.push(tool);
+        else toolsByTurn.set(tool.turnId, [tool]);
     }
     const notices = history?.turns.filter(turn => turn.state === 'FAILED' || turn.state === 'CANCELLED' || turn.state === 'INTERRUPTED') ?? [];
     const steerChoice = models.find(model => model.provider === running?.provider && model.model === running.model);
@@ -465,6 +490,19 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
     const stoppingToSend = pending?.delivery === 'INTERRUPT_AND_SEND';
     const sendLabel = stoppingToSend ? (sending ? '正在确认停止并发送…' : '重试打断后发送')
         : sending ? '发送中…' : pending ? '重试发送' : '发送';
+    const stopMode = Boolean(running && !draft.trim() && !pending && !pendingStop);
+    const canSend = !sending && !pendingStop && Boolean(pending || (choice && draft.trim()));
+    const isChoiceLocked = pending !== null;
+    const mainEntry = history?.conversation.entry === 'MAIN';
+    const ordinaryChat = history?.conversation.entry === 'CHAT';
+
+    useLayoutEffect(() => {
+        onModelContext({conversationId, choice: sendingChoice ?? choice, locked: isChoiceLocked});
+    }, [conversationId, choice, sendingChoice, isChoiceLocked, onModelContext]);
+
+    useEffect(() => {
+        if (organizationVersion) reload();
+    }, [organizationVersion]);
 
     useEffect(() => {
         if (pending && history?.messages.some(message => message.clientMessageId === pending.clientMessageId)) {
@@ -486,15 +524,41 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
     }, [history]);
 
     useLayoutEffect(() => {
-        if (!focusMessage || didFocus.current === focusMessage || !history) return;
+        if (!scroller.current || !thread.current) return;
+        const update = () => {
+            const element = scroller.current;
+            if (!element) return;
+            if (followTail.current) element.scrollTop = element.scrollHeight;
+            setShowLatest(element.scrollHeight - element.scrollTop - element.clientHeight >= 64);
+        };
+        const observer = new ResizeObserver(update);
+        observer.observe(scroller.current);
+        observer.observe(thread.current);
+        return () => observer.disconnect();
+    }, []);
+
+    useLayoutEffect(() => {
+        if (!focusMessage || didFocus.current === focusRevision || !history) return;
         const target = scroller.current?.querySelector(`[data-message-id="${CSS.escape(focusMessage)}"]`);
         if (target instanceof HTMLElement) {
-            didFocus.current = focusMessage;
+            didFocus.current = focusRevision;
             followTail.current = false;
             target.scrollIntoView({block: 'center'});
             target.focus({preventScroll: true});
         }
-    }, [history, focusMessage]);
+    }, [history, focusMessage, focusRevision]);
+
+    function focusComposer() {
+        editor.current?.focus({preventScroll: true});
+    }
+
+    function composerShortcut(event: KeyboardEvent<HTMLTextAreaElement>) {
+        if (event.key !== 'Enter' || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        if (event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat) return;
+        if (event.ctrlKey || event.metaKey) void send(active.length ? 'QUEUE' : undefined);
+        else composer.current?.requestSubmit();
+    }
 
     async function branch(message: Message, text?: string) {
         if (!choice || !message.revision || forking) return;
@@ -527,18 +591,6 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
             preview: selecting.text.slice(start, end)});
         setFeedback('');
         setSelecting(null);
-    }
-
-    async function organize(action: 'archive' | 'unarchive' | 'delete') {
-        if (action === 'delete' && !window.confirm('删除这段普通聊天？它将从历史和搜索结果中移除。')) return;
-        try {
-            await post(`/conversations/${conversationId}/organize`, {action});
-            onActivity();
-            if (action === 'delete') goHome();
-            else reload();
-        } catch (failure) {
-            setFeedback(errorMessage(failure));
-        }
     }
 
     function handleSend(event: FormEvent) {
@@ -697,51 +749,62 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
 
     return (
         <>
-            <div className="thread-heading">
-                <h1>{history?.conversation.title ?? '对话'}</h1>
-                <div className="thread-actions">
-                    {history?.conversation.entry === 'CHAT' && <>
-                        <button type="button" onClick={() => void organize(history.archived ? 'unarchive' : 'archive')}>
-                            {history.archived ? '取消归档' : '归档'}
-                        </button>
-                        <button type="button" onClick={() => void organize('delete')}>删除对话</button>
-                    </>}
-                    {choice && <button type="button" onClick={() => setSettingsOpen(true)}>执行设置</button>}
+            <header className="thread-heading">
+                {sidebarButton}
+                <div className="thread-context">
+                    {history && <span>{mainEntry ? '持续助手' : '普通聊天'}</span>}
+                    <h1 id="chat-title" tabIndex={-1} title={history?.conversation.title}>
+                        {history?.conversation.title ?? '对话'}{history?.archived && <small>已归档</small>}
+                    </h1>
                 </div>
-            </div>
-            {settingsOpen && choice && <RuntimeSettings choice={choice} onClose={() => setSettingsOpen(false)}/>}
-            <div className="thread-scroll" ref={scroller} onScroll={event => {
-                const element = event.currentTarget;
-                followTail.current = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
+                {(ordinaryChat || choice) && <ActionMenu label="当前对话操作" vertical actions={[
+                    ...(ordinaryChat ? [
+                        {label: history?.archived ? '取消归档' : '归档', icon: 'archive' as const,
+                            run: () => organize(history?.archived ? 'unarchive' : 'archive')},
+                        {label: '删除对话', icon: 'trash' as const, danger: true, run: () => organize('delete')},
+                    ] : []),
+                    ...(choice ? [{label: '执行设置', icon: 'gear' as const, run: () => openSettings('general')}] : []),
+                ]}/>}
+            </header>
+            <div className={`thread-scroll${ordinaryChat && !messages.length && !active.length && !notices.length ? ' thread-welcome' : ''}`}
+                ref={scroller} onScroll={event => {
+                    const element = event.currentTarget;
+                    followTail.current = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
+                    setShowLatest(!followTail.current);
             }}>
-                <section className="thread" aria-label="对话记录">
+                <section className="thread" aria-label="对话记录" ref={thread}>
                     {history?.parent && <button type="button" className="branch-origin"
                         onClick={() => navigate(history.parent!.conversationId, history.parent!.messageId)}>查看原对话</button>}
                     {error && <div className="notice" role="alert">{error} <button onClick={reload}>重新加载</button></div>}
                     {!history && !error && <p className="empty" role="status">正在打开对话…</p>}
                     {history && !messages.length && !active.length && !notices.length &&
                         <p className="empty">发条消息，开始对话。</p>}
-                    {messages.map((message, index) => {
+                    {messages.map(message => {
                         const turn = history?.turns.find(item => item.id === message.turnId);
-                        const closesTurn = !messages.slice(index + 1).some(item => item.turnId === message.turnId);
+                        const closesTurn = finalMessages.get(message.turnId) === message.id;
+                        const lastReply = finalAssistant.get(message.turnId);
                         const settled = turn && !['RUNNING', 'QUEUED'].includes(turn.state);
-                        const regular = history?.conversation.entry === 'CHAT';
+                        const tools = toolsByTurn.get(message.turnId) ?? [];
+                        const statusTools = closesTurn ? tools.filter(tool => !(settled && lastReply && tool.state === 'SUCCEEDED'
+                            && tool.reason !== 'MATERIAL_UNAVAILABLE' && (tool.memoryActivity?.kind === 'READ' || memoryReadTools.has(tool.tool)))) : [];
                         const thinking = reasoningAnchors.get(message.turnId) === message.id
                             ? reasoningParts.filter(part => part.turnId === message.turnId)
                                 .sort((a, b) => a.call - b.call) : [];
-                        return <div key={message.id}>
+                        return <div key={message.id} className={`message-block${settled ? '' : ' message-arriving'}`}>
                             {message.role === 'assistant' && <ReasoningDetails parts={thinking}/>}
                             <article className={`message ${message.role}`} data-message-id={message.id} tabIndex={-1}>
-                                <div className="speaker">{message.role === 'user' ? '你' : 'LinkMind'}</div>
+                                <div className="sr-only">{message.role === 'user' ? '你' : 'LinkMind'}</div>
+                                {lastReply === message.id && <MemoryIndicator turnId={message.turnId} tools={tools}/>}
                                 <div className="message-text">{message.text}</div>
                                 {message.role === 'user' && <div className="message-status">{messageStatus(message, turn)}</div>}
-                                {settled && regular && message.revision && <div className="message-actions">
-                                    {message.role === 'user' && <button type="button" disabled={forking}
-                                        onClick={() => setEditing({message, text: message.text})}>修改消息</button>}
-                                    {message.role === 'assistant' && turn.reason !== 'FORK_SEED' && <button type="button" disabled={forking}
-                                        onClick={() => void branch(message)}>重新生成</button>}
-                                    <button type="button" disabled={pending !== null}
-                                        onClick={() => setSelecting(message)}>引用选区</button>
+                                {settled && ordinaryChat && message.revision && <div className="message-actions">
+                                    {message.role === 'user' && <button type="button" className="icon-button" disabled={forking}
+                                        aria-label="修改消息" title="修改消息"
+                                        onClick={() => setEditing({message, text: message.text})}><Icon name="pencil"/></button>}
+                                    {message.role === 'assistant' && turn.reason !== 'FORK_SEED' && <button type="button" className="icon-button" disabled={forking}
+                                        aria-label="重新生成" title="重新生成" onClick={() => void branch(message)}><Icon name="rewind"/></button>}
+                                    <button type="button" className="icon-button" disabled={pending !== null} aria-label="引用选区" title="引用选区"
+                                        onClick={() => setSelecting(message)}><Icon name="quote"/></button>
                                 </div>}
                                 {editing?.message.id === message.id && <div className="message-editor">
                                     <label htmlFor="edit-message">修改内容</label>
@@ -760,12 +823,11 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                                 </div>}
                             </article>
                             {message.role === 'user' && <ReasoningDetails parts={thinking}/>}
-                            {closesTurn && history?.tools?.filter(tool => tool.turnId === message.turnId)
-                                .map(tool => <div key={tool.operationId} className="tool-status" data-operation-id={tool.operationId}>
+                            {statusTools.map(tool => <div key={tool.operationId} className="tool-status" data-operation-id={tool.operationId}>
                                     {tool.receipt?.importId && ['memory_import','memory_import_status','memory_import_stop','memory_save','memory_revise','memory_support'].includes(tool.tool)
                                         ? <ImportProgress key={tool.receipt.importId} id={tool.receipt.importId} refreshKey={messages.length}/>
                                         : <span role="status">{toolStatus(tool)}</span>}
-                                    {tool.state === 'SUCCEEDED' && ['memory_search','memory_get','memory_list'].includes(tool.tool) && <MemorySources tool={tool}/>}
+                                    {tool.state === 'SUCCEEDED' && !tool.memoryActivity && memoryReadTools.has(tool.tool) && <MemorySources tool={tool}/>}
                                     {tool.tool === 'compose_draft' && tool.state === 'SUCCEEDED' && tool.receipt?.draft &&
                                         <details open><summary>给{tool.receipt.reader}的草稿</summary>
                                             <p className="message-text">{tool.receipt.draft}</p></details>}
@@ -802,110 +864,119 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                         <button type="button" disabled={stopping} onClick={() => void confirmStop(pendingStop)}>重试停止</button>
                     </div>}
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
-                    {history?.conversation.entry === 'MAIN' && <Wechat choice={choice}/>}
-                    {history?.conversation.entry === 'MAIN' && <WorkItems conversationId={conversationId} models={models}/>}
-                    <div className="active-turns">
-                        {active.filter(turn => !queuedIds.has(turn.id)).map(turn => <div key={turn.id} className="active-turn" data-turn-id={turn.id}>
-                            <span role="status">{turn.state === 'QUEUED' ? '排队中'
-                                : history?.tools?.some(tool => tool.turnId === turn.id && tool.state === 'DISPATCHED') ? '正在执行工具'
-                                : reasoningParts.some(part => part.turnId === turn.id && !part.outcome) ? '正在思考'
-                                : messages.some(message => message.turnId === turn.id && message.role === 'assistant') ? '正在生成'
-                                : '等待模型'} · {turn.model} · {effortLabel(turn.reasoningEffort)}</span>
-                            <button type="button" disabled={pendingStop !== null || pending?.delivery === 'INTERRUPT_AND_SEND'} onClick={() => stop(turn)}>
-                                {turn.state === 'QUEUED' ? '取消排队' : '停止生成'}
-                            </button>
-                        </div>)}
-                    </div>
-                    {queue.length > 0 && <section aria-label="待发送队列" className="pending-queue">
-                        <h2>待发送队列</h2>
-                        <ol>
-                            {queue.map((item, index) => <li key={item.messageId} data-queue-message-id={item.messageId}>
-                                {queueEdit?.item.messageId === item.messageId ? <>
-                                    <textarea aria-label="编辑排队消息" value={queueEdit.text} rows={2} maxLength={20000}
-                                        onChange={event => setQueueEdit({...queueEdit, text: event.target.value})}/>
-                                    <div className="queue-actions">
-                                        <button type="button" disabled={queueBusy || !queueEdit.text.trim()}
-                                            onClick={() => void updateQueue(queueEdit.item, 'EDIT')}>保存</button>
-                                        <button type="button" onClick={() => setQueueEdit(null)}>取消编辑</button>
-                                    </div>
-                                </> : <>
-                                    <div className="message-text">{item.text}</div>
-                                    <div className="queue-actions">
-                                        <span className="muted">{item.model} · {effortLabel(item.reasoningEffort)}</span>
-                                        {running && <button type="button" disabled={queueBusy}
-                                            title={`沿用当前轮的 ${running.model} · ${effortLabel(running.reasoningEffort)}`}
-                                            onClick={() => void updateQueue(item, 'STEER')}>转为当轮改向</button>}
-                                        <button type="button" disabled={queueBusy}
-                                            onClick={() => setQueueEdit({item, text: item.text})}>编辑</button>
-                                        <button type="button" disabled={queueBusy || index === 0}
-                                            onClick={() => void updateQueue(item, 'UP', queue[index - 1]?.messageId)}>上移</button>
-                                        <button type="button" disabled={queueBusy || index === queue.length - 1}
-                                            onClick={() => void updateQueue(item, 'DOWN', queue[index + 1]?.messageId)}>下移</button>
-                                        <button type="button" disabled={queueBusy}
-                                            onClick={() => void updateQueue(item, 'REMOVE')}>撤回</button>
-                                    </div>
-                                </>}
-                            </li>)}
-                        </ol>
-                    </section>}
+                    {mainEntry && <WorkItems conversationId={conversationId} models={models} openActivity={openWorkActivity}/>}
+                    {mainEntry && <Notices main={conversationId}/>}
                 </section>
             </div>
-            <form className="composer" onSubmit={handleSend}>
-                <label htmlFor="message" className="sr-only">消息</label>
-                <textarea id="message" placeholder="输入消息…" value={draft} maxLength={20000} rows={3}
-                    onSelect={event => {
-                        const {selectionStart: start, selectionEnd: end} = event.currentTarget;
-                        if (end > start) setSelectedRange({start, end});
-                    }}
-                    onChange={event => {
-                        setDraft(event.target.value);
-                        setSelectedRange(undefined);
-                        setDraftReader('');
-                    }} disabled={pending !== null}/>
-                {selectedRange && !pending && <details className="draft-selection">
-                    <summary>用选中文字生成对外草稿</summary>
-                    <blockquote>{draft.slice(selectedRange.start, selectedRange.end)}</blockquote>
-                    <label>此次草稿的受众<input value={draftReader} maxLength={160}
-                        onChange={event => setDraftReader(event.target.value)}/></label>
-                    <button type="button" onClick={() => {setSelectedRange(undefined); setDraftReader('');}}>移除选区</button>
-                </details>}
-                {feedback && <p className="form-error" role="alert">{feedback}</p>}
-                {quote && <div className="tool-status">
-                    <span>已引用选区{quote.preview ? ` · ${quote.preview.slice(0, 120)}` : ''}</span>
-                    <button type="button" disabled={pending !== null} onClick={() => setQuote(null)}>移除引用</button>
-                </div>}
-                {!models.length && <p className="muted">请在后端配置至少一个文本模型。</p>}
-                {sendingChoice?.cloud &&
-                    <p className="muted" id="model-disclosure">本轮会将允许使用的对话内容发送给所选云模型。</p>}
-                {requiredToolResult && <div className="tool-status">
-                    <span role="status">将带入已选回执</span>
-                    <button type="button" disabled={pending !== null} onClick={() => setRequiredToolResult(undefined)}>移除回执</button>
-                </div>}
-                <div className="composer-actions">
-                    <label className="model-picker">模型
-                        <select aria-label="模型" aria-describedby={sendingChoice?.cloud ? 'model-disclosure' : undefined}
-                            value={pending ? models.findIndex(model => model.model === pending.model
-                            && model.provider === pending.provider) : selected}
-                            disabled={!models.length || pending !== null}
-                            onChange={event => setChoiceIndex(Number(event.target.value))}>
-                            {!models.length && <option value={0}>未配置</option>}
-                            {models.map((model, index) => <option key={index} value={index}>{model.provider} · {model.model}</option>)}
-                        </select>
-                    </label>
-                    <EffortPicker options={choice?.reasoningEfforts ?? []} value={pending ? pending.reasoningEffort : effort}
-                        disabled={pending !== null} change={value => setEffortChoice(previous => ({...previous, [modelKey]: value}))}/>
-                    <button className="primary" type="submit" disabled={sending || pendingStop !== null || (!pending && (!choice || !draft.trim()))}>
-                        {sendLabel}
-                    </button>
+            <div className="chat-dock">
+                {showLatest && <button className="return-latest" type="button" onClick={event => {
+                    const element = scroller.current;
+                    if (!element) return;
+                    followTail.current = true;
+                    element.scrollTop = element.scrollHeight;
+                    setShowLatest(false);
+                    if (event.detail === 0) {
+                        const articles = element.querySelectorAll<HTMLElement>('article[data-message-id]');
+                        (articles[articles.length - 1] ?? editor.current)?.focus({preventScroll: true});
+                    }
+                }}>回到最新<Icon name="arrowDown"/></button>}
+                <div className="active-turns">
+                    {active.filter(turn => !queuedIds.has(turn.id)).map(turn => <div key={turn.id} className="active-turn" data-turn-id={turn.id}>
+                        <span role="status">{turn.state === 'QUEUED' ? '排队中'
+                            : history?.tools?.some(tool => tool.turnId === turn.id && tool.state === 'DISPATCHED') ? '正在执行工具'
+                            : reasoningParts.some(part => part.turnId === turn.id && !part.outcome) ? '正在思考'
+                            : messages.some(message => message.turnId === turn.id && message.role === 'assistant') ? '正在生成'
+                            : '等待模型'} · {turn.model} · {effortLabel(turn.reasoningEffort)}</span>
+                        {(turn.state === 'QUEUED' || !stopMode) && <button type="button" disabled={pendingStop !== null || pending?.delivery === 'INTERRUPT_AND_SEND'} onClick={() => stop(turn)}>
+                            {turn.state === 'QUEUED' ? '取消排队' : '停止生成'}
+                        </button>}
+                    </div>)}
                 </div>
-                {active.length > 0 && !pending && <div role="group" aria-label="在途消息发送方式" className="delivery-actions">
-                    {running && <button type="button" disabled={!canChooseDelivery || !steerChoice}
-                        title={`沿用当前轮的 ${running.model} · ${effortLabel(running.reasoningEffort)}`} onClick={() => void send('STEER')}>当轮改向</button>}
-                    <button type="button" disabled={!canChooseDelivery} onClick={() => void send('QUEUE')}>排队发送</button>
-                    {running && <button type="button" disabled={!canChooseDelivery}
-                        onClick={() => void send('INTERRUPT_AND_SEND')}>打断后发送</button>}
-                </div>}
-            </form>
+                {queue.length > 0 && <section aria-label="待发送队列" className="pending-queue">
+                    <h2>待发送队列</h2>
+                    <ol>
+                        {queue.map((item, index) => <li key={item.messageId} data-queue-message-id={item.messageId}>
+                            {queueEdit?.item.messageId === item.messageId ? <>
+                                <textarea aria-label="编辑排队消息" value={queueEdit.text} rows={2} maxLength={20000}
+                                    onChange={event => setQueueEdit({...queueEdit, text: event.target.value})}/>
+                                <div className="queue-actions">
+                                    <button type="button" disabled={queueBusy || !queueEdit.text.trim()}
+                                        onClick={() => void updateQueue(queueEdit.item, 'EDIT')}>保存</button>
+                                    <button type="button" onClick={() => setQueueEdit(null)}>取消编辑</button>
+                                </div>
+                            </> : <>
+                                <div className="message-text">{item.text}</div>
+                                <div className="queue-actions">
+                                    <span className="muted">{item.model} · {effortLabel(item.reasoningEffort)}</span>
+                                    {running && <button type="button" disabled={queueBusy}
+                                        title={`沿用当前轮的 ${running.model} · ${effortLabel(running.reasoningEffort)}`}
+                                        onClick={() => void updateQueue(item, 'STEER')}>转为当轮改向</button>}
+                                    <button type="button" disabled={queueBusy}
+                                        onClick={() => setQueueEdit({item, text: item.text})}>编辑</button>
+                                    <button type="button" disabled={queueBusy || index === 0}
+                                        onClick={() => void updateQueue(item, 'UP', queue[index - 1]?.messageId)}>上移</button>
+                                    <button type="button" disabled={queueBusy || index === queue.length - 1}
+                                        onClick={() => void updateQueue(item, 'DOWN', queue[index + 1]?.messageId)}>下移</button>
+                                    <button type="button" disabled={queueBusy}
+                                        onClick={() => void updateQueue(item, 'REMOVE')}>撤回</button>
+                                </div>
+                            </>}
+                        </li>)}
+                    </ol>
+                </section>}
+                {feedback && <p className="composer-notice form-error" role="alert">{feedback}</p>}
+                <form className="composer" ref={composer} onSubmit={handleSend}>
+                    <label htmlFor="message" className="sr-only">消息</label>
+                    <textarea id="message" ref={editor} placeholder="输入消息…" value={draft} maxLength={20000} rows={1} enterKeyHint="send"
+                        onKeyDown={composerShortcut}
+                        onSelect={event => {
+                            const {selectionStart: start, selectionEnd: end} = event.currentTarget;
+                            if (end > start) setSelectedRange({start, end});
+                        }}
+                        onChange={event => {
+                            setDraft(event.target.value);
+                            setSelectedRange(undefined);
+                            setDraftReader('');
+                        }} disabled={pending !== null}/>
+                    {selectedRange && !pending && <details className="draft-selection">
+                        <summary>用选中文字生成对外草稿</summary>
+                        <blockquote>{draft.slice(selectedRange.start, selectedRange.end)}</blockquote>
+                        <label>此次草稿的受众<input value={draftReader} maxLength={160}
+                            onChange={event => setDraftReader(event.target.value)}/></label>
+                        <button type="button" onClick={() => {setSelectedRange(undefined); setDraftReader('');}}>移除选区</button>
+                    </details>}
+                    {quote && <div className="tool-status">
+                        <span>已引用选区{quote.preview ? ` · ${quote.preview.slice(0, 120)}` : ''}</span>
+                        <button type="button" disabled={pending !== null} onClick={() => setQuote(null)}>移除引用</button>
+                    </div>}
+                    {requiredToolResult && <div className="tool-status">
+                        <span role="status">将带入已选回执</span>
+                        <button type="button" disabled={pending !== null} onClick={() => setRequiredToolResult(undefined)}>移除回执</button>
+                    </div>}
+                    <div className="composer-actions">
+                        <ModelControl models={models} choice={sendingChoice} disabled={isChoiceLocked}
+                            select={onSelectModel} effort={pending?.reasoningEffort ?? effort} focusComposer={focusComposer}
+                            changeEffort={value => setEffortChoice(previous => ({...previous, [modelKey]: value}))}/>
+                        {stopMode && running ? <button type="button" className="send-round stop" title="停止生成" aria-label="停止生成"
+                            onClick={event => {if (event.detail <= 1) stop(running);}}><Icon name="stop"/></button>
+                            : <button className="send-round" type="submit" title={sendLabel} aria-label={sendLabel} disabled={!canSend}>
+                                <Icon name="send"/>
+                            </button>}
+                    </div>
+                    {active.length > 0 && !pending && <div role="group" aria-label="在途消息发送方式" className="delivery-actions">
+                        {running && <button type="button" disabled={!canChooseDelivery || !steerChoice}
+                            title={`沿用当前轮的 ${running.model} · ${effortLabel(running.reasoningEffort)}`} onClick={() => void send('STEER')}>当轮改向</button>}
+                        <button type="button" disabled={!canChooseDelivery} onClick={() => void send('QUEUE')}>排队发送</button>
+                        {running && <button type="button" disabled={!canChooseDelivery}
+                            onClick={() => void send('INTERRUPT_AND_SEND')}>打断后发送</button>}
+                    </div>}
+                </form>
+                <div className="composer-hint">
+                    <span className="composer-keys">Enter 发送 · Shift+Enter 换行</span>
+                    <span>{!models.length ? '请在后端配置至少一个文本模型。' : sendingChoice?.cloud
+                        ? <span id="model-disclosure">本轮会将允许使用的对话内容发送给所选云模型。</span> : null}</span>
+                </div>
+            </div>
         </>
     );
 }

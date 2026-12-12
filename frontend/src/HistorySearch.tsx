@@ -1,67 +1,168 @@
-import {useRef, useState} from 'react';
-import type {FormEvent} from 'react';
+import {useEffect, useLayoutEffect, useRef, useState} from 'react';
+import type {KeyboardEvent, PointerEvent} from 'react';
 import {api, errorMessage} from './api';
-import type {SearchPage} from './api';
+import type {Conversation, SearchPage} from './api';
+import {Icon} from './WorkspaceControls';
 
-export function HistorySearch({open, revision}: {
+export function HistorySearch({shown, conversations, open, close, create, settings, revision}: {
+    shown: boolean;
+    conversations: Conversation[];
     open: (conversationId: string, messageId?: string | null) => void;
+    close: () => void;
+    create: () => void;
+    settings: () => void;
     revision: number;
 }) {
+    const dialog = useRef<HTMLDialogElement>(null);
+    const input = useRef<HTMLInputElement>(null);
+    const outsideDown = useRef<{id: number; x: number; y: number} | null>(null);
+    const request = useRef<AbortController | null>(null);
     const [draft, setDraft] = useState('');
-    const [result, setResult] = useState<{term: string; page: SearchPage; revision: number}>();
-    const [loading, setLoading] = useState(false);
+    const [result, setResult] = useState<{term: string; page: SearchPage}>();
+    const [pending, setPending] = useState(false);
     const [error, setError] = useState('');
-    const latest = useRef(0);
+    const [active, setActive] = useState(0);
+    const [retry, setRetry] = useState(0);
+    const term = draft.trim();
+    const matches = result?.term === term ? result.page : undefined;
 
-    async function search(term: string, more = false) {
-        const request = ++latest.current;
-        if (!term) {
+    useLayoutEffect(() => {
+        const box = dialog.current;
+        if (!box) return;
+        if (shown && !box.open) {
+            setDraft('');
             setResult(undefined);
-            setLoading(false);
+            setActive(0);
+            setError('');
+            box.showModal();
+            input.current?.focus({preventScroll: true});
+        } else if (!shown && box.open) box.close();
+    }, [shown]);
+
+    async function search(text: string, previous?: SearchPage) {
+        request.current?.abort();
+        const controller = new AbortController();
+        request.current = controller;
+        setError('');
+        setPending(true);
+        try {
+            const params = new URLSearchParams({q: text});
+            if (previous?.next) {
+                params.set('before', previous.next.before);
+                params.set('beforeId', previous.next.beforeId);
+            }
+            const page = await api<SearchPage>(`/conversations/search?${params}`, {signal: controller.signal});
+            if (controller.signal.aborted) return;
+            setResult({term: text, page: previous ? {...page, hits: [...previous.hits, ...page.hits]} : page});
+            if (!previous) setActive(0);
+        } catch (failure) {
+            if (!controller.signal.aborted) setError(errorMessage(failure));
+        } finally {
+            if (!controller.signal.aborted) setPending(false);
+        }
+    }
+
+    useEffect(() => {
+        if (!shown || !term) {
+            setPending(false);
             setError('');
             return;
         }
-        setLoading(true);
+        setPending(true);
         setError('');
-        if (!more) setResult(undefined);
-        try {
-            const params = new URLSearchParams({q: term});
-            if (more && result?.page.next) {
-                params.set('before', result.page.next.before);
-                params.set('beforeId', result.page.next.beforeId);
-            }
-            const page = await api<SearchPage>(`/conversations/search?${params}`);
-            if (request !== latest.current) return;
-            setResult({term, revision, page: more && result ? {...page, hits: [...result.page.hits, ...page.hits]} : page});
-        } catch (failure) {
-            if (request === latest.current) setError(errorMessage(failure));
-        } finally {
-            if (request === latest.current) setLoading(false);
+        const timer = window.setTimeout(() => void search(term), 160);
+        return () => {
+            window.clearTimeout(timer);
+            request.current?.abort();
+        };
+    }, [shown, term, revision, retry]);
+
+    function select(run: () => void) {
+        dialog.current?.close();
+        close();
+        run();
+    }
+
+    const rows = term ? (matches?.hits ?? []).map(hit => ({key: hit.conversationId, title: hit.title,
+        snippet: hit.snippet, detail: hit.archived ? '已归档' : '', run: () => open(hit.conversationId, hit.messageId)}))
+        : conversations.slice(0, 40).map(item => ({key: item.id, title: item.title, snippet: '',
+            detail: item.entry === 'MAIN' ? '私人助手' : '', run: () => open(item.id)}));
+    const actions = term ? [] : [
+        {key: 'create', title: '新建对话', icon: 'plus' as const, run: create},
+        {key: 'settings', title: '打开设置', icon: 'gear' as const, run: settings},
+    ];
+    const more = matches?.next ? {key: 'more', title: '更多结果', run: () => void search(term, matches)} : null;
+    const options = more ? [...rows, ...actions, more] : [...rows, ...actions];
+    const position = Math.min(active, options.length - 1);
+    const optionId = (index: number) => `history-option-${index}`;
+
+    function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+        if (['ArrowUp', 'ArrowDown'].includes(event.key) && options.length) {
+            event.preventDefault();
+            const next = (position + (event.key === 'ArrowDown' ? 1 : options.length - 1)) % options.length;
+            setActive(next);
+            document.getElementById(optionId(next))?.scrollIntoView({block: 'nearest'});
+        } else if (event.key === 'Enter') {
+            event.preventDefault();
+            const item = options[position];
+            if (!item || pending) return;
+            if (item === more) item.run();
+            else select(item.run);
         }
     }
 
-    function submit(event: FormEvent) {
-        event.preventDefault();
-        void search(draft.trim());
+    function isOutside(event: PointerEvent<HTMLDialogElement>) {
+        if (event.target !== event.currentTarget) return false;
+        const box = event.currentTarget.getBoundingClientRect();
+        return event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom;
     }
 
-    const matches = result?.revision === revision ? result : undefined;
-    return <div className="history-search">
-        <form onSubmit={submit}>
-            <label className="sr-only" htmlFor="history-search">搜索聊天</label>
-            <input id="history-search" type="search" placeholder="搜索聊天" value={draft}
-                onChange={event => {setDraft(event.target.value); if (!event.target.value) void search('');}} maxLength={160}/>
-            <button disabled={loading}>搜索</button>
-        </form>
-        {error && <p role="alert">{error}</p>}
-        {loading && <p role="status">正在搜索…</p>}
-        {matches && <div aria-label="搜索结果">
-            {!matches.page.hits.length && <p>没有匹配的对话</p>}
-            {matches.page.hits.map(hit => <button key={hit.conversationId} onClick={() => open(hit.conversationId, hit.messageId)}>
-                <strong>{hit.title}{hit.archived ? ' · 已归档' : ''}</strong>
-                <span>{hit.snippet}</span>
-            </button>)}
-            {matches.page.next && <button disabled={loading} onClick={() => void search(matches.term, true)}>更多结果</button>}
-        </div>}
-    </div>;
+    function optionProps(index: number) {
+        return {id: optionId(index), tabIndex: -1, role: 'option', 'aria-selected': index === position,
+            className: 'palette-option', onPointerMove: () => setActive(index)} as const;
+    }
+
+    return <dialog ref={dialog} className="workspace-dialog search-palette" aria-labelledby="palette-title"
+        onClose={() => { if (!dialog.current?.open) close(); }}
+        onPointerDown={event => {
+            outsideDown.current = event.button === 0 && isOutside(event)
+                ? {id: event.pointerId, x: event.clientX, y: event.clientY} : null;
+        }} onPointerUp={event => {
+            const start = outsideDown.current;
+            outsideDown.current = null;
+            if (start?.id === event.pointerId && isOutside(event) && Math.hypot(start.x - event.clientX, start.y - event.clientY) < 6) close();
+        }} onPointerCancel={() => {outsideDown.current = null;}}>
+        <h2 id="palette-title">快速跳转</h2>
+        <input ref={input} id="history-search" className="palette-search" type="search" role="combobox"
+            aria-label="搜索聊天" placeholder="搜索聊天" autoComplete="off" spellCheck={false} maxLength={160}
+            aria-autocomplete="list" aria-expanded={shown} aria-controls="palette-results"
+            aria-activedescendant={position >= 0 ? optionId(position) : undefined}
+            value={draft} onChange={event => {
+                request.current?.abort();
+                setDraft(event.target.value);
+                setActive(0);
+            }} onKeyDown={onKeyDown}/>
+        <div id="palette-results" role="listbox" aria-label="快速切换结果" aria-busy={pending}>
+            {rows.length > 0 && <div role="group" aria-label="对话">
+                <h3>对话</h3>
+                {rows.map((item, index) => <button key={item.key} type="button" {...optionProps(index)}
+                    onClick={() => select(item.run)} title={item.title}>
+                    <span className="palette-title"><strong>{item.title}</strong>{item.snippet && <span>{item.snippet}</span>}</span>
+                    {item.detail && <small>{item.detail}</small>}
+                    <kbd aria-hidden="true">↵</kbd>
+                </button>)}
+            </div>}
+            {actions.length > 0 && <div role="group" aria-label="操作">
+                <h3>操作</h3>
+                {actions.map((item, index) => <button key={item.key} type="button" {...optionProps(rows.length + index)}
+                    onClick={() => select(item.run)}><Icon name={item.icon}/><span>{item.title}</span><kbd aria-hidden="true">↵</kbd></button>)}
+            </div>}
+            {more && <button type="button" {...optionProps(options.length - 1)} disabled={pending} onClick={more.run}>{more.title}</button>}
+        </div>
+        {error ? <div className="palette-status form-error" role="alert">{error}
+            <button type="button" onClick={() => setRetry(value => value + 1)}>重试</button></div>
+            : <p className="palette-status" role="status">{pending ? '正在搜索对话…'
+                : matches && !rows.length ? '没有匹配的对话' : '↑ ↓ 选择 · Enter 打开 · Esc 关闭'}</p>}
+    </dialog>;
 }

@@ -1,13 +1,17 @@
-import {useEffect, useRef, useState} from 'react';
+import {useId, useRef, useState} from 'react';
 import type {FormEvent} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
 import {EffortPicker, effortLabel, ReasoningDetails} from './Reasoning';
 import type {AvailableModel, QueueItem, WorkAction, WorkCommand, WorkItem} from './api';
+import {usePolling} from './usePolling';
+import {Icon} from './WorkspaceControls';
 
-function stateLabel(item: WorkItem) {
+export function workStateLabel(item: WorkItem) {
     if (item.state === 'COMPLETED') return '已交付';
     if (item.state === 'PAUSED') return '已暂停';
     if (item.state === 'WITHDRAWN') return '已撤回';
+    if (item.state === 'WAITING' && item.wakeAt && !item.question)
+        return '将在 ' + new Date(item.wakeAt).toLocaleString('zh-CN', {hour12: false}) + ' 继续';
     if (item.state === 'WAITING') return item.question ? '等你答复' : '等待后续事件';
     if (item.turnState === 'RUNNING') {
         if (item.receipts.some(receipt => receipt.turnId === item.activeTurnId && receipt.state === 'DISPATCHED')) return '正在执行工具';
@@ -15,6 +19,7 @@ function stateLabel(item: WorkItem) {
         return item.activity?.some(entry => entry.turnId === item.activeTurnId) ? '正在生成' : '等待模型';
     }
     if (item.turnState === 'QUEUED') return '已接单 · 排队中';
+    if (item.reason === 'WORK_REPORT_MISSING') return '执行已结束，尚未提交结果';
     if (item.reason === 'MODEL_STEER_UNCERTAIN') return '改向送达待核对';
     if (item.reason === 'OUTPUT_TRUNCATED') return '达到输出上限，可调低强度后继续';
     return '处理未完成';
@@ -32,8 +37,11 @@ function readCommand(key: string): WorkCommand | null {
     }
 }
 
-function WorkCard({item, model, update}: {item: WorkItem; model?: AvailableModel; update: (item: WorkItem) => void}) {
+export function WorkCard({item, model, update, openActivity}: {
+    item: WorkItem; model?: AvailableModel; update: (item: WorkItem) => void; openActivity?: (workId: string) => void;
+}) {
     const storage = `linkmind.work.control.${item.id}`;
+    const answerId = useId();
     const [command, setCommand] = useState(() => readCommand(storage));
     const [draft, setDraft] = useState(() => command?.text ?? '');
     const [busy, setBusy] = useState(false);
@@ -135,7 +143,8 @@ function WorkCard({item, model, update}: {item: WorkItem; model?: AvailableModel
     }
 
     return <article className="work-item" data-work-id={item.id} data-work-version={item.version}>
-        <header><strong>{item.title}</strong><span className="muted" data-work-state={item.state} role="status">{stateLabel(item)}</span></header>
+        <header><strong>{item.title}</strong><span className="muted" data-work-state={item.state} role="status">{workStateLabel(item)}</span></header>
+        {openActivity && <button type="button" className="work-activity-link" onClick={() => openActivity(item.id)}>在活动中查看<Icon name="chevron"/></button>}
         <ReasoningDetails parts={item.reasoning ?? []}/>
         {item.deliveries.map(delivery => <div key={delivery.id} className="work-delivery" data-work-delivery={delivery.kind}
             data-delivery-id={delivery.id}>
@@ -188,8 +197,8 @@ function WorkCard({item, model, update}: {item: WorkItem; model?: AvailableModel
             </li>)}</ol>
         </section>}
         {item.state !== 'WITHDRAWN' && <form onSubmit={reply}>
-            <label htmlFor={`answer-${item.id}`}>{item.question && !paused ? '答复事项' : '补充事项要求'}</label>
-            <textarea id={`answer-${item.id}`} rows={2} value={draft} maxLength={6000}
+            <label htmlFor={answerId}>{item.question && !paused ? '答复事项' : '补充事项要求'}</label>
+            <textarea id={answerId} rows={2} value={draft} maxLength={6000}
                 onChange={event => setDraft(event.target.value)} disabled={disabled}/>
             <div className="work-actions">
                 {canWithdraw && <EffortPicker label="下一轮思考强度" options={model?.reasoningEfforts ?? []}
@@ -220,37 +229,13 @@ function WorkCard({item, model, update}: {item: WorkItem; model?: AvailableModel
     </article>;
 }
 
-export function WorkItems({conversationId, models}: {conversationId: string; models: AvailableModel[]}) {
-    const [items, setItems] = useState<WorkItem[]>([]);
-    const [error, setError] = useState('');
-    const updateSequence = useRef(0);
-
-    useEffect(() => {
-        const controller = new AbortController();
-        let timeout: number | undefined;
-        async function read() {
-            const version = updateSequence.current;
-            try {
-                const list = await api<WorkItem[]>(`/conversations/${conversationId}/work`, {signal: controller.signal});
-                if (!controller.signal.aborted && version === updateSequence.current) {
-                    setItems(list);
-                    setError('');
-                }
-            } catch (failure) {
-                if (!controller.signal.aborted) setError(errorMessage(failure));
-            }
-            if (!controller.signal.aborted) timeout = window.setTimeout(read, 1000);
-        }
-        void read();
-        return () => {
-            controller.abort();
-            window.clearTimeout(timeout);
-        };
-    }, [conversationId]);
+export function WorkItems({conversationId, models, openActivity}: {
+    conversationId: string; models: AvailableModel[]; openActivity: (workId: string) => void;
+}) {
+    const {data: items = [], setData: setItems, error} = usePolling<WorkItem[]>(`/conversations/${conversationId}/work`, true, 1000);
 
     function update(item: WorkItem) {
-        updateSequence.current++;
-        setItems(previous => previous.map(current => current.id === item.id && current.version <= item.version ? item : current));
+        setItems(previous => previous?.map(current => current.id === item.id && current.version <= item.version ? item : current));
     }
 
     if (!items.length && !error) return null;
@@ -258,6 +243,7 @@ export function WorkItems({conversationId, models}: {conversationId: string; mod
         <h2>委托事项</h2>
         {error && <p role="status">{error}，正在重新读取事项。</p>}
         {items.map(item => <WorkCard key={item.id} item={item}
-            model={models.find(model => model.provider === item.provider && model.model === item.model)} update={update}/>)}
+            model={models.find(model => model.provider === item.provider && model.model === item.model)}
+            update={update} openActivity={openActivity}/>)}
     </section>;
 }
