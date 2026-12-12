@@ -1,5 +1,7 @@
 # LinkMind
 
+[文档导航](docs/README.md) · [产品决策](docs/product-decisions.md) · [跨模块验收](docs/acceptance.md) · [Dots 能力清单与技术调研](docs/agent/dots.md)
+
 侧栏 **What's New** 提供产品更新和创建者技术档案。参见[版本维护与验收](docs/releases.md)。
 
 LinkMind 本机工作区支持固定的私人助手会话和独立的普通对话。页面通过 Vite 同源代理访问 Spring Boot，消息、轮次、工具回执和可重放的流事件保存在 PostgreSQL。登录后可选择模型、发送消息，在生成期间补充要求，从历史中继续对话。`GET /api/health` 继续用 MyBatis 检查 PostgreSQL 连通性。
@@ -12,7 +14,7 @@ LinkMind 本机工作区支持固定的私人助手会话和独立的普通对�
 
 **1. 连接本机 PostgreSQL。** V56 起需要服务端安装 [pgvector](https://github.com/pgvector/pgvector)。本机使用 PostgreSQL 18，首次迁移由有权限的账号在 `public` 创建 `vector` 扩展，或请管理员预先创建。关闭本地语义模型仍需要扩展。
 
-已在现有 PostgreSQL 服务上创建 LinkMind 专用库 `linkmind_demo`。连接地址为 `127.0.0.1:5432`，本机账号为 `chenyaqi`，密码留空。现有服务允许回环连接使用 trust 认证。首次访问已登录的对话接口时，Flyway 在该库应用版本化迁移。
+已在现有 PostgreSQL 服务上创建 LinkMind 专用库 `linkmind_demo`。连接地址为 `127.0.0.1:5432`，本机账号为 `chenyaqi`，密码留空。现有服务允许回环连接使用 trust 认证。首次登录、注册或初始化管理员时，Flyway 会在该库应用版本化迁移。
 
 ```sh
 psql -X -w -h 127.0.0.1 -p 5432 -U "$(id -un)" -d linkmind_demo -c 'SELECT 1;'
@@ -33,8 +35,8 @@ export JAVA_HOME=$(/usr/libexec/java_home -v 21)
 | `LINKMIND_DB_NAME` | `linkmind_demo` |
 | `LINKMIND_DB_USER` | 运行后端的系统账号，本机为 `chenyaqi` |
 | `LINKMIND_DB_PASSWORD` | 空。启用数据库密码认证时，在后端进程环境中设置 |
-| `LINKMIND_LOCAL_PASSWORD` | 本机身份 `local` 的自设密码，默认留空 |
-| `LINKMIND_LOCAL_QUICK_LOGIN` | 默认 `auto`，仅在回环配置且未设密码时提供快捷入口。可设 `false` 关闭，或在回环配置下设 `true` 显式保留入口 |
+| `LINKMIND_INITIAL_ADMIN_PASSWORD` | 默认空。仅在[初始化管理员并迁移旧数据](docs/local/account-system.md#初始化管理员与迁移)时设置一次。已存在的管理员不会重设密码 |
+| `LINKMIND_RELEASE_CREATOR` / `LINKMIND_WECHAT_OWNER` / `LINKMIND_DOUYIN_OWNER` | 分别指定创建者、微信和抖音所属账号的内部 UUID。默认留空，按需独立配置 |
 | `LINKMIND_WEB_ORIGIN` | `http://127.0.0.1:5173`，必须与浏览器地址匹配 |
 | `OPENAI_API_KEY` | 启用 OpenAI。对话页从该账号的官方目录加载全部可见的 GPT‑6 及以后型号，通过 Responses API 使用 |
 | `DEEPSEEK_API_KEY` | 启用 DeepSeek Pro（`deepseek-v4-pro`）与 Flash（`deepseek-flash`），在同一对话页选择 |
@@ -57,7 +59,19 @@ npm ci
 npm run dev
 ```
 
-打开 [http://127.0.0.1:5173](http://127.0.0.1:5173)。若修改后端端口，前端终端也需设置同一个 `LINKMIND_HTTP_PORT`。若改前端端口，同时更新后端的 `LINKMIND_WEB_ORIGIN`。默认点击「以 local 进入」。设置 `LINKMIND_LOCAL_PASSWORD` 后，使用用户名 `local` 和自设密码登录。回放启动的 `replay-a`、`replay-b` 分别使用每次运行生成的密码。配置模型后，点击「新建对话」，选模型并发送。
+打开 [http://127.0.0.1:5173](http://127.0.0.1:5173)。若修改后端端口，前端终端也需设置同一个 `LINKMIND_HTTP_PORT`。若改前端端口，同时更新后端的 `LINKMIND_WEB_ORIGIN`。使用用户名和密码登录，或点击「注册」创建独立账号。点击侧栏用户名进入「账号与安全」，可改密并生成一次性恢复码。原工作区由管理员接收，普通注册不会认领历史数据。回放启动的 `replay-a`、`replay-b` 分别使用每次运行生成的密码。配置模型后，点击「新建对话」，选模型并发送。
+
+语音为可选功能。见[百炼新加坡区注册、身份审核与首次试用](docs/voice/README.md#开通与配置)。审核通过后可直接从[获取 API Key 和工作空间 ID](docs/voice/README.md#开通百炼并获取凭据)继续。未启用时可以照常文字对话。
+
+## 联网与来源
+
+新对话优先使用账号可选的 `gpt-6.1-terra` 和高思考强度。若不可用，沿用现有可用模型顺序。续聊保留上一轮的模型和强度，可在输入框调整。
+
+Web 私人助手和普通对话在支持工具调用的模型上共用 [DeepSeek Search 与 Fetch](https://api-docs.deepseek.com/zh-cn/guides/search/)。后端配置 `DEEPSEEK_API_KEY` 后，输入框默认「自动联网」。选「联网搜索」表示本条主动要求查证，发送后恢复原设置。「关闭联网」在当前浏览器按账号和对话保存，停用新轮次的网页搜索和读取，其他应用权限保持不变。在途任务保留原选择，需立即停下可使用停止按钮。
+
+搜索词或公开网址会发送给 DeepSeek，即使用的是 GPT。搜索、页面读取按服务商规则另计费，未计入模型 Token 费用上限。桌面悬停引用可预览，点击打开原文。手机点按预览后打开原文。「来源」分列回答引用和其他返回的网页，并可展开搜索记录。网址匹配回执只说明来源确实返回过，仍需对照原文判断结论。
+
+配置两家密钥后，执行 `./scripts/run-conversation-replay.sh --web-live`，用隔离的合成用户验证开关、请求、引用和响应式布局。此命令调用真实模型和搜索服务，产生费用。已有服务运行时可通过 `LINKMIND_REPLAY_HTTP_PORT` 和 `LINKMIND_REPLAY_WEB_PORT` 另选端口。
 
 ## 在真实 Chromium 中回放对话第 1–3 步
 
@@ -68,7 +82,7 @@ npm --prefix frontend ci
 frontend/node_modules/.bin/playwright-core install chromium
 ```
 
-之后运行 `./scripts/run-conversation-replay.sh --text`。脚本会在启动服务前检查 Playwright 和 Chromium。已有其他安装时，可以通过 `LINKMIND_PLAYWRIGHT` 或 `LINKMIND_CHROMIUM` 分别指定包目录或浏览器可执行文件。脚本生成两套合成身份凭据，启动可控模型端、同库竞争领取的两个回放后端以及常规配置的文本后端。全部服务只监听回环地址。浏览器依次验证流式首段、重复提交、丢回执后的重试、刷新与订阅间隙、A/B 会话、跟进顺序、排队取消、跨身份拒绝及异常流。临时目录保存执行日志和截图，`EVIDENCE` 行列出可在 `linkmind_demo` 核查的会话和轮次 ID。脚本退出时停止自己启动的进程，保留本轮合成记录。 [Agent Runtime 设计与验收](docs/demo/02-agent-runtime.md)
+之后运行 `./scripts/run-conversation-replay.sh --text`。脚本会在启动服务前检查 Playwright 和 Chromium。已有其他安装时，可以通过 `LINKMIND_PLAYWRIGHT` 或 `LINKMIND_CHROMIUM` 分别指定包目录或浏览器可执行文件。脚本生成两套合成身份凭据，启动可控模型端、同库竞争领取的两个回放后端以及常规配置的文本后端。全部服务只监听回环地址。浏览器依次验证流式首段、重复提交、丢回执后的重试、刷新与订阅间隙、A/B 会话、跟进顺序、排队取消、跨身份拒绝及异常流。临时目录保存执行日志和截图，`EVIDENCE` 行列出可在 `linkmind_demo` 核查的会话和轮次 ID。脚本退出时停止自己启动的进程。回放身份的合成记录保留，常规配置的注册、登录、恢复与停用测试使用独立的临时 schema，结束后自动清理。 [Agent Runtime 设计与验收](docs/agent/README.md)
 
 ## 回放双模型、工具与在途纠正（第 4 步）
 
@@ -99,9 +113,9 @@ set +a
 生成过程中可以选择「当轮改向」「排队发送」和「打断后发送」。待发队列支持编辑、重排和撤回。
 
 - `./scripts/run-conversation-replay.sh --inflight` 回放两种模型协议的暂停、队列和丢确认时序。
-- 配置两家凭据后，运行 `LINKMIND_OPENAI_MODEL=gpt-6.2-astra LINKMIND_DEEPSEEK_MODEL=deepseek-v4-pro ./scripts/run-conversation-replay.sh --inflight-live`，从普通聊天页验证两家真实模型。 [在途消息设计](docs/demo/02-agent-runtime.md#在途消息怎样送达)
+- 配置两家凭据后，运行 `LINKMIND_OPENAI_MODEL=gpt-6.2-astra LINKMIND_DEEPSEEK_MODEL=deepseek-v4-pro ./scripts/run-conversation-replay.sh --inflight-live`，从普通聊天页验证两家真实模型。 [在途消息设计](docs/agent/README.md#在途消息怎样送达)
 
-私人助手的事项卡片也可以直接补充要求、排队、暂停或继续指定事项。用 `LINKMIND_REPLAY_PART=work-controls ./scripts/run-conversation-replay.sh --delivery` 回放两个独立事项。在配置了两家模型凭据时，`--delivery-live` 可检查真实模型理解主聊天里的定向要求。 [事项控制设计](docs/demo/02-agent-runtime.md#事项控制和恢复)
+私人助手的事项卡片也可以直接补充要求、排队、暂停或继续指定事项。用 `LINKMIND_REPLAY_PART=work-controls ./scripts/run-conversation-replay.sh --delivery` 回放两个独立事项。在配置了两家模型凭据时，`--delivery-live` 可检查真实模型理解主聊天里的定向要求。 [事项控制设计](docs/agent/README.md#事项控制和恢复)
 
 ## 回放记忆
 
@@ -132,7 +146,7 @@ done
 test "$failed" -eq 0
 ```
 
-验收判据见[记忆设计与验收](docs/demo/01-memory.md#9-怎样验收整个模块已经成型)。
+验收判据见[记忆设计与验收](docs/memory/README.md#9-怎样验收整个模块已经成型)。
 
 ## 构建和检查
 
@@ -143,7 +157,7 @@ test "$failed" -eq 0
 (cd frontend && npm ci && npm run build)
 ```
 
-两端启动后，运行 `curl -i http://127.0.0.1:5173/api/health` 检查代理响应。登录页会显示检查结果，工作区侧栏会提示连接故障并提供重试。收到 `503` 时，用第 1 步的 `psql` 命令检查数据库连接。结束后在前后端终端按 Ctrl-C，本机 PostgreSQL 可继续运行。
+两端启动后，运行 `curl -i http://127.0.0.1:5173/api/health` 检查代理响应。登录页与工作区侧栏会在连接故障时提示并提供重试。收到 `503` 时，用第 1 步的 `psql` 命令检查数据库连接。结束后在前后端终端按 Ctrl-C，本机 PostgreSQL 可继续运行。
 
 ## 已验证版本
 

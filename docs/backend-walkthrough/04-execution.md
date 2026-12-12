@@ -10,7 +10,7 @@
 
 提交事务完成后，调度器就能领取工作。先读 [ConversationExecutor.run](../../backend/src/main/java/com/linkmind/agent/ConversationExecutor.java)，再按需要进入 [ConversationScheduler](../../backend/src/main/java/com/linkmind/agent/ConversationScheduler.java) 查看领取与租约，或进入 [ModelStep](../../backend/src/main/java/com/linkmind/agent/ModelStep.java) 查看单步模型请求。数据库侧的对应方法见[会话事务](02-conversation.md#会话事务)。
 
-执行链中的相关类型：[CallOutput](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L211)、[ReasoningPreview](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L287)、[ExecutionBudget](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java#L9)、[Attempt](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L338)、[ParsedCall](../../backend/src/main/java/com/linkmind/agent/tool/ToolCallParser.java#L50)。
+执行链中的相关类型：[CallOutput](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L231)、[ReasoningPreview](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L307)、[ExecutionBudget](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java#L9)、[Attempt](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L358)、[ParsedCall](../../backend/src/main/java/com/linkmind/agent/tool/ToolCallParser.java#L38)。
 
 ### 调度和主循环
 
@@ -18,8 +18,8 @@
 | --- | --- |
 | [`ConversationScheduler(schema, journal, queue, …)`](../../backend/src/main/java/com/linkmind/agent/ConversationScheduler.java#L41) | 保存可服务身份和事件清理范围，维护执行槽位、活跃轮次和线程池。 |
 | [`poll()`](../../backend/src/main/java/com/linkmind/agent/ConversationScheduler.java#L56) | 上次检查返回后约 150 毫秒再检查。库就绪才领取，最多占八个执行槽且最后一个留给前台；工作交给虚拟线程，结束或异常都会释放槽位。 |
-| [`maintainWorkers()`](../../backend/src/main/java/com/linkmind/agent/ConversationScheduler.java#L101) | 为活跃轮续租并同步改向序号；失去租约就通知模型取消。每轮检查还分批整理失联执行者。 |
-| [`maintainEvents()`](../../backend/src/main/java/com/linkmind/agent/ConversationScheduler.java#L113) | 给旧终态轮补回放期限，开启清理时分批删过期事件，每批用独立的存储事务。 |
+| [`maintainWorkers()`](../../backend/src/main/java/com/linkmind/agent/ConversationScheduler.java#L100) | 为活跃轮续租并同步改向序号；失去租约就通知模型取消。每轮检查还分批整理失联执行者。 |
+| [`maintainEvents()`](../../backend/src/main/java/com/linkmind/agent/ConversationScheduler.java#L114) | 给旧终态轮补回放期限，开启清理时分批删过期事件，每批用独立的存储事务。 |
 | [`run(turn, workers)`](../../backend/src/main/java/com/linkmind/agent/ConversationExecutor.java#L27) | 推进一个用户轮次。每步检查预算、准备材料、调用模型；若模型提出工具，先登记再执行，带回回执继续；普通答复交给 finish 判断结束或跟进。 |
 | [`decide(turn, exchanges, uses, …)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L71) | 遇到 CONTEXT_CHANGED 时重新准备一份当前允许的材料，再试一次决策。其他模型错误照常传播。 |
 
@@ -28,27 +28,27 @@
 | 方法 | 执行过程与结果 |
 | --- | --- |
 | [`decision(turn, step, exchanges, …)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L85) | 组装角色说明、历史、可用证据和工具；让窗口规划器控制长度，记录实际请求后流式调用模型。有可见正文后不会因超窗从头重发同一段回答。 |
-| [`summarize(turn, step, inputs, …)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L179) | 为压缩单独登记 SUMMARY 调用，不声明工具，限制汇集的文字长度。记账并收尾，仅正常 STOP 的文字可作为候选摘要。 |
-| [`generate(turn, call, inputs, …)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L196) | 选本轮或摘要参数，传入剩余时间、接收确认及正文回调。设费用限制时关闭原生改向；ModelFailure 转为有原因的 Result。 |
+| [`summarize(turn, step, inputs, …)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L150) | 为压缩单独登记 SUMMARY 调用，不声明工具，限制汇集的文字长度。记账并收尾，仅正常 STOP 的文字可作为候选摘要。 |
+| [`generate(turn, call, inputs, …)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L216) | 选本轮或摘要参数，传入剩余时间、接收确认及正文回调。设费用限制时关闭原生改向；ModelFailure 转为有原因的 Result。 |
 
 ### 一条流里的文字与思考块
 
 | 方法 | 执行过程与结果 |
 | --- | --- |
-| [`CallOutput(turn, call, showReasoning, budget)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L219) | 为当前模型调用保存输出目标、预览条件与预算，并初始化一组缓冲区。 |
-| [`CallOutput.reset(next)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L226) | 切换到指定 Step，为它单独创建正文合并器和思考块收集器，避免新旧答复写到一起。 |
-| [`CallOutput.reply(chunk)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L233) | 正文到来先结束正在显示的思考段，再把正文送给文字缓冲。 |
-| [`CallOutput.thought(block, chunk)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L238) | 将供应商给出的预览片段按块送入当前调用的 ReasoningPreview。 |
-| [`CallOutput.flush()`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L242) | 刷出思考块和待写正文，返回正文缓冲是否曾收到非空文字，供判断重试使用。 |
-| [`CallOutput.initialAccepted()`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L248) | 原生连接创建初始响应时，请存储层登记已接受的输入。 |
-| [`CallOutput.inputs(through)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L255) | 收到新的改向位置时检查预算与最大步数，领取允许补交的消息，把 ID 和含引用的原文组成一个批次。 |
-| [`CallOutput.advance(batch, prior)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L270) | 先结束旧片段，在库中推进至已确认的后继调用，必要时结算旧调用用量，再切换输出缓冲。 |
-| [`CallOutput.rejected()`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L282) | 告知存储层本次原生改向已被明确拒绝，清除悬而未决的标记。 |
-| [`ReasoningPreview(turn, call, showText)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L297) | 记住本轮和本次调用，以及是否允许展示供应商给出的预览文字。 |
-| [`ReasoningPreview.accept(block, text)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L303) | 按段与块区分预览，最多登记 16 个块、合计最多 12000 个字符单元。允许时才写文字，截断时避免切开代理字符。 |
-| [`ReasoningPreview.beforeReply()`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L320) | 正文开始时刷出并收束当前思考段，推进段号，后续块可以与前一段区分。 |
-| [`ReasoningPreview.flush()`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L328) | 将每个思考块的缓冲刷完，再清掉内存中的缓冲引用。 |
-| [`ReasoningPreview.settle(outcome)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L333) | 有登记过块才通知存储层给这次调用的思考预览填结束原因。 |
+| [`CallOutput(turn, call, showReasoning, budget)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L239) | 为当前模型调用保存输出目标、预览条件与预算，并初始化一组缓冲区。 |
+| [`CallOutput.reset(next)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L246) | 切换到指定 Step，为它单独创建正文合并器和思考块收集器，避免新旧答复写到一起。 |
+| [`CallOutput.reply(chunk)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L253) | 正文到来先结束正在显示的思考段，再把正文送给文字缓冲。 |
+| [`CallOutput.thought(block, chunk)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L258) | 将供应商给出的预览片段按块送入当前调用的 ReasoningPreview。 |
+| [`CallOutput.flush()`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L262) | 刷出思考块和待写正文，返回正文缓冲是否曾收到非空文字，供判断重试使用。 |
+| [`CallOutput.initialAccepted()`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L268) | 原生连接创建初始响应时，请存储层登记已接受的输入。 |
+| [`CallOutput.inputs(through)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L275) | 收到新的改向位置时检查预算与最大步数，领取允许补交的消息，把 ID 和含引用的原文组成一个批次。 |
+| [`CallOutput.advance(batch, prior)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L290) | 先结束旧片段，在库中推进至已确认的后继调用，必要时结算旧调用用量，再切换输出缓冲。 |
+| [`CallOutput.rejected()`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L302) | 告知存储层本次原生改向已被明确拒绝，清除悬而未决的标记。 |
+| [`ReasoningPreview(turn, call, showText)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L317) | 记住本轮和本次调用，以及是否允许展示供应商给出的预览文字。 |
+| [`ReasoningPreview.accept(block, text)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L323) | 按段与块区分预览，最多登记 16 个块、合计最多 12000 个字符单元。允许时才写文字，截断时避免切开代理字符。 |
+| [`ReasoningPreview.beforeReply()`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L340) | 正文开始时刷出并收束当前思考段，推进段号，后续块可以与前一段区分。 |
+| [`ReasoningPreview.flush()`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L348) | 将每个思考块的缓冲刷完，再清掉内存中的缓冲引用。 |
+| [`ReasoningPreview.settle(outcome)`](../../backend/src/main/java/com/linkmind/agent/ModelStep.java#L353) | 有登记过块才通知存储层给这次调用的思考预览填结束原因。 |
 
 ### 工具执行与预算
 
@@ -57,16 +57,16 @@
 | 方法 | 执行过程与结果 |
 | --- | --- |
 | [`dispatch(turn, step, calls, …)`](../../backend/src/main/java/com/linkmind/agent/tool/ToolDispatcher.java#L26) | 仅声明可并行的连续读取能在配置宽度内并发，写操作或其他工具按顺序走。等整批完成，再按模型提出的次序收集回执。 |
-| [`ExecutionBudget(turn)`](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java#L17) | 从本轮冻结的执行时长计算单调时钟上的截止点，建立独立的累计费用账。 |
-| [`ExecutionBudget.stopped()`](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java#L22) | 检查超时、已达费用上限和启用费用限制时的用量缺失；返回停止原因，仍有预算就返回 null。 |
-| [`ExecutionBudget.require()`](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java#L30) | 把 stopped 的结果转换成 ModelFailure，让即将开始的下一步立即停止。 |
-| [`ExecutionBudget.account(result)`](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java#L35) | 用本轮容量与价格表估算一次调用的费用并累计；缺数据就记下，供下一次预算检查处理。 |
-| [`parse(call)`](../../backend/src/main/java/com/linkmind/agent/tool/ToolCallParser.java#L20) | 严格解析完整的工具参数，拒绝重复 JSON 键或多余尾随内容。整理调用 ID、工具名、可比较的参数指纹。 |
+| [`ExecutionBudget(turn)`](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java#L21) | 从本轮冻结的执行时长计算单调时钟上的截止点，建立独立的累计费用账。 |
+| [`ExecutionBudget.stopped()`](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java#L26) | 检查超时、已达费用上限和启用费用限制时的用量缺失；返回停止原因，仍有预算就返回 null。 |
+| [`ExecutionBudget.require()`](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java#L34) | 把 stopped 的结果转换成 ModelFailure，让即将开始的下一步立即停止。 |
+| [`ExecutionBudget.account(result)`](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java#L39) | 用本轮容量与价格表估算一次调用的费用并累计；缺数据就记下，供下一次预算检查处理。 |
+| [`parse(call)`](../../backend/src/main/java/com/linkmind/agent/tool/ToolCallParser.java#L16) | 严格解析完整的工具参数，拒绝重复 JSON 键或多余尾随内容。整理调用 ID、工具名、可比较的参数指纹。 |
 | [`declared`](../../backend/src/main/java/com/linkmind/agent/tool/ToolRegistry.java#L42) | 按本步实际发出的工具定义取回原处理器。未声明的名字以 TOOL_NOT_DECLARED 留痕。 |
-| [`evidence(result, historical)`](../../backend/src/main/java/com/linkmind/agent/context/RequestContext.java#L92) | 把真实结算状态、可选原因和回执整理给模型；历史证据还附工具名和操作 ID 方便辨认来源。 |
-| [`remaining()`](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java#L43) | 将单调时钟截止点与当前时间的差值换算为毫秒，用于约束下一次网络操作。 |
-| [`sha256(text)`](../../backend/src/main/java/com/linkmind/agent/tool/ToolCallParser.java#L42) | 给规范化参数计算十六进制指纹，判断同一个工具调用 ID 是否换过内容。 |
-| [`stop()`](../../backend/src/main/java/com/linkmind/agent/ConversationScheduler.java#L124) | 调度器关闭工作线程池，ModelStep 单独关闭流定时器。 |
+| [`evidence(result, historical)`](../../backend/src/main/java/com/linkmind/agent/context/RequestContext.java#L95) | 把真实结算状态、可选原因和回执整理给模型；历史证据还附工具名和操作 ID 方便辨认来源。 |
+| [`remaining()`](../../backend/src/main/java/com/linkmind/agent/ExecutionBudget.java#L53) | 将单调时钟截止点与当前时间的差值换算为毫秒，用于约束下一次网络操作。 |
+| [`Sha256.hex(text)`](../../backend/src/main/java/com/linkmind/Sha256.java#L11) | 给规范化参数计算十六进制指纹，判断同一个工具调用 ID 是否换过内容。 |
+| [`stop()`](../../backend/src/main/java/com/linkmind/agent/ConversationScheduler.java#L125) | 调度器关闭工作线程池，ModelStep 单独关闭流定时器。 |
 
 ## ContextWindow
 
@@ -74,21 +74,21 @@
 
 [打开 ContextWindow.java](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java)
 
-文件内的相关类型：[Entry](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L212)、[Plan](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L213)、[Cached](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L215)、[SummaryResult](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L216)、[Summarize](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L217)。
+文件内的相关类型：[Entry](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L195)、[Plan](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L196)、[Cached](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L198)、[SummaryResult](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L199)、[Summarize](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L200)。
 
 | 方法 | 执行过程与结果 |
 | --- | --- |
-| [`ContextWindow(model, requestsLog, json)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L38) | 保存模型客户端、存储层和 JSON 编码器，用实际请求结构估算容量，并能查找已保存摘要。 |
-| [`plan(turn, step, base, …)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L44) | 先试完整历史或旧摘要加尾部消息，超过阈值才尝试压缩较早的整轮。新方案须能缩小请求且来源仍有效；重试后仍超过硬上限则报 CONTEXT_FULL。 |
-| [`payload(turn, step, base, …)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L92) | 把系统说明、可选旧摘要和保留的近期消息组装到一起，必要时加读原文工具，同时列出直接可见 ID 与被摘要覆盖的 ID，估算请求大小。 |
-| [`cached(row, entries, step)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L129) | 核对候选摘要的权限版本、来源数量、轮次切分点和原文指纹。任何一项变化就放弃复用。 |
-| [`retain(entries, work, target, overflow)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L138) | 从尾部向前估算需要保留的近期文字，并保护当前轮及恢复来源轮；返回最远可压缩到的位置。 |
-| [`safeCut(turn, entries, cached, …)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L156) | 先粗估可装入摘要请求的前缀，再用真实请求结构重新估算，必要时退回上一个完整轮次的边界。 |
-| [`safeBoundary(entries, cut)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L175) | 检查切点两侧属于不同轮次，同时至少留下一条近期输入。 |
-| [`summaryInput(cached, old)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L180) | 把旧摘要和带短引用、角色、序号的原文装成两条模型输入，明确这些历史材料的用途。 |
-| [`roughTokens(entry)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L192) | 粗估单条消息大小用于寻找切点，区分 ASCII 和其他字符，保留固定开销。 |
-| [`fingerprint(sources)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L203) | 对序列化后的源消息列表计算 SHA-256；原文、顺序或参与计算的字段有变，摘要就不能直接复用。 |
-| [`Summarize.run(inputs, sourceIds, output)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L218) | Summarize 回调接口。窗口规划器传入材料、来源 ID 和输出上限，执行器负责真正调用模型并交回摘要。 |
+| [`ContextWindow(model, requestsLog, json)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L22) | 保存模型客户端、存储层和 JSON 编码器，用实际请求结构估算容量，并能查找已保存摘要。 |
+| [`plan(turn, step, base, …)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L32) | 先试完整历史或旧摘要加尾部消息，超过阈值才尝试压缩较早的整轮。新方案须能缩小请求且来源仍有效；重试后仍超过硬上限则报 CONTEXT_FULL。 |
+| [`payload(turn, step, base, …)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L80) | 把系统说明、可选旧摘要和保留的近期消息组装到一起，必要时加读原文工具，同时列出直接可见 ID 与被摘要覆盖的 ID，估算请求大小。 |
+| [`cached(row, entries, step)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L117) | 核对候选摘要的权限版本、来源数量、轮次切分点和原文指纹。任何一项变化就放弃复用。 |
+| [`retain(entries, work, target, overflow)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L126) | 从尾部向前估算需要保留的近期文字，并保护当前轮及恢复来源轮；返回最远可压缩到的位置。 |
+| [`safeCut(turn, entries, cached, …)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L144) | 先粗估可装入摘要请求的前缀，再用真实请求结构重新估算，必要时退回上一个完整轮次的边界。 |
+| [`safeBoundary(entries, cut)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L163) | 检查切点两侧属于不同轮次，同时至少留下一条近期输入。 |
+| [`summaryInput(cached, old)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L168) | 把旧摘要和带短引用、角色、序号的原文装成两条模型输入，明确这些历史材料的用途。 |
+| [`roughTokens(entry)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L180) | 粗估单条消息大小用于寻找切点，区分 ASCII 和其他字符，保留固定开销。 |
+| [`fingerprint(sources)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L191) | 对序列化后的源消息列表计算 SHA-256；原文、顺序或参与计算的字段有变，摘要就不能直接复用。 |
+| [`Summarize.run(inputs, sourceIds, output)`](../../backend/src/main/java/com/linkmind/agent/context/ContextWindow.java#L201) | Summarize 回调接口。窗口规划器传入材料、来源 ID 和输出上限，执行器负责真正调用模型并交回摘要。 |
 
 ## StreamBuffer
 
@@ -113,17 +113,17 @@
 
 | 方法 | 执行过程与结果 |
 | --- | --- |
-| [`WorkTools(json)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L30) | 构造主助手和事项执行者各自的工具名、用途和 JSON 参数声明，让模型在当前入口看到合适的能力。 |
-| [`forEntry(entry)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L78) | MAIN 可接受、管理、读取事项；WORKER 可等输入、报告或交回；普通 CHAT 返回空列表。 |
-| [`contains(name)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L86) | 判断名字是否属于事项工具，过滤事项卡片里不需要重复展示的回执。 |
-| [`find(entry, name)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L90) | 在该入口允许的定义中按名字查找，找不到返回空。 |
-| [`valid(name, args)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L102) | 按具体工具检查参数个数、字段类型与限制。例如等输入可以给问题或事件键，至少要提供一种。 |
-| [`validManagement(args)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L118) | 检查管理动作是否合法；暂停与恢复允许空文本，回复、排队、打断、撤回要求有效文字。 |
-| [`id(args)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L128) | 将 workId 解析为 UUID，长度或格式无效返回 null。 |
-| [`Session.validText(text, length)`](../../backend/src/main/java/com/linkmind/conversation/session/Session.java#L17) | 限制普通文字非空白、长度在上限内且没有零字符，卡片、搜索和工具都能复用。 |
-| [`nullableText(args, name, limit)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L138) | 检查允许为空的 JSON 字段：显式 null 可接受，否则按受限字符串校验。 |
-| [`validText(args, name, limit)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L142) | 先确认 JSON 字段是字符串，再交给 text 检查内容。 |
-| [`tool(json, name, description, …)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L146) | 将属性和必填项组为禁止额外字段的对象 schema，再包装为带版本的工具声明。 |
+| [`WorkTools(json)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L37) | 构造主助手和事项执行者各自的工具名、用途和 JSON 参数声明，让模型在当前入口看到合适的能力。 |
+| [`forEntry(entry)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L67) | MAIN 可接受、管理、读取事项；WORKER 可等输入、报告或交回；普通 CHAT 返回空列表。 |
+| [`contains(name)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L75) | 判断名字是否属于事项工具，过滤事项卡片里不需要重复展示的回执。 |
+| [`find(entry, name)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L79) | 在该入口允许的定义中按名字查找，找不到返回空。 |
+| [`valid(name, args)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L91) | 按具体工具检查参数个数、字段类型与限制。例如等输入可以给问题或事件键，至少要提供一种。 |
+| [`validManagement(args)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L122) | 检查管理动作是否合法；暂停与恢复允许空文本，回复、排队、打断、撤回要求有效文字。 |
+| [`id(args)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L132) | 将 workId 解析为 UUID，长度或格式无效返回 null。 |
+| [`Session.validText(text, length)`](../../backend/src/main/java/com/linkmind/conversation/session/Session.java#L19) | 限制普通文字非空白、长度在上限内且没有零字符，卡片、搜索和工具都能复用。 |
+| [`nullableText(args, name, limit)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L142) | 检查允许为空的 JSON 字段：显式 null 可接受，否则按受限字符串校验。 |
+| [`validText(args, name, limit)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L146) | 先确认 JSON 字段是字符串，再交给 text 检查内容。 |
+| [`tool(json, name, description, …)`](../../backend/src/main/java/com/linkmind/conversation/work/WorkTools.java#L150) | 将属性和必填项组为禁止额外字段的对象 schema，再包装为带版本的工具声明。 |
 
 ## RoomTools
 
@@ -131,7 +131,7 @@
 
 [打开 RoomTools.java](../../backend/src/main/java/com/linkmind/replay/RoomTools.java)
 
-使用的类型包括 [Tool](../../backend/src/main/java/com/linkmind/replay/RoomTools.java#L137)、[RoomRequest](../../backend/src/main/java/com/linkmind/replay/RoomTools.java#L138)、[Outcome](../../backend/src/main/java/com/linkmind/agent/tool/AgentTool.java#L36)。
+使用的类型包括 [Tool](../../backend/src/main/java/com/linkmind/replay/RoomTools.java#L137)、[RoomRequest](../../backend/src/main/java/com/linkmind/replay/RoomTools.java#L138)、[Outcome](../../backend/src/main/java/com/linkmind/agent/tool/AgentTool.java#L59)。
 
 | 方法 | 执行过程与结果 |
 | --- | --- |

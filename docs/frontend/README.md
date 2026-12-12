@@ -1,6 +1,6 @@
 # LinkMind Web 改版实施与验收
 
-产品决定见 [D08](product-decisions.md#决策台账)。本文件记录 LinkMind Web 改版的实施范围、原版依据和验收标准。
+[文档首页](../README.md) · 产品决定见 [D08](../product-decisions.md#决策台账)。本文件记录 LinkMind Web 改版的实施范围、原版依据和验收标准。
 
 用户打开 LinkMind，能按 FreeHand 原版的方式新建、搜索和切换对话，从侧栏打开设置并完成修改。遇到实际读取或更新记忆的回复，用户可以像在 Mem0 示例里一样，展开正文上方的胶囊查看本轮涉及的记忆。
 
@@ -20,8 +20,12 @@
 
 | 参考 | 本地基线 | 核验情况 |
 | --- | --- | --- |
-| FreeHand | `a60d2bf`。从本地 checkout 运行 `freehand web`，使用命令打印的本机访问地址。 [Web 入口](../../reference/FreeHand/src/freehand/web/index.html) · [运行说明](../../reference/FreeHand/README.zh-CN.md) | 本地 Web 已启动过。以下布局、响应式和动效来自源码。实施前按验收矩阵补采原版截图及操作记录。 |
-| Mem0 | `cae3d8c` 的 `examples/mem0-demo`。在示例目录运行 `pnpm dev`。 [示例启动脚本](../../reference/mem0/examples/mem0-demo/package.json) · [组件源码](../../reference/mem0/examples/mem0-demo/components/assistant-ui/memory-indicator.tsx) | 已用本地示例注解验证胶囊、展开和两条明细的呈现。真实 Mem0 服务读写未验证。 |
+| FreeHand | `a60d2bf`。从本地 checkout 运行 `freehand web`，使用命令打印的本机访问地址。 [Web 入口](../../../reference/FreeHand/src/freehand/web/index.html) · [运行说明](../../../reference/FreeHand/README.zh-CN.md) | 本地 Web 已启动过。以下布局、响应式和动效来自源码。实施前按验收矩阵补采原版截图及操作记录。 |
+| Mem0 | `cae3d8c` 的 `examples/mem0-demo`。在示例目录运行 `pnpm dev`。 [示例启动脚本](../../../reference/mem0/examples/mem0-demo/package.json) · [组件源码](../../../reference/mem0/examples/mem0-demo/components/assistant-ui/memory-indicator.tsx) | 已用本地示例注解验证胶囊、展开和两条明细的呈现。真实 Mem0 服务读写未验证。 |
+
+**本次移植。** 已接入侧栏折叠、键盘搜索与定位、流式状态、代码块换行与复制、设置焦点和模型分组。助手、渠道和权限继续以 LinkMind 数据为准。下文是逐项验收目标，尚未核完所有视觉与动效差异。登录表单沿用 [LibreChat 的实现](../../frontend/src/Account.tsx)及[许可](../../frontend/LICENSE.LibreChat)。
+
+**品牌与开场。** [LinkMind 标志](../../frontend/src/mark.svg)用一笔连接 L 和 M，浏览器标签、登录、侧栏、新会话与[开场](../../frontend/src/Brand.tsx)共用同一个矢量文件。参考 FreeHand 的[开场节奏](../../../reference/FreeHand/src/freehand/web/splash.js)和[欢迎页动作](../../../reference/FreeHand/src/freehand/web/welcome-motion.js)，用 [CSS](../../frontend/src/brand.css)描线和展开名称。新标签首次进入播放，点击或按键可提前收尾。侧栏不可见时淡出，刷新不重播开场，系统要求减少动态效果时直接显示成品。
 
 ## FreeHand 聊天工作区
 
@@ -35,9 +39,9 @@
 | 底部输入区 | `#dock` 和消息区同用 `760px` 的阅读宽度。顺序是回到底部、等待消息、提示、输入框。输入框圆角 `16px`，下方模型按钮打开可搜索的浮层。发送与停止共用 `30×30px`、`9px` 圆角按钮。 | 用现有输入、模型选择、发送、排队、打断和停止逻辑填充对应位置。沿用现有模型披露、失败原因和重试动作。没有后端能力的原版操作不放占位按钮。 |
 | 小屏、长文与动效 | `760px` 及以下使用移动布局。原版没有详情抽屉时在 `1000px` 及以下改用覆盖式侧栏。打开详情抽屉时，`761–1320px` 会重排并允许从页头打开覆盖式侧栏。触屏可直接触达原本悬停露出的动作。 | 对应状态按原版断点和交互实现。长消息与代码块在自身区域滚动或换行。小屏键盘打开后保持输入和发送可达。抽屉断点用于实际采用同结构的详情面板。 |
 
-原版页面骨架在 `index.html`，样式在 `app.css` 和 `panels.css`，交互在 `app.js`。浏览器计算样式确认，侧栏在 `760px` 及以下使用 `260ms` 和 `cubic-bezier(.2, .8, .2, 1)`，在 `761–1000px` 使用 `200ms ease`，菜单进入使用 `180ms`。Web 版的会话内查找走浏览器原生查找，Electron 版另有应用内查找条。 [页面结构](../../reference/FreeHand/src/freehand/web/index.html) · [样式与动效](../../reference/FreeHand/src/freehand/web/app.css) · [面板覆盖规则](../../reference/FreeHand/src/freehand/web/panels.css) · [交互状态](../../reference/FreeHand/src/freehand/web/app.js)
+原版页面骨架在 `index.html`，样式在 `app.css` 和 `panels.css`，交互在 `app.js`。浏览器计算样式确认，侧栏在 `760px` 及以下使用 `260ms` 和 `cubic-bezier(.2, .8, .2, 1)`，在 `761–1000px` 使用 `200ms ease`，菜单进入使用 `180ms`。Web 版的会话内查找走浏览器原生查找，Electron 版另有应用内查找条。 [页面结构](../../../reference/FreeHand/src/freehand/web/index.html) · [样式与动效](../../../reference/FreeHand/src/freehand/web/app.css) · [面板覆盖规则](../../../reference/FreeHand/src/freehand/web/panels.css) · [交互状态](../../../reference/FreeHand/src/freehand/web/app.js)
 
-LinkMind 从登录后的工作区进入。路由、列表、搜索及内容锚点沿用 `main.tsx`、`HistorySearch.tsx` 和 `Chat.tsx`。布局移植从这些现有入口接入，让新界面继续处理旧会话、现有回执和未完成轮次。 [工作区](../frontend/src/main.tsx) · [历史搜索](../frontend/src/HistorySearch.tsx) · [聊天](../frontend/src/Chat.tsx)
+LinkMind 从登录后的工作区进入。路由、列表、搜索及内容锚点沿用 `main.tsx`、`HistorySearch.tsx` 和 `Chat.tsx`。布局移植从这些现有入口接入，让新界面继续处理旧会话、现有回执和未完成轮次。 [工作区](../../frontend/src/main.tsx) · [历史搜索](../../frontend/src/HistorySearch.tsx) · [聊天](../../frontend/src/Chat.tsx)
 
 ## FreeHand 设置界面
 
@@ -45,7 +49,7 @@ LinkMind 从登录后的工作区进入。路由、列表、搜索及内容锚�
 
 1. **打开和关闭。** 侧栏底部 Settings 进入同一个设置弹窗。桌面宽度为 `min(1120px, 100vw - 48px)`，高度为 `min(800px, 100dvh - 48px)`，圆角 `20px`。复制弹窗的遮罩、进出场、右上关闭、Esc、滚动区域和关闭后的焦点行为。原版通过 `openSettings()` 和 `openDialog()` 实现；对照时同时看打开和关闭两段。
 2. **桌面导航和移动适配。** 左侧 `248px` 分组导航，右侧是独立滚动的内容区，内容最大宽度 `720px`。选中项填充背景并设置 `aria-current`，切换栏目时内容滚动回顶部。原版在 `760px` 及以下隐藏左栏，换成顶部选择器，弹窗外边距和内容内边距随之改变，表单行按原版折行。
-3. **分组与表单。** 复制原版标题、说明、分组间距、卡片内标签与控件的对齐，以及已有对应场景的选择器、输入框、分段按钮、开关、展开行和内联反馈。对照空闲、悬停、按下、选中、禁用和键盘焦点。原版设置窗进出场为 `180ms`，内容面板在打开时淡入一次，切页时沿用同一内容容器。开关滑块为 `200ms`。 [设置构造与交互](../../reference/FreeHand/src/freehand/web/app.js) · [设置布局与控件](../../reference/FreeHand/src/freehand/web/app.css) · [工作台设置内容](../../reference/FreeHand/src/freehand/web/workbench.js)
+3. **分组与表单。** 复制原版标题、说明、分组间距、卡片内标签与控件的对齐，以及已有对应场景的选择器、输入框、分段按钮、开关、展开行和内联反馈。对照空闲、悬停、按下、选中、禁用和键盘焦点。原版设置窗进出场为 `180ms`，内容面板在打开时淡入一次，切页时沿用同一内容容器。开关滑块为 `200ms`。 [设置构造与交互](../../../reference/FreeHand/src/freehand/web/app.js) · [设置布局与控件](../../../reference/FreeHand/src/freehand/web/app.css) · [工作台设置内容](../../../reference/FreeHand/src/freehand/web/workbench.js)
 
 ### LinkMind 现在有哪些设置可放进去
 
@@ -53,18 +57,19 @@ LinkMind 从登录后的工作区进入。路由、列表、搜索及内容锚�
 
 | FreeHand 对应形态 | 接入的 LinkMind 能力 | 实施时检查 |
 | --- | --- | --- |
+| Appearance 外观控件 | 系统、浅色与深色，舒适或紧凑密度，三种字体与九档字号 | 选择即时应用，刷新保留，可恢复默认。检查小屏输入字号和触控高度。 |
 | General 的分组卡片 | 本人默认执行预算和恢复部署默认值 | 沿用 `RuntimeSettings` 与 `/conversation-settings`，保持范围、单位、校验和新轮次生效提示。保存期间防止重复提交，失败保留输入并允许重试。 |
 | Models 的选择控件、连接详情的展开形态 | 已有模型清单、对话选择及适用的模型披露 | 模型来源沿用 `/models` 与现有选择逻辑。会话的选择和用户默认值按现有语义显示。凭据、提供商管理等原版功能只有在 LinkMind 已提供对应能力时才呈现。 |
 | Context 的分组面板 | 当前提供商与模型的上下文阈值、输出限制和自动压缩 | 继续使用现有上下文接口、模型容量判断和默认值重置。缺容量或计价时保持现有禁用和说明。切换模型后按新选择加载，忽略过期请求。 |
-| 设置卡片与连接详情 | 微信连接、本人配对、草稿受众登记 | 「设置 → 应用连接」承载账号配置。微信来件、请示和回执由侧栏「活动」提供。保留配对、开关、提交及失败反馈的实际语义。 |
+| 设置卡片与连接详情 | 微信连接、本人配对、草稿受众登记 | 侧栏「Channel」承载微信账号与回复配置。微信来件、请示和回执由侧栏「活动」提供。保留配对、开关、提交及失败反馈的实际语义。 |
 
-原版的 `TABS` 和 `SETTINGS_GROUPS` 用来对照排序、分隔和视觉层级。LinkMind 有对应能力时才出现栏目。现有设置有自己的加载、保存、重置和报错语义，视觉移植时继续沿用。 [现有执行设置](../frontend/src/RuntimeSettings.tsx) · [模型与执行设置入口](../frontend/src/Chat.tsx) · [微信设置](../frontend/src/Wechat.tsx)
+原版的 `TABS` 和 `SETTINGS_GROUPS` 用来对照排序、分隔和视觉层级。LinkMind 有对应能力时才出现栏目。现有设置有自己的加载、保存、重置和报错语义，视觉移植时继续沿用。 [现有执行设置](../../frontend/src/RuntimeSettings.tsx) · [模型与执行设置入口](../../frontend/src/Chat.tsx) · [微信设置](../../frontend/src/Wechat.tsx)
 
 ## Mem0 回复旁记忆提示
 
 ### 原版如何把事件变成界面
 
-原版聊天 API 有读取结果才写入 `mem0-get` 注解，有写入结果才写入 `mem0-update`。前端从当前助手消息的注解解析明细，并据此显示读取、更新或两者都有的胶囊。提示组件放在回复 Markdown 之前。浮层里的每行由操作标签与正文组成，行间有分隔线。这个消息归属、触发条件和显示结构是移植重点。 [原版聊天接口](../../reference/mem0/examples/mem0-demo/app/api/chat/route.ts) · [注解映射](../../reference/mem0/examples/mem0-demo/components/assistant-ui/memory-ui.tsx) · [浮层组件](../../reference/mem0/examples/mem0-demo/components/assistant-ui/memory-indicator.tsx) · [回复中的位置](../../reference/mem0/examples/mem0-demo/components/assistant-ui/thread.tsx)
+原版聊天 API 有读取结果才写入 `mem0-get` 注解，有写入结果才写入 `mem0-update`。前端从当前助手消息的注解解析明细，并据此显示读取、更新或两者都有的胶囊。提示组件放在回复 Markdown 之前。浮层里的每行由操作标签与正文组成，行间有分隔线。这个消息归属、触发条件和显示结构是移植重点。 [原版聊天接口](../../../reference/mem0/examples/mem0-demo/app/api/chat/route.ts) · [注解映射](../../../reference/mem0/examples/mem0-demo/components/assistant-ui/memory-ui.tsx) · [浮层组件](../../../reference/mem0/examples/mem0-demo/components/assistant-ui/memory-indicator.tsx) · [回复中的位置](../../../reference/mem0/examples/mem0-demo/components/assistant-ui/thread.tsx)
 
 ### LinkMind 的数据和显示契约
 
@@ -77,16 +82,16 @@ LinkMind 从登录后的工作区进入。路由、列表、搜索及内容锚�
 | 同轮有读取与已提交变更 | 一个「已读取并更新记忆」胶囊，展开列出两类条目 | 使用同轮的实际回执聚合。流式重放、刷新、恢复及重复事件得到同样的条目，避免重复胶囊或重复计数。 |
 | 空查、权限不足、失败、待核实、等待后台导入 | 按现有状态给出反馈，已经完成且可见的其他条目仍可展示 | 无成功业务效果时无成功标签。批量导入保留独立进度和真实提交回执，后台全局活动不归到无关回复。 |
 
-**已有依据。** `History.tools` 与 SSE 工具事件都带 `turnId`、`operationId` 和状态。当前 `ToolProgress.receipt` 的前端类型只有通用状态、修订等字段，现有 `GET /turns/{turn}/memory-sources/{operation}` 查的是已成功的读取操作的**出处**，并复核其是否仍可用。出处数量不能代替记忆条目数，写入正文也不能从它推导。实现时先复用既有回执、读取路由和权限校验，必要时为同轮新增经授权的最小展示摘要和明细查询。前端控件不读取模型回复来猜状态，也不把原始工具回执整份交给界面。 [前端事件类型](../frontend/src/api.ts) · [现有聊天渲染和出处入口](../frontend/src/Chat.tsx) · [出处授权查询](../backend/src/main/java/com/linkmind/conversation/session/ConversationHistory.java) · [记忆操作与回执](../backend/src/main/java/com/linkmind/memory/MemoryService.java)
+**已有依据。** `History.tools` 与 SSE 工具事件都带 `turnId`、`operationId` 和状态。当前 `ToolProgress.receipt` 的前端类型只有通用状态、修订等字段，现有 `GET /turns/{turn}/memory-sources/{operation}` 查的是已成功的读取操作的**出处**，并复核其是否仍可用。出处数量不能代替记忆条目数，写入正文也不能从它推导。实现时先复用既有回执、读取路由和权限校验，必要时为同轮新增经授权的最小展示摘要和明细查询。前端控件不读取模型回复来猜状态，也不把原始工具回执整份交给界面。 [前端事件类型](../../frontend/src/api.ts) · [现有聊天渲染和出处入口](../../frontend/src/Chat.tsx) · [出处授权查询](../../backend/src/main/java/com/linkmind/conversation/session/ConversationHistory.java) · [记忆操作与回执](../../backend/src/main/java/com/linkmind/memory/MemoryService.java)
 
-**展开和失效。** 默认收起。桌面悬停可预览，鼠标移入浮层可继续阅读，点击或键盘可打开和关闭。手机点按打开，可点外部关闭。浮层以胶囊为锚，根据视口换边或限宽，长列表在浮层内滚动。展开时重新检查当前用户、会话、读者和来源。切换会话或关闭时取消或忽略旧请求。撤权、忘记、撤源后再次展开，服务端返回当前允许的内容或不可用状态，界面清除过期正文，并提供现有相应反馈。刷新历史仍从同一操作记录判断归属。 [LinkMind 记忆权限与失效](backend-architecture.md#记忆设计优先)
+**展开和失效。** 默认收起。桌面悬停可预览，鼠标移入浮层可继续阅读，点击或键盘可打开和关闭。手机点按打开，可点外部关闭。浮层以胶囊为锚，根据视口换边或限宽，长列表在浮层内滚动。展开时重新检查当前用户、会话、读者和来源。切换会话或关闭时取消或忽略旧请求。撤权、忘记、撤源后再次展开，服务端返回当前允许的内容或不可用状态，界面清除过期正文，并提供现有相应反馈。刷新历史仍从同一操作记录判断归属。 [LinkMind 记忆权限与失效](../backend-architecture.md#记忆设计优先)
 
 ## 实施顺序
 
 1. **冻结原版基线。** 从表里的本地版本启动 FreeHand 和 Mem0 示例。按下方矩阵记录视口、主题、页面状态、入口顺序、截图和短录屏。用源码和浏览器计算样式核准冲突规则、焦点、弹窗滚动与动画。为没有模型会话的原版准备受控数据来补齐视觉状态，并在记录里注明数据来源。保存原版参考与对应的 LinkMind 验收证据。
-2. **移植 FreeHand 聊天和设置共用的界面规则。** 在 LinkMind 已有 React 应用中复用原版可对应的布局、样式和交互逻辑。先接侧栏、消息区和输入，再把设置从真实入口接进来并验证各栏目。继续使用现有 API 和状态管理。若直接移植代码，核对相应文件及素材许可，落实必要署名。 [FreeHand 许可](../../reference/FreeHand/LICENSE) · [Mem0 许可](../../reference/mem0/LICENSE)
+2. **移植 FreeHand 聊天和设置共用的界面规则。** 在 LinkMind 已有 React 应用中复用原版可对应的布局、样式和交互逻辑。先接侧栏、消息区和输入，再把设置从真实入口接进来并验证各栏目。继续使用现有 API 和状态管理。若直接移植代码，核对相应文件及素材许可，落实必要署名。 [FreeHand 许可](../../../reference/FreeHand/LICENSE) · [Mem0 许可](../../../reference/mem0/LICENSE)
 3. **对齐记忆回执，再接入 Mem0 样式。** 先验证读取、保存、修订和忘记分别能提供什么展示事实，再实现最小数据投影和渲染。使用受控回放验证聚合及失效边界，再跑真实模型与真实本地记忆存储。纯前端示例用来验样式和交互。
-4. **从正常入口验收。** 在同一份交接记录里列出每项通过、失败或待验证，附截图、录屏或测试输出和实际回执证据。构建入口使用现有仓库命令。 [本地开发与构建](../README.md)
+4. **从正常入口验收。** 在同一份交接记录里列出每项通过、失败或待验证，附截图、录屏或测试输出和实际回执证据。构建入口使用现有仓库命令。 [本地开发与构建](../../README.md)
 
 ## 完成标准
 
@@ -96,19 +101,20 @@ LinkMind 从登录后的工作区进入。路由、列表、搜索及内容锚�
 | 动效和操作 | 用相同操作录制侧栏开关、菜单打开、切换会话、设置打开/关闭与切页、开关变化。核对开始与结束状态、时长、缓动、焦点恢复和减少动效表现。触屏纵向操作时按钮可达，输入和浮层无横向溢出。 |
 | 聊天完整路径 | 登录后新建普通聊天，发一条消息，切换会话再搜回命中消息并续聊。从私人助手运行一次已有流程，核对仍用原会话入口，并覆盖流式回复、停发、排队或恢复等现有状态。回看历史时滚动位置正确。 |
 | 设置完整路径 | 从侧栏和已有快捷入口打开同一设置界面，各自落到正确栏目。切换分组、保存一项已有设置、重开读取实际值，再验证一次校验失败或保存失败、重试和恢复默认值。用键盘和手机选择器重复导航。 |
-| 记忆真实路径 | 从正常聊天入口触发一次真实读取、一次已提交的记忆变更，以及同轮读写的验收样本。对照真实操作回执核对标签、条目和出处，检查刷新历史后仍属于原回复。复用现有回放作为补充证据。 [记忆对话回放入口](../scripts/replay-memory-journey.mjs) |
+| 重置或删除私人助手（[D17](../product-decisions.md#决策台账)，待实现） | 两种操作在桌面和手机确认页都明确显示“普通聊天也会失去这些长期记忆”。取消不提交，重复确认只执行一次。清理未完成时显示进度或失败项，刷新后不重新展示失效记忆。[跨入口验收](../agent/dots.md#决定与待确认项) |
+| 记忆真实路径 | 从正常聊天入口触发一次真实读取、一次已提交的记忆变更，以及同轮读写的验收样本。对照真实操作回执核对标签、条目和出处，检查刷新历史后仍属于原回复。复用现有回放作为补充证据。 [记忆对话回放入口](../../scripts/replay-memory-journey.mjs) |
 | 记忆边界 | 空查、失败、待核实、重复 SSE、切换会话时旧请求返回，以及读后再撤权、忘记或撤源。验证不产生假成功、不重复、不串回复、不展示过期正文。长列表能滚动，悬停进入浮层、点击关闭及移动端点按均可用。 |
 | 交付证据 | 前端构建通过。若新增后端展示契约，后端构建及覆盖该契约的权限、实时与历史一致性检查通过。流程证据能区分受控回放、界面示例和真实服务结果。 |
 
 ## 实现入口
 
-- 聊天、私人助手和活动共享工作区。侧栏、快速切换、消息定位与归档沿用已登录会话接口。模型选择和运行中的发送方式在输入区操作。「活动」提供待我处理、正在关注和记录，应用连接仍使用同一个设置弹窗。 [工作区](../frontend/src/main.tsx) · [活动](../frontend/src/Activity.tsx) · [设置](../frontend/src/SettingsDialog.tsx)
-- 历史、轮次查询和 SSE 的公开工具进度用 `memoryActivity` 标明可展示的实际操作及数量。`GET /api/turns/{id}/memory-activity` 在同一个已授权轮次下重新核对当前可用性，仅返回明细所需的正文和出处。遗忘条目只显示通用执行结果。新增、修订和实际补充证据取提交回执，已有记录继续使用同一投影，无需修改数据库结构。 [服务端投影](../backend/src/main/java/com/linkmind/conversation/memory/MemoryActivity.java) · [聊天胶囊](../frontend/src/MemoryIndicator.tsx)
-- 用 `LINKMIND_REPLAY_CASE=memory-activity ./scripts/run-conversation-replay.sh --memory` 验证两种受控模型协议下的真实数据库提交、实时与历史一致性、跨用户拒绝、重复与失效。FreeHand 移植保留 MIT 许可来源。 [回放](../scripts/replay-memory.mjs) · [FreeHand 许可](../frontend/LICENSE.FreeHand)
+- 聊天、私人助手和活动共享工作区。侧栏、快速切换、消息定位与归档沿用已登录会话接口。模型选择和运行中的发送方式在输入区操作。「活动」提供待我处理、正在关注和记录，应用连接仍使用同一个设置弹窗。 [工作区](../../frontend/src/main.tsx) · [活动](../../frontend/src/Activity.tsx) · [设置](../../frontend/src/SettingsDialog.tsx)
+- 历史、轮次查询和 SSE 的公开工具进度用 `memoryActivity` 标明可展示的实际操作及数量。`GET /api/turns/{id}/memory-activity` 在同一个已授权轮次下重新核对当前可用性，仅返回明细所需的正文和出处。遗忘条目只显示通用执行结果。新增、修订和实际补充证据取提交回执，已有记录继续使用同一投影，无需修改数据库结构。 [服务端投影](../../backend/src/main/java/com/linkmind/conversation/memory/MemoryActivity.java) · [聊天胶囊](../../frontend/src/MemoryIndicator.tsx)
+- 用 `LINKMIND_REPLAY_CASE=memory-activity ./scripts/run-conversation-replay.sh --memory` 验证两种受控模型协议下的真实数据库提交、实时与历史一致性、跨用户拒绝、重复与失效。FreeHand 移植保留 MIT 许可来源。 [回放](../../scripts/replay-memory.mjs) · [FreeHand 许可](../../frontend/LICENSE.FreeHand)
 
 ## 外部应用交互目标
 
-[04 产品流程](demo/04-external-interactions.md#用户在哪里操作)沿用本报告的工作区和设置样式。以下为重构验收要求。当前 [Activity](../frontend/src/Activity.tsx) 的应用筛选和来源编辑仍依赖微信。
+[外部交互流程](../connector/external-interactions.md#用户在哪里操作)沿用本报告的工作区和设置样式。以下为重构验收要求。当前 [Activity](../../frontend/src/Activity.tsx) 的应用筛选和来源编辑仍依赖微信。
 
 - 私人助手能直接承接范围明确、已授权的委托。手动编辑来源作为补充。查看活动再返回时保留原草稿和位置。
 - 设置按实际连接能力展示身份、账号、权限和中断原因。支持同应用多账号，连接成功不默认开启关注或代办。平台专属配对只出现在相应详情。
@@ -116,6 +122,8 @@ LinkMind 从登录后的工作区进入。路由、列表、搜索及内容锚�
 - 在桌面和窄屏分别验证多来源详情、无会话的日历操作、撤权后旧请示、空列表与断线提示。停用微信后其他应用的记录和操作仍可访问。
 
 ## 变更记录
+
+- 2026-12-13　补充重置或删除助手的共享记忆影响提示和确认页验收。
 
 - 2026-12-12 将报告收敛为 FreeHand 聊天与设置 1:1 和 Mem0 记忆提示两项，补齐源码依据、实施映射、失败边界和验收矩阵。
 - 2026-12-12 接入工作区、统一设置窗和回复记忆提示，补充浏览器测得的布局、事件契约与回放入口。

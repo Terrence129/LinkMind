@@ -23,8 +23,8 @@
 | --- | --- |
 | [监听与配置加载](../../backend/src/main/resources/application.properties#L1) | 默认在 127.0.0.1:8080 等请求；允许从进程工作目录读取可选的 .env.local。 |
 | [数据源](../../backend/src/main/resources/application.properties#L6) | 默认用本机 5432 端口的 linkmind_demo。用户名、密码可覆盖。连接池允许启动时暂时连不上，最少空闲连接为零；等池中连接 2000 毫秒、验证 1000 毫秒。驱动连接超时为 2 秒，socket 读取超时默认为 15 秒，可通过 `LINKMIND_DB_SOCKET_TIMEOUT_SECONDS` 调整。 |
-| [Web 与会话](../../backend/src/main/resources/application.properties#L16) | 开启虚拟线程，MVC 异步请求超时 25000 毫秒。登录 Cookie 名为 LINKMIND_SESSION，HttpOnly 限制页面脚本读取，SameSite 使用 Strict。 |
-| [登录来源与密码](../../backend/src/main/resources/application.properties#L22) | 默认页面来源是本机 5173 端口，快捷登录默认 auto。普通本机密码及验收用两份密码各自从环境读取。具体生效条件见 LocalAccess。 |
+| [Web 与会话](../../backend/src/main/resources/application.properties#L16) | 开启虚拟线程，MVC 异步请求超时 25000 毫秒。登录 Cookie 名为 LINKMIND_ACCOUNT，HttpOnly 限制页面脚本读取，SameSite 使用 Strict。 |
+| [登录来源与密码](../../backend/src/main/resources/application.properties#L29) | 默认页面来源是本机 5173 端口。普通账号校验数据库里的密码摘要，回放专用凭据来自环境。详见 [AccountAccess](01-entry.md#accountaccess)。 |
 | [两个模型槽位](../../backend/src/main/resources/application.properties#L29) | primary、secondary 各自指定 URL、供应商、模型 ID、密钥、协议、思考强度列表和默认 thinking 开关。未显式选择协议的自定义槽使用 compatible-text。 |
 | [模型与轮次时限](../../backend/src/main/resources/application.properties#L43) | 空闲流默认 300 秒，整轮默认 1800 秒，最大决策步数 1000。分别有 OpenAI、DeepSeek 官方凭据入口，OpenAI 原生改向开关默认开启，最终还受模型路由和预算约束。 |
 | [验收环境](../../backend/src/main/resources/application.properties#L50) | 配置模拟工具来源、控制密钥、可选请求追踪路径和断流标记。具体模式限制分别由 RoomTools、IntegrationTrace 等实现。 |
@@ -34,11 +34,11 @@
 
 ## ConversationMapper.xml
 
-**为什么要同时打开 Java 和 XML？** 调用 `mapper.findOwnedConversation(owner, id, true)` 时，Java 提供三个参数，XML 中同名语句用 owner、会话 ID、入口类型和可见性过滤记录。最后那个 true 令动态 SQL 加上 `FOR UPDATE`。在事务结束之前，其他要改同一行的操作需要等它。把 true 换成 false，就只读取符合条件的会话。[接口及 88 条 SQL 逐项对照](03-database.md#conversationmapper) · [打开 XML](../../backend/src/main/resources/com/linkmind/conversation/ConversationMapper.xml)
+**为什么要同时打开 Java 和 XML？** 调用 `mapper.findOwnedConversation(owner, id, true)` 时，Java 提供三个参数，XML 中同名语句用 owner、会话 ID、入口类型和可见性过滤记录。最后那个 true 令动态 SQL 加上 `FOR UPDATE`。在事务结束之前，其他要改同一行的操作需要等它。把 true 换成 false，就只读取符合条件的会话。[接口及 95 条 SQL 逐项对照](03-database.md#conversationmapper) · [打开 XML](../../backend/src/main/resources/com/linkmind/conversation/ConversationMapper.xml)
 
-文件顶部及后面穿插的 `resultMap` 解决“数据库返回这些列，Java 用什么对象接住”。`conversation`、`message`、`snapshot`、`event` 对应会话、消息、轮次和事件；`existingMessage`、`claimedTurn`、`orphan` 对应去重、领取和失联清理；`toolAccess`、`toolRow` 对应授权与操作记录；`queueItem`、`reasoningPart`、`settings`、`summary` 对应页面或模型所需的其余数据。阅读时对照 `constructor` 内的列名、顺序和类型，就知道 SQL 一行怎样变成 Java record。
+MyBatis 从接口返回类型推断每行对应的 Java record。SQL 投影的列顺序必须与构造参数一致。多处查询共用 `turnColumns` 和 `toolRows`，分别定义轮次和工具回执的列顺序。
 
-再看一个容易忽略的细节。`nextMessageSequence` 在 XML 中写作 `select`，内部执行的却是 `UPDATE ... RETURNING last_sequence`。数据库在同一个操作中完成“加一”和“告诉我新编号”。如果两个请求都先读旧值、各自在 Java 中加一，就可能得到同一个号码。[查看这条 SQL](../../backend/src/main/resources/com/linkmind/conversation/ConversationMapper.xml#L510)
+再看一个容易忽略的细节。`nextMessageSequence` 在 XML 中写作 `select`，内部执行的却是 `UPDATE ... RETURNING last_sequence`。数据库在同一个操作中完成“加一”和“告诉我新编号”。如果两个请求都先读旧值、各自在 Java 中加一，就可能得到同一个号码。[查看这条 SQL](../../backend/src/main/resources/com/linkmind/conversation/ConversationMapper.xml#L668)
 
 ## 11 个 SQL 迁移文件按什么顺序读？
 

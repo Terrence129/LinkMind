@@ -1,5 +1,7 @@
 # LinkMind 后端源码走读
 
+[文档首页](../README.md) · [后端架构](../backend-architecture.md) · [跨模块验收](../acceptance.md)
+
 **从这里开始。** 先想象你在普通聊天里发出“帮我把这段话改短”。浏览器点了发送，数据库保存了消息，模型接收了输入，页面开始出现文字。这是四个不同的时刻。关掉浏览器、重复点击、模型断线，各自可能发生在两个时刻之间。这些时间差解释了后端为什么需要消息 ID、轮次、工具回执和可重放的事件。
 
 先看[后端目录与职责](../backend-architecture.md#目录与配置)。追一条消息时，从 [session](../../backend/src/main/java/com/linkmind/conversation/session/) 进入 [turn](../../backend/src/main/java/com/linkmind/conversation/turn/)，再跟进 [agent](../../backend/src/main/java/com/linkmind/agent/) 的执行循环。需要确认材料来源时看 [conversation/context](../../backend/src/main/java/com/linkmind/conversation/context/)，要看最终交给模型的输入则读 [agent/context](../../backend/src/main/java/com/linkmind/agent/context/)。
@@ -31,7 +33,7 @@
 }
 ```
 
-这里选用显式排队来跟读最清楚的一条路径。浏览器提前生成 clientMessageId，网络故障时能凭同一编号重试。模型名来自页面选项，具体 URL 和密钥由后端提供。登录身份由 Cookie 对应的服务端登录会话给出。控制器先取 owner，然后把这份数据交给存储层。[登录检查](01-entry.md#localaccess) · [HTTP 入口](02-conversation.md#conversationcontroller)
+这里选用显式排队来跟读最清楚的一条路径。浏览器提前生成 clientMessageId，网络故障时能凭同一编号重试。模型名来自页面选项，具体 URL 和密钥由后端提供。登录身份由 Cookie 对应的服务端登录会话给出。控制器先取 owner，然后把这份数据交给存储层。[登录检查](01-entry.md#accountaccess) · [HTTP 入口](02-conversation.md#conversationcontroller)
 
 ### 2. 数据库先承诺“收到了”，浏览器拿到两个 ID
 

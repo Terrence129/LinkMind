@@ -4,7 +4,7 @@
 
 点击方法名可直接打开源码。带类名前缀的是内部类或回调接口的方法。
 
-[LinkMindApplication](#linkmindapplication) · [HealthController](#healthcontroller) · [HealthMapper](#healthmapper) · [LocalSessionController](#localsessioncontroller) · [LocalAccess](#localaccess) · [LocalWebConfiguration](#localwebconfiguration) · [ConversationSchema](#conversationschema) · [MyBatisConfiguration](#mybatisconfiguration) · [PostgresUuidTypeHandler](#postgresuuidtypehandler)
+[LinkMindApplication](#linkmindapplication) · [HealthController](#healthcontroller) · [HealthMapper](#healthmapper) · [AccountController](#accountcontroller) · [AccountAccess](#accountaccess) · [AccountWebConfiguration](#accountwebconfiguration) · [ConversationSchema](#conversationschema) · [MyBatisConfiguration](#mybatisconfiguration) · [PostgresUuidTypeHandler](#postgresuuidtypehandler)
 
 ## LinkMindApplication
 
@@ -39,58 +39,46 @@
 | --- | --- |
 | [`selectOne()`](../../backend/src/main/java/com/linkmind/health/HealthMapper.java#L11) | MyBatis 代理执行注解里的 SELECT 1，让 PostgreSQL 返回整数；语句超时设为两秒。这条 SQL 连业务表都不用，因此只能证明这次查询成功。 |
 
-## LocalSessionController
+<a id="localsessioncontroller"></a>
+## AccountController
 
-首次访问 GET /api/session 会因为没有身份得到 401。页面查询 options，用户点击后 POST /local，服务端成功返回 {"owner":"local"}。之后浏览器带 LINKMIND_SESSION 再查同一个 GET，后端才找得到身份。下表各路径都包含类头上的 /api/session 前缀。
+浏览器先请求 `GET /api/session`。未登录返回 401，注册或登录成功后取得 `owner`、`username` 和 `role`。正式账号使用稳定的用户 ID 作为数据归属，用户名用于登录和展示。以下路径都以 `/api/session` 开头。
 
-[打开 LocalSessionController.java](../../backend/src/main/java/com/linkmind/local/LocalSessionController.java)
-
-文件内的相关类型：[LoginOptions](../../backend/src/main/java/com/linkmind/local/LocalSessionController.java#L46)、[Credentials](../../backend/src/main/java/com/linkmind/local/LocalSessionController.java#L48)。
-
-| 方法 | 执行过程与结果 |
-| --- | --- |
-| [`LocalSessionController(access)`](../../backend/src/main/java/com/linkmind/local/LocalSessionController.java#L15) | 保存 Spring 提供的 LocalAccess，让五个入口共用同一套登录判断。 |
-| [`current(request)`](../../backend/src/main/java/com/linkmind/local/LocalSessionController.java#L20) | GET /api/session 从已有会话取身份，包成只有 owner 的 JSON。未登录会在取值时结束，返回 401。 |
-| [`options(request)`](../../backend/src/main/java/com/linkmind/local/LocalSessionController.java#L25) | GET /api/session/options 分别计算本次请求能否快捷登录、环境是否提供密码登录。页面用这两个布尔值画按钮。 |
-| [`quickSignIn(request)`](../../backend/src/main/java/com/linkmind/local/LocalSessionController.java#L30) | POST /api/session/local 再检查一次当前连接，成功后建会话并返回固定身份 local。 |
-| [`signIn(request, credentials)`](../../backend/src/main/java/com/linkmind/local/LocalSessionController.java#L35) | POST /api/session 把 JSON 读成 Credentials，把用户名、密码交给 LocalAccess，成功后返回已核对的身份。 |
-| [`signOut(request)`](../../backend/src/main/java/com/linkmind/local/LocalSessionController.java#L41) | POST /api/session/logout 先确认当前用户已登录，再让会话失效，返回无正文的 204。其他标签页用旧 Cookie 查身份时也会失效。 |
-
-## LocalAccess
-
-HTTP 每一次请求都是独立的。服务端用 HttpSession 把多次请求连起来，OWNER 是属性名，local 是属性值。登录会话可以打开多段聊天；每段聊天另有自己的会话 ID。这里的签入方法负责把身份第一次写进去。
-
-[打开 LocalAccess.java](../../backend/src/main/java/com/linkmind/local/LocalAccess.java)
+[打开 AccountController.java](../../backend/src/main/java/com/linkmind/account/AccountController.java) · [请求类型](../../backend/src/main/java/com/linkmind/account/AccountController.java#L29) · [账号存储](../../backend/src/main/java/com/linkmind/account/AccountMapper.java)
 
 | 方法 | 执行过程与结果 |
 | --- | --- |
-| [`LocalAccess(environment, origin, local, …)`](../../backend/src/main/java/com/linkmind/local/LocalAccess.java#L32) | 启动时读取配置。普通模式按密码与 auto/true/false 开关以及本机地址决定快捷登录；两种验收模式各用两个不同密码的固定身份并关闭快捷入口。 |
-| [`owners()`](../../backend/src/main/java/com/linkmind/local/LocalAccess.java#L63) | 给后台领取器返回本进程可以服务的身份集合。快捷模式为 local，其他情况取已配置的账号名。 |
-| [`checkOrigin(request)`](../../backend/src/main/java/com/linkmind/local/LocalAccess.java#L67) | 把请求的 Origin 与配置的页面来源逐字比较，缺失或不同就抛 403。来源匹配后仍须走各接口自己的登录检查。 |
-| [`canQuickSignIn(request)`](../../backend/src/main/java/com/linkmind/local/LocalAccess.java#L73) | 要求开关已开、连接两端都在回环地址集合，且转发链里每个地址也都符合条件。没有转发头时只剩前面的检查。 |
-| [`hasPasswordLogin()`](../../backend/src/main/java/com/linkmind/local/LocalAccess.java#L85) | 账号密码表有条目就返回 true。登录页用它决定是否显示表单。 |
-| [`quickSignIn(request)`](../../backend/src/main/java/com/linkmind/local/LocalAccess.java#L89) | 重新检查当前连接，拒绝返回 403，通过就以固定的 local 调 startSession。 |
-| [`signIn(request, username, password)`](../../backend/src/main/java/com/linkmind/local/LocalAccess.java#L96) | 找配置中的用户名并比较 UTF-8 密码字节。缺少密码配置返回 503，凭据不匹配返回 401，成功才创建该身份的会话。 |
-| [`startSession(request, owner)`](../../backend/src/main/java/com/linkmind/local/LocalAccess.java#L108) | 找到旧会话就使它失效，然后在新会话的 OWNER 属性保存身份。容器管理会话编号与 Cookie，刷新后仍能找到这份数据。 |
-| [`loopbackOrigin(origin)`](../../backend/src/main/java/com/linkmind/local/LocalAccess.java#L118) | 拆开 URI，限 http/https 和认可的本机主机名或回环地址，还要求没有用户信息、路径、查询串或片段。 |
-| [`requireOwner(request)`](../../backend/src/main/java/com/linkmind/local/LocalAccess.java#L127) | 从已有会话读取身份，找不到就结束请求并返回 401。false 参数使匿名读取不会顺手创建新会话。 |
-| [`owner(session)`](../../backend/src/main/java/com/linkmind/local/LocalAccess.java#L135) | 读会话属性；会话不存在，或读取时已被其他请求注销，均返回 null。事件流可借此停止向已退出的用户推送。 |
+| [`current(request)`](../../backend/src/main/java/com/linkmind/account/AccountController.java#L41) | 用已有登录会话取当前身份。 |
+| [`register(request, input)`](../../backend/src/main/java/com/linkmind/account/AccountController.java#L47) | `POST /register` 校验用户名和密码，创建账号并登录。重名返回 409。 |
+| [`login(request, input)`](../../backend/src/main/java/com/linkmind/account/AccountController.java#L63) | `POST /api/session` 核对已启用账号与密码。回放环境只检查[专用测试身份](../../backend/src/main/java/com/linkmind/account/ReplayAccounts.java)。 |
+| [`logout(request)`](../../backend/src/main/java/com/linkmind/account/AccountController.java#L84) | `POST /logout` 使当前登录会话失效，返回 204。 |
+| [`changePassword`](../../backend/src/main/java/com/linkmind/account/AccountController.java#L90) · [`recoveryCode`](../../backend/src/main/java/com/linkmind/account/AccountController.java#L98) · [`recover`](../../backend/src/main/java/com/linkmind/account/AccountController.java#L109) | 改密和生成恢复码先核对当前密码。用恢复码重设密码时，一并清除恢复码并使旧登录版本失效。 |
+| [`members`](../../backend/src/main/java/com/linkmind/account/AccountController.java#L120) · [`setEnabled`](../../backend/src/main/java/com/linkmind/account/AccountController.java#L127) | 仅管理员可查看普通账号列表或启停账号。 |
 
-## LocalWebConfiguration
+<a id="localaccess"></a>
+## AccountAccess
 
-来源检查有两个时刻：Spring 初始化时登记规则，实际收到请求时执行规则。POST /api/session/local 先过这里，再检查本次连接是否允许快捷登录；GET /api/session 仍要由控制器核对身份。
+浏览器的 `LINKMIND_ACCOUNT` Cookie 对应服务端的 `HttpSession`。同一个登录身份可以打开多段聊天，每段聊天另有自己的会话 ID。
 
-[打开 LocalWebConfiguration.java](../../backend/src/main/java/com/linkmind/local/LocalWebConfiguration.java)
+[打开 AccountAccess.java](../../backend/src/main/java/com/linkmind/account/AccountAccess.java) · [身份与登录版本](../../backend/src/main/java/com/linkmind/account/AccountAccess.java#L20)
 
 | 方法 | 执行过程与结果 |
 | --- | --- |
-| [`LocalWebConfiguration(access)`](../../backend/src/main/java/com/linkmind/local/LocalWebConfiguration.java#L17) | 保存 LocalAccess，让同一个来源检查可以供多个接口使用。 |
-| [`addInterceptors(registry)`](../../backend/src/main/java/com/linkmind/local/LocalWebConfiguration.java#L22) | 启动时给 /api/** 登记拦截器。登记一次，后续匹配请求会经过它。 |
-| [`匿名实现.preHandle(request, response, handler)`](../../backend/src/main/java/com/linkmind/local/LocalWebConfiguration.java#L25) | 在控制器前写 no-store，除 GET、HEAD、OPTIONS 外都检查来源。通过才返回 true 继续处理。 |
+| [`owners()`](../../backend/src/main/java/com/linkmind/account/AccountAccess.java#L32) · [`active(owner)`](../../backend/src/main/java/com/linkmind/account/AccountAccess.java#L37) | 供后台查找和核对可服务的账号。回放身份与正式账号分开。 |
+| [`start(request, identity, version)`](../../backend/src/main/java/com/linkmind/account/AccountAccess.java#L51) | 使原会话失效，在新会话中保存身份与版本。 |
+| [`current(session)`](../../backend/src/main/java/com/linkmind/account/AccountAccess.java#L58) · [`owner(session)`](../../backend/src/main/java/com/linkmind/account/AccountAccess.java#L75) | 检查会话期限。正式账号还要[核对启用状态、版本与角色](../../backend/src/main/java/com/linkmind/account/AccountMapper.java#L40-L43)。校验失败返回空。 |
+| [`require(request)`](../../backend/src/main/java/com/linkmind/account/AccountAccess.java#L80) · [`requireOwner(request)`](../../backend/src/main/java/com/linkmind/account/AccountAccess.java#L93) | 从登录会话解析身份，同一请求复用核验结果。无有效会话或请求头 `X-LinkMind-Owner` 与实际账号不符时返回 401。 |
+| [`requireAdmin(request)`](../../backend/src/main/java/com/linkmind/account/AccountAccess.java#L97) | 在已核验身份上检查管理员角色，权限不足返回 403。 |
+| [`requireWorkspace(request)`](../../backend/src/main/java/com/linkmind/account/AccountAccess.java#L103) | 先核验账号，再按需初始化会话库。初始化失败返回 503，入口可指定错误提示。 |
+
+<a id="localwebconfiguration"></a>
+## AccountWebConfiguration
+
+[`addInterceptors`](../../backend/src/main/java/com/linkmind/account/AccountWebConfiguration.java#L28) 为 `/api/**` 注册拦截器。[`preHandle`](../../backend/src/main/java/com/linkmind/account/AccountWebConfiguration.java#L31) 设置 `Cache-Control: no-store`。除 GET、HEAD 和 OPTIONS 外，请求来源必须匹配配置。健康检查与 OAuth 回调的 GET，以及登录、注册和账号恢复的 POST 可在没有登录会话时进入控制器。其他请求先核验登录身份。
 
 ## ConversationSchema
 
-健康检查即使在库未准备好时也要能回答。应用先构造迁移工具，访问需要对话库的接口时才真正执行迁移；后台领取前只查看就绪标记。
+健康检查即使在库未准备好时也要能回答。首次调用 `ensureReady()` 时执行迁移。若配置了初始管理员密码，[管理员初始化](../../backend/src/main/java/com/linkmind/account/AdminSetup.java#L40)会在启动时触发迁移。后台领取前检查就绪标记。
 
 [打开 ConversationSchema.java](../../backend/src/main/java/com/linkmind/conversation/ConversationSchema.java)
 
