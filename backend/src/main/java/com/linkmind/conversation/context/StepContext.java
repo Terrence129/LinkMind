@@ -72,7 +72,7 @@ public class StepContext {
         String entry = works.entry(work.conversationId());
         var worker = works.worker(work.conversationId());
         if ("WORKER".equals(entry) != worker.isPresent()
-                || worker.filter(item -> !item.state().equals("ACTIVE") || !guard.validGrant(item)).isPresent()) {
+                || worker.filter(item -> !item.state().equals("ACTIVE") || !guard.validGrant(item) || !channel.readingCurrent(item.workerId())).isPresent()) {
             journal.endTurn(work.turnId(), "CANCELLED", "WORK_ACCESS_CHANGED");
             return Optional.empty();
         }
@@ -87,6 +87,14 @@ public class StepContext {
                 mapper.hasQueuedTurn(work.conversationId()));
         var available = registry.snapshot(scope);
         List<Definition> definitions = available.definitions();
+        var priorCalls = nativeUses.isEmpty() ? List.<ToolRow>of() : mapper.listTurnTools(work.turnId());
+        // A private receipt may be followed by more private reads or a reply to this audience only.
+        var privateReads = available.tools().values().stream()
+                .filter(t -> t.policy() == AgentTool.Policy.PRIVATE_READ).map(AgentTool::definition).toList();
+        if (!privateReads.isEmpty() && priorCalls.stream().anyMatch(row -> "SUCCEEDED".equals(row.state())
+                && privateReads.stream().anyMatch(def -> def.name().equals(row.tool())))) {
+            definitions = privateReads;
+        }
         List<Message> context = mapper.listModelContext(work.conversationId(), work.turnId(), cutoff);
         var facts = new java.util.ArrayList<ToolProgress>();
         if (access.allowed()) {
@@ -110,18 +118,32 @@ public class StepContext {
                     .map(journal::progress).forEach(facts::add);
         }
         if (work.resumedFrom() != null) {
-            for (var row : mapper.listTurnTools(work.resumedFrom())) {
-                if (currentMemoryWrite(work, row)) facts.add(new ToolProgress(row.operationId(), row.turnId(),
-                        row.step(), row.tool(), row.state(), null, null));
+            int remaining = 24000;
+            for (UUID source : mapper.recoverySources(work.turnId())) {
+                var reads = Set.copyOf(mapper.recoverableReads(source));
+                for (var row : mapper.listTurnTools(source).reversed()) {
+                    if (row.accessVersion()!=access.version() || facts.stream().anyMatch(f -> f.operationId().equals(row.operationId()))) continue;
+                    if (!guard.currentOperations(work,List.of(row.operationId()))) continue;
+                    if (reads.contains(row.operationId()) && row.receipt().length()<=remaining) {
+                        facts.add(journal.progress(row));
+                        remaining-=row.receipt().length();
+                    } else if (currentMemoryWrite(work,row) || "UNKNOWN".equals(row.state()) || "DISPATCHED".equals(row.state())
+                            || "SUCCEEDED".equals(row.state()) || "FAILED".equals(row.state())) {
+                        facts.add(new ToolProgress(row.operationId(),row.turnId(),row.step(),row.tool(),row.state(),row.reason(),null));
+                    }
+                }
             }
         }
         var usedOperations = new LinkedHashSet<UUID>();
         facts.forEach(fact -> usedOperations.add(fact.operationId()));
         var nativeReplies = new HashSet<UUID>();
+        var referenced=context.stream().map(m->nativeUses.get(m.id())).filter(java.util.Objects::nonNull)
+                .filter(u->u.accessVersion()==access.version()).flatMap(u->u.operations().stream()).distinct().toList();
+        boolean allCurrent=guard.currentOperations(work,referenced);
         for (Message message : context) {
             NativeUse use = nativeUses.get(message.id());
             if (use != null && use.accessVersion() == access.version()
-                    && guard.currentOperations(work, use.operations())) {
+                    && (allCurrent || guard.currentOperations(work, use.operations()))) {
                 nativeReplies.add(message.id());
                 if (use.includesReceipt()) {
                     usedOperations.addAll(use.operations());
@@ -131,7 +153,7 @@ public class StepContext {
         // A successful mutation can invalidate the read that prompted it. In that case
         // the native exchange is gone, but its independently valid commit receipt survives.
         if (!nativeUses.isEmpty()) {
-            for (ToolRow row : mapper.listTurnTools(work.turnId())) {
+            for (ToolRow row : priorCalls) {
                 if (!usedOperations.contains(row.operationId()) && currentMemoryWrite(work, row)) {
                     facts.add(journal.progress(row));
                     usedOperations.add(row.operationId());
@@ -149,6 +171,10 @@ public class StepContext {
         return Optional.of(new Step(0, 0, cutoff, context, assistant, Turn.Inputs.EMPTY, definitions, access.version(), List.copyOf(facts),
                 Set.copyOf(nativeReplies), Set.copyOf(mapper.listInterruptedTurns(work.conversationId())), List.copyOf(usedOperations),
                 conversationContext.capture(scope, worker, available)));
+    }
+
+    public List<UUID> recoveryCandidates(Turn work,Step step) {
+        return step.declared("resume_turn").isPresent() ? mapper.recoveryCandidates(work.turnId()) : List.of();
     }
 
     private boolean currentMemoryWrite(Turn work, ToolRow row) {

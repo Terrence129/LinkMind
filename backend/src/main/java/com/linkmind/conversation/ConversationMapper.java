@@ -85,6 +85,27 @@ public interface ConversationMapper {
     void recordUsage(@Param("turnId") UUID turnId, @Param("step") int step, @Param("usage") String usage);
     void finishOpenCall(@Param("turnId") UUID turnId, @Param("step") int step,
                         @Param("reason") String reason, @Param("usage") String usage);
+    @org.apache.ibatis.annotations.Update("""
+            UPDATE conversation_model_call SET decision_number=#{decision},retry_of=#{prior},retry_delay_ms=#{delay}
+            WHERE turn_id=#{turn} AND sequence=#{number}
+            """)
+    void recordAttempt(UUID turn,int number,int decision,Integer prior,Integer delay);
+
+    @org.apache.ibatis.annotations.Update("""
+            UPDATE conversation_model_call SET failure_detail=CAST(#{detail} AS jsonb)
+            WHERE turn_id=#{turn} AND sequence=#{number}
+            """)
+    void recordFailure(UUID turn,int number,String detail);
+
+    List<String> searchActivity(String owner, UUID conversationId, UUID turnId, long cutoff, long version,
+                                String query, int offset, int limit);
+
+    List<UUID> recoveryCandidates(@Param("turn") UUID turn);
+
+    List<UUID> recoverySources(@Param("turn") UUID turn);
+
+    List<UUID> recoverableReads(@Param("turn") UUID turn);
+
     void recordCost(@Param("turnId") UUID turnId, @Param("step") int step, @Param("cost") java.math.BigDecimal cost);
     List<SummaryRow> listSummaries(@Param("conversationId") UUID conversationId, @Param("cutoff") long cutoff);
     void insertSummary(@Param("row") SummaryRow row);

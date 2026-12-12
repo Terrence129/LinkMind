@@ -13,14 +13,22 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 /** A provider binds the actual definition to its execution policy and handler for one request. */
-public record AgentTool(Definition definition, Policy policy, Handler handler, Group group) {
+public record AgentTool(Definition definition, Policy policy, Handler handler, Group group,
+                        java.util.function.Predicate<JsonNode> parallelRead) {
+    public AgentTool(Definition definition, Policy policy, Handler handler, Group group) {
+        this(definition,policy,handler,group,null);
+    }
+    AgentTool bind(JsonNode arguments) {
+        if (parallelRead == null || !parallelRead.test(arguments)) return this;
+        return new AgentTool(definition, Policy.PARALLEL, handler, group);
+    }
     public enum Completion { CONTINUE, DIRECT, CLOSED }
     public enum Policy {
-        READ, PARALLEL, WRITE, ALONE, CLOSE, DIRECT, SUMMARY;
+        READ, PRIVATE_READ, PARALLEL, WRITE, ALONE, CLOSE, DIRECT, SUMMARY;
 
-        public boolean read() { return this == READ || parallel() || this == DIRECT; }
+        public boolean read() { return this == READ || this == PRIVATE_READ || parallel() || this == DIRECT; }
         boolean parallel() { return this == PARALLEL || this == SUMMARY; }
-        boolean exclusive() { return this == ALONE || completion() != Completion.CONTINUE; }
+        boolean exclusive() { return this == PRIVATE_READ || this == ALONE || completion() != Completion.CONTINUE; }
         public Completion completion() {
             return this == DIRECT ? Completion.DIRECT : this == CLOSE ? Completion.CLOSED : Completion.CONTINUE;
         }

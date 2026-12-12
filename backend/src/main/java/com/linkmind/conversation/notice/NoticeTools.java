@@ -124,7 +124,7 @@ public final class NoticeTools implements LocalReadTool {
                 .skip(offset.asInt()).limit(13).toList();
         var result = json.createObjectNode();
         result.put("application",channel.connection(scope.owner()).orElseThrow().label())
-                .put("directTextEnabled",worker.isEmpty() && grants.directSend())
+                .put("directTextEnabled",worker.isEmpty() && grants.directSend() && !channel.privateContinuation(scope.turn().turnId()))
                 .put("accountHistory",worker.isEmpty() && grants.archiveRead());
         var targets = result.putArray("conversations");
         groups.stream().limit(12).forEach(h -> targets.addObject().put("target", h.conversationId().toString()).put("title", h.title()).put("kind",h.kind()).put("threadId",h.threadId()));
@@ -175,7 +175,7 @@ public final class NoticeTools implements LocalReadTool {
             if (!seen.isEmpty() && !capabilities.supports(application,"MENTION")) return invalid();
             if (seen.contains("*") && (seen.size()!=1 || !capabilities.supports(application,"MENTION_ALL"))) return invalid();
             if (!seen.isEmpty()) composition.set("mentions",json.valueToTree(seen));
-            boolean automatic=permissions.directSend() && works.entry(work.conversationId()).equals("MAIN")
+            boolean automatic=permissions.directSend() && !channel.privateContinuation(work.turnId()) && works.entry(work.conversationId()).equals("MAIN")
                     && args.path("review").isBoolean() && !args.get("review").asBoolean()
                     && !seen.contains("*") && Set.of("EXACT","SEND").contains(mode);
             composition.put("auto",automatic);

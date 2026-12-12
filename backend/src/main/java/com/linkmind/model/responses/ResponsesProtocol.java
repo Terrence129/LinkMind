@@ -50,7 +50,7 @@ public final class ResponsesProtocol implements ModelClient.Protocol {
         if (outputTokens > 0) request.put("max_output_tokens", outputTokens);
         if (!tools.isEmpty()) {
             request.put("tools", tools.stream().map(tool -> Map.of("type", "function", "name", tool.name(),
-                    "description", tool.description(), "parameters", tool.parameters(), "strict", true)).toList());
+                    "description", tool.description(), "parameters", tool.parameters(), "strict", tool.strict())).toList());
             request.put("tool_choice", "auto");
         }
         return request;
@@ -103,9 +103,9 @@ public final class ResponsesProtocol implements ModelClient.Protocol {
                         "max_output_tokens".equals(response.path("incomplete_details").path("reason").asString())
                                 ? "OUTPUT_TRUNCATED" : "MODEL_INCOMPLETE", usage);
                 case "response.failed", "error" -> {
-                    String code = response.path("error").path("code").asString(event.path("code").asString(""));
-                    yield Result.failure("context_length_exceeded".equals(code) || "context_window_exceeded".equals(code)
-                            ? "CONTEXT_FULL" : "MODEL_RESPONSE_FAILED", usage);
+                    var error = response.hasNonNull("error") ? response.path("error")
+                            : event.hasNonNull("error") ? event.path("error") : event;
+                    yield com.linkmind.model.ModelFault.stream(event,error,usage);
                 }
                 case "" -> throw new InvalidEvent();
                 default -> null;

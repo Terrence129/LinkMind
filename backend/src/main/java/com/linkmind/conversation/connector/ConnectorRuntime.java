@@ -1,5 +1,7 @@
 package com.linkmind.conversation.connector;
 
+import com.linkmind.channel.archive.HistoryWork;
+import com.linkmind.agent.tool.AgentTool.Call;
 import com.linkmind.agent.tool.AgentTool.Outcome;
 import com.linkmind.connector.catalog.ConnectorDirectory;
 import com.linkmind.connector.execution.ConnectorActions;
@@ -13,57 +15,120 @@ import com.linkmind.conversation.turn.Turn.*;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.JsonNodeFactory;
 
+import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
 import java.util.function.Supplier;
 
-/** Two short transactions around the remote read. The second checks the original snapshot again. */
+/** The dispatcher supplies a single operation or an admitted segment of independent reads. */
 @Component
 public record ConnectorRuntime(TurnJournal journal, InputGuard guard, ConversationMapper calls, WorkAccess workItems,
-                               ConnectorActions actions, ConnectorDirectory directory,TransactionTemplate tx) {
-    public ToolProgress run(Turn work,Step step,Proposal call,JsonNode args,Supplier<String> stop) {
-        String name=call.name();
-        boolean discovery=ConnectorTools.discovery(name);
-        var start=tx.execute(s->{
+                               ConnectorActions actions, ConnectorDirectory directory,TransactionTemplate tx,
+                               HistoryWork history) {
+    private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(ConnectorRuntime.class);
+    private record Pending(Call input, ToolProgress progress, String binding) {}
+
+    public List<ToolProgress> batch(Turn work, Step step, List<Call> inputs, Map<String,String> bindings,
+                                    Supplier<String> stop) {
+        long begin=System.nanoTime();
+        var admitted=tx.execute(s->{
             guard.lockToolScope(work);
-            var row=calls.findTool(work.turnId(),call.id()).orElseThrow();
-            String denial=guard.toolDenial(work,step,row,stop.get(),!discovery);
-            if (!row.tool().equals(name) || !row.argumentHash().equals(call.fingerprint())) denial="TOOL_CALL_CONFLICT";
-            var entry=workItems.entry(work.conversationId());
-            var def=ConnectorTools.forEntry(entry).stream().filter(d->d.name().equals(name)).findFirst();
-            if (def.isEmpty() || !step.definitions().contains(def.get())) denial="TOOL_NOT_DECLARED";
-            if (!"PROPOSED".equals(row.state())) {
-                if ("DISPATCHED".equals(row.state())) return TurnJournal.redacted(row,"TOOL_ALREADY_DISPATCHED");
-                return denial==null?journal.progress(row):TurnJournal.redacted(row,denial);
-            }
-            if (denial!=null) return journal.settle(row,new Outcome("SKIPPED",denial,null));
-            if (!valid(def.get().parameters().path("properties"),args))
-                return journal.settle(row,new Outcome("SKIPPED","TOOL_ARGUMENTS",null));
-            calls.dispatchTool(row.operationId());
-            return journal.progress(calls.findTool(work.turnId(),call.id()).orElseThrow());
+            boolean current=guard.callInputsCurrent(work,step);
+            return inputs.stream().map(input->admit(input,bindings.get(input.proposal().name()),current)).toList();
         });
-        if (!"DISPATCHED".equals(start.state())) return start;
-        Outcome outcome;
+        long ready=System.nanoTime();
+        List<Outcome> results;
+        try (var pool=Executors.newVirtualThreadPerTaskExecutor()) {
+            var futures=admitted.stream().map(item->CompletableFuture.supplyAsync(
+                    ()->execute(item,stop),pool)).toList();
+            results=futures.stream().map(CompletableFuture::join).toList();
+        }
+        long received=System.nanoTime();
+        var progress=tx.execute(s->{
+            guard.lockToolScope(work);
+            boolean current=guard.callInputsCurrent(work,step);
+            boolean allCurrent=guard.currentOperations(work,admitted.stream()
+                    .map(p->p.progress().operationId()).toList());
+            var ordered=new ArrayList<ToolProgress>();
+            for (int i=0;i<admitted.size();i++) {
+                var item=admitted.get(i);
+                var row=calls.findTool(work.turnId(),item.input().id()).orElseThrow();
+                String denial=guard.toolDenial(work,step,row,stop.get(),false,()->current);
+                if (!allCurrent && !guard.currentOperations(work,List.of(row.operationId()))) denial="TOOL_ACCESS_CHANGED";
+                if (results.get(i)==null) {
+                    ordered.add(denial==null?item.progress():TurnJournal.redacted(row,denial));
+                } else {
+                    ordered.add(journal.settle(row,denial==null?results.get(i):new Outcome("SKIPPED",denial,null)));
+                }
+            }
+            return List.copyOf(ordered);
+        });
+        LOG.debug("connector turn={} step={} size={} admitMs={} executeMs={} settleMs={}",work.turnId(),step.number(),
+                inputs.size(),(ready-begin)/1000000,(received-ready)/1000000,(System.nanoTime()-received)/1000000);
+        return progress;
+    }
+
+    private Pending admit(Call input,String binding,boolean current) {
+        var work=input.turn();
+        var call=input.proposal();
+        String name=call.name();
+        var row=calls.findTool(work.turnId(),call.id()).orElseThrow();
+        String denial=guard.toolDenial(work,input.step(),row,input.budget().stopped(),!ConnectorTools.discovery(name),()->current);
+        if (denial==null && "WORKER".equals(input.step().audience().scope().entry()) && !ConnectorTools.discovery(name)) {
+            var reading=history.progress(work.conversationId());
+            if (reading.isPresent() && (!reading.get().finished() || name.equals("connector_watch")))
+                denial="CHECK_READING_SCOPE_AND_PROGRESS";
+        }
+        if (!row.tool().equals(name) || !row.argumentHash().equals(call.fingerprint())) denial="TOOL_CALL_CONFLICT";
+        var def=input.step().declared(name);
+        if (def.isEmpty() || !ConnectorTools.handles(name)) denial="TOOL_NOT_DECLARED";
+        if (!"PROPOSED".equals(row.state())) {
+            if ("DISPATCHED".equals(row.state())) denial="TOOL_ALREADY_DISPATCHED";
+            return new Pending(input,denial==null?journal.progress(row):TurnJournal.redacted(row,denial),binding);
+        }
+        if (denial==null) {
+            var args=input.arguments();
+            boolean valid=binding==null ? valid(def.get().definition().parameters().path("properties"),args)
+                    : args.isObject() && args.size()==2 && args.path("arguments").isObject() && args.path("reason").isString();
+            if (!valid) denial="TOOL_ARGUMENTS";
+        }
+        if (denial!=null) return new Pending(input,journal.settle(row,new Outcome("SKIPPED",denial,null)),binding);
+        calls.dispatchTool(row.operationId());
+        return new Pending(input,journal.progress(calls.findTool(work.turnId(),call.id()).orElseThrow()),binding);
+    }
+
+    private Outcome execute(Pending item,Supplier<String> stop) {
+        if (!"DISPATCHED".equals(item.progress().state())) return null;
+        var input=item.input();
+        var work=input.turn();
+        var op=item.progress().operationId();
+        var args=input.arguments();
+        String name=input.proposal().name();
         try {
+            if (item.binding()!=null) {
+                name="connector_call";
+                args=JsonNodeFactory.instance.objectNode().put("id",item.binding())
+                        .put("arguments",args.path("arguments").toString()).put("reason",args.path("reason").asString());
+            }
             JsonNode receipt=switch(name) {
                 case "connector_search" -> directory.search(work.owner(),args.path("query").asString(),args.path("offset").asInt());
-                case "connector_describe" -> actions.describe(work,start.operationId(),args.path("id").asString());
-                default -> actions.propose(work,step.cutoff(),start.operationId(),name,args,
+                case "connector_describe" -> actions.describe(work,op,args.path("id").asString());
+                default -> actions.propose(work,input.step().cutoff(),op,name,args,
                         "WORKER".equals(workItems.entry(work.conversationId())),()->stop.get()==null && calls.isRunning(work.turnId()));
             };
-            outcome=new Outcome("SUCCEEDED",null,receipt);
+            return new Outcome("SUCCEEDED",null,receipt);
+        } catch (com.linkmind.connector.protocol.ConnectorTransport.InvalidArguments invalid) {
+            return new Outcome("SKIPPED","TOOL_ARGUMENTS",null);
         } catch (IllegalArgumentException | tools.jackson.core.JacksonException bad) {
-            outcome=new Outcome("SKIPPED","CHECK_CONNECTOR_SCOPE_SCHEMA_AND_ARGUMENTS",null);
+            return new Outcome("SKIPPED","CHECK_CONNECTOR_SCOPE_SCHEMA_AND_ARGUMENTS",null);
         } catch (IllegalStateException unavailable) {
-            outcome=new Outcome("FAILED","CONNECTOR_UNAVAILABLE",null);
+            return new Outcome("FAILED","CONNECTOR_UNAVAILABLE",null);
+        } catch (RuntimeException failure) {
+            LOG.warn("connector operation={} error={}",op,failure.getClass().getSimpleName());
+            return new Outcome("UNKNOWN","TOOL_RECEIPT_MISSING",null);
         }
-        var settled=outcome;
-        return tx.execute(s->{
-            guard.lockToolScope(work);
-            var row=calls.findTool(work.turnId(),call.id()).orElseThrow();
-            String denial=guard.toolDenial(work,step,row,stop.get(),false);
-            if (!guard.currentOperations(work,java.util.List.of(start.operationId()))) denial="TOOL_ACCESS_CHANGED";
-            return journal.settle(row,denial==null?settled:new Outcome("SKIPPED",denial,null));
-        });
     }
 
     private boolean valid(JsonNode properties,JsonNode args) {

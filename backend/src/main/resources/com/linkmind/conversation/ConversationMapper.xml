@@ -233,7 +233,7 @@
         SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from, configuration-&gt;&gt;'reasoningEffort' AS reasoning_effort
         FROM conversation_turn WHERE conversation_id = #{conversationId} AND state IN ('QUEUED', 'RUNNING')
           AND (state = 'RUNNING' OR NOT deferred)
-          AND NOT EXISTS (SELECT 1 FROM channel_event w WHERE w.turn_id=conversation_turn.id AND w.owner_turn)
+          AND NOT EXISTS (SELECT 1 FROM channel_owner_entry w WHERE w.turn_id=conversation_turn.id)
         ORDER BY first_sequence DESC LIMIT 1
     </select>
 
@@ -356,7 +356,16 @@
         ), relevant_operations AS MATERIALIZED (
             SELECT DISTINCT operation_id AS id FROM material
         ), invalid_operations AS MATERIALIZED (
-            SELECT id FROM relevant_operations WHERE NOT conversation_memory_operation_current(id)
+            SELECT id FROM memory_stale_operations(ARRAY(SELECT id FROM relevant_operations))
+        ), necessary_background AS MATERIALIZED (
+            SELECT b.message_id,b.item_id,b.revision,c.owner_id
+            FROM conversation_background b JOIN conversation_message m ON m.id=b.message_id
+            JOIN conversation c ON c.id=m.conversation_id
+            WHERE m.conversation_id=#{conversationId} AND NOT b.independent
+        ), invalid_background AS MATERIALIZED (
+            SELECT DISTINCT b.owner_id,b.item_id,b.revision FROM necessary_background b
+            WHERE NOT EXISTS (SELECT FROM memory_current_background v WHERE v.owner_id=b.owner_id
+                AND v.item_id=b.item_id AND v.revision=b.revision)
         ), excluded_message(id) AS (
             SELECT mc.assistant_message_id
             FROM conversation_calls mc JOIN conversation c ON c.id=#{conversationId}
@@ -366,13 +375,14 @@
                 WHERE EXISTS (SELECT FROM channel_stale_read r WHERE r.operation_id=tc.operation_id)
                    OR EXISTS (SELECT FROM connector_stale_read r WHERE r.operation_id=tc.operation_id)
                    OR tc.memory_version IS NULL
-                  AND tc.tool &lt;&gt; 'get_agent_profile'
+                  AND tc.tool NOT IN ('get_agent_profile', 'search_activity', 'get_release_notes', 'get_engineering_notes')
                   AND (NOT c.fixture_tools_allowed OR tc.access_version &lt;&gt; c.fixture_tools_version)
             )
             UNION
             SELECT m.id FROM conversation_message m JOIN conversation c ON c.id=m.conversation_id
             WHERE c.id=#{conversationId} AND (
-                NOT memory_background_current(m.id)
+                EXISTS (SELECT FROM necessary_background b JOIN invalid_background v USING(owner_id,item_id,revision)
+                    WHERE b.message_id=m.id)
                 OR EXISTS (SELECT FROM material d JOIN invalid_operations op ON op.id=d.operation_id
                     WHERE d.message_id=m.id)
                 OR (m.memory_version &lt;&gt; coalesce((SELECT version FROM memory_owner WHERE owner_id=c.owner_id),0)
@@ -385,7 +395,8 @@
             JOIN conversation_calls mc ON jsonb_exists(mc.message_ids, e.id::text) OR jsonb_exists(mc.source_message_ids, e.id::text)
         )
         SELECT m.id, m.turn_id, m.sequence, m.role,
-               CASE WHEN wx.send_state='ACCEPTED' AND NOT wx.owner_turn AND t.id &lt;&gt; #{turnId} AND channel_reply_memory_current(wx.turn_id)
+               CASE WHEN wx.send_state='ACCEPTED' AND wx.decision='REPLY' AND wx.decision_text IS NOT NULL
+                    AND wx.private_turn_id IS NULL AND NOT wx.owner_turn AND t.id &lt;&gt; #{turnId} AND channel_reply_memory_current(wx.turn_id)
                     THEN m.text || E'\nConfirmed reply sent to this conversation (quoted): ' || to_json(wx.decision_text)::text
                     ELSE m.text END AS text,
                m.model_step, m.client_message_id
@@ -394,6 +405,13 @@
             SELECT owner_id FROM conversation WHERE id=#{conversationId})
         LEFT JOIN channel_thread wx_owner ON wx_owner.owner_conversation_id=m.conversation_id
         WHERE m.conversation_id = #{conversationId} AND m.sequence &lt;= #{cutoff}
+          AND (NOT EXISTS (SELECT FROM channel_owner_origin WHERE turn_id=#{turnId})
+            OR EXISTS (SELECT FROM channel_owner_origin target JOIN channel_event dest ON dest.id=target.event_id
+                JOIN channel_owner_origin previous ON previous.turn_id=t.id
+                JOIN channel_event src ON src.id=previous.event_id
+                WHERE target.turn_id=#{turnId} AND src.connection_id=dest.connection_id
+                  AND src.thread_id=dest.thread_id AND src.grant_version=dest.grant_version
+                  AND (t.id=#{turnId} OR EXISTS(SELECT FROM channel_owner_request r WHERE r.id=src.id))))
           AND ((t.entry &lt;&gt; 'EXTERNAL' AND wx_owner.owner_conversation_id IS NULL) OR t.id=#{turnId} OR wx.id IS NOT NULL
                OR EXISTS (SELECT FROM conversation_notice n WHERE n.reply_id=m.id AND n.target=m.conversation_id AND n.state='ACCEPTED'))
           AND (m.text &lt;&gt; '' OR t.id = #{turnId})
@@ -408,6 +426,145 @@
 
     <select id="listModelContext" resultMap="message">
         <include refid="visibleMessages"/>
+    </select>
+
+    <!-- resumed_from is the original single-source link. Additional sources use the same
+         conversation-scoped recovery ledger as Web retries. Multiple operation keys can name one edge. -->
+    <sql id="recoveryEdges">
+        SELECT resumed_from AS source,id AS successor FROM conversation_turn WHERE resumed_from IS NOT NULL
+        UNION
+        SELECT interrupted_turn_id,successor_turn_id FROM conversation_recovery_request
+    </sql>
+
+    <sql id="recoveryLineage">
+        WITH RECURSIVE lineage(id) AS (
+            SELECT CAST(#{turnId} AS uuid)
+            UNION SELECT edge.source FROM lineage l JOIN (<include refid="recoveryEdges"/>) edge ON edge.successor=l.id
+        ) SELECT id FROM lineage
+    </sql>
+
+    <select id="recoverySources" resultType="java.util.UUID">
+        SELECT edge.source FROM (<include refid="recoveryEdges"/>) edge
+        JOIN conversation_turn t ON t.id=edge.source
+        WHERE edge.successor=#{turn} ORDER BY t.first_sequence
+    </select>
+
+    <!-- Use the generation visibility rules, then narrow channel requests to the actual sender.
+         A group owner request runs on MAIN. The EXTERNAL intake turn is only a routing record. -->
+    <select id="searchActivity" resultType="string">
+        WITH visible AS MATERIALIZED (<include refid="visibleMessages"/>),
+        current_requests AS (
+            SELECT t.id,t.created_at,t.state,t.reason,
+                   string_agg(coalesce(e.text,m.text),E'\n' ORDER BY v.sequence) AS request,
+                   e.send_state,e.id AS event_id,false AS transcript
+            FROM visible v JOIN conversation_message m ON m.id=v.id
+            JOIN conversation_turn t ON t.id=v.turn_id
+            JOIN conversation c ON c.id=t.conversation_id AND c.owner_id=#{owner}
+            JOIN conversation_turn active ON active.conversation_id=c.id AND active.id=#{turnId}
+            LEFT JOIN channel_owner_origin target ON target.turn_id=active.id
+            LEFT JOIN channel_owner_origin source ON source.turn_id=t.id
+            LEFT JOIN channel_event e ON e.id=m.client_message_id AND e.owner_id=c.owner_id
+            WHERE v.role='user' AND t.id!=active.id AND active.state='RUNNING'
+              AND c.fixture_tools_version=#{version}
+              AND (target.turn_id IS NULL OR (source.initial AND source.event_id=e.id))
+              AND (target.turn_id IS NOT NULL OR source.turn_id IS NULL)
+              AND NOT EXISTS (SELECT FROM channel_owner_origin hidden WHERE hidden.event_id=e.id AND hidden.initial AND hidden.turn_id!=t.id)
+              AND (e.id IS NULL OR (
+                    (e.turn_id=t.id OR source.event_id=e.id)
+                    AND e.decision IS DISTINCT FROM 'PRIVATE'
+                    AND EXISTS (SELECT FROM channel_activity a WHERE a.id=e.id AND a.reply_allowed)
+                    AND NOT EXISTS (SELECT FROM channel_source_change s WHERE s.connection_id=e.connection_id
+                        AND s.thread_id=e.thread_id AND s.message_id IN ('',e.message_id,e.server_id))
+                    AND NOT EXISTS (SELECT FROM channel_owner_entry u WHERE u.turn_id=t.id AND NOT u.allowed)))
+              AND (active.entry!='EXTERNAL' OR EXISTS (
+                    SELECT FROM channel_event incoming WHERE incoming.turn_id=active.id
+                      AND incoming.connection_id=e.connection_id AND incoming.thread_id=e.thread_id
+                      AND incoming.grant_version=e.grant_version AND incoming.sender_id=e.sender_id
+                      AND incoming.reply_subscription_id IS NOT DISTINCT FROM e.reply_subscription_id))
+            GROUP BY t.id,e.id
+        ), requests AS (
+            SELECT * FROM current_requests
+            UNION ALL
+            <!-- Older routing or grant. Re-read only this speaker's public exchange under today's
+                 history permission. No DM body, old tool receipt or recovery authority crosses over. -->
+            SELECT t.id,e.received_at,t.state,NULL,e.text,
+                   CASE WHEN e.decision!='PRIVATE' THEN e.send_state END,e.id,true
+            FROM channel_owner_origin origin
+            JOIN channel_owner_request authorized ON authorized.id=origin.event_id
+            JOIN channel_event incoming ON incoming.id=origin.event_id
+            JOIN channel_thread h ON h.conversation_id=authorized.origin
+            JOIN channel_route c ON c.id=h.connection_id
+            JOIN channel_event e ON e.connection_id=c.id AND e.thread_id=h.thread_id
+                AND e.sender_id=incoming.sender_id AND e.owner_addressed
+            LEFT JOIN channel_owner_origin old ON old.event_id=e.id AND old.initial
+            JOIN conversation_turn t ON t.id=coalesce(old.turn_id,e.turn_id)
+            WHERE origin.turn_id=#{turnId} AND c.owner_id=#{owner} AND (c.archive_read OR h.history_allowed)
+              AND e.received_at &lt; incoming.received_at AND (old.turn_id IS NULL OR e.grant_version!=incoming.grant_version)
+              AND t.state IN ('COMPLETED','INTERRUPTED','FAILED')
+              AND NOT EXISTS (SELECT FROM channel_source_change s WHERE s.connection_id=c.id
+                    AND s.thread_id=e.thread_id AND s.message_id IN ('',e.message_id,e.server_id))
+        ), page AS (
+            SELECT r.*,ops.summary,ops.total
+            FROM (
+                SELECT * FROM requests
+                WHERE strpos(lower(request),lower(#{query}))>0
+                ORDER BY created_at DESC,id LIMIT #{limit} OFFSET #{offset}
+            ) r
+            LEFT JOIN LATERAL (
+                SELECT count(*) AS total,
+                       jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
+                           'tool',tool,'state',state,'reason',reason,'connector',connector,
+                           'outbound',outbound,'work',work,'workId',work_id))
+                           ORDER BY step,batch_index) FILTER (WHERE priority &lt;= 8) AS summary
+                FROM (
+                    SELECT x.*,row_number() OVER (ORDER BY issue DESC,step DESC,batch_index DESC) AS priority
+                    FROM (
+                        SELECT tc.step,tc.batch_index,tc.tool,tc.state,tc.reason,
+                               op.state AS connector,n.state AS outbound,w.state AS work,w.id AS work_id,
+                               tc.state IN ('FAILED','UNKNOWN','DISPATCHED')
+                               OR coalesce(op.state IN ('FAILED','UNKNOWN','DISPATCHED','RETRYING'),false)
+                               OR coalesce(n.state IN ('FAILED','UNKNOWN','DISPATCHED'),false) AS issue
+                        FROM conversation_tool_call tc
+                        LEFT JOIN connector_operation op ON op.id=tc.operation_id AND op.owner_id=#{owner}
+                        LEFT JOIN conversation_notice n ON n.id=tc.operation_id AND n.owner_id=#{owner}
+                        LEFT JOIN delegated_work w ON w.accepted_operation=tc.operation_id AND w.grant_version=#{version}
+                        WHERE NOT r.transcript AND tc.turn_id=r.id AND tc.access_version=#{version}
+                    ) x
+                ) ranked
+            ) ops ON true
+        )
+        SELECT jsonb_strip_nulls(jsonb_build_object(
+            'turnId',p.id,'time',p.created_at,'request',left(p.request,400),
+            'truncated',length(p.request)>400,'execution',p.state,'reason',p.reason,
+            'source',CASE WHEN e.id IS NOT NULL THEN jsonb_build_object('id',e.message_id,'threadId',h.thread_id,
+                'serverId',e.server_id,
+                'resource',h.conversation_id,'connection',c.id,'version',c.version) END,
+            'reply',left(answer.body,1200),'replyTruncated',length(answer.body)>1200,
+            'evidence',CASE WHEN p.transcript THEN 'PUBLIC_EXCHANGE' ELSE 'TURN' END,
+            'tools',p.summary,'toolCount',CASE WHEN NOT p.transcript THEN p.total END,
+            'resumedFrom',(SELECT jsonb_agg(edge.source) FROM (<include refid="recoveryEdges"/>) edge
+                JOIN requests prior ON prior.id=edge.source WHERE edge.successor=p.id),
+            'delivery',p.send_state,'deliveryOf',CASE WHEN p.send_state IS NOT NULL THEN
+                CASE WHEN p.state IN ('FAILED','INTERRUPTED') THEN 'FAILURE_NOTICE' ELSE 'ANSWER' END END,
+            'recovery',(SELECT jsonb_build_object('turnId',next.id,'execution',next.state,'delivery',a.send_state)
+                FROM (<include refid="recoveryEdges"/>) edge JOIN conversation_turn next ON next.id=edge.successor
+                LEFT JOIN requests a ON a.id=next.id
+                WHERE NOT p.transcript AND edge.source=p.id AND next.conversation_id=#{conversationId}
+                  AND (a.id IS NOT NULL OR NOT EXISTS (SELECT FROM conversation_message x
+                      WHERE x.turn_id=next.id AND x.role='user')))
+        ))::text
+        FROM page p
+        LEFT JOIN channel_event e ON e.id=p.event_id
+        LEFT JOIN channel_thread h ON h.connection_id=e.connection_id AND h.thread_id=e.thread_id
+        LEFT JOIN channel_route c ON c.id=h.connection_id
+        LEFT JOIN LATERAL (
+            SELECT CASE
+                WHEN e.send_state='ACCEPTED' AND e.decision IN ('REPLY','OWNER') THEN e.decision_text
+                WHEN NOT p.transcript AND p.state='COMPLETED' THEN
+                    (SELECT v.text FROM visible v WHERE v.turn_id=p.id AND v.role='assistant' ORDER BY v.sequence DESC LIMIT 1)
+            END AS body
+        ) answer ON true
+        ORDER BY p.created_at DESC,p.id
     </select>
 
     <select id="steerMessages" resultMap="message">
@@ -504,6 +661,7 @@
     </select>
 
     <select id="hasPriorEffect" resultType="boolean">
+        <bind name="turnId" value="row.turnId"/>
         SELECT EXISTS (
             SELECT 1 FROM conversation_tool_call tc JOIN conversation_turn t ON t.id = tc.turn_id
             WHERE (t.conversation_id = #{conversationId} OR EXISTS (
@@ -511,10 +669,7 @@
               AND tc.operation_id &lt;&gt; #{row.operationId}
               AND tc.tool = #{row.tool} AND tc.argument_hash = #{row.argumentHash}
               AND (tc.state IN ('DISPATCHED', 'UNKNOWN') OR (tc.state = 'SUCCEEDED' AND (t.conversation_id &lt;&gt; #{conversationId} OR tc.turn_id IN (
-                  WITH RECURSIVE lineage(id, parent) AS (
-                      SELECT id, resumed_from FROM conversation_turn WHERE id = #{row.turnId}
-                      UNION ALL SELECT p.id, p.resumed_from FROM conversation_turn p JOIN lineage l ON p.id = l.parent
-                  ) SELECT id FROM lineage
+                  <include refid="recoveryLineage"/>
               ))))
         )
     </select>
@@ -538,10 +693,7 @@
     <select id="listRequiredToolResults" resultType="java.util.UUID">
         SELECT DISTINCT required_tool_result FROM conversation_message
         WHERE required_tool_result IS NOT NULL AND turn_id IN (
-            WITH RECURSIVE lineage(id, parent) AS (
-                SELECT id, resumed_from FROM conversation_turn WHERE id = #{turnId}
-                UNION ALL SELECT t.id, t.resumed_from FROM conversation_turn t JOIN lineage l ON t.id = l.parent
-            ) SELECT id FROM lineage
+            <include refid="recoveryLineage"/>
         )
     </select>
 
@@ -650,8 +802,34 @@
         ), '') WHERE m.turn_id = #{turnId} AND m.role = 'assistant'
     </update>
 
+    <!-- Only the same conversation and audience may continue an interruption. -->
+    <select id="recoveryCandidates" resultType="java.util.UUID">
+        SELECT t.id FROM conversation_turn active JOIN conversation_turn t ON t.conversation_id=active.conversation_id
+        LEFT JOIN channel_owner_origin source ON source.turn_id=t.id
+        LEFT JOIN channel_owner_origin target ON target.turn_id=active.id
+        LEFT JOIN channel_event a ON a.id=source.event_id
+        LEFT JOIN channel_event b ON b.id=target.event_id
+        WHERE active.id=#{turn} AND t.state='INTERRUPTED'
+          AND t.first_sequence &lt; active.first_sequence
+          AND NOT EXISTS (SELECT FROM (<include refid="recoveryEdges"/>) edge WHERE edge.source=t.id)
+          AND ((a.id IS NULL AND b.id IS NULL) OR
+               (a.connection_id=b.connection_id AND a.thread_id=b.thread_id AND a.grant_version=b.grant_version))
+          AND NOT EXISTS (SELECT FROM channel_owner_entry e WHERE e.turn_id=t.id AND NOT e.allowed)
+        ORDER BY t.first_sequence DESC LIMIT 5
+    </select>
+
+    <select id="recoverableReads" resultType="java.util.UUID">
+        SELECT tc.operation_id FROM conversation_tool_call tc
+        WHERE tc.turn_id=#{turn} AND tc.state='SUCCEEDED' AND tc.receipt IS NOT NULL
+          AND (EXISTS (SELECT FROM channel_read r WHERE r.operation_id=tc.operation_id)
+            OR EXISTS (SELECT FROM connector_read r WHERE r.operation_id=tc.operation_id))
+          AND NOT EXISTS (SELECT FROM connector_stale_read r WHERE r.operation_id=tc.operation_id)
+          AND NOT EXISTS (SELECT FROM channel_stale_read r WHERE r.operation_id=tc.operation_id)
+        ORDER BY tc.step DESC,tc.batch_index DESC LIMIT 12
+    </select>
+
     <select id="findRecovery" resultType="java.util.UUID">
-        SELECT id FROM conversation_turn WHERE resumed_from = #{source}
+        SELECT successor FROM (<include refid="recoveryEdges"/>) edge WHERE edge.source=#{source}
     </select>
 
     <select id="findRecoveryOperation" resultType="java.util.UUID">

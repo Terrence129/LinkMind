@@ -40,11 +40,24 @@ final class WechatDispatch {
         return new Request("/sends",body);
     }
 
+    Request privateReply(String destination,String text) {
+        return new Request("/sends",json.createObjectNode().put("threadId",destination).put("text",text));
+    }
+
+    boolean memberPresent(String account,String target,String id) {
+        var lookup=client.read(account,"/groups/"+segment(target)+"/members/"+segment(id));
+        return present(lookup,target,id);
+    }
+
+    private static boolean present(JsonNode lookup,String target,String id) {
+        return "present".equals(field(lookup,"state")) && target.equals(field(lookup,"groupId"))
+                && id.equals(field(lookup.path("member"),"id"));
+    }
+
     private String memberName(String account,String target,String id) {
         var lookup=client.read(account,"/groups/"+segment(target)+"/members/"+segment(id));
         var user=lookup.path("member");
-        require("present".equals(field(lookup,"state")) && target.equals(field(lookup,"groupId"))
-                && id.equals(field(user,"id")),"MEMBER_CHANGED");
+        require(present(lookup,target,id),"MEMBER_CHANGED");
         // Never publish the owner's private contact remark.
         return field(user,"mentionName").isBlank() ? id : field(user,"mentionName");
     }

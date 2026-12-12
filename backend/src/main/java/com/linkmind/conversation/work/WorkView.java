@@ -16,7 +16,9 @@ public record WorkView(UUID id, String title, String state, long version, String
                            List<ToolProgress> receipts, List<Activity> activity,
                            List<InputStatus> inputs, List<QueueItem> queue, String provider, String model,
                            String reasoningEffort, List<ReasoningPart> reasoning, List<ChannelMapper.WatchSource> sources,
-                           List<ChannelMapper.WatchEvent> questionSources, OffsetDateTime wakeAt) {
+                           List<ChannelMapper.WatchEvent> questionSources, OffsetDateTime wakeAt, Reading reading) {
+    public record Reading(OffsetDateTime from,OffsetDateTime until,int batches,long messages,
+                          boolean finished,boolean partial,boolean current,boolean awaitingReview) {}
     public record Delivery(UUID id, long version, String kind, String text, OffsetDateTime createdAt) {}
     public record InputStatus(String sourceId, String text, UUID turnId, String status) {}
     public record Activity(UUID id, UUID turnId, String text) {}

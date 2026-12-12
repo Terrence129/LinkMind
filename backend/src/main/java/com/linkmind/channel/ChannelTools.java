@@ -11,7 +11,7 @@ import tools.jackson.databind.ObjectMapper;
 @Component
 public class ChannelTools {
     public static final String DECIDE = "decide_reply";
-    public record Features(String application,Set<String> outgoing,Set<String> nativeReplies) {
+    public record Features(String application,Set<String> outgoing,Set<String> nativeReplies,ChannelText format) {
         public Features {
             outgoing=Set.copyOf(outgoing);
             nativeReplies=Set.copyOf(nativeReplies);
@@ -19,37 +19,42 @@ public class ChannelTools {
     }
 
     private final Map<String,Features> capabilities;
-    private final Definition decision;
-    private final Definition plain;
+    private final ObjectMapper json;
 
     public ChannelTools(ObjectMapper json,List<Features> features) {
+        this.json=json;
         capabilities=features.stream().collect(Collectors.toUnmodifiableMap(Features::application,f -> f));
-        plain=new Definition(DECIDE, """
-                Ordinary final text replies to this conversation. Use ASK with a private question for
-                the owner, or IGNORE with null text to stay silent.
-                """, json.readTree("""
-                {"type":"object","additionalProperties":false,"properties":{
-                  "decision":{"type":"string","enum":["ASK","IGNORE"]},"text":{"type":["string","null"]}
-                },"required":["decision","text"]}
-                """),1);
-        decision = new Definition(DECIDE, """
-                Use ASK to privately ask the LinkMind owner for information or a decision, or IGNORE to
-                stay silent. For ASK supply a concise question for the owner. For IGNORE use null.
-                An ordinary reply is your final answer in the conversation. Only on an actual incoming message,
-                use QUOTE for a native reply to that message, MENTION to notify its sender in the same group,
-                or QUOTE_AND_MENTION to do both with one text. Supply just the response body as text.
-                Never use these options to execute an internal instruction.
-                """, json.readTree("""
-                {"type":"object","additionalProperties":false,"properties":{
-                  "decision":{"type":"string","enum":["ASK","IGNORE","QUOTE","MENTION","QUOTE_AND_MENTION"]},
-                  "text":{"type":["string","null"]}
-                },"required":["decision","text"]}
-                """), 1);
     }
 
     public Definition decision(String application, boolean internal) {
+        var options = json.createArrayNode();
+        var instructions = new StringBuilder();
+        options.add("ASK").add("IGNORE");
+        instructions.append("""
+                ASK requests a missing decision from the owner. Supply a concise question in text.
+                IGNORE drops the request entirely, with no answer anywhere. Pass null text.
+                An ordinary final answer replies in the current conversation.
+                """);
         var features=capabilities.get(application);
-        return internal || features==null || features.nativeReplies().isEmpty() ? plain : decision;
+        if (!internal && features!=null && !features.nativeReplies().isEmpty()) {
+            features.nativeReplies().stream().sorted().forEach(options::add);
+            instructions.append("""
+                    QUOTE replies to the actual message, MENTION notifies its sender in this group,
+                    QUOTE_AND_MENTION does both. Supply the response body in text.
+                    """);
+        }
+        var schema=json.createObjectNode().put("type","object").put("additionalProperties",false);
+        var fields=schema.putObject("properties");
+        fields.putObject("decision").put("type","string").set("enum",options);
+        var text = fields.putObject("text");
+        text.putArray("type").add("string").add("null");
+        schema.putArray("required").add("decision").add("text");
+        return new Definition(DECIDE,instructions.toString(),schema,1);
+    }
+
+    public ChannelText format(String application) {
+        var features = capabilities.get(application);
+        return features == null ? ChannelText.MARKDOWN : features.format();
     }
 
     public boolean supports(String application,String action) {

@@ -79,7 +79,7 @@ public class ActivityController {
     public static Record view(ActivityMapper.Entry row, boolean configured) {
         return new Record(row.id(), row.turn(), row.text(), row.decision(), row.decisionText(), row.sendState(),
                 row.turnState(), configured && row.replyAllowed() && "ASK".equals(row.decision()), row.receivedAt(),
-                row.application(), row.label(), row.threadId(), row.threadTitle(), row.threadKind(), row.workId(), row.workTitle());
+                row.application(), row.label(), row.threadId(), row.threadTitle(), row.threadKind(), row.workId(), row.workTitle(),row.reason(),row.retries());
     }
 
     private String owner(HttpServletRequest request) {
@@ -95,7 +95,7 @@ public class ActivityController {
     record Attention(long pending) {}
     public record Record(UUID id, UUID turn, String text, String decision, String decisionText, String sendState,
                   String turnState, boolean canAnswer, OffsetDateTime receivedAt, String application, String label, UUID threadId,
-                  String threadTitle, String threadKind, UUID workId, String workTitle) {}
+                  String threadTitle, String threadKind, UUID workId, String workTitle, String reason, int retries) {}
     record Page(List<Record> entries, Cursor next) {}
     record Cursor(OffsetDateTime before, UUID beforeId) {}
     record Filters(List<ActivityMapper.ThreadRef> threads, List<ActivityMapper.WorkRef> work,List<ActivityMapper.App> applications) {}

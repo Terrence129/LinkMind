@@ -47,12 +47,20 @@ public class ModelRequests {
     @Transactional
     public Optional<Step> startRequest(Turn work, Step step, String purpose, List<UUID> ids, List<UUID> sourceIds,
                                        UUID summary, int tokens, List<Definition> definitions, int decision) {
+        return startRequest(work,step,purpose,ids,sourceIds,summary,tokens,definitions,decision,null,null);
+    }
+
+    @Transactional
+    public Optional<Step> startRequest(Turn work, Step step, String purpose, List<UUID> ids, List<UUID> sourceIds,
+                                      UUID summary, int tokens, List<Definition> definitions, int decision, Integer prior, Integer delay) {
         var worker = works.worker(work.conversationId());
         worker.ifPresent(item -> journal.lock(item.mainId()));
         journal.lock(work.conversationId());
         if (!mapper.isRunning(work.turnId()) || !chats.available(work.conversationId())
                 || worker.filter(item -> !item.state().equals("ACTIVE") || !guard.validGrant(item)).isPresent()) return Optional.empty();
         if (mapper.toolAccess(work.conversationId()).version() != step.accessVersion()) return Optional.empty();
+        if (prior!=null && (mapper.hasPendingNativeSteer(work.turnId()) || journal.steerThrough(work.turnId())>step.cutoff()))
+            return Optional.empty();
         var covered = new HashSet<>(sourceIds);
         covered.addAll(ids);
         if (!guard.backgroundCurrent(work,step) || !guard.currentOperations(work, step.operations())) return Optional.empty();
@@ -66,6 +74,7 @@ public class ModelRequests {
         mapper.insertModelCall(work.turnId(), number, purpose, step.cutoff(), savedIds,
                 summarizing ? null : step.assistant().id(), json.writeValueAsString(definitions),
                 json.writeValueAsString(summarizing ? List.of() : step.operations()));
+        mapper.recordAttempt(work.turnId(),number,decision,prior,delay);
         mapper.recordCallInput(work.turnId(), number, savedIds, json.writeValueAsString(sourceIds), summary, tokens);
         if (!summarizing) guard.recordReplyDependencies(step.assistant().id(), covered, step);
         return Optional.of(new Step(number, decision, step.cutoff(), step.context(), step.assistant(),
@@ -78,6 +87,8 @@ public class ModelRequests {
     public void account(Turn work, Step call, Result result, BigDecimal cost) {
         journal.lock(work.conversationId());
         mapper.recordCost(work.turnId(), call.number(), cost);
+        if (result.fault()!=null)
+            mapper.recordFailure(work.turnId(),call.number(),json.writeValueAsString(result.fault()));
         mapper.recordUsage(work.turnId(), call.number(), journal.usage(result));
     }
 
@@ -120,6 +131,14 @@ public class ModelRequests {
         }
         acceptInput(work.turnId(), step.number(), step.decision(), json.writeValueAsString(step.inputs().messages()));
         return true;
+    }
+
+    @Transactional
+    public void retrying(Turn work, int attempt, long delayMs) {
+        journal.lock(work.conversationId());
+        if (mapper.isRunning(work.turnId())) {
+            journal.appendEvent(work.turnId(),"retry",java.util.Map.of("attempt",attempt,"delayMs",delayMs));
+        }
     }
 
     @Transactional
@@ -172,6 +191,7 @@ public class ModelRequests {
         sourceIds.addAll(ids);
         mapper.insertModelCall(work.turnId(), number, "FOLLOW_UP", through, messageIds, reply.id(),
                 json.writeValueAsString(step.definitions()), json.writeValueAsString(step.operations()));
+        mapper.recordAttempt(work.turnId(),number,decision,null,null);
         // The provider owns the continuation context, so a local size estimate is unavailable.
         mapper.recordCallInput(work.turnId(), number, messageIds, json.writeValueAsString(sourceIds), null, null);
         var priorInputs = new HashSet<>(sourceIds);

@@ -28,8 +28,31 @@ public class ConnectorDirectory {
 
     private record Hit(int score,ObjectNode value) {}
 
-    private static int score(String query,String text) {
-        String lower=text.toLowerCase(Locale.ROOT);
+    private record IndexKey(String owner,UUID id,long version) {}
+    private record IndexedTool(int index,String name,String words,String text) {}
+    private final Map<IndexKey,List<IndexedTool>> prepared=Collections.synchronizedMap(new LinkedHashMap<>(64,.75f,true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<IndexKey,List<IndexedTool>> eldest) { return size()>64; }
+    });
+
+    private List<IndexedTool> index(String owner,View a) {
+        var key=new IndexKey(owner,a.id(),a.version());
+        var existing=prepared.get(key);
+        if (existing!=null) return existing;
+        var entries=new ArrayList<IndexedTool>();
+        int size=0;
+        for (int i=0;i<a.tools().size();i++) {
+            var tool=a.tools().get(i);
+            String name=tool.name().toLowerCase(Locale.ROOT);
+            String text=(a.name()+" "+a.account()+" "+name+" "+tool.description()).toLowerCase(Locale.ROOT);
+            size+=text.length();
+            entries.add(new IndexedTool(i,name,name.replace('_',' '),text));
+        }
+        var result=List.copyOf(entries);
+        if (size<=262144) prepared.put(key,result);
+        return result;
+    }
+
+    private static int score(String query,String lower) {
         if (query.isEmpty()) return 1;
         if (lower.contains(query)) return 100;
         return (int) Arrays.stream(query.split("\\s+")).filter(s->!s.isBlank() && lower.contains(s)).count();
@@ -42,17 +65,19 @@ public class ConnectorDirectory {
         for (var a:connections.list(owner)) {
             String label=a.name()+" "+a.account();
             if (!"READY".equals(a.status())) {
-                int score=score(query,label);
+                int score=score(query,label.toLowerCase(Locale.ROOT));
                 if (score>0) hits.add(new Hit(score,json.createObjectNode().put("account",label).put("status",a.status())));
                 continue;
             }
             var grants=new HashSet<>(a.allowed());
-            for (int i=0;i<a.tools().size();i++) {
+            for (var entry:index(owner,a)) {
+                int i=entry.index();
                 var t=a.tools().get(i);
                 if (!grants.contains(t.name())) continue;
                 String description=Objects.toString(t.description(),"");
-                int score=score(query,label+" "+t.name()+" "+description);
-                if (score>0) hits.add(new Hit(score,json.createObjectNode().put("account",label)
+                int score=score(query,entry.text());
+                if (score>0) hits.add(new Hit(score+score(query,entry.words())*2+score(query,entry.name())*3,
+                        json.createObjectNode().put("account",label)
                         .put("endpoint",a.endpoint()).put("name",t.name()).put("id",key(a,i))
                         .put("description",clip(description,180)).put("automaticRead",a.automatic().contains(t.name()))));
             }

@@ -97,30 +97,10 @@ final class ModelStep {
             Plan plan = context.plan(turn, planningStep, base, entries, overflow,
                     (inputs, ids, output) -> summarize(turn, step, inputs, ids, output, budget));
             budget.require();
-            var admitted = requestsLog.startRequest(turn, step, overflow ? "RETRY" : purpose, plan.visibleIds(), plan.sourceIds(),
-                    plan.summaryId(), plan.tokens(), plan.definitions(), decision);
-            if (admitted.isEmpty()) throw new ModelFailure("CONTEXT_CHANGED");
-            Step call = admitted.get();
-            // Provider previews can echo their inputs. Use the owner-visible projection
-            // only before private tool receipts and compacted source material enter the request.
-            boolean showReasoning = !call.hasPrivateContext() && plan.summaryId() == null && call.facts().isEmpty()
-                    && turn.resumedFrom() == null && plan.inputs().stream().allMatch(input -> input.nativeItems().isEmpty());
-            var output = new CallOutput(turn, call, showReasoning, budget);
-            Result result;
-            boolean emitted;
-            try {
-                result = generate(turn, call, plan.inputs(), plan.definitions(), plan.output(), budget,
-                        () -> requestsLog.accepted(turn, admitted.get()), output::reply, output::thought, output);
-            } finally {
-                emitted = output.flush();
-            }
-            call = output.call;
-            if ("CONTEXT_CHANGED".equals(result.reason())) {
-                requestsLog.closeRequest(turn, call, result);
-                throw new ModelFailure("CONTEXT_CHANGED");
-            }
-            output.reasoning.settle(result.reason());
-            requestsLog.account(turn, call, result, budget.account(result));
+            Attempt attempt = perform(turn,step,plan,overflow ? "RETRY" : purpose,decision,budget,null);
+            var call = attempt.call();
+            var result = attempt.result();
+            boolean emitted = attempt.emitted();
             if ("OUTPUT_TRUNCATED".equals(result.reason()) && !emitted && call.decision() < turn.settings().maxSteps()
                     && call.facts().stream().anyMatch(fact -> turn.turnId().equals(fact.turnId())
                         && "SUCCEEDED".equals(fact.state()) && step.declared(fact.tool()).map(t -> !t.policy().read()).orElse(false))) {
@@ -137,7 +117,7 @@ final class ModelStep {
             if (result.reason().equals("CONTEXT_FULL") && call.decision() == decision && !emitted && retry < retries && policy.autoCompact()) {
                 requestsLog.closeRequest(turn, call, result);
             } else {
-                return new Attempt(call, result);
+                return attempt;
             }
         }
         throw new ModelFailure("CONTEXT_FULL");
@@ -162,35 +142,74 @@ final class ModelStep {
         var receipts = step.facts().stream().filter(fact -> turn.turnId().equals(fact.turnId())).toList();
         inputs.add(new Input("system", "Operation receipts in this turn, including any partial or pending outcomes: " + json.writeValueAsString(receipts)));
         int tokens = model.estimate(turn.choice(),turn.settings().forSummary(),inputs,List.of(),plan.output());
-        Step call = requestsLog.startRequest(turn,step,"RETRY",ids,List.of(),null,tokens,List.of(),step.decision()+1)
-                .orElseThrow(() -> new ModelFailure("CONTEXT_CHANGED"));
-        var output = new CallOutput(turn,call,false,budget);
-        Result result;
-        try {
-            result = generate(turn,call,inputs,List.of(),plan.output(),budget,() -> requestsLog.accepted(turn,call),
-                    output::reply,null,null);
-        } finally {
-            output.flush();
-        }
-        requestsLog.account(turn,call,result,budget.account(result));
-        return new Attempt(call,result);
+        var report = new Plan(inputs,ids,List.of(),List.of(),null,plan.output(),tokens);
+        return perform(turn,step,report,"RETRY",step.decision()+1,budget,null);
     }
 
     private SummaryResult summarize(Turn turn, Step step, List<Input> inputs, List<UUID> ids, int output,
                                     ExecutionBudget budget) {
         budget.require();
         int tokens = model.estimate(turn.choice(), turn.settings(), inputs, List.of(), output);
-        var admitted = requestsLog.startRequest(turn, step, "SUMMARY", List.of(), ids, null, tokens, List.of(), 0);
-        if (admitted.isEmpty()) throw new ModelFailure("CONTEXT_CHANGED");
-        Step call = admitted.get();
         var text = new StringBuilder();
-        Result result = generate(turn, call, inputs, List.of(), output, budget, () -> requestsLog.acceptSummary(turn, call), chunk -> {
-            text.append(chunk);
-            return text.length() <= 100_000;
-        }, null, null);
-        requestsLog.account(turn, call, result, budget.account(result));
-        requestsLog.closeRequest(turn, call, result);
-        return new SummaryResult(call.number(), result.reason().equals("STOP") ? text.toString() : "");
+        var plan = new Plan(inputs,List.of(),ids,List.of(),null,output,tokens);
+        var attempt = perform(turn,step,plan,"SUMMARY",0,budget,text);
+        requestsLog.closeRequest(turn,attempt.call(),attempt.result());
+        return new SummaryResult(attempt.call().number(), attempt.result().reason().equals("STOP") ? text.toString() : "");
+    }
+
+    /** Retry the same decision with the original verified plan. Never re-enter the tool dispatcher
+     * to reconstruct the exchange. Each actual request gets its own accounting and provenance. */
+    private Attempt perform(Turn turn, Step step, Plan plan, String purpose, int decision,
+                            ExecutionBudget budget, StringBuilder summary) {
+        boolean summarizing = summary != null;
+        Integer previous = null, delay = null;
+        for (int repeated=0; ; repeated++) {
+            budget.require();
+            boolean reportOnly = previous!=null && budget.effects;
+            var definitions = reportOnly ? List.<ModelClient.Definition>of() : plan.definitions();
+            String stage = summarizing || previous==null ? purpose : "RETRY";
+            var admitted = requestsLog.startRequest(turn,step,stage,plan.visibleIds(),plan.sourceIds(),
+                    plan.summaryId(),plan.tokens(),definitions,decision,previous,delay);
+            if (admitted.isEmpty()) throw new ModelFailure(previous == null ? "CONTEXT_CHANGED" : "MATERIAL_UNAVAILABLE");
+            Step call = admitted.get();
+            // Provider previews can echo inputs. Keep private material and tool receipts out of previews.
+            boolean preview = !call.hasPrivateContext() && plan.summaryId()==null && call.facts().isEmpty()
+                    && turn.resumedFrom()==null && plan.inputs().stream().allMatch(i -> i.nativeItems().isEmpty());
+            var output = new CallOutput(turn,call,preview,budget);
+            Result result;
+            boolean emitted;
+            try {
+                if (summarizing) {
+                    summary.setLength(0);
+                    result = generate(turn,call,plan.inputs(),definitions,plan.output(),budget,
+                            () -> requestsLog.acceptSummary(turn,admitted.get()), chunk -> {
+                                summary.append(chunk);
+                                return summary.length()<=100_000;
+                            },null,null);
+                } else {
+                    result = generate(turn,call,plan.inputs(),definitions,plan.output(),budget,
+                            () -> requestsLog.accepted(turn,admitted.get()),output::reply,output::thought,output);
+                }
+            } finally {
+                emitted = output.flush();
+            }
+            call = output.call;
+            output.reasoning.settle(result.reason());
+            requestsLog.account(turn,call,result,budget.account(result));
+            if ("CONTEXT_CHANGED".equals(result.reason())) {
+                requestsLog.closeRequest(turn,call,result);
+                throw new ModelFailure(previous==null ? "CONTEXT_CHANGED" : "MATERIAL_UNAVAILABLE");
+            }
+            long wait = emitted || call.decision()!=decision || budget.uncertain || budget.stopped()!=null
+                    ? 0 : budget.recovery.reserve(result,repeated,budget.remaining());
+            if (wait==0) return new Attempt(call,result,emitted);
+            requestsLog.retrying(turn,repeated+1,wait);
+            String stop = model.waitForRetry(turn.turnId(),call.cutoff(),wait);
+            if (stop!=null) return new Attempt(call,Result.failure(stop,result.usage()),false);
+            requestsLog.closeRequest(turn,call,result);
+            previous = call.number();
+            delay = Math.toIntExact(wait);
+        }
     }
 
     private Result generate(Turn turn, Step call, List<Input> inputs, List<ModelClient.Definition> definitions, int output,
@@ -335,7 +354,7 @@ final class ModelStep {
         }
     }
 
-    record Attempt(Step call, Result result) {}
+    record Attempt(Step call, Result result, boolean emitted) {}
 
     @PreDestroy
     void stop() {

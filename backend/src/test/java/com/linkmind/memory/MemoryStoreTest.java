@@ -839,7 +839,10 @@ class MemoryStoreTest {
             assertTrue(jdbc.queryForObject("SELECT conversation_memory_operation_current(?)",Boolean.class,op));
             operations.add(op);
         }
+        String stale="SELECT count(*) FROM memory_stale_operations(ARRAY[?::uuid,?::uuid])";
+        assertEquals(0,jdbc.queryForObject(stale,Integer.class,operations.getFirst(),operations.getLast()));
         assertEquals("SUCCEEDED",run("revoke_source",source(correction,"opens at five")).path("status").asString());
+        assertEquals(2,jdbc.queryForObject(stale,Integer.class,operations.getFirst(),operations.getLast()));
         for (var op:operations)
             assertFalse(jdbc.queryForObject("SELECT conversation_memory_operation_current(?)",Boolean.class,op));
         var after=run("get",get);

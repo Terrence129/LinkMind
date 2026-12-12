@@ -16,7 +16,7 @@ import java.util.Map;
 import java.util.regex.Pattern;
 import java.util.stream.StreamSupport;
 
-/** Discover the protected resource and issuer before selecting an exact, pre-registered client or public DCR. */
+/** Bind OAuth discovery to an exact local registration or the advertised protected resource. */
 @Component
 class ConnectorOAuthDiscovery {
     // Consume only parameters of the leading Bearer challenge. A second scheme starts a new challenge.
@@ -42,13 +42,25 @@ class ConnectorOAuthDiscovery {
 
     Server discover(String endpoint, String redirect) {
         URI uri = http.endpoint(endpoint);
-        var probe = http.send("GET", endpoint, Map.of("Accept","application/json"), null);
-        String challenge = probe.status()==401 ? probe.headers().getOrDefault("www-authenticate","").strip() : "";
-        challenge = challenge.regionMatches(true,0,"Bearer ",0,7) ? challenge.substring(7) : "";
-        var resource = resourceMetadata(uri, challenge);
-        String issuer = resource.path("authorization_servers").path(0).asString("");
-        if (issuer.isBlank()) throw invalid();
-        var server = serverMetadata(http.endpoint(issuer));
+        var preset = configured(endpoint);
+        String challenge = "";
+        String issuer;
+        JsonNode server;
+        if (preset != null && "oidc".equals(preset.path("discovery").asString(""))) {
+            // Only local configuration can pin an issuer for this exact endpoint. Never accept it from a tool.
+            issuer = preset.path("issuer").asString("");
+            URI pinned = http.endpoint(issuer);
+            if (!preset.hasNonNull("scope")) throw invalid();
+            server = metadata(List.of(pinned.toString().replaceFirst("/$", "") + "/.well-known/openid-configuration"));
+        } else {
+            var probe = http.send("GET", endpoint, Map.of("Accept","application/json"), null);
+            challenge = probe.status()==401 ? probe.headers().getOrDefault("www-authenticate","").strip() : "";
+            challenge = challenge.regionMatches(true,0,"Bearer ",0,7) ? challenge.substring(7) : "";
+            var resource = resourceMetadata(uri, challenge);
+            issuer = resource.path("authorization_servers").path(0).asString("");
+            if (issuer.isBlank() || preset!=null && !issuer.equals(preset.path("issuer").asString(""))) throw invalid();
+            server = serverMetadata(http.endpoint(issuer));
+        }
         if (!issuer.equals(server.path("issuer").asString(""))) throw invalid();
         var methods = server.path("code_challenge_methods_supported");
         if (!methods.isArray() || StreamSupport.stream(methods.spliterator(), false)
@@ -56,7 +68,6 @@ class ConnectorOAuthDiscovery {
             throw new IllegalArgumentException("服务未声明支持 PKCE S256，请改用服务提供的访问令牌");
         String authorize = http.endpoint(server.path("authorization_endpoint").asString("")).toString();
         String token = http.endpoint(server.path("token_endpoint").asString("")).toString();
-        var preset = configured(endpoint, issuer);
         // Advertised scopes are a capability inventory. Do not turn that list into an access request.
         // A pinned client can explicitly override a challenge, including choosing the provider's default.
         var scope = preset != null && preset.hasNonNull("scope")
@@ -113,14 +124,13 @@ class ConnectorOAuthDiscovery {
         throw invalid();
     }
 
-    private JsonNode configured(String endpoint, String issuer) {
+    private JsonNode configured(String endpoint) {
         if (config.isBlank()) return null;
         try (var input = Files.newInputStream(Path.of(config))) {
             var clients = json.readTree(input);
             if (!clients.isArray()) throw invalid();
             for (var entry : clients) {
                 if (!endpoint.equals(entry.path("endpoint").asString(""))) continue;
-                if (!issuer.equals(entry.path("issuer").asString(""))) throw invalid();
                 return entry;
             }
             return null;

@@ -24,7 +24,7 @@ public record ToolDispatcher(ToolExecution actions) {
     }
 
     public Batch dispatch(Turn turn, Step step, List<ParsedCall> calls, ExecutionBudget budget, Executor workers) {
-        var bindings = calls.stream().map(c -> step.declared(c.proposal().name()).orElse(null)).toList();
+        var bindings = calls.stream().map(c -> step.declared(c.proposal().name()).map(t -> t.bind(c.raw())).orElse(null)).toList();
         var inputs = calls.stream().map(c -> new Call(turn, step, c.proposal(), c.raw(), budget)).toList();
         String stop = budget.stopped();
         if (stop == null && step.decision() >= turn.settings().maxSteps()
@@ -42,18 +42,27 @@ public record ToolDispatcher(ToolExecution actions) {
                 continue;
             }
             if (tool.policy().parallel() && width > 1) {
+                // A provider may amortize admission and settlement of a bounded, read-only segment.
+                if (tool.group()!=null) {
+                    int end=i+1;
+                    while (end<calls.size() && end-i<width && bindings.get(end)!=null
+                            && bindings.get(end).policy().parallel() && bindings.get(end).group()==tool.group()) end++;
+                    results.addAll(tool.group().execute(turn,step,inputs.subList(i,end),budget));
+                    i=end;
+                    continue;
+                }
                 var group = new ArrayList<CompletableFuture<ToolProgress>>();
                 do {
                     var handler = bindings.get(i).handler();
                     var next = inputs.get(i++);
                     group.add(CompletableFuture.supplyAsync(() -> handler.execute(next), workers));
                 } while (i < calls.size() && group.size() < width && bindings.get(i) != null
-                        && bindings.get(i).policy().parallel());
+                        && bindings.get(i).policy().parallel() && bindings.get(i).group()==null);
                 CompletableFuture.allOf(group.toArray(CompletableFuture[]::new)).join();
                 group.forEach(f -> results.add(f.join()));
                 continue;
             }
-            if (tool.group() != null) {
+            if (tool.group() != null && !tool.policy().parallel() && tool.parallelRead()==null) {
                 int end = i + 1;
                 while (end < calls.size() && bindings.get(end) == tool) end++;
                 if (end > i + 1) {
@@ -63,6 +72,11 @@ public record ToolDispatcher(ToolExecution actions) {
                 }
             }
             results.add(tool.handler().execute(inputs.get(i++)));
+        }
+        for (int index=0; index<results.size(); index++) {
+            var binding = bindings.get(index);
+            var result = results.get(index);
+            budget.observed(result, binding != null && binding.policy().read());
         }
         Completion completion = results.size() == 1 && bindings.getFirst() != null && "SUCCEEDED".equals(results.getFirst().state())
                 ? bindings.getFirst().policy().completion() : Completion.CONTINUE;

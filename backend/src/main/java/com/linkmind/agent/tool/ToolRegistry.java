@@ -37,7 +37,7 @@ public record ToolRegistry(List<AgentTool.Provider> providers) {
             // A provider may own a mutable JSON schema. Freeze the copy actually sent.
             return tools.values().stream().filter(t -> (t.policy() == Policy.SUMMARY) == summary)
                     .map(AgentTool::definition)
-                    .map(d -> new Definition(d.name(), d.description(), d.parameters().deepCopy(), d.version())).toList();
+                    .map(d -> new Definition(d.name(), d.description(), d.parameters().deepCopy(), d.version(), d.strict())).toList();
         }
         public Optional<AgentTool> declared(String name, List<Definition> sent) {
             return Optional.ofNullable(tools.get(name)).filter(t -> sent.contains(t.definition()));

@@ -82,8 +82,15 @@ public class ModelCatalog {
             List<String> allowed = protocol == Protocol.DEEPSEEK_CHAT ? List.of("none", "low", "high", "max")
                     : protocol == Protocol.OPENAI_RESPONSES ? List.of("none", "low", "medium", "high", "xhigh", "max") : List.of();
             if (!allowed.containsAll(efforts)) throw new IllegalArgumentException("Invalid reasoning efforts in slot " + slot);
-            var endpoint = new Endpoint(new Settings(url, idleSeconds, protocol, thinking, maxSteps, turnSeconds)
-                    .withReasoningEfforts(efforts), environment.getRequiredProperty(prefix + "key"), !loopback);
+            var settings = new Settings(url, idleSeconds, protocol, thinking, maxSteps, turnSeconds)
+                    .withReasoningEfforts(efforts);
+            String defaultEffort = environment.getProperty(prefix + "default-effort", "").strip();
+            if (!defaultEffort.isEmpty()) {
+                if (!reasoningEfforts(choice, settings).contains(defaultEffort))
+                    throw new IllegalArgumentException("Unsupported default reasoning effort in slot " + slot);
+                settings = settings.withReasoningEffort(defaultEffort);
+            }
+            var endpoint = new Endpoint(settings, environment.getRequiredProperty(prefix + "key"), !loopback);
             if (endpoints.putIfAbsent(choice, endpoint) != null) {
                 throw new IllegalArgumentException("Duplicate text model configuration in slot " + slot);
             }

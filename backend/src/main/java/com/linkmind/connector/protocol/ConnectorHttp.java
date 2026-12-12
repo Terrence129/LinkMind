@@ -38,10 +38,14 @@ public class ConnectorHttp {
         @Override public String toString() { return "Response[status=" + status + "]"; }
     }
 
+    public static final class InterruptedRequest extends IllegalArgumentException {
+        InterruptedRequest(String message) { super(message); }
+    }
+
     static final int MAX_BYTES = 2 * 1024 * 1024;
     private static final Set<String> METHODS = Set.of("GET", "POST", "DELETE", "PUT", "PATCH");
     private static final Set<String> HEADERS = Set.of("accept", "authorization", "content-type",
-            "mcp-session-id", "mcp-protocol-version", "user-agent");
+            "mcp-session-id", "mcp-protocol-version", "mcp-method", "mcp-name", "user-agent");
     private final CloseableHttpClient client;
     private final URI replay;
 
@@ -155,14 +159,15 @@ public class ConnectorHttp {
             request.cancel();
             exchange.cancel(true);
             if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
-            throw new IllegalArgumentException("连接请求中断或超时，操作结果待核对");
+            throw new InterruptedRequest("连接请求中断或超时，操作结果待核对");
         } catch (ExecutionException ex) {
             // Transport exceptions can include endpoints, query parameters or credentials.
-            throw new IllegalArgumentException("连接请求未完成，请核对服务地址、响应格式及网络状态");
+            throw new InterruptedRequest("连接请求未完成，请核对服务地址、响应格式及网络状态");
         }
     }
 
     private Response execute(HttpUriRequestBase request, Reader reader) throws IOException {
+        long started=System.nanoTime();
         try (ClassicHttpResponse response = client.executeOpen(null, request, null)) {
             var headers = new HashMap<String, String>();
             for (var header : response.getHeaders()) {
@@ -170,16 +175,25 @@ public class ConnectorHttp {
             }
             String body = "";
             if (response.getEntity() != null) {
+                boolean consumed=false;
                 try {
                     String contentType = headers.getOrDefault("content-type", "");
                     var stream = response.getEntity().getContent();
                     body = response.getCode() / 100 == 2 ? reader.read(stream, contentType) : readText(stream, contentType);
+                    consumed=!contentType.toLowerCase(Locale.ROOT).startsWith("text/event-stream");
                 } finally {
                     // Avoid draining a still-open event stream or a body exceeding the limit.
-                    request.cancel();
+                    if (!consumed) request.cancel();
                 }
             }
             return new Response(response.getCode(), Map.copyOf(headers), body);
+        } catch (IOException | RuntimeException error) {
+            request.cancel();
+            throw error;
+        } finally {
+            var rpc=request.getFirstHeader("Mcp-Method");
+            org.slf4j.LoggerFactory.getLogger(ConnectorHttp.class).debug("connector http method={} elapsedMs={}",
+                    rpc==null?request.getMethod():rpc.getValue(),(System.nanoTime()-started)/1000000);
         }
     }
 

@@ -134,6 +134,8 @@ public interface NoticeMapper {
               WHERE n.id=#{id} AND n.version=#{version} AND n.state='REVIEW' AND c.enabled AND c.direct_send
                 AND n.grant_version=c.version AND n.work_id IS NULL AND n.composition->>'auto'='true'
                 AND n.composition->>'kind'='TEXT' AND n.mode IN ('SEND','EXACT')
+                AND NOT EXISTS(SELECT FROM channel_event e WHERE e.private_turn_id=n.source_turn)
+                AND NOT EXISTS(SELECT FROM channel_owner_origin o WHERE o.turn_id=n.source_turn)
                 AND NOT EXISTS(SELECT FROM delegated_work_message d WHERE d.id=m.client_message_id))
             """)
     boolean automatic(UUID id,long version);

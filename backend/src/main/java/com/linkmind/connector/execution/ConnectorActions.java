@@ -7,6 +7,8 @@ import com.linkmind.connector.ConnectorMapper;
 import com.linkmind.connector.catalog.AppCatalog;
 import com.linkmind.connector.catalog.ConnectorDirectory;
 import com.linkmind.connector.protocol.ConnectorHttp;
+import com.linkmind.connector.protocol.McpApproval;
+import com.linkmind.connector.oauth.ConnectorVault;
 import com.linkmind.connector.protocol.ConnectorTransport;
 import com.linkmind.conversation.connector.ConnectorInbox;
 import com.linkmind.conversation.turn.Turn;
@@ -24,36 +26,57 @@ import static com.linkmind.connector.Connections.*;
 
 @Service
 public class ConnectorActions {
+    private final ReadLimits limits;
     private final ConnectorMapper db;
     private final Connections connections;
     private final AppCatalog catalog;
     private final ConnectorTransport transport;
     private final ConnectorHttp http;
+    private final ConnectorVault vault;
     private final ConnectorInbox inbox;
     private final TransactionTemplate tx;
     private final ObjectMapper json;
 
     ConnectorActions(ConnectorMapper db,Connections connections,AppCatalog catalog,ConnectorTransport transport,
-                     ConnectorHttp http,ConnectorInbox inbox,TransactionTemplate tx,ObjectMapper json) {
+                     ConnectorHttp http,ConnectorVault vault,ConnectorInbox inbox,TransactionTemplate tx,ObjectMapper json,ReadLimits limits) {
+        this.limits=limits;
         this.db=db;
         this.connections=connections;
         this.catalog=catalog;
         this.transport=transport;
         this.http=http;
+        this.vault=vault;
         this.inbox=inbox;
         this.tx=tx;
         this.json=json;
     }
 
+    public record Confirmation(String id, String question, String message) {}
+
+    // A pending CALL can contain a sealed continuation, never a model-visible tool result.
+    private String context(Operation op) {
+        return "mcp-form/"+op.owner()+"/"+op.connection()+"/"+op.revision()+"/"+op.id()+"/"+digest(op.payload());
+    }
+
+    private McpApproval.Form pendingForm(Operation op) {
+        if (!"PENDING".equals(op.state()) || !"CALL".equals(op.kind()) || op.result()==null) return null;
+        return json.readValue(vault.open(context(op),op.result()),McpApproval.Form.class);
+    }
+
+    private Confirmation confirmation(Operation op) {
+        var form=pendingForm(op);
+        return form==null ? null : new Confirmation(digest(op.result()),form.question(),form.message());
+    }
+
     public record Request(UUID id,UUID conversationId,String kind,String name,String reason,String appId,String endpoint,
-                          String spec,UUID connectionId,String tool,JsonNode arguments,OffsetDateTime createdAt,Integer intervalSeconds,List<UUID> compatibleIds) {}
+                          String spec,UUID connectionId,String tool,JsonNode arguments,OffsetDateTime createdAt,Integer intervalSeconds,List<UUID> compatibleIds,Confirmation confirmation) {}
     public record Log(UUID id,UUID connectionId,String tool,String status,OffsetDateTime createdAt,String detail,int intervalSeconds) {}
     private Request request(Operation op) {
         JsonNode p=json.readTree(op.payload());
         return new Request(op.id(),op.conversation(),op.kind(),p.path("name").asString(),p.path("reason").asString(),
                 p.path("appId").asString(null),p.path("endpoint").asString(null),p.path("spec").asString(null),
                 op.connection(),p.path("tool").asString(null),p.get("arguments"),op.created(),p.path("intervalSeconds").asInt(0),
-                "CONNECT".equals(op.kind())?db.compatible(op.owner(),p.path("endpoint").asString(),p.path("spec").asString(null)):List.of());
+                "CONNECT".equals(op.kind())?db.compatible(op.owner(),p.path("endpoint").asString(),p.path("spec").asString(null)):List.of(),confirmation(op));
     }
     public Log log(Operation op) {
         var p=json.readTree(op.payload());
@@ -99,7 +122,8 @@ public class ConnectorActions {
     private ObjectNode evidence(Operation op) {
         var out=json.createObjectNode().put("requestId",op.id().toString()).put("status",op.state())
                 .put("detail",op.detail()).put("requested",request(op).reason());
-        if (op.result()!=null && !"STOPPED".equals(op.state())) out.set("data",json.readTree(op.result()));
+        if (op.result()!=null && Set.of("RETURNED","ACTIVE","RETRYING","RESUMED").contains(op.state()))
+            out.set("data",json.readTree(op.result()));
         return out;
     }
 
@@ -157,7 +181,11 @@ public class ConnectorActions {
             check(db.current(op));
             return op;
         });
-        if (auto) return evidence(invoke(op,running,false));
+        if (auto) {
+            var outcome=invoke(op,running,false);
+            if (!"PENDING".equals(outcome.state())) return evidence(outcome);
+            saved=outcome;
+        }
         if (!op.conversation().equals(saved.conversation())) return json.createObjectNode()
                 .put("status","CONFLICT").put("message","另有相同的待处理操作，请本人先核对应用记录。勿重复发起。");
         if ("UNKNOWN".equals(saved.state())) return json.createObjectNode()
@@ -177,12 +205,12 @@ public class ConnectorActions {
         check("PENDING".equals(db.lockOperation(owner,request).orElseThrow(Connections::missing).state()));
     }
 
-    public void decide(String owner,UUID id,String action,UUID connection,Long version) {
+    public Confirmation decide(String owner,UUID id,String action,UUID connection,Long version,String confirmationId) {
         var op=db.operation(owner,id).orElseThrow(Connections::missing);
         if ("acknowledge".equals(action)) {
             check("CALL".equals(op.kind()) && ("CHECKED".equals(op.state()) ||
                     db.transition(id,"UNKNOWN","CHECKED","本人已核对外部记录。未重发，业务结果以外部服务为准",null,false)==1));
-            return;
+            return null;
         }
         if (!"PENDING".equals(op.state())) {
             check(switch(action) {
@@ -192,13 +220,16 @@ public class ConnectorActions {
                 case "cancel" -> "CANCELLED".equals(op.state());
                 default -> false;
             });
-            return;
+            return null;
         }
         if (action.equals("approve") && op.kind().equals("CALL")) {
             check(db.current(op));
+            // Never let a repeated click on the first prompt accept a subsequent server challenge.
+            check(Objects.equals(confirmationId,op.result()==null ? null : digest(op.result())));
             var result=invoke(op,()->true,true);
+            if ("PENDING".equals(result.state())) return confirmation(result);
             check(Set.of("RETURNED","UNKNOWN","DISPATCHED","FAILED").contains(result.state()));
-            return;
+            return null;
         }
         tx.executeWithoutResult(txStatus->{
             if (action.equals("cancel")) {
@@ -228,6 +259,7 @@ public class ConnectorActions {
                 default -> throw missing();
             }
         });
+        return null;
     }
 
     private Target target(Operation op,boolean lock) {
@@ -243,19 +275,38 @@ public class ConnectorActions {
         AtomicBoolean sent=new AtomicBoolean();
         String state,detail,result=null;
         // DNS, OAuth refresh, schema checks and provider latency never occupy the DB transaction.
-        try {
+        long start=System.nanoTime();
+        try (var permit=reviewed ? null : limits.acquire(a.id(),http.endpoint(a.endpoint()).getHost().toLowerCase(Locale.ROOT))) {
+            org.slf4j.LoggerFactory.getLogger(ConnectorActions.class).debug("connector operation={} queueMs={}",
+                    op.id(),(System.nanoTime()-start)/1000000);
             check(running.getAsBoolean() && db.current(op));
-            JsonNode response=transport.call(a.endpoint(),connections.credential(a),a.spec(),t.tool(),request(op).arguments(),()->{
+            var form=pendingForm(op);
+            JsonNode response=transport.callScoped(a.endpoint(),connections.credential(a),a.spec(),t.tool(),request(op).arguments(),
+                    form==null ? null : form.state(),()->{
                 tx.executeWithoutResult(s->{
                     check(running.getAsBoolean() && inbox.current(op));
                     target(op,true);
+                    var fresh=db.lockOperation(op.owner(),op.id()).orElseThrow(Connections::missing);
+                    check(Objects.equals(fresh.result(),op.result()));
                     check(db.transition(op.id(),op.state(),"DISPATCHED","已声明派发，等待服务响应",null,false)==1);
                 });
                 sent.set(true);
-            });
+            },reviewed?null:a.id()+":"+a.version());
             state="RETURNED";
             result=bounded(response);
             detail="外部服务已返回，请核对业务结果";
+        } catch (McpApproval challenge) {
+            return pauseForApproval(op,challenge.form());
+        } catch (ConnectorHttp.InterruptedRequest interrupted) {
+            state=sent.get() && reviewed?"UNKNOWN":"FAILED";
+            detail="UNKNOWN".equals(state)?"提交后连接中断，结果待核对，勿重复提交":"连接超时、中断或响应不可读";
+        } catch (ReadLimits.Limited limited) {
+            state="FAILED";
+            detail="读取排队超时或账号正在限流，本次未提交";
+        } catch (ConnectorTransport.Busy busy) {
+            limits.busy(a.id(),busy.seconds);
+            state=sent.get() && reviewed?"UNKNOWN":"FAILED";
+            detail="UNKNOWN".equals(state)?"服务限流，提交结果待核对，勿重复提交":"服务限流，请稍后再读";
         } catch (ConnectorTransport.NotFound missing) {
             state="FAILED";
             detail="服务返回 HTTP 404，请核对资源标识和接口地址，不能据此推断记录不存在";
@@ -271,10 +322,29 @@ public class ConnectorActions {
         return tx.execute(s->{
             var current=db.lock(op.owner(),op.connection()).filter(row->"READY".equals(row.status()) && row.version()==op.revision());
             boolean valid=current.isPresent();
+            if (!sent.get()) {
+                var fresh=db.lockOperation(op.owner(),op.id()).orElseThrow(Connections::missing);
+                if (!Objects.equals(fresh.result(),op.result())) return fresh;
+            }
             int count=db.transition(op.id(),sent.get()?"DISPATCHED":op.state(),status,message,valid?receipt:null,reviewed);
             var saved=db.operation(op.owner(),op.id()).orElseThrow(Connections::missing);
             if (count==1 && valid && !reviewed) db.read(op.id(),a.id(),a.version());
             return saved;
+        });
+    }
+
+    private Operation pauseForApproval(Operation op,McpApproval.Form form) {
+        String sealed=form==null ? null : vault.seal(context(op),json.writeValueAsString(form));
+        return tx.execute(s->{
+            boolean current=inbox.current(op) && db.lock(op.owner(),op.connection())
+                    .filter(row->"READY".equals(row.status()) && row.version()==op.revision()).isPresent();
+            if (current && sealed!=null) {
+                db.transition(op.id(),"DISPATCHED","PENDING","服务要求本人额外确认，尚未执行",sealed,false);
+            } else {
+                db.transition(op.id(),"DISPATCHED","FAILED",
+                        current?"服务要求暂不支持的确认表单，未执行":"授权或指令已变更，未继续执行",null,current);
+            }
+            return db.operation(op.owner(),op.id()).orElseThrow(Connections::missing);
         });
     }
 
@@ -316,9 +386,9 @@ public class ConnectorActions {
             });
         } catch (RuntimeException error) {
             tx.executeWithoutResult(s->{
-                boolean active=inbox.watching(op) && !(error instanceof ConnectorTransport.Changed
+                boolean active=inbox.watching(op) && !(error instanceof McpApproval || error instanceof ConnectorTransport.Changed
                         || error instanceof ConnectorTransport.AuthRequired);
-                db.sampled(op.id(),tick,active?"RETRYING":"STOPPED",active?"检查中断，等待重试":"事项暂停、结束或权限已变更",
+                db.sampled(op.id(),tick,active?"RETRYING":"STOPPED",active?"检查中断，等待重试":error instanceof McpApproval?"服务需要本人确认，已停止自动查询":"事项暂停、结束或权限已变更",
                         op.lastHash(),op.result(),Math.max(300,request(op).intervalSeconds()));
             });
         }

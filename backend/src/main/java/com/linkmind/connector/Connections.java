@@ -57,10 +57,49 @@ public class Connections {
         return new IllegalArgumentException("目标已失效或不可用，请刷新后重试");
     }
 
+    // Cache parsed metadata, never an Account, token or a permission decision.
+    private record SchemaKey(String owner, UUID id, long version) {}
+    private final Map<SchemaKey,List<Tool>> schemas = Collections.synchronizedMap(
+            new LinkedHashMap<>(128,0.75f,true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<SchemaKey,List<Tool>> entry) {
+                    return size()>128;
+                }
+            });
+    private List<Tool> definitions(Account a) {
+        if (!"READY".equals(a.status()) || a.tools().length()>262144) return List.of(json.readValue(a.tools(),Tool[].class));
+        var key=new SchemaKey(a.owner(),a.id(),a.version());
+        return schemas.computeIfAbsent(key, ignored -> List.of(json.readValue(a.tools(),Tool[].class)));
+    }
+
     public View view(Account a) {
         return new View(a.id(),a.name(),a.account(),a.endpoint(),a.auth(),a.spec()==null?"MCP":"OPENAPI",
-                a.status(),a.version(),List.of(json.readValue(a.tools(),Tool[].class)),
+                a.status(),a.version(),definitions(a),
                 List.of(json.readValue(a.allowed(),String[].class)),List.of(json.readValue(a.automatic(),String[].class)),a.error());
+    }
+
+    // Read current grant versions first. A stale snapshot cannot authorize dispatch.
+    private final Map<SchemaKey,View> readyViews=Collections.synchronizedMap(new LinkedHashMap<>(64,0.75f,true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<SchemaKey,View> entry) { return size()>128; }
+    });
+    public List<View> ready(String owner) {
+        var current=db.ready(owner);
+        var hits=new ArrayList<View>();
+        for (var rev:current) {
+            var hit=readyViews.get(new SchemaKey(owner,rev.id(),rev.version()));
+            if (hit==null) {
+                var rows=db.accounts(owner);
+                hits.clear();
+                for (var row:rows) {
+                    if (!"READY".equals(row.status())) continue;
+                    var view=view(row);
+                    if (row.tools().length()<=262144) readyViews.put(new SchemaKey(owner,row.id(),row.version()),view);
+                    hits.add(view);
+                }
+                break;
+            }
+            hits.add(hit);
+        }
+        return List.copyOf(hits);
     }
 
     public List<View> list(String owner) {

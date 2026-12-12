@@ -243,7 +243,8 @@ public class MemoryOperations {
         if (denial != null) return journal.settle(row, new Outcome("SKIPPED", denial, null));
         if (work.resumedFrom() != null && !MemoryTools.READS.contains(row.tool())
                 && works.origin(work.turnId(), step.number()).isEmpty()) {
-            var prior = mapper.listTurnTools(work.resumedFrom()).stream()
+            var prior = mapper.recoverySources(work.turnId()).stream()
+                    .flatMap(source -> mapper.listTurnTools(source).stream())
                     .filter(old -> old.tool().equals(row.tool()) && old.argumentHash().equals(row.argumentHash())
                             && old.state().equals("SUCCEEDED")).findFirst();
             if (prior.isPresent() && guard.currentOperations(work, List.of(prior.get().operationId())))

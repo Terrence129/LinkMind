@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -19,6 +20,12 @@ import static com.linkmind.connector.protocol.ConnectorTransport.*;
 
 /** One stateless invocation owns a fresh Streamable HTTP session. No auth or session crosses accounts. */
 final class McpSession implements AutoCloseable {
+    private static final String STATELESS_VERSION = "2026-07-28";
+    private static final Map<String,Object> META = Map.of(
+            "io.modelcontextprotocol/protocolVersion", STATELESS_VERSION,
+            "io.modelcontextprotocol/clientInfo", Map.of("name","LinkMind","version","1.0"),
+            "io.modelcontextprotocol/clientCapabilities", Map.of("elicitation",Map.of("form",Map.of())));
+    private final boolean stateless;
     private static final String VERSION = "2025-11-25";
     private static final Set<String> SUPPORTED = Set.of(VERSION, "2025-06-18", "2025-03-26");
     private final ConnectorHttp http;
@@ -27,17 +34,35 @@ final class McpSession implements AutoCloseable {
     private final Map<String, String> headers;
     private final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(24);
     private int id;
+    private long freshUntil=System.nanoTime()+TimeUnit.MINUTES.toNanos(5);
+    long freshUntil() { return freshUntil; }
 
-    McpSession(ConnectorHttp http, String endpoint, String token) {
+    private void freshness(JsonNode result) {
+        var ttl=result.path("ttlMs");
+        if (!ttl.isIntegralNumber() || !ttl.canConvertToLong() || ttl.asLong()<=0 ||
+                !Set.of("public","private").contains(result.path("cacheScope").asString(""))) {
+            freshUntil=Long.MIN_VALUE;
+        } else {
+            freshUntil=Math.min(freshUntil,System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(Math.min(300000,ttl.asLong())));
+        }
+    }
+
+    McpSession(ConnectorHttp http, String endpoint, String token, boolean stateless) {
+        this.stateless = stateless;
         this.http = http;
         this.endpoint = endpoint;
         this.token = token;
         headers = headers(token);
+        if (stateless) headers.put("MCP-Protocol-Version", STATELESS_VERSION);
         headers.put("Content-Type", "application/json");
         headers.put("Accept", "application/json, text/event-stream");
     }
 
     private void initialize() {
+        if (stateless) {
+            freshness(rpc("server/discover", Map.of(), () -> {}));
+            return;
+        }
         var init = rpc("initialize", Map.of("protocolVersion", VERSION, "capabilities", Map.of(),
                 "clientInfo", Map.of("name", "LinkMind", "version", "1.0")), () -> {});
         String protocol = init.path("protocolVersion").asString("");
@@ -58,6 +83,7 @@ final class McpSession implements AutoCloseable {
         int size = 0;
         do {
             var page = rpc("tools/list", cursor.isEmpty() ? Map.of() : Map.of("cursor", cursor), () -> {});
+            if (stateless) freshness(page);
             if (!page.path("tools").isArray()) throw new IllegalArgumentException("工具目录响应无效");
             size += page.toString().length();
             if (size > ConnectorHttp.MAX_BYTES) throw new IllegalArgumentException("工具目录超过限制");
@@ -81,8 +107,22 @@ final class McpSession implements AutoCloseable {
         return List.copyOf(tools);
     }
 
-    JsonNode call(String name, JsonNode arguments, Runnable beforeSend) {
-        JsonNode result = rpc("tools/call", Map.of("name", name, "arguments", arguments), beforeSend);
+    JsonNode call(String name, JsonNode arguments, String confirmedState, Runnable beforeSend) {
+        var params = new HashMap<String,Object>();
+        params.put("name",name);
+        params.put("arguments",arguments);
+        if (confirmedState != null) {
+            if (!stateless) throw new Changed();
+            params.put("requestState",confirmedState);
+            params.put("inputResponses",Map.of("approval_choice",Map.of(
+                    "action","accept","content",Map.of("approval_choice","ALLOW_ONCE"))));
+        }
+        JsonNode result = rpc("tools/call", params, beforeSend);
+        if (stateless && "input_required".equals(result.path("resultType").asString(""))) {
+            throw McpApproval.parse(result);
+        }
+        if (result.has("resultType") && !"complete".equals(result.path("resultType").asString("")))
+            throw new IllegalArgumentException("工具返回了暂不支持的交互");
         if (result.has("isError") && (!result.path("isError").isBoolean() || result.path("isError").asBoolean()))
             throw new IllegalArgumentException("工具报告执行异常，请核对结果");
         // Route the model-facing payload only. _meta and other extensions are not chat content.
@@ -100,13 +140,33 @@ final class McpSession implements AutoCloseable {
     }
 
     private JsonNode rpc(String method, Map<String, ?> params, Runnable beforeSend) {
+        Map<String, String> requestHeaders = headers;
+        if (stateless) {
+            // Stateless routing headers must mirror this RPC, including discovery and continuation.
+            requestHeaders = new HashMap<>(headers);
+            requestHeaders.put("Mcp-Method", method);
+            if ("tools/call".equals(method)) requestHeaders.put("Mcp-Name", (String) params.get("name"));
+            var enriched = new HashMap<String,Object>(params);
+            enriched.put("_meta", META);
+            params = enriched;
+        }
         int requestId = ++id;
         String request = JSON.writeValueAsString(Map.of("jsonrpc", "2.0", "method", method,
                 "params", params, "id", requestId));
         long timeout = remainingMillis();
         beforeSend.run();
-        var response = http.send("POST", endpoint, headers, request,
-                (input, type) -> readReply(input, type, requestId), timeout);
+        var response = http.send("POST", endpoint, requestHeaders, request,
+                (input, type) -> readReply(input, type, requestId), Math.min(timeout,remainingMillis()));
+        // Replay only directory reads. Calls and form continuations are never retried.
+        if (stateless && !"tools/call".equals(method) && (response.status()==502 || response.status()==503
+                || response.status()==504) && !response.headers().containsKey("retry-after") && remainingMillis()>500) {
+            try { Thread.sleep(150); }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("目录重试中断");
+            }
+            response=http.send("POST",endpoint,requestHeaders,request,(input,type)->readReply(input,type,requestId),remainingMillis());
+        }
         success(response);
         String session = response.headers().get("mcp-session-id");
         if (session != null && method.equals("initialize")) {

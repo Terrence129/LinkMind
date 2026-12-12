@@ -1,6 +1,8 @@
 package com.linkmind.conversation.work;
 
+import com.linkmind.connector.ConnectorMapper;
 import com.linkmind.conversation.session.Session;
+import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -30,6 +32,10 @@ interface WorkMapper extends WorkAccess {
             ) live ON true
             """;
 
+    @Options(timeout=5)
+    @Select("SELECT EXISTS(SELECT FROM connector_operation o WHERE conversation_id=#{worker} AND " + ConnectorMapper.PENDING + ")")
+    boolean awaitingReview(UUID worker);
+
     @Select("SELECT entry FROM conversation WHERE id = #{id}")
     String entry(UUID id);
 
@@ -44,6 +50,7 @@ interface WorkMapper extends WorkAccess {
 
     @Select(WORK + """
              WHERE w.main_id=#{main} AND w.grant_version=#{grant}
+               AND NOT EXISTS(SELECT FROM channel_history_invalid s WHERE s.worker_id=w.worker_id)
                AND (NOT #{openOnly} OR w.state IN ('ACTIVE','WAITING','PAUSED'))
                AND (strpos(lower(w.title),lower(#{query}))>0 OR strpos(lower(w.goal),lower(#{query}))>0)
              ORDER BY (w.question IS NOT NULL) DESC,w.updated_at DESC,w.id LIMIT #{limit} OFFSET #{offset}

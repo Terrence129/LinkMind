@@ -118,6 +118,27 @@ public class ModelClient {
         }
     }
 
+    /** Backoff never holds a database transaction. Stop and steer wake it promptly. */
+    public String waitForRetry(UUID turn, long cutoff, long millis) {
+        long until = System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(millis);
+        while (true) {
+            var active = executions.get(turn);
+            if (active == null) return "CANCELLED_BY_USER";
+            synchronized (active) {
+                if (active.cancelled) return "CANCELLED_BY_USER";
+                if (active.steerThrough > cutoff) return "STEERED";
+            }
+            long left = until-System.nanoTime();
+            if (left<=0) return null;
+            try {
+                TimeUnit.NANOSECONDS.sleep(Math.min(left,TimeUnit.MILLISECONDS.toNanos(100)));
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                return "CANCELLED_BY_USER";
+            }
+        }
+    }
+
     public int estimate(Choice choice, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens) {
         byte[] body = json.writeValueAsBytes(protocol(settings).request(choice.model(), settings, inputs, tools, outputTokens, true));
         // Estimate the routed JSON, including tool schemas and native continuation items.
@@ -209,14 +230,7 @@ public class ModelClient {
             if (aborted != null) return Result.failure(aborted, null);
 
             int status = response.statusCode();
-            if (status != 200) {
-                return Result.failure(switch (status) {
-                    case 401, 403 -> "MODEL_AUTH";
-                    case 429 -> "MODEL_RATE_LIMIT";
-                    case 400, 413, 422 -> contextError(response);
-                    default -> "MODEL_HTTP_ERROR";
-                }, null);
-            }
+            if (status != 200) return httpFailure(response);
             if (!response.headers().firstValue("Content-Type").orElse("").startsWith("text/event-stream")) {
                 return Result.failure("INVALID_STREAM", null);
             }
@@ -225,7 +239,7 @@ public class ModelClient {
             try (var reader = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
                 Result result = readStream(reader, stream, () -> cutAfterText && textArrived.get(), request);
                 aborted = request.reason.get();
-                return aborted == null ? result : Result.failure(aborted, result.usage());
+                return aborted == null ? result.withHeaders(response) : Result.failure(aborted, result.usage());
             }
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
@@ -393,18 +407,18 @@ public class ModelClient {
         socket.sendText(json.writeValueAsString(body), true).get(6, TimeUnit.SECONDS);
     }
 
-    private String contextError(HttpResponse<InputStream> response) {
+    private Result httpFailure(HttpResponse<InputStream> response) {
+        JsonNode error = json.createObjectNode();
         try {
-            var error = json.readTree(response.body().readNBytes(16_384)).path("error");
-            String code = error.path("code").asString("");
-            if (code.equals("context_length_exceeded") || code.equals("context_window_exceeded")
-                    || code.equals("maximum_context_length_exceeded")
-                    || (error.path("type").asString("").equals("invalid_request_error")
-                        && error.path("message").asString("").contains("maximum context length"))) return "CONTEXT_FULL";
+            var body = json.readTree(response.body().readNBytes(16_384));
+            if (body != null) error = body.hasNonNull("error") ? body.path("error") : body;
         } catch (IOException | JacksonException ignored) {
-            // Preserve the generic upstream error for an unreadable response body.
+            // The HTTP status is still authoritative without a readable error payload.
         }
-        return response.statusCode() == 413 ? "CONTEXT_FULL" : "MODEL_HTTP_ERROR";
+        var fault = ModelFault.classify(response.statusCode(), error,
+                response.headers().firstValue("x-request-id").orElse(null),
+                response.headers().firstValue("retry-after").orElse(null));
+        return Result.failed(fault,null);
     }
 
     private Result readStream(BufferedReader reader, Stream stream, BooleanSupplier cutAfterText,
@@ -469,9 +483,26 @@ public class ModelClient {
         }
     }
 
-    public record Definition(String name, String description, JsonNode parameters, int version) {}
+    public record Definition(String name, String description, JsonNode parameters, int version, boolean strict) {
+        public Definition(String name, String description, JsonNode parameters, int version) {
+            this(name, description, parameters, version, true);
+        }
+    }
     public record Call(String id, String name, String arguments) {}
-    public record Result(String reason, JsonNode usage, List<Call> calls, List<JsonNode> nativeOutput) {
+    public record Result(String reason, JsonNode usage, List<Call> calls, List<JsonNode> nativeOutput, ModelFault fault) {
+        public Result(String reason, JsonNode usage, List<Call> calls, List<JsonNode> nativeOutput) {
+            this(reason,usage,calls,nativeOutput,null);
+        }
+
+        static Result failed(ModelFault fault, JsonNode usage) {
+            return new Result(fault.reason(),usage,List.of(),List.of(),fault);
+        }
+
+        Result withHeaders(HttpResponse<?> response) {
+            if (fault == null && !ModelFault.recoverable(reason)) return this;
+            return failed(ModelFault.withHeaders(reason,fault,response),usage);
+        }
+
         public static Result failure(String reason, JsonNode usage) {
             return new Result(reason, usage, List.of(), List.of());
         }

@@ -2,6 +2,7 @@ package com.linkmind.connector.protocol;
 
 import com.networknt.schema.SchemaRegistry;
 import com.networknt.schema.SpecificationVersion;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.core.StreamReadConstraints;
 import tools.jackson.core.json.JsonFactory;
@@ -13,6 +14,7 @@ import tools.jackson.databind.json.JsonMapper;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** External descriptions are untrusted. A readOnly hint is for presentation only, never a grant. */
 @Component
@@ -24,6 +26,10 @@ public class ConnectorTransport {
                     || !"object".equals(inputSchema.path("type").asString("")))
                 throw new IllegalArgumentException("工具名称、描述或参数格式不受支持");
         }
+    }
+
+    public static final class InvalidArguments extends IllegalArgumentException {
+        InvalidArguments(String message) { super(message); }
     }
 
     public static final class AuthRequired extends IllegalArgumentException {
@@ -53,20 +59,30 @@ public class ConnectorTransport {
                         throw new IllegalArgumentException("不允许外部引用");
                     })));
 
+    private final StatelessDiscovery discovery=new StatelessDiscovery();
     private final ConnectorHttp http;
+    private final Set<String> stateless;
 
-    public ConnectorTransport(ConnectorHttp http) { this.http = http; }
+    public ConnectorTransport(ConnectorHttp http,
+            @Value("${linkmind.connectors.stateless-mcp:}") Set<String> stateless) {
+        this.http = http;
+        this.stateless = Set.copyOf(stateless);
+    }
+
+    private McpSession session(String endpoint, String token) {
+        return new McpSession(http, endpoint, token, stateless.contains(endpoint));
+    }
 
     public List<Tool> inspect(String spec) { return OpenApiOperations.parse(spec).tools(); }
 
     public List<Tool> discover(String endpoint, String token, String spec) {
         http.endpoint(endpoint);
         if (spec != null && !spec.isBlank()) return inspect(spec);
-        try (var mcp = new McpSession(http, endpoint, token)) { return mcp.listTools(); }
+        try (var mcp = session(endpoint, token)) { return mcp.listTools(); }
     }
 
     public JsonNode call(String endpoint, String token, String spec, String name, JsonNode arguments) {
-        return dispatch(endpoint, token, spec, name, null, arguments, () -> {});
+        return dispatch(endpoint, token, spec, name, null, arguments, null, () -> {},null);
     }
 
     public JsonNode call(String endpoint, String token, String spec, Tool expected, JsonNode arguments) {
@@ -76,20 +92,33 @@ public class ConnectorTransport {
     /** The caller can recheck authorization and claim its operation after discovery but before dispatch. */
     public JsonNode call(String endpoint, String token, String spec, Tool expected,
                          JsonNode arguments, Runnable beforeSend) {
-        return dispatch(endpoint, token, spec, expected.name(), expected, arguments, beforeSend);
+        return call(endpoint, token, spec, expected, arguments, null, beforeSend);
+    }
+
+    public JsonNode call(String endpoint, String token, String spec, Tool expected,
+                         JsonNode arguments, String confirmedState, Runnable beforeSend) {
+        return dispatch(endpoint, token, spec, expected.name(), expected, arguments, confirmedState, beforeSend,null);
+    }
+
+    public JsonNode callScoped(String endpoint,String token,String spec,Tool expected,JsonNode arguments,
+                               String confirmedState,Runnable beforeSend,String connectionVersion) {
+        return dispatch(endpoint,token,spec,expected.name(),expected,arguments,confirmedState,beforeSend,connectionVersion);
     }
 
     private JsonNode dispatch(String endpoint, String token, String spec, String name,
-                              Tool expected, JsonNode arguments, Runnable beforeSend) {
+                              Tool expected, JsonNode arguments, String confirmedState, Runnable beforeSend,String version) {
         http.endpoint(endpoint);
         if (spec != null && !spec.isBlank()) {
+            if (confirmedState != null) throw new Changed();
             var api = OpenApiOperations.parse(spec);
             check(api.tools(), name, expected, arguments);
             return api.execute(http, endpoint, token, name, arguments, beforeSend);
         }
-        try (var mcp = new McpSession(http, endpoint, token)) {
-            check(mcp.listTools(), name, expected, arguments);
-            return mcp.call(name, arguments, beforeSend);
+        try (var mcp = session(endpoint, token)) {
+            var tools=version!=null && stateless.contains(endpoint) && confirmedState==null
+                    ? discovery.load(endpoint,version,token,mcp) : mcp.listTools();
+            check(tools, name, expected, arguments);
+            return mcp.call(name, arguments, confirmedState, beforeSend);
         }
     }
 
@@ -99,17 +128,21 @@ public class ConnectorTransport {
         validate(tool, arguments);
     }
 
+    public static JsonNode localParameters(Tool tool) {
+        return new LocalSchema(tool.inputSchema()).expand(tool.inputSchema());
+    }
+
     public void validate(Tool tool, JsonNode arguments) {
         try {
             if (arguments != null && arguments.isObject() && arguments.toString().length() <= 131072
                     && tool.inputSchema().toString().length() <= 131072) {
-                var schema = new LocalSchema(tool.inputSchema()).expand(tool.inputSchema());
+                var schema = localParameters(tool);
                 if (SCHEMAS.getSchema(schema).validate(arguments).isEmpty()) return;
             }
         } catch (RuntimeException invalid) {
-            throw new IllegalArgumentException("当前参数定义无法安全校验，请检查工具或更新连接");
+            throw new InvalidArguments("当前参数定义无法安全校验，请检查工具或更新连接");
         }
-        throw new IllegalArgumentException("参数不符合所选工具的定义，请核对必填项、类型和取值范围");
+        throw new InvalidArguments("参数不符合所选工具的定义，请核对必填项、类型和取值范围");
     }
 
     static Map<String, String> headers(String token) {
@@ -119,7 +152,16 @@ public class ConnectorTransport {
         return headers;
     }
 
+    public static final class Busy extends IllegalArgumentException {
+        public final int seconds;
+        Busy(String after) {
+            super("外部服务暂时限流");
+            seconds=after!=null && after.matches("[0-9]{1,6}") ? Math.max(1,Integer.parseInt(after)) : 2;
+        }
+    }
+
     static void success(ConnectorHttp.Response response) {
+        if (response.status()==429) throw new Busy(response.headers().get("retry-after"));
         if (response.status() == 401 || response.status() == 403) throw new AuthRequired();
         if (response.status() == 404) throw new NotFound();
         if (response.status() < 200 || response.status() >= 300)

@@ -31,9 +31,12 @@ record ConversationExecutor(TurnQueue queue, TurnCompletion completion, ModelSte
         String purpose = "INITIAL";
         try {
             for (int decision = 1; decision <= turn.settings().maxSteps(); decision++) {
+                long preparing=System.nanoTime();
                 var attempt = steps.decide(turn, exchanges, uses, purpose, decision, budget);
                 if (attempt == null) return;
                 Step step = attempt.call();
+                org.slf4j.LoggerFactory.getLogger(ConversationExecutor.class).debug(
+                        "turn={} step={} decisionMs={}",turn.turnId(),step.number(),(System.nanoTime()-preparing)/1000000);
                 decision = step.decision();
                 Result result = attempt.result();
                 UUID replyId = step.assistant().id();
@@ -49,6 +52,7 @@ record ConversationExecutor(TurnQueue queue, TurnCompletion completion, ModelSte
                     if (batch.stop() != null) throw new ModelFailure(batch.stop());
                     if (batch.closed()) return;
                     if (!batch.direct()) {
+                        if (!batch.reads()) turn = queue.refreshRecovery(turn);
                         purpose = "TOOL_CONTINUATION";
                         var toolResults = batch.results();
                         budget.feedback.observe(step, batch);

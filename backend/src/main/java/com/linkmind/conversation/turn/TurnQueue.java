@@ -79,12 +79,21 @@ public class TurnQueue {
         if (!previous.state().equals("INTERRUPTED")) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "本轮不处于可恢复的中断状态");
         }
+        if (journal.channel().ownerIngress(source) && !journal.channel().ownerTurnAllowed(source))
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"来源会话已失效");
         Choice choice = new Choice(previous.provider(), previous.model());
         long sequence = mapper.nextMessageSequence(conversation.id());
         UUID resumed = journal.createTurn(conversation.id(), conversation.entry(), sequence, choice, runtime.snapshot(owner, choice, models.settings(choice)));
         mapper.setRecovery(resumed, source);
         mapper.saveRecoveryOperation(conversation.id(), operation, source, resumed);
         return resumed;
+    }
+
+    public Turn refreshRecovery(Turn work) {
+        if (work.resumedFrom()!=null) return work;
+        var source = mapper.findScopedTurn(work.conversationId(),work.turnId()).map(Snapshot::resumedFrom);
+        return source.map(id -> new Turn(work.turnId(),work.conversationId(),work.owner(),work.choice(),work.settings(),id))
+                .orElse(work);
     }
 
     public boolean renew(Turn work, UUID worker) {

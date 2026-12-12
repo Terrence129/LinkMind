@@ -1,5 +1,7 @@
 package com.linkmind.conversation.work;
 
+import com.linkmind.conversation.turn.Turn.ToolProgress;
+import com.linkmind.channel.archive.HistoryWork;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.context.InputGuard;
@@ -30,9 +32,11 @@ public class WorkInbox {
     private final SessionService sessions;
     private final InputGuard guard;
     private final ConversationHistory history;
+    private final HistoryWork scans;
 
     WorkInbox(ConversationMapper mapper, ObjectMapper json, WorkMapper works, WorkTools workTools, ChannelMapper channel, NoticeMapper notices, TurnJournal journal, SessionService sessions,
-              InputGuard guard, ConversationHistory history) {
+              InputGuard guard, ConversationHistory history, HistoryWork scans) {
+        this.scans=scans;
         this.mapper = mapper;
         this.json = json;
         this.works = works;
@@ -120,14 +124,18 @@ public class WorkInbox {
     }
 
     WorkView workView(WorkAccess.Item item, boolean forModel) {
-        var tools = history.toolProgress(mapper.listTools(item.workerId())).stream()
+        var reading=scans.progress(item.workerId()).map(p -> new WorkView.Reading(p.fromTime(),p.untilTime(),
+                p.batches(),p.messages(),p.finished(),p.partial(),scans.current(item.workerId()),works.awaitingReview(item.workerId()))).orElse(null);
+        boolean stale=reading!=null && !reading.current();
+        var tools = stale ? List.<ToolProgress>of()
+                : history.toolProgress(mapper.listTools(item.workerId())).stream()
                 .filter(tool -> !workTools.contains(tool.tool())).toList();
         var receipts = forModel ? history.checkedTools(tools) : history.projectTools(tools, false);
-        return new WorkView(item.id(), item.title(), item.state(), item.version(), item.question(), item.eventKey(),
-                item.turnState(), item.reason(), item.activeTurnId(), works.deliveries(item.id()), receipts,
-                works.activity(item.workerId()), works.inputStatuses(item.id()),
+        return new WorkView(item.id(), item.title(), item.state(), item.version(), stale ? null : item.question(), item.eventKey(),
+                item.turnState(), item.reason(), item.activeTurnId(), stale ? List.of() : works.deliveries(item.id()), receipts,
+                stale ? List.of() : works.activity(item.workerId()), works.inputStatuses(item.id()),
                 item.closed() ? List.of() : mapper.listQueue(item.workerId()), item.provider(), item.model(),
-                item.reasoningEffort(), mapper.listReasoning(item.workerId(), null), channel.watchSources(item.id()),
-                item.question() == null ? List.of() : channel.watchEvents(item.id(), item.lastTurnId()), item.wakeAt());
+                item.reasoningEffort(), stale ? List.of() : mapper.listReasoning(item.workerId(), null), channel.watchSources(item.id()),
+                item.question() == null ? List.of() : channel.watchEvents(item.id(), item.lastTurnId()), item.wakeAt(),reading);
     }
 }

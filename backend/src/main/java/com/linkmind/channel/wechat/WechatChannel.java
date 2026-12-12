@@ -3,6 +3,7 @@ package com.linkmind.channel.wechat;
 import com.linkmind.channel.ChannelInbox;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.ChannelTools;
+import com.linkmind.channel.ChannelText;
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.RuntimeSettings;
 import com.linkmind.conversation.notice.NoticeMapper;
@@ -31,6 +32,7 @@ import static com.linkmind.channel.wechat.WechatMessage.field;
 
 @Service
 class WechatChannel {
+    private static final ChannelText FORMAT = ChannelText.PLAIN_TEXT;
     private static final Logger log = LoggerFactory.getLogger(WechatChannel.class);
     private final ConversationSchema schema;
     private final WechatClient client;
@@ -70,7 +72,7 @@ class WechatChannel {
         return new ChannelTools.Features("wechat",
                 Set.of("TEXT","QUOTE","MENTION","MENTION_ALL","FORWARD","COMBINE","RECALL","MARK_READ",
                         "IMAGE","FILE","VOICE","VIDEO","STICKER","CONTACT","SHARE"),
-                Set.of("QUOTE","MENTION","QUOTE_AND_MENTION"));
+                Set.of("QUOTE","MENTION","QUOTE_AND_MENTION"),FORMAT);
     }
 
     boolean configuredFor(String user) {
@@ -250,7 +252,8 @@ class WechatChannel {
         try {
             if (!online(connection)) return;
             WechatMessage current = verifiedMessage(connection, item.threadId(), item.messageId());
-            if (current == null || !current.addressed() || !item.senderId().equals(current.sender())) {
+            if (current == null || !current.addressed() || !item.senderId().equals(current.sender())
+                    || (item.ownerAddressed() && !current.verifiedSender())) {
                 mapper.sendState(item.id(), "CANCELLED", null, null);
                 return;
             }
@@ -258,7 +261,17 @@ class WechatChannel {
                 mapper.sendState(item.id(),"CANCELLED",null,null);
                 return;
             }
-            var request=dispatch.reply(connection.accountId(),current,mapper.style(item.id()),item.decisionText());
+            WechatDispatch.Request request;
+            if (item.privateTurnId()!=null) {
+                var text = mapper.privateReply(item.id());
+                if (!current.verifiedSender() || !item.destination().equals(current.sender()) || text.isEmpty()) {
+                    mapper.sendState(item.id(),"CANCELLED",null,null);
+                    return;
+                }
+                request=dispatch.privateReply(item.destination(),text.get());
+            } else {
+                request=dispatch.reply(connection.accountId(),current,mapper.style(item.id()),item.decisionText());
+            }
             if (online(connection)) submit(connection,item,request);
         } catch (IllegalArgumentException invalid) {
             mapper.sendState(item.id(),"CANCELLED",null,null);
@@ -286,7 +299,7 @@ class WechatChannel {
     }
 
     private void acceptReceipt(Inbound item, JsonNode receipt) {
-        var result = receiptFor(item.threadId(), receipt);
+        var result = receiptFor(item.destination(), receipt);
         mapper.sendState(item.id(), result.state(), result.sendId(), result.serverId());
     }
 
@@ -295,7 +308,14 @@ class WechatChannel {
             if (!connection.enabled()) return;
             try {
                 if (!online(connection)) return;
-                if (!WechatMessage.friend(notice.threadId(), client.read(connection.accountId(),
+                if (notice.messageId()!=null) {
+                    var current=verifiedMessage(connection,notice.threadId(),notice.messageId());
+                    if (current==null || !current.addressed() || !current.verifiedSender()
+                            || !current.sender().equals(notice.senderId()) || !current.text().equals(notice.original())) {
+                        mapper.cancelQueuedWorkNotice(notice.id());
+                        return;
+                    }
+                } else if (!WechatMessage.friend(notice.threadId(), client.read(connection.accountId(),
                         "/contacts/" + segment(notice.threadId())))) {
                     mapper.cancelQueuedWorkNotice(notice.id());
                     return;
@@ -321,7 +341,8 @@ class WechatChannel {
         if (!inbox.claimWorkNotice(connection, notice.id())) return;
         try {
             var result = receiptFor(notice.threadId(),
-                    client.send(connection.accountId(), notice.threadId(), notice.text(), notice.id().toString()));
+                    client.send(connection.accountId(), notice.threadId(),
+                            FORMAT.render(notice.text(),20000), notice.id().toString()));
             mapper.workNoticeState(notice.id(), result.state(), result.sendId(), result.serverId());
         } catch (WechatClient.Unavailable failure) {
             mapper.workNoticeState(notice.id(), "UNKNOWN", null, null);
@@ -363,9 +384,17 @@ class WechatChannel {
             var thread = client.read(account, "/threads/" + segment(threadId));
             var message = client.read(account, "/messages/" + segment(messageId));
             var verified = WechatMessage.eligible(connection.ownUsername(), threadId, messageId, thread, message, mapper.observing(connection.ownerId(),threadId));
-            if (verified == null || !"direct".equals(verified.kind())) return verified;
+            if (verified == null || (message.hasNonNull("accountId") && !account.equals(field(message,"accountId")))) return null;
+            if ("direct".equals(verified.kind())) {
+                var contact = client.read(account, "/contacts/" + segment(verified.sender()));
+                return WechatMessage.friend(verified.sender(), contact) ? verified.withVerifiedSender() : null;
+            }
+            // Do not infer ownership from a display name, quoted author or typed mention.
+            if (!verified.addressed() || mapper.ownerLink(connection.ownerId())
+                    .filter(link -> link.identifies(verified.sender())).isEmpty()) return verified;
+            if (!dispatch.memberPresent(account,threadId,verified.sender())) return verified;
             var contact = client.read(account, "/contacts/" + segment(verified.sender()));
-            return WechatMessage.friend(verified.sender(), contact) ? verified : null;
+            return WechatMessage.friend(verified.sender(),contact) ? verified.withVerifiedSender() : verified;
         } catch (WechatClient.Unavailable failure) {
             if (failure.status == 404) return null;
             throw failure;

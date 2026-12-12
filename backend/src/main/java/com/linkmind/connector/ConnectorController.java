@@ -22,6 +22,18 @@ public record ConnectorController(LocalAccess access, ConversationSchema schema,
         return owner;
     }
 
+    @PostMapping("/delivery-preference")
+    ConnectorMapper.Preference preference(HttpServletRequest req,@RequestBody ConnectorMapper.Preference input) {
+        String user=owner(req);
+        String email=input.email()==null ? null : input.email().strip();
+        if (email==null || email.length()>254 || (!email.isEmpty() &&
+                !email.matches("[^@\\s,;<>\\p{Cntrl}]+@[^@\\s,;<>\\p{Cntrl}]+")))
+            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST,"请填写一个收件地址");
+        if (db.savePreference(user,email,input.revision())!=1)
+            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.CONFLICT,"收件地址已更新，请刷新");
+        return db.preference(user).orElseThrow();
+    }
+
     @GetMapping("/catalog")
     AppCatalog.Results catalog(HttpServletRequest req,@RequestParam(defaultValue="") String query,
                                @RequestParam(defaultValue="false") boolean remote) {
@@ -32,7 +44,9 @@ public record ConnectorController(LocalAccess access, ConversationSchema schema,
     @GetMapping({"","/activity"})
     Map<String,?> list(HttpServletRequest req) {
         String user=owner(req);
-        return Map.of("connections",req.getRequestURI().endsWith("/activity")?db.identities(user):connections.list(user),
+        boolean activity=req.getRequestURI().endsWith("/activity");
+        return Map.of("connections",activity ? db.identities(user) : connections.list(user),
+                "delivery",activity ? Map.of() : db.preference(user).orElse(new ConnectorMapper.Preference("",null)),
                 "requests",actions.requests(user,null),
                 "history",db.history(user).stream().map(actions::log).toList(),
                 "watches",db.watches(user).stream().map(actions::log).toList());
@@ -67,7 +81,7 @@ public record ConnectorController(LocalAccess access, ConversationSchema schema,
             return tx.execute(status->{
                 actions.lockSetup(user,change.requestId());
                 var result=connections.change(user,id,action,change);
-                actions.decide(user,change.requestId(),"use",id,result.connection().version());
+                actions.decide(user,change.requestId(),"use",id,result.connection().version(),null);
                 return result;
             });
         }
@@ -75,12 +89,12 @@ public record ConnectorController(LocalAccess access, ConversationSchema schema,
         return result==null?Map.of():result;
     }
 
-    record Decision(UUID connectionId,Long version) {}
+    record Decision(UUID connectionId,Long version,String confirmationId) {}
 
     @PostMapping("/requests/{id}/{action}")
     Map<String,?> decide(HttpServletRequest req,@PathVariable UUID id,@PathVariable String action,@RequestBody Decision body) {
-        actions.decide(owner(req),id,action,body.connectionId(),body.version());
-        return Map.of();
+        var confirmation=actions.decide(owner(req),id,action,body.connectionId(),body.version(),body.confirmationId());
+        return confirmation==null ? Map.of() : Map.of("confirmation",confirmation);
     }
 
     @PostMapping("/watches/{id}/stop")

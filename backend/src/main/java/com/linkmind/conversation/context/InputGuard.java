@@ -34,6 +34,7 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
 
     public boolean backgroundCurrent(Turn work, Step step) {
         var scope = step.audience().scope();
+        if ("WORKER".equals(scope.entry()) && !channel.readingCurrent(work.conversationId())) return false;
         if (scope.ownerIngress() != channel.ownerIngress(work.turnId())) return false;
         if (scope.ownerIngress() && !channel.ownerTurnAllowed(work.turnId())) return false;
         if ("EXTERNAL".equals(scope.entry()) && !externalInputCurrent(work)) return false;

@@ -47,7 +47,8 @@ public record ConnectorInbox(TurnJournal journal, InputGuard guard, WorkInbox in
             db.consumed(op.id());
             return;
         }
-        var previous=conversations.findOwnedTurn(op.owner(),op.turn()).orElseThrow();
+        // current(op) already binds owner, conversation and turn. Owner UI lookups exclude workers.
+        var previous=conversations.findScopedTurn(op.conversation(),op.turn()).orElseThrow();
         if (!previous.terminal() || db.consumed(op.id())!=1) return;
         var message="【应用连接回执】"+op.detail()+"。记录号 "+op.id()
                 +"。用 connector_describe 查看该记录，按最新指令核对进度，勿重复已提交的操作。";
@@ -58,6 +59,7 @@ public record ConnectorInbox(TurnJournal journal, InputGuard guard, WorkInbox in
         } else {
             var receipt=sessions.deliver(new Session.Input(op.conversation(),works.entry(op.conversation()),op.owner(),
                     new Choice(previous.provider(),previous.model()),message,op.id()), Optional.empty());
+            guard.channel().inheritOrigin(op.turn(),receipt.turnId());
             db.receipt(op.id(),receipt.turnId());
             conversations.setDeferred(receipt.turnId());
         }

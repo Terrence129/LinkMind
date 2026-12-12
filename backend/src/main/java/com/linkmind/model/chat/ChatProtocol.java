@@ -82,7 +82,8 @@ public final class ChatProtocol implements ModelClient.Protocol {
 
         @Override
         protected Result event(JsonNode event) {
-            if (!event.isObject() || event.hasNonNull("error")) {
+            if (event.hasNonNull("error")) return com.linkmind.model.ModelFault.stream(event,event.path("error"),usage);
+            if (!event.isObject()) {
                 throw new InvalidEvent();
             }
             if (event.path("usage").isObject()) {

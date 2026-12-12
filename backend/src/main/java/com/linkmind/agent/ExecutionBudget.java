@@ -13,6 +13,10 @@ public final class ExecutionBudget {
     private BigDecimal cost = BigDecimal.ZERO;
     private boolean missingUsage;
     boolean retriedContinuation;
+    final RecoveryPolicy recovery = new RecoveryPolicy();
+    boolean effects;
+    boolean uncertain;
+
 
     public ExecutionBudget(Turn turn) {
         this.turn = turn;
@@ -38,6 +42,12 @@ public final class ExecutionBudget {
         if (estimate == null) missingUsage = true;
         else cost = cost.add(estimate);
         return estimate;
+    }
+
+    public void observed(com.linkmind.conversation.turn.Turn.ToolProgress result, boolean read) {
+        if ("UNKNOWN".equals(result.state()) || "DISPATCHED".equals(result.state())
+                || (result.receipt()!=null && "UNKNOWN".equals(result.receipt().path("status").asString("")))) uncertain = true;
+        if (!read && "SUCCEEDED".equals(result.state())) effects = true;
     }
 
     public long remaining() {

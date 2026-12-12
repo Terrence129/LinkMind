@@ -43,10 +43,15 @@ public class ToolExecution {
         return scope -> {
             return local.stream().filter(t -> t.available(scope))
                     .map(t -> new AgentTool(t.definition(scope),
-                            t instanceof LocalReadTool ? AgentTool.Policy.READ : AgentTool.Policy.ALONE,
+                            policy(t),
                             c -> actions.executeLocal(t, c.turn(), c.step(), c.proposal(), c.arguments(), c.budget()::stopped)))
                     .sorted(java.util.Comparator.comparing(t -> t.definition().name())).toList();
         };
+    }
+
+    private static AgentTool.Policy policy(LocalTool tool) {
+        if (!(tool instanceof LocalReadTool read)) return AgentTool.Policy.ALONE;
+        return read.transientReceipt() ? AgentTool.Policy.PRIVATE_READ : AgentTool.Policy.READ;
     }
 
     @Transactional
@@ -106,6 +111,12 @@ public class ToolExecution {
         if (denial == null && (!tool.available(scope) || !step.definitions().contains(tool.definition(scope)))) denial = "TOOL_ACCESS_CHANGED";
         if (!"PROPOSED".equals(row.state())) return denial == null ? journal.progress(row) : redacted(row, denial);
         if (denial != null) return journal.settle(row, new Outcome("SKIPPED", denial, null));
-        return journal.settle(row, tool.execute(scope, work, step.number(), row.operationId(), args));
+        var outcome = tool.execute(scope, work, step.number(), row.operationId(), args);
+        if (tool instanceof LocalReadTool read && !read.retainReceipt() && outcome.receipt() != null) {
+            var saved = journal.settle(row, new Outcome(outcome.state(), outcome.reason(), null));
+            return new ToolProgress(saved.operationId(), saved.turnId(), saved.step(), saved.tool(),
+                    saved.state(), saved.reason(), outcome.receipt());
+        }
+        return journal.settle(row, outcome);
     }
 }

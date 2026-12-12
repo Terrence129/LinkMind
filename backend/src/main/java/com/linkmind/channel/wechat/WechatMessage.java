@@ -7,7 +7,7 @@ import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 
 record WechatMessage(String thread, String kind, String title, String id, String sender,
-                     String text, String quote, OffsetDateTime occurredAt, boolean addressed, String serverId) implements ChannelInbox.Incoming {
+                     String text, String quote, OffsetDateTime occurredAt, boolean addressed, String serverId, boolean verifiedSender) implements ChannelInbox.Incoming {
     static boolean liveIncoming(JsonNode event) {
         var data = event.path("data");
         return "message.committed".equals(field(event, "kind"))
@@ -43,7 +43,11 @@ record WechatMessage(String thread, String kind, String title, String id, String
                 && valid(quotedText, 4000) && !ChannelInbox.linkCode(quotedText.strip()) ? quotedText : null;
         String title = field(thread, "displayName");
         if (!valid(title, 160)) title = "group".equals(kind) ? "微信群聊" : "微信好友";
-        return new WechatMessage(threadId, kind, title, messageId, sender, body, visibleQuote, occurredAt(message), addressed, field(message,"serverId"));
+        return new WechatMessage(threadId, kind, title, messageId, sender, body, visibleQuote, occurredAt(message), addressed, field(message,"serverId"), false);
+    }
+
+    WechatMessage withVerifiedSender() {
+        return new WechatMessage(thread,kind,title,id,sender,text,quote,occurredAt,addressed,serverId,true);
     }
 
     private static OffsetDateTime occurredAt(JsonNode message) {

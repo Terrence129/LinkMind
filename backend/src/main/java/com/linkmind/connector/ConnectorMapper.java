@@ -8,6 +8,18 @@ import java.util.UUID;
 
 @Mapper
 public interface ConnectorMapper {
+    record Preference(String email,UUID revision) {}
+
+    @Select("SELECT email,revision FROM delivery_preference WHERE owner_id=#{owner}")
+    Optional<Preference> preference(String owner);
+
+    @Insert("""
+            INSERT INTO delivery_preference(owner_id,email) VALUES(#{owner},#{email})
+            ON CONFLICT(owner_id) DO UPDATE SET email=excluded.email, revision=excluded.revision
+            WHERE delivery_preference.revision=#{revision}
+            """)
+    int savePreference(String owner,String email,UUID revision);
+
     record Account(UUID id, String owner, String name, String account, String endpoint, String auth, String secret,
                    String spec, String status, long version, String tools, String allowed, String automatic, String error) {}
     record Operation(UUID id, String owner, UUID conversation, UUID turn, long cutoff, UUID connection,
@@ -44,6 +56,22 @@ public interface ConnectorMapper {
             """)
     List<UUID> receipts(String owner,UUID conversation);
 
+    // Only this turn's own successful searches can nominate deferred functions.
+    @Select("""
+            SELECT hit->>'id' FROM conversation_tool_call tc
+            JOIN conversation_turn t ON t.id=tc.turn_id
+            JOIN conversation c ON c.id=t.conversation_id
+            CROSS JOIN LATERAL jsonb_array_elements(tc.receipt->'tools') WITH ORDINALITY hits(hit,rank)
+            WHERE tc.turn_id=#{turn} AND c.owner_id=#{owner} AND tc.access_version=c.fixture_tools_version
+              AND tc.tool='connector_search' AND tc.state='SUCCEEDED' AND hit->>'id' IS NOT NULL
+            ORDER BY tc.step DESC, tc.batch_index, hits.rank LIMIT 40
+            """)
+    List<String> nominations(String owner,UUID turn);
+
+    record Revision(UUID id,long version) {}
+    @Select("SELECT id,version FROM app_connection WHERE owner_id=#{owner} AND status='READY' ORDER BY name,account,id")
+    List<Revision> ready(String owner);
+
     @Select(ACCOUNTS+" ORDER BY name,account,id")
     List<Account> accounts(String owner);
 
@@ -62,7 +90,7 @@ public interface ConnectorMapper {
 
     @Update("""
             UPDATE connector_operation SET state=CASE WHEN state='PENDING' THEN 'EXPIRED' ELSE 'STOPPED' END,
-                detail='连接或权限已变更',changed_at=now(),resume=false
+                detail='连接或权限已变更',changed_at=now(),resume=false,result=NULL
             WHERE connection_id=#{id} AND state IN ('PENDING','ACTIVE','RETRYING')
             """)
     void retire(UUID id);
@@ -93,13 +121,18 @@ public interface ConnectorMapper {
     @Select(OPS+" AND id=#{id} FOR UPDATE")
     Optional<Operation> lockOperation(String owner, UUID id);
 
-    String CURRENT = OPS+" AND EXISTS (SELECT FROM connector_current_operation cur WHERE cur.id=o.id)";
+    // EXISTS here can become a semi-join that checks the entire history before filtering.
+    // Keep the full visibility check as a scalar lookup on a single candidate ID.
+    String CURRENT = "(SELECT true FROM connector_current_operation cur WHERE cur.id=o.id LIMIT 1) IS TRUE";
+    String PENDING = "state='PENDING' AND " + CURRENT;
 
-    @Select("SELECT count(*) FROM connector_current_operation WHERE owner_id=#{owner} AND state='PENDING'")
+    @Options(timeout=5)
+    @Select("SELECT count(*) FROM connector_operation o WHERE owner_id=#{owner} AND " + PENDING)
     long pendingCount(String owner);
 
-    @Select(CURRENT+"""
-            AND state='PENDING' AND (CAST(#{conversation} AS uuid) IS NULL OR conversation_id=#{conversation}
+    @Options(timeout=5)
+    @Select(OPS+" AND "+PENDING+"""
+             AND (CAST(#{conversation} AS uuid) IS NULL OR conversation_id=#{conversation}
             OR EXISTS (SELECT FROM delegated_work w WHERE w.main_id=#{conversation} AND w.worker_id=o.conversation_id))
             ORDER BY created_at DESC
             """)
@@ -109,8 +142,16 @@ public interface ConnectorMapper {
             AND connection_id=#{connection} AND revision=#{revision}
             AND (conversation_id=#{conversation} OR (kind='CALL' AND CAST(#{payload} AS jsonb)->>'readOnly'='false'))
             AND kind=#{kind} AND (state IN ('ACTIVE','RETRYING','DISPATCHED','UNKNOWN') OR
-                (state='PENDING' AND EXISTS (SELECT FROM connector_current_operation cur WHERE cur.id=o.id)) OR
-                (state='RETURNED' AND source_turn=#{turn}))
+                (""" + PENDING + """
+                ) OR
+                (state='RETURNED' AND source_turn IN (
+                    WITH RECURSIVE chain AS (
+                        SELECT id,resumed_from FROM conversation_turn WHERE id=#{turn}
+                        UNION
+                        SELECT t.id,t.resumed_from FROM conversation_turn t JOIN chain p ON p.resumed_from=t.id
+                        WHERE t.conversation_id=#{conversation}
+                    ) SELECT id FROM chain
+                )))
             AND payload::jsonb->>'id'=CAST(#{payload} AS jsonb)->>'id'
             AND payload::jsonb->'arguments'=CAST(#{payload} AS jsonb)->'arguments'
             ORDER BY created_at DESC LIMIT 1
@@ -152,11 +193,11 @@ public interface ConnectorMapper {
     @Update("UPDATE connector_operation SET resume=false WHERE id=#{id} AND resume")
     int consumed(UUID id);
 
+    @Options(timeout=5)
     @Update("""
-            UPDATE connector_operation SET state='EXPIRED',detail='原指令已变更或过期',changed_at=now()
-            WHERE owner_id=#{owner} AND state='PENDING'
-              AND NOT EXISTS (SELECT FROM connector_current_operation cur WHERE cur.id=connector_operation.id)
-            """)
+            UPDATE connector_operation o SET state='EXPIRED',detail='原指令已变更或过期',changed_at=now(),result=NULL
+            WHERE owner_id=#{owner} AND state='PENDING' AND NOT
+            """ + CURRENT)
     void expire(String owner);
 
     @Update("""

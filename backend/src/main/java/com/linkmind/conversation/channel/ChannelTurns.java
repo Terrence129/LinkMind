@@ -1,6 +1,7 @@
 package com.linkmind.conversation.channel;
 
 import com.linkmind.channel.ChannelMapper;
+import com.linkmind.channel.ChannelTools;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.context.InputGuard;
 import com.linkmind.conversation.notice.NoticeMapper;
@@ -30,16 +31,18 @@ import static com.linkmind.conversation.work.WorkView.workError;
 public class ChannelTurns {
     private final ConversationMapper mapper;
     private final ChannelMapper channel;
+    private final ChannelTools tools;
     private final NoticeMapper notices;
     private final TurnJournal journal;
     private final SessionService sessions;
     private final InputGuard guard;
     private final WorkInbox inbox;
 
-    ChannelTurns(ConversationMapper mapper, ChannelMapper channel, NoticeMapper notices,
+    ChannelTurns(ConversationMapper mapper, ChannelMapper channel, ChannelTools tools, NoticeMapper notices,
                  TurnJournal journal, SessionService sessions, InputGuard guard, WorkInbox inbox) {
         this.mapper = mapper;
         this.channel = channel;
+        this.tools = tools;
         this.notices = notices;
         this.journal = journal;
         this.sessions = sessions;
@@ -117,11 +120,18 @@ public class ChannelTurns {
         return sessions.deliver(new Input(conversation, "EXTERNAL", owner, choice, text, operation), Optional.empty());
     }
 
+    public void startOwnerRequest(String owner, Choice choice, UUID groupTurn, UUID event, String text) {
+        var receipt = queueChannel(owner,sessions.main(owner).id(),choice,text,event,true);
+        if (channel.bindOrigin(groupTurn,receipt.turnId()) != 1 || channel.decide(event,"OWNER",null)!=1)
+            throw new IllegalStateException("Owner request changed while locked");
+        observeChannelTurn(groupTurn);
+    }
+
     public void observeChannelTurn(UUID turn) {
         journal.endTurn(turn, "COMPLETED", "EXTERNAL_OBSERVED");
     }
 
-    private boolean finishNotice(Turn work, Step step) {
+    private boolean finishNotice(Turn work, Step step, ChannelMapper.Connection connection) {
         if (!guard.externalInputCurrent(work) || !guard.callInputsCurrent(work,step)) {
             notices.finish(work.turnId(),"CANCELLED",null,null);
             journal.endTurn(work.turnId(),"CANCELLED","EXTERNAL_ACCESS_CHANGED");
@@ -139,13 +149,48 @@ public class ChannelTurns {
             case "DRAFT", "ASSESS" -> notice.mode();
             default -> "READY";
         };
+        if (connection != null && "SEND".equals(notice.mode())) {
+            reply = tools.format(connection.application()).render(reply,2000);
+        }
         if (notices.finish(work.turnId(),state,reply,step.assistant().id()) == 1) return true;
         journal.endTurn(work.turnId(),"CANCELLED","EXTERNAL_ACCESS_CHANGED");
         return false;
     }
 
     public boolean queueChannelReply(Turn work, Step step, ChannelMapper.Connection connection) {
-        if (notices.internal(work.turnId())) return finishNotice(work,step);
+        if (notices.internal(work.turnId())) return finishNotice(work,step,connection);
+        var origin = channel.originRoute(work.turnId());
+        if (origin.isPresent()) {
+            if (connection == null || !guard.callInputsCurrent(work,step)) {
+                journal.endTurn(work.turnId(),"CANCELLED","EXTERNAL_ACCESS_CHANGED");
+                return false;
+            }
+            var reply = mapper.listReplies(work.turnId()).stream()
+                    .filter(m -> m.id().equals(step.assistant().id())).findFirst().orElse(null);
+            if (reply == null || !Session.validText(reply.text(),20000)) {
+                journal.endTurn(work.turnId(),"FAILED","EXTERNAL_REPLY_INVALID");
+                return false;
+            }
+            int changed = origin.get() ? channel.queueGroupReply(work.turnId(),
+                    tools.format(connection.application()).render(reply.text(),20000))
+                    : channel.queueFollowUp(work.turnId(),reply.id());
+            if (changed!=1) journal.endTurn(work.turnId(),"CANCELLED","EXTERNAL_ACCESS_CHANGED");
+            return changed==1;
+        }
+        if (channel.privateContinuation(work.turnId())) {
+            if (connection == null || !guard.callInputsCurrent(work,step)) {
+                journal.endTurn(work.turnId(),"CANCELLED","EXTERNAL_ACCESS_CHANGED");
+                return false;
+            }
+            var reply = mapper.listReplies(work.turnId()).stream()
+                    .filter(m -> m.id().equals(step.assistant().id())).findFirst();
+            if (reply.isEmpty() || !Session.validText(reply.get().text(),20000)
+                    || channel.queuePrivateReply(work.turnId(),reply.get().id()) != 1) {
+                journal.endTurn(work.turnId(),"FAILED","EXTERNAL_REPLY_INVALID");
+                return false;
+            }
+            return true;
+        }
         var inbound = channel.turn(work.turnId());
         if (inbound.isEmpty() || connection == null || !connection.enabled()
                 || connection.version() != inbound.get().grantVersion() || inbound.get().decision() != null
@@ -165,7 +210,8 @@ public class ChannelTurns {
             journal.endTurn(work.turnId(), "FAILED", "EXTERNAL_REPLY_INVALID");
             return false;
         }
-        channel.decide(inbound.get().id(), "REPLY", text);
+        channel.decide(inbound.get().id(), "REPLY",
+                tools.format(connection.application()).render(text,inbound.get().ownerTurn() ? 20000 : 2000));
         return true;
     }
 }

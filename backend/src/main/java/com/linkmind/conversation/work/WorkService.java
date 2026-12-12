@@ -2,6 +2,8 @@ package com.linkmind.conversation.work;
 
 import com.linkmind.agent.tool.AgentTool.Outcome;
 import com.linkmind.channel.ChannelMapper;
+import com.linkmind.channel.archive.ArchiveTools;
+import com.linkmind.channel.archive.HistoryWork;
 import com.linkmind.connector.ConnectorMapper;
 import com.linkmind.conversation.ConversationMapper.ToolRow;
 import com.linkmind.conversation.ConversationMapper;
@@ -54,6 +56,8 @@ public class WorkService {
     private final WorkInbox inbox;
     private final WorkMapper works;
     private final WorkTools workTools;
+    private final ArchiveTools archives;
+    private final HistoryWork history;
     private final ConversationMapper mapper;
     private final ChannelMapper channel;
     private final ConnectorMapper connectors;
@@ -62,7 +66,7 @@ public class WorkService {
     private final ModelCatalog models;
     private final ObjectMapper json;
 
-    WorkService(TurnJournal journal, InputGuard guard, SessionService sessions, WorkInbox inbox, WorkMapper works, WorkTools workTools,
+    WorkService(TurnJournal journal, InputGuard guard, SessionService sessions, WorkInbox inbox, WorkMapper works, WorkTools workTools, ArchiveTools archives, HistoryWork history,
             ConversationMapper mapper, ChannelMapper channel, ConnectorMapper connectors, NoticeMapper notices,
             RuntimeSettings runtime, ModelCatalog models, ObjectMapper json) {
         this.journal = journal;
@@ -71,6 +75,8 @@ public class WorkService {
         this.inbox = inbox;
         this.works = works;
         this.workTools = workTools;
+        this.archives = archives;
+        this.history = history;
         this.mapper = mapper;
         this.channel = channel;
         this.connectors = connectors;
@@ -117,6 +123,10 @@ public class WorkService {
 
     @Transactional
     public ToolProgress executeWorkTool(Turn work, Step step, String callId, JsonNode args, Supplier<String> stop) {
+        // Only a new range or a checkpoint needs to serialize with channel access changes.
+        var proposed=mapper.findTool(work.turnId(),callId).orElseThrow().tool();
+        if (WorkTools.HISTORY.equals(proposed) || WorkTools.CHECKPOINT.equals(proposed))
+            channel.lockConnection(work.owner());
         guard.lockToolScope(work);
         ToolRow row = mapper.findTool(work.turnId(), callId).orElseThrow();
         String name = row.tool();
@@ -129,19 +139,33 @@ public class WorkService {
         var worker = works.worker(work.conversationId());
         var origin = worker.isEmpty() ? works.origin(work.turnId(), step.number()) : Optional.<UUID>empty();
         return switch (name) {
-            case WorkTools.ACCEPT -> origin.map(id -> acceptWork(work, row, args, id, row.accessVersion()))
+            case WorkTools.ACCEPT, WorkTools.HISTORY -> origin.map(id -> acceptWork(work, row, args, id, row.accessVersion()))
                     .orElseGet(() -> journal.settle(row, new Outcome("SKIPPED", "WORK_ORIGIN_REQUIRED", null)));
             case WorkTools.MANAGE -> manageWork(work, row, args, origin.orElse(null));
             case WorkTools.READ -> works.find(WorkTools.id(args))
                     .filter(item -> item.mainId().equals(work.conversationId()) && guard.validGrant(item))
                     .map(item -> journal.settle(row, new Outcome("SUCCEEDED", null, json.valueToTree(inbox.workView(item, true)))))
                     .orElseGet(() -> journal.settle(row, new Outcome("SKIPPED", "WORK_NOT_VISIBLE", null)));
-            case WorkTools.SCHEDULE, WorkTools.WAIT, WorkTools.REPORT, WorkTools.UPDATE, WorkTools.HAND_BACK -> reportWork(work, worker.orElseThrow(), row, args);
+            case WorkTools.CHECKPOINT, WorkTools.SCHEDULE, WorkTools.WAIT, WorkTools.REPORT, WorkTools.UPDATE, WorkTools.HAND_BACK -> reportWork(work, worker.orElseThrow(), row, args);
             default -> throw new IllegalStateException("Unexpected work tool");
         };
     }
 
     private ToolProgress acceptWork(Turn main, ToolRow row, JsonNode args, UUID origin, long grant) {
+        ArchiveTools.Grant range=null;
+        if (row.tool().equals(WorkTools.HISTORY)) {
+            try {
+                range=archives.resolve(main.owner(),main.conversationId(),"MAIN",json.createObjectNode()
+                        .put("kind","MESSAGES").put("thread",args.path("thread").asString())
+                        .put("from",args.path("from").asString()).put("until",args.path("until").asString()));
+                var target=range.resource();
+                if (target==null || range.query().from()==null || range.query().until()==null
+                        || channel.groupOrigin(main.turnId()).or(() -> channel.privateOrigin(main.turnId())).filter(id -> !id.equals(target)).isPresent())
+                    throw new IllegalArgumentException();
+            } catch (IllegalArgumentException | java.util.NoSuchElementException invalid) {
+                return journal.settle(row,new Outcome("SKIPPED","CHECK_HISTORY_SCOPE_AND_ARGUMENTS",null));
+            }
+        }
         UUID id = UUID.randomUUID();
         String title = args.path("title").asString();
         String goal = args.path("goal").asString();
@@ -149,6 +173,7 @@ public class WorkService {
         Receipt receipt = sessions.deliver(new Input(conversation.id(), "WORKER", main.owner(), main.choice(),
                 "Accepted assignment. Goal and limits:\n" + goal, id), Optional.empty());
         works.create(id, main.conversationId(), conversation.id(), row.operationId(), origin, title, goal, grant, receipt.turnId());
+        if (range!=null) history.bind(id,range);
         return journal.settle(row, workOutcome(works.worker(conversation.id()).orElseThrow()));
     }
 
@@ -186,6 +211,25 @@ public class WorkService {
         String eventKey = args.path("eventKey").asString(null);
         String report = args.path("text").asString(null);
         long version = item.version() + 1;
+        var reading=history.progress(item.workerId());
+        if (reading.isPresent() && WorkTools.CHECKPOINT.equals(row.tool())) {
+            if (history.checkpoint(item.id(),worker.turnId(),args.path("note").asString())!=1)
+                return journal.settle(row,new Outcome("SKIPPED","READ_BATCH_BEFORE_CHECKPOINT",null));
+            var progress=journal.settle(row,new Outcome("SUCCEEDED",null,json.createObjectNode().put("saved",true)));
+            journal.skipUnstarted(worker.turnId(),"WORK_REPORTED");
+            journal.endTurn(worker.turnId(),"COMPLETED","WORK_REPORTED");
+            inbox.receive(item,worker.owner(),"reading",row.operationId().toString(),
+                    "Reading checkpoint saved. Continue the assignment from its current coverage.",true);
+            return progress;
+        }
+        if (WorkTools.CHECKPOINT.equals(row.tool()) || (reading.isPresent() && WorkTools.SCHEDULE.equals(row.tool())))
+            return journal.settle(row,new Outcome("SKIPPED","CHECK_WORK_SCOPE",null));
+        if (reading.isPresent() && (WorkTools.REPORT.equals(row.tool()) || WorkTools.UPDATE.equals(row.tool()))) {
+            if (!reading.get().finished())
+                return journal.settle(row,new Outcome("SKIPPED","READING_NOT_FINISHED",null));
+            if (works.awaitingReview(item.workerId()))
+                return journal.settle(row,new Outcome("SKIPPED","WAIT_FOR_CONNECTOR_REVIEW",null));
+        }
         switch (row.tool()) {
             case WorkTools.SCHEDULE -> {
                 OffsetDateTime due;

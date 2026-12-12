@@ -1,6 +1,7 @@
 package com.linkmind.channel.wechat;
 
 import com.linkmind.channel.ChannelInbox;
+import com.linkmind.channel.archive.HistoryWindow;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.archive.ChannelArchive;
 import org.springframework.beans.factory.annotation.Value;
@@ -47,7 +48,12 @@ final class WechatArchive implements ChannelArchive {
             case THREADS -> page(id,q,"/threads");
             case CONTACTS -> page(id,q,"/contacts");
             case MEMBERS -> page(id,q,"/groups/"+segment(q.thread())+"/members");
-            case MESSAGES -> page(id,q,q.thread()==null ? "/messages" : "/threads/"+segment(q.thread())+"/messages");
+            case MESSAGES -> {
+                String path=q.thread()==null ? "/messages" : "/threads/"+segment(q.thread())+"/messages";
+                boolean filtered=q.from()!=null || q.until()!=null || q.author()!=null || q.search()!=null;
+                yield filtered ? HistoryWindow.read(json,q,(cursor,limit) -> page(id,q,path,cursor,limit))
+                               : page(id,q,path);
+            }
             case MESSAGE,ARTICLE,MEDIA -> detail(id,q);
         };
         verify(connection);
@@ -65,12 +71,16 @@ final class WechatArchive implements ChannelArchive {
     }
 
     private ObjectNode page(String account,Query q,String path) {
-        String url=path+"?limit=20"+(q.search()==null ? "" : "&search="+segment(q.search()))
-                +(q.cursor()==null ? "" : "&cursor="+segment(q.cursor()));
+        return page(account,q,path,q.cursor(),20);
+    }
+
+    private ObjectNode page(String account, Query q, String path, String cursor, int limit) {
+        String url=path+"?limit="+limit+(q.search()==null ? "" : "&search="+segment(q.search()))
+                +(cursor==null ? "" : "&cursor="+segment(cursor));
         var data=client.read(account,url);
         if (!data.path("items").isArray() || !data.has("nextCursor")
                 || (data.hasNonNull("nextCursor") && (!data.get("nextCursor").isString()
-                    || field(data,"nextCursor").isBlank() || field(data,"nextCursor").equals(q.cursor()))))
+                    || field(data,"nextCursor").isBlank() || field(data,"nextCursor").equals(cursor))))
             throw new IllegalArgumentException();
         var out=json.createObjectNode();
         if (data.hasNonNull("asOfEventCursor")) out.set("asOfEventCursor",data.get("asOfEventCursor"));
@@ -83,6 +93,9 @@ final class WechatArchive implements ChannelArchive {
         out.set("nextCursor",data.path("nextCursor").isString() ? data.get("nextCursor") : json.nullNode());
         out.put("more",data.path("nextCursor").isString());
         var items=out.putArray("items");
+        java.time.Instant previous=null;
+        boolean ordered=true;
+        out.put("scanned",data.path("items").size());
         for (var row:data.path("items")) {
             if (row.hasNonNull("accountId") && !account.equals(field(row,"accountId"))) throw new IllegalArgumentException();
             if (q.kind()==Kind.MESSAGES) {
@@ -91,18 +104,23 @@ final class WechatArchive implements ChannelArchive {
                     continue;
                 }
                 if (q.thread()!=null && !q.thread().equals(field(row,"threadId"))) throw new IllegalArgumentException();
-                if (q.author()!=null && !q.author().equals(field(row,"senderId"))) {
-                    if (field(row,"senderId").isBlank()) out.put("partial",true);
-                    continue;
-                }
                 if (q.from()!=null || q.until()!=null) {
                     try {
                         var time=java.time.OffsetDateTime.parse(field(row,"createdAt")).toInstant();
+                        if (previous!=null && time.isAfter(previous)) {
+                            ordered=false;
+                            out.put("partial",true);
+                        }
+                        previous=time;
                         if ((q.from()!=null && time.isBefore(q.from())) || (q.until()!=null && !time.isBefore(q.until()))) continue;
                     } catch (java.time.DateTimeException absent) {
                         out.put("partial",true);
                         continue;
                     }
+                }
+                if (q.author()!=null && !q.author().equals(field(row,"senderId"))) {
+                    if (field(row,"senderId").isBlank()) out.put("partial",true);
+                    continue;
                 }
                 items.add(message(row,false));
             } else if (q.kind()==Kind.MEMBERS && !q.privateAudience()) {
@@ -112,6 +130,8 @@ final class WechatArchive implements ChannelArchive {
                         "nickname","alias","relation","unreadCount","readStateVersion","blocked","folded","isInGroup"));
             }
         }
+        if (ordered && previous!=null && q.from()!=null && previous.isBefore(q.from()))
+            out.put("beforeWindow",true);
         return out;
     }
 

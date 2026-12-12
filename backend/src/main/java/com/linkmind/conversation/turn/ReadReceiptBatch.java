@@ -1,6 +1,7 @@
 package com.linkmind.conversation.turn;
 
 import com.linkmind.conversation.memory.MemoryTools;
+import com.linkmind.channel.archive.ArchiveTools;
 import com.linkmind.conversation.turn.Turn.ToolProgress;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -32,11 +33,25 @@ final class ReadReceiptBatch {
     private record Position(int result,int index) {}
 
     static void referenceDuplicates(ObjectMapper json,List<ToolProgress> tools,List<JsonNode> envelopes) {
-        if (tools.size()<2) return;
+        // References never cross the batch or replace the persisted receipts.
+        var payloads=new HashMap<JsonNode,Integer>();
         Map<Row,Position> seen=new HashMap<>();
         for (int i=0;i<tools.size();i++) {
             var tool=tools.get(i);
-            if (!"SUCCEEDED".equals(tool.state()) || !MemoryTools.EVIDENCE_READS.contains(tool.tool())) continue;
+            if (!"SUCCEEDED".equals(tool.state())) continue;
+            if (ArchiveTools.NAME.equals(tool.tool()))
+                ArchiveTools.compactWindow(envelopes.get(i).path("receipt"));
+            if (tools.size()<2) continue;
+            if (com.linkmind.connector.execution.ConnectorTools.handles(tool.tool())
+                    && envelopes.get(i).path("receipt") instanceof ObjectNode result
+                    && result.hasNonNull("data") && result.path("data").toString().length()>1024) {
+                var previous=payloads.putIfAbsent(result.path("data"),i+1);
+                if (previous!=null) {
+                    result.remove("data");
+                    result.put("sameDataAs","tool result "+previous+" in this batch (one-based)");
+                }
+            }
+            if (!MemoryTools.EVIDENCE_READS.contains(tool.tool())) continue;
             var receipt=envelopes.get(i).path("receipt");
             for (String section:List.of("revisions","history","pendingReview")) {
                 if (!(receipt.path(section) instanceof ArrayNode rows)) continue;

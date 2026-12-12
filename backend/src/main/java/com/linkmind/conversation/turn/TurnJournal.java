@@ -21,7 +21,7 @@ import java.util.Set;
 import java.util.UUID;
 
 @Service
-public record TurnJournal(ConversationMapper mapper, ObjectMapper json,
+public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.linkmind.channel.ChannelMapper channel,
                           @Value("${linkmind.events.replay-seconds}") int replaySeconds) {
     public TurnJournal {
         if (replaySeconds < 1) throw new IllegalArgumentException("Invalid events.replay-seconds");
@@ -108,6 +108,10 @@ public record TurnJournal(ConversationMapper mapper, ObjectMapper json,
     public void endTurn(UUID turnId, String state, String reason) {
         mapper.endTurn(turnId, state, reason, replaySeconds);
         appendEvent(turnId, "terminal", new Transition(state, reason));
+        if (("FAILED".equals(state) || "INTERRUPTED".equals(state)) && channel.ownerIngress(turnId)) {
+            String notice = com.linkmind.channel.OwnerFailure.describe(reason,mapper.listTurnTools(turnId));
+            if (notice!=null) channel.queueFailure(turnId,notice);
+        }
     }
 
     public void appendEvent(UUID turnId, String kind, Object payload) {

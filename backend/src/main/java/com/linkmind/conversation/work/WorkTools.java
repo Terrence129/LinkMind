@@ -1,5 +1,7 @@
 package com.linkmind.conversation.work;
 
+import com.linkmind.channel.archive.ArchiveTools;
+import com.linkmind.channel.archive.HistoryWork;
 import com.linkmind.agent.tool.AgentTool.Policy;
 import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.conversation.session.Session;
@@ -19,6 +21,8 @@ public class WorkTools {
     static final String ACCEPT = "accept_work";
     static final String MANAGE = "manage_work";
     public static final String READ = "read_work";
+    static final String HISTORY = "accept_history_work";
+    static final String CHECKPOINT = "save_reading";
     static final String SCHEDULE = "schedule_work";
     static final String WAIT = "wait_for_work_input";
     static final String REPORT = "report_work";
@@ -34,6 +38,14 @@ public class WorkTools {
                     """
                     {"title":{"type":"string"},"goal":{"type":"string"}}
                     """, "\"title\",\"goal\""),
+            tool(json, HISTORY, """
+                    Accept one delegated review of a saved conversation over a fixed interval. No ongoing subscription.
+                    Supply threadId from find_conversations, inclusive from and exclusive until (ISO times with offsets).
+                    Use for long scans with checkpoints. Include the owner's delivery instructions and exact intended audience
+                    in the goal. Only existing history permission is usable. This worker cannot read other threads.
+                    """, """
+                    {"title":{"type":"string"},"goal":{"type":"string"},"thread":{"type":"string"},"from":{"type":"string"},"until":{"type":"string"}}
+                    """, "\"title\",\"goal\",\"thread\",\"from\",\"until\""),
             tool(json, MANAGE, "Control one existing delegated work item by its current id and version. "
                     + "Use reply to answer or steer that work, queue when the user asks to wait until its current run finishes, "
                     + "pause to stop it for now, resume to continue it, interrupt_and_send to stop its current run and continue "
@@ -48,6 +60,13 @@ public class WorkTools {
                     {"workId":{"type":"string"}}
                     """, "\"workId\""));
         worker = List.of(
+            tool(json, CHECKPOINT, """
+                    Save a cumulative private working note for the batch just read (up to 6000 characters), including
+                    important message IDs, corrections and gaps. Ends this step and resumes the same assignment automatically,
+                    including after the last batch. No publication, approval or completion.
+                    """, """
+                    {"note":{"type":"string"}}
+                    """, "\"note\""),
             tool(json, SCHEDULE, "Wait until a future ISO 8601 instant with UTC offset within the delegated scope. "
                     + "Supply the reason to resume. One wake-up only. Waiting releases the worker.",
                     """
@@ -84,7 +103,7 @@ public class WorkTools {
     }
 
     public boolean contains(String name) {
-        return Set.of(ACCEPT, MANAGE, READ, SCHEDULE, WAIT, REPORT, UPDATE, HAND_BACK).contains(name);
+        return Set.of(ACCEPT, HISTORY, CHECKPOINT, MANAGE, READ, SCHEDULE, WAIT, REPORT, UPDATE, HAND_BACK).contains(name);
     }
 
     Optional<Definition> find(String entry, String name) {
@@ -92,7 +111,7 @@ public class WorkTools {
     }
 
     public boolean closesTurn(String name) {
-        return Set.of(SCHEDULE, WAIT, REPORT, UPDATE, HAND_BACK).contains(name);
+        return Set.of(CHECKPOINT, SCHEDULE, WAIT, REPORT, UPDATE, HAND_BACK).contains(name);
     }
 
     public boolean readOnly(String name) {
@@ -102,6 +121,9 @@ public class WorkTools {
     public boolean valid(String name, JsonNode args) {
         if (!args.isObject()) return false;
         return switch (name) {
+            case HISTORY -> args.size()==5 && validText(args,"title",90) && validText(args,"goal",6000)
+                    && validText(args,"thread",1024) && validText(args,"from",64) && validText(args,"until",64);
+            case CHECKPOINT -> args.size()==1 && validText(args,"note",6000);
             case ACCEPT -> args.size() == 2 && validText(args, "title", 90) && validText(args, "goal", 6000);
             case READ -> args.size() == 1 && id(args) != null;
             case MANAGE -> args.size() == 4 && id(args) != null && args.path("version").isIntegralNumber()
@@ -151,8 +173,12 @@ public class WorkTools {
     }
 
     @Bean
-    AgentTool.Provider workCapabilities(WorkService service) {
-        return scope -> forEntry(scope.entry()).stream().map(def -> {
+    AgentTool.Provider workCapabilities(WorkService service, ArchiveTools archives,
+                                       HistoryWork history) {
+        return scope -> forEntry(scope.entry()).stream()
+                .filter(def -> !def.name().equals(HISTORY) || archives.available(scope.owner(),scope.conversationId(),scope.entry()))
+                .filter(def -> !def.name().equals(CHECKPOINT) || history.progress(scope.conversationId()).isPresent())
+                .map(def -> {
             Policy policy = closesTurn(def.name()) ? Policy.CLOSE : readOnly(def.name()) ? Policy.READ : Policy.WRITE;
             return AgentTool.local(def, policy, service::executeWorkTool);
         }).toList();

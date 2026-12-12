@@ -59,6 +59,8 @@
         SELECT t.id, c.owner_id FROM conversation_turn t
         JOIN conversation_available c ON c.id=t.conversation_id
         WHERE t.id=#{turn} AND t.state='COMPLETED' AND c.entry IN ('MAIN','CHAT')
+          AND NOT EXISTS (SELECT FROM conversation_tool_call op WHERE op.turn_id=t.id
+              AND op.tool='get_engineering_notes' AND op.state='SUCCEEDED')
           AND EXISTS (SELECT 1 FROM memory_fragment f WHERE f.turn_id=t.id AND f.owner_id=c.owner_id)
         ON CONFLICT DO NOTHING
     </insert>

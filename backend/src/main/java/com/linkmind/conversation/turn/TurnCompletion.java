@@ -13,6 +13,7 @@ import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.memory.dreaming.DreamingJobs;
 import com.linkmind.model.ModelClient.Definition;
 import com.linkmind.model.ModelClient.Result;
+import com.linkmind.model.ModelFault;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
@@ -62,7 +63,7 @@ public class TurnCompletion {
         mapper.finishCall(work.turnId(), step.number(), reason, usage == null ? null : json.writeValueAsString(usage));
         if ("STEERED".equals(reason)) return StepFinish.STEERED;
         if (!"STOP".equals(reason)) {
-            journal.endTurn(work.turnId(), recoverableReason(work, reason) ? "INTERRUPTED" : "FAILED", reason);
+            journal.endTurn(work.turnId(), ModelFault.recoverable(reason) ? "INTERRUPTED" : "FAILED", reason);
             return StepFinish.STOP;
         }
         boolean followUp = mapper.hasFollowUp(work.turnId(), step.cutoff());
@@ -117,10 +118,5 @@ public class TurnCompletion {
         mapper.finishCall(work.turnId(), step.number(), result.reason(), journal.usage(result));
         pending.forEach(mapper::insertTool);
         return ProposalAdmission.ADMITTED;
-    }
-
-    private static boolean recoverableReason(Turn work, String reason) {
-        return Set.of("STREAM_CLOSED", "MODEL_CONNECTION_LOST").contains(reason)
-                || (work.resumedFrom() != null && Set.of("MODEL_RATE_LIMIT", "MODEL_RESPONSE_FAILED").contains(reason));
     }
 }

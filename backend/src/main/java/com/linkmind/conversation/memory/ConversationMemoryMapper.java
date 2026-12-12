@@ -139,6 +139,8 @@ public interface ConversationMemoryMapper {
                 (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb))))
               AND NOT EXISTS (SELECT FROM channel_stale_read r WHERE r.operation_id IN
                 (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb))))
+              AND NOT EXISTS (SELECT FROM stale_delivery_preference r WHERE r.operation_id IN
+                (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb))))
               AND NOT EXISTS (SELECT FROM material WHERE NOT conversation_memory_operation_current(operation_id) OR NOT channel_group_memory_current(operation_id))
             """)
     boolean currentOperations(@Param("conversation") UUID conversation, @Param("operations") String operations);

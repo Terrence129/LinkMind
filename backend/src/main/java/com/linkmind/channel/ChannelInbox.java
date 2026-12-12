@@ -30,6 +30,8 @@ public class ChannelInbox {
         String title();
         String id();
         String sender();
+        /** Stable within this connection. Omit when the adapter cannot verify cross-thread identity. */
+        default boolean verifiedSender() { return false; }
         String text();
         String quote();
         OffsetDateTime occurredAt();
@@ -68,6 +70,7 @@ public class ChannelInbox {
         if (!sameBinding(current,observed) || !current.enabled() || current.version()!=observed.version() || cursor<=current.cursor()) return;
         archive.changed(current.ownerId(),thread,id,cursor);
         archive.invalidate(current.ownerId(),thread,id);
+        mapper.cancelChanged(current.ownerId(),thread,id);
         mapper.advance(current.ownerId(),current.version(),cursor);
     }
 
@@ -80,9 +83,11 @@ public class ChannelInbox {
             mapper.advance(current.ownerId(), current.version(), cursor);
             if (link != null && message.text().strip().equals(link.challenge())
                     && "direct".equals(message.kind()) && message.thread().equals(link.challengeThreadId())
-                    && message.sender().equals(message.thread()) && link.expiresAt().isAfter(OffsetDateTime.now())) {
+                    && message.verifiedSender() && !message.sender().isBlank()
+                    && link.expiresAt().isAfter(OffsetDateTime.now())) {
                 mapper.lockOwnerConversations(current.ownerId());
-                mapper.link(current.ownerId(), message.thread());
+                mapper.link(current.ownerId(), message.thread(), message.sender());
+                mapper.clearOwnerRequests(current.ownerId());
                 mapper.changeAccess(current.ownerId());
                 mapper.cancelPending(current.ownerId(), null);
                 mapper.cancelWorkNotices(current.ownerId());
@@ -97,15 +102,16 @@ public class ChannelInbox {
                 var content = json.createObjectNode().put("threadId",message.thread()).put("senderId", message.sender()).put("text", message.text());
                 if (message.quote() != null) content.put("quote", message.quote());
                 UUID id = UUID.randomUUID();
-                boolean ownerMessage = link != null && "direct".equals(selected.kind()) && selected.threadId().equals(link.threadId())
-                        && selected.threadId().equals(message.sender());
+                boolean owner = link != null && message.verifiedSender() && link.identifies(message.sender());
+                boolean privateEntry = owner && "direct".equals(selected.kind()) && selected.threadId().equals(link.threadId());
+                boolean ownerAddressed = owner && "group".equals(selected.kind()) && message.addressed();
                 var grants = mapper.permissions(current.ownerId()).orElseThrow();
-                List<Watch> watches = ownerMessage ? List.of() : mapper.watches(selected.conversationId());
+                List<Watch> watches = privateEntry ? List.of() : mapper.watches(selected.conversationId());
                 var responders = watches.stream().filter(w -> w.replyScope()!=null).toList();
                 // A single reply authority per event. Never merge distinct scopes.
                 Watch reply = responders.size()==1 ? responders.getFirst() : null;
                 Watch primary = reply!=null ? reply : watches.isEmpty() ? null : watches.getFirst();
-                boolean mayRespond = ownerMessage || (message.addressed() &&
+                boolean mayRespond = privateEntry || (message.addressed() &&
                         (watches.isEmpty() ? grants.receiveReplies() : reply!=null));
                 if (!mayRespond && watches.isEmpty()) {
                     mapper.advance(current.ownerId(),current.version(),cursor);
@@ -113,12 +119,12 @@ public class ChannelInbox {
                 }
                 content.put("messageId",message.id());
                 var receipt = mayRespond ? channels.queueChannel(current.ownerId(),
-                        ownerMessage ? sessions.main(current.ownerId()).id() : selected.conversationId(),
+                        privateEntry ? sessions.main(current.ownerId()).id() : selected.conversationId(),
                         new Choice(current.provider(),current.model()),
-                        ownerMessage ? message.text() : json.writeValueAsString(content),id,ownerMessage) : null;
+                        privateEntry ? message.text() : json.writeValueAsString(content),id,privateEntry) : null;
                 mapper.admit(new Inbound(id,current.ownerId(),message.thread(),message.id(),message.sender(),
                         receipt==null ? null : receipt.turnId(),current.version(),message.text(),null,null,null,
-                        null,null,null,null,ownerMessage,primary==null ? null : primary.workId(),primary==null ? null : primary.id()));
+                        null,null,null,null,privateEntry,primary==null ? null : primary.workId(),primary==null ? null : primary.id(),ownerAddressed,null,null));
                 boolean accepted = watches.isEmpty();
                 for (var watch : watches) {
                     mapper.deliver(id,watch.workId(),watch.id());
@@ -132,9 +138,14 @@ public class ChannelInbox {
                     mapper.decide(id,"OBSERVE",null);
                     if (receipt!=null) channels.observeChannelTurn(receipt.turnId());
                 }
-                if (!ownerMessage && receipt!=null && accepted && grants.recordMemory() && "group".equals(selected.kind()))
+                if (accepted && ownerAddressed && receipt!=null && mapper.ownerRequestAllowed(receipt.turnId())) {
+                    // Record the group input once. Only the bound owner turn runs a model.
+                    channels.startOwnerRequest(current.ownerId(),new Choice(current.provider(),current.model()),
+                            receipt.turnId(),id,message.text());
+                }
+                if (!privateEntry && receipt!=null && accepted && grants.recordMemory() && "group".equals(selected.kind()))
                     observeGroup(current.ownerId(),receipt.turnId(),message);
-                if (!ownerMessage && receipt!=null) instructions.refresh(current,selected.conversationId());
+                if (!privateEntry && receipt!=null) instructions.refresh(current,selected.conversationId());
             }
         }
         mapper.advance(current.ownerId(), current.version(), cursor);
@@ -208,7 +219,8 @@ public class ChannelInbox {
         var link = mapper.ownerLink(owner).orElseThrow(ChannelInbox::missing);
         if (Objects.equals(link.threadId(), thread.threadId())) {
             mapper.lockOwnerConversations(owner);
-            mapper.link(owner, null);
+            mapper.link(owner, null, null);
+            mapper.clearOwnerRequests(owner);
             mapper.changeAccess(owner);
             mapper.cancelPending(owner, null);
             mapper.cancelWorkNotices(owner);
@@ -220,7 +232,7 @@ public class ChannelInbox {
         var connection=mapper.lockConnection(owner).orElseThrow(ChannelInbox::missing);
         if (change==null || change.version()!=connection.version() || mapper.permissionsChange(owner,change)!=1)
             throw new ResponseStatusException(HttpStatus.CONFLICT,"连接权限已变化，请核对最新设置");
-        if (resource!=null && mapper.accessChange(owner,resource.id(),resource.history(),resource.observeAll())!=1)
+        if (resource!=null && mapper.accessChange(owner,resource)!=1)
             throw missing();
         mapper.cancelPending(owner,null);
         mapper.cancelWorkNotices(owner);
@@ -276,7 +288,8 @@ public class ChannelInbox {
             return false;
         }
         memory.lockVersion(current.ownerId());
-        if (!mapper.replyMemoryCurrent(item.turnId())) {
+        UUID source = mapper.ownerExecution(item.id()).orElse(item.privateTurnId()==null ? item.turnId() : item.privateTurnId());
+        if (!sameBinding(current,observed) || !mapper.replyMemoryCurrent(source)) {
             mapper.sendState(id, "CANCELLED", null, null);
             return false;
         }

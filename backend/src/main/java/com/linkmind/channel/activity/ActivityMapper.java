@@ -12,8 +12,12 @@ import java.util.UUID;
 public interface ActivityMapper {
     String RECORDS = """
             SELECT id, application, coalesce((SELECT c.label FROM channel_resource r JOIN channel_connection c ON c.id=r.connection_id
-              WHERE r.conversation_id=activity.thread_id), application) AS label, thread_id, thread_title, thread_kind, turn, text, decision, decision_text,
-                   send_state, turn_state, received_at, work_id, work_title, reply_allowed
+              WHERE r.conversation_id=activity.thread_id), application) AS label, thread_id, thread_title, thread_kind, coalesce(origin.turn_id,activity.turn) AS turn, text, decision, decision_text,
+                   send_state, CASE WHEN decision='PRIVATE' THEN
+                       (SELECT t.state FROM channel_event i JOIN conversation_turn t ON t.id=i.private_turn_id
+                        WHERE i.id=activity.id) ELSE coalesce(execution.state,turn_state) END, received_at, work_id, work_title, reply_allowed,
+                   execution.reason, (SELECT count(*) FROM conversation_model_call mc
+                        WHERE mc.turn_id=execution.execution_id AND mc.retry_of IS NOT NULL) AS retries
             FROM (
                 SELECT * FROM assistant_activity_record WHERE owner_id=#{owner}
                 UNION ALL
@@ -27,7 +31,10 @@ public interface ActivityMapper {
                 LEFT JOIN delegated_work w ON w.id=n.work_id
                 LEFT JOIN conversation_turn t ON t.id=n.target_turn
                 WHERE n.owner_id=#{owner}
-            ) activity WHERE owner_id=#{owner}
+            ) activity LEFT JOIN channel_owner_origin origin ON origin.event_id=activity.id AND origin.initial
+            LEFT JOIN LATERAL (SELECT t.state,t.reason,t.id AS execution_id FROM conversation_turn t
+                WHERE t.id=coalesce(origin.turn_id,activity.turn)) execution ON true
+            WHERE owner_id=#{owner}
             """;
 
     @Select("<script>" + RECORDS + """
@@ -68,7 +75,7 @@ public interface ActivityMapper {
 
     record Entry(UUID id, String application,String label, UUID threadId, String threadTitle, String threadKind, UUID turn, String text,
                  String decision, String decisionText, String sendState, String turnState, OffsetDateTime receivedAt,
-                 UUID workId, String workTitle, boolean replyAllowed) {}
+                 UUID workId, String workTitle, boolean replyAllowed, String reason, int retries) {}
     @Select("SELECT DISTINCT application, label FROM channel_connection WHERE owner_id=#{owner} ORDER BY application,label")
     List<App> applications(String owner);
     record App(String application,String label) {}

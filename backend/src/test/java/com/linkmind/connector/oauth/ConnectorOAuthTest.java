@@ -71,6 +71,7 @@ class ConnectorOAuthTest {
                             {"resource":"https://tools.example/mcp","authorization_servers":["https://login.example/users"],
                              "scopes_supported":["tasks.read","tasks.write"]}
                             """);
+                case "https://login.example/users/.well-known/openid-configuration":
                 case "https://login.example/.well-known/oauth-authorization-server/users":
                     return ok("""
                             {"issuer":"%s","authorization_endpoint":"https://login.example/authorize",
@@ -243,6 +244,26 @@ class ConnectorOAuthTest {
         assertThrows(IllegalArgumentException.class,()->oauth.finish("a",state,"code+with spaces",ISSUER));
         assertThrows(IllegalArgumentException.class,()->oauth.token("a",REF));
         assertEquals(1,http.exchanges);
+    }
+
+    @Test void pinnedOidcClientBindsIssuerAndRequestsAllConfiguredScopes(@TempDir Path temp) throws IOException {
+        var path=temp.resolve("oauth.json");
+        Files.writeString(path, """
+                [{"endpoint":"https://tools.example/mcp","issuer":"https://login.example/users",
+                  "discovery":"oidc","clientId":"private","clientSecret":"private-value",
+                  "method":"client_secret_post","scope":"read compose modify filters"}]
+                """);
+        http.challenge="Bearer resource_metadata=\"https://unrelated.example/meta\"";
+        var oauth=client(path.toString());
+        http.mismatchedIssuer=true;
+        assertThrows(IllegalArgumentException.class,()->oauth.start("a",URL,REF));
+        http.mismatchedIssuer=false;
+        var query=fields(URI.create(oauth.start("a",URL,REF)).getRawQuery());
+        assertEquals("read compose modify filters",query.get("scope"));
+        assertFalse(query.containsKey("client_secret"));
+        assertEquals(0,http.registrations);
+        assertEquals(REF,oauth.finish("a",query.get("state"),"code+with spaces",ISSUER));
+        assertNull(http.authorization);
     }
 
     @Test void pinnedClientSecretOnlyReachesTokenEndpoint(@TempDir Path temp) throws IOException {

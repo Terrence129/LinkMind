@@ -43,7 +43,21 @@ class ConnectorTransportTest {
         base = "http://127.0.0.1:" + server.getAddress().getPort();
         server.start();
         http = new ConnectorHttp(base);
-        transport = new ConnectorTransport(http);
+        transport = new ConnectorTransport(http, java.util.Set.of());
+    }
+
+    @Test void unsupportedFormNeverBecomesAOneTimeApproval() {
+        String form = """
+                {"requestState":"opaque","inputRequests":{"approval_choice":{"method":"elicitation/create",
+                 "params":{"mode":"form","message":"Review this operation","requestedSchema":{
+                  "type":"object","required":["approval_choice"],"properties":{
+                  "approval_choice":{"type":"string","title":"Allow once?","enum":["ALLOW_ONCE","DENY_ONCE"]}}}}}}}
+                """;
+        assertEquals("opaque",McpApproval.parse(JSON.readTree(form)).form().state());
+        for (var bad : List.of(form.replace("ALLOW_ONCE","ALLOW_TOOL_ALWAYS"),
+                form.replace("form","url"),form.replace("opaque",""),form.replace("elicitation/create","other"))) {
+            assertNull(McpApproval.parse(JSON.readTree(bad)).form());
+        }
     }
 
     @AfterEach
@@ -165,6 +179,48 @@ class ConnectorTransportTest {
         assertThrows(IllegalStateException.class, () -> transport.call(base + "/mcp", "secret-101", null,
                 tools.getFirst(), args, () -> { throw new IllegalStateException("too late"); }));
         assertEquals(1, calls.get());
+    }
+
+    @Test
+    void scopedStatelessCacheRespectsZeroTtlCredentialsVersionAndFreshReview() {
+        var lists=new AtomicInteger();
+        var ttl=new AtomicInteger(10000);
+        String endpoint=base+"/stateless";
+        var client=new ConnectorTransport(http,java.util.Set.of(endpoint));
+        server.createContext("/stateless", exchange -> {
+            var req=JSON.readTree(exchange.getRequestBody().readAllBytes());
+            var result=JSON.createObjectNode().put("ttlMs",ttl.get()).put("cacheScope","private");
+            switch (req.path("method").asString()) {
+                case "server/discover" -> {}
+                case "tools/list" -> {
+                    lists.incrementAndGet();
+                    var tool=result.putArray("tools").addObject().put("name","read");
+                    tool.putObject("inputSchema").put("type","object");
+                    tool.putObject("annotations").put("readOnlyHint",true);
+                }
+                case "tools/call" -> {
+                    calls.incrementAndGet();
+                    result.putArray("content").addObject().put("type","text").put("text","ok");
+                }
+                default -> throw new AssertionError();
+            }
+            reply(exchange,200,rpc(req.path("id").asInt(),result.toString()));
+        });
+        var expected=new Tool("read","",JSON.createObjectNode().put("type","object"),true);
+        java.util.function.BiConsumer<String,String> read=(token,revision)->client.callScoped(
+                endpoint,token,null,expected,JSON.createObjectNode(),null,()->{},revision);
+        read.accept("secret-A","A:1");
+        read.accept("secret-A","A:1");
+        assertEquals(1,lists.get());
+        read.accept("secret-A","B:1");
+        read.accept("secret-B","B:1");
+        assertEquals(3,lists.get());
+        ttl.set(0);
+        read.accept("secret-A","A:2");
+        read.accept("secret-A","A:2");
+        client.call(endpoint,"secret-A",null,expected,JSON.createObjectNode());
+        assertEquals(6,lists.get());
+        assertEquals(7,calls.get());
     }
 
     @Test

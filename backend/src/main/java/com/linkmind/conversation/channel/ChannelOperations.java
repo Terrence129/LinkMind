@@ -80,7 +80,7 @@ public class ChannelOperations {
             try {
                 var fresh=archives.resolve(work.owner(),work.conversationId(),works.entry(work.conversationId()),args);
                 if (!fresh.binding().equals(grant.binding()) || !java.util.Objects.equals(fresh.resource(),grant.resource()) || fresh.connection().version()!=grant.connection().version()
-                        || !java.util.Objects.equals(fresh.watch(),grant.watch()) || !fresh.query().equals(grant.query()))
+                        || !java.util.Objects.equals(fresh.watch(),grant.watch()) || !java.util.Objects.equals(fresh.progress(),grant.progress()) || !fresh.query().equals(grant.query()))
                     denial="TOOL_ACCESS_CHANGED";
             } catch (IllegalArgumentException | java.util.NoSuchElementException revoked) {
                 denial="TOOL_ACCESS_CHANGED";
@@ -100,13 +100,13 @@ public class ChannelOperations {
         guard.lockToolScope(work);
         var row = mapper.findTool(work.turnId(), callId).orElseThrow();
         if (!"PROPOSED".equals(row.state())) return journal.progress(row);
+        String decision = args.path("decision").asString("");
         String reason = guard.toolDenial(work, step, row, stop.get(), false, () -> true);
         boolean internal = notices.internal(work.turnId());
         if (reason == null && (connection.isEmpty() || !guard.externalInputCurrent(work) || !guard.callInputsCurrent(work,step)))
             reason = "EXTERNAL_ACCESS_CHANGED";
         if (reason != null) return journal.settle(row, new Outcome("SKIPPED", reason, null));
 
-        String decision = args.path("decision").asString("");
         String text = args.path("text").isString() ? args.path("text").asString() : null;
         boolean valid = args.isObject() && args.size() == 2 && switch (decision) {
             case "ASK" -> Session.validText(text, 2000);
@@ -117,11 +117,16 @@ public class ChannelOperations {
             case "IGNORE" -> args.path("text").isNull();
             default -> false;
         };
-        if (!valid) return journal.settle(row, new Outcome("SKIPPED", "TOOL_ARGUMENTS", null));
+        if (!valid) return journal.settle(row, new Outcome("SKIPPED","TOOL_ARGUMENTS",null));
         boolean nativeReply=Set.of("QUOTE","MENTION","QUOTE_AND_MENTION").contains(decision);
         var inbound=internal ? null : channel.turn(work.turnId()).orElseThrow();
-        int changed = internal ? notices.finish(work.turnId(),"ASK".equals(decision) ? "QUESTION" : "SKIPPED",text,null)
-                : channel.decide(inbound.id(), nativeReply ? "REPLY" : decision, text);
+        int changed;
+        if (internal) {
+            changed = notices.finish(work.turnId(),"ASK".equals(decision) ? "QUESTION" : "SKIPPED",text,null);
+        } else {
+            if (nativeReply) text = channelTools.format(connection.orElseThrow().application()).render(text,2000);
+            changed = channel.decide(inbound.id(),nativeReply ? "REPLY" : decision,text);
+        }
         if (nativeReply && changed==1) channel.setStyle(inbound.id(),decision);
         if (changed == 0) {
             return journal.settle(row, new Outcome("SKIPPED", "EXTERNAL_ALREADY_DECIDED", null));

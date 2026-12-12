@@ -49,9 +49,10 @@ class ChannelController {
         String owner = owner(request);
         var selected=endpoint(owner);
         String directoryStatus = selected.map(e -> e.refresh(owner)).orElse("UNCONFIGURED");
-        String linked = mapper.ownerLink(owner).map(ChannelMapper.OwnerLink::threadId).orElse(null);
+        var link = mapper.ownerLink(owner).filter(l -> l.subjectId()!=null);
+        String linked = link.map(ChannelMapper.OwnerLink::threadId).orElse(null);
         return new View(mapper.connection(owner).map(ChannelMapper.Connection::ownUsername).orElse(null),mapper.permissions(owner).orElse(null),mapper.overrides(owner),selected.map(e -> e.status(owner)).orElse("UNCONFIGURED"), mapper.connection(owner).map(ChannelMapper.Connection::enabled).orElse(false),
-                directoryStatus, mapper.threads(owner).stream().map(thread -> new ThreadView(thread.conversationId(),
+                directoryStatus, link.map(ChannelMapper.OwnerLink::subjectId).orElse(null), mapper.threads(owner).stream().map(thread -> new ThreadView(thread.conversationId(),
                         thread.title(), thread.kind(), thread.guidance(), thread.threadId().equals(linked))).toList());
     }
 
@@ -179,7 +180,7 @@ class ChannelController {
         return owner;
     }
 
-    record View(String account,ChannelMapper.Permissions permissions,List<ChannelMapper.Access> overrides,String status, boolean enabled, String directoryStatus, List<ThreadView> threads) {}
+    record View(String account,ChannelMapper.Permissions permissions,List<ChannelMapper.Access> overrides,String status, boolean enabled, String directoryStatus, String ownerSubject, List<ThreadView> threads) {}
     record ThreadView(UUID id, String title, String kind, String guidance, boolean ownerLinked) {}
     record WatchChange(long version, String replyScope) {}
     record Text(String text) {}
