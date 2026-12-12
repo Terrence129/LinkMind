@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Replay WeChat with synthetic people and messages against a packaged LinkMind backend."""
+import hashlib
 import http.cookiejar
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from secrets import token_hex
-from threading import Thread
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Thread
 import time
 from urllib.parse import urlsplit, parse_qs, urlencode
 from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler, Request
@@ -22,11 +25,20 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 from conversation_model_fixture import Handler, Replay
 
+live = "--terra" in sys.argv or "--flash" in sys.argv
+terra = "--terra" in sys.argv
+if live and ("--channel" not in sys.argv or ("--flash" in sys.argv and terra)):
+    raise SystemExit("Choose --channel with a single live model")
+prefix = "model-check-" if live else "replay-"
+choice = dict(provider="OpenAI",model="gpt-6.1-terra") if terra else (
+    dict(provider="DeepSeek",model="deepseek-flash") if live else dict(provider="fixture",model="wechat-check"))
 account = "synthetic-" + str(uuid4())
 account_status = dict(id=account, ownUsername="assistant", authenticated=True, connection="online")
 path_prefix = "/v1/accounts/" + account
 inbox = []
 messages = {}
+history_started = Event()
+history_release = Event()
 receipts = {}
 sends = []
 friends = {"friend"}
@@ -38,7 +50,7 @@ def page(items, cursor=None):
 
 def event(thread, ident, text, *, sender=None, mention=False, every=False, origin="live", direction="incoming"):
     cursor = str(len(inbox) + 1)
-    messages[ident] = dict(id=ident, threadId=thread, body=text, direction=direction, type=1,
+    messages[ident] = dict(id=ident, serverId="90001", threadId=thread, body=text, direction=direction, type=1,
                            senderId=sender or thread, createdAt=datetime.now(timezone.utc).isoformat(),
                            mentions=dict(state="known", self=mention, all=every))
     inbox.append(dict(cursor=cursor, kind="message.committed",
@@ -81,6 +93,33 @@ class Sidecar(Handler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
+        if (route == "messages" and not ident) or (route == "threads" and ident.endswith("/messages")):
+            thread = None if route == "messages" else ident.split("/")[0]
+            needle = query.get("search",[""])[0]
+            if needle == "race-token":
+                history_started.set()
+                assert history_release.wait(5), "settings update stalled during history I/O"
+            rows = [row for row in reversed(list(messages.values())) if (not thread or row["threadId"]==thread)
+                    and needle in row["body"]]
+            start = int(query.get("cursor",["0"])[0])
+            end = start + int(query["limit"][0])
+            return self.send_json(page(rows[start:end], str(end) if end < len(rows) else None))
+        if route == "groups" and "/members" in ident:
+            group, _, member = ident.partition("/members")
+            person = dict(id="wang", mentionName="小王", displayName="私人备注")
+            if not member:
+                return self.send_json(page([person]))
+            return self.send_json(dict(groupId=group,state="present" if member=="/wang" else "absent",member=person))
+        if route=="messages" and ident=="old-1/media":
+            return self.send_json(dict(items=[dict(accountId=account,messageId="old-1",id="doc",filename="minutes.txt",
+                                         state="available",kind="file",contentType="text/plain")]))
+        if route=="media" and ident=="doc/content":
+            self.send_response(200)
+            self.send_header("Content-Type","text/plain")
+            self.send_header("Content-Length","4910")
+            self.end_headers()
+            self.wfile.write(("minutes"*700+"final note").encode())
+            return
         if route == "contacts" and not ident:
             return self.send_json(page([dict(id=person, relation="friend", blocked=False) for person in friends]
                                        + [dict(id="blocked", relation="friend", blocked=True)]))
@@ -90,7 +129,7 @@ class Sidecar(Handler):
             return self.send_json(page([dict(id=peer, kind="direct", displayName=name)
                                         for peer, name in direct_catalogue.items()]))
         if route == "threads":
-            return self.send_json(dict(id=ident, kind="group" if ident.startswith("group") else "direct", displayName=ident))
+            return self.send_json(dict(id=ident, readStateVersion="unread-v1", kind="group" if ident.startswith("group") else "direct", displayName=ident))
         if route == "groups" and not ident:
             groups = [dict(id=peer, displayName=name, isInGroup=None) for peer, name in group_catalogue.items()]
             return self.send_json(page(groups[1:]) if query.get("cursor") == ["second+page"]
@@ -105,6 +144,32 @@ class Sidecar(Handler):
         return self.send_json({}, 404)
 
     def do_POST(self):
+        if self.path == path_prefix+"/uploads":
+            if not self.control_allowed(): return
+            data=self.rfile.read(int(self.headers["Content-Length"]))
+            assert b'filename="minutes.txt"' in data and b"meeting minutes" in data
+            return self.send_json(dict(id="verified-file",name="minutes.txt",byteLength=15,
+                sha256=hashlib.sha256(b"meeting minutes").hexdigest()),201)
+        if self.path==path_prefix+"/threads/group-a/read-state":
+            if not self.control_allowed(): return
+            item=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert item==dict(expectedVersion="unread-v1")
+            sends.append(item)
+            return self.send_json(dict(threadId="group-a",readScope="thread",version="v2",phoneReceiptSent=False))
+        if self.path in [path_prefix+"/forwards",path_prefix+"/messages/out-1/recall"]:
+            if not self.control_allowed(): return
+            item=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            sends.append(item)
+            forward="destination" in item
+            partial=forward and item["mode"]=="separate"
+            if forward:
+                steps=[dict(index=i,state="failed" if partial and i==1 else "accepted",sourceMessageIds=[mid],
+                            serverId=None if partial and i==1 else "receipt-"+str(i)) for i,mid in enumerate(item["messageIds"])]
+                proof=dict(**item,partial=partial,items=steps,remoteOutcome="partial" if partial else "accepted")
+            else:
+                proof=dict(threadId="group-a",messageId="out-1",serverId=item["serverId"],remoteOutcome="confirmed")
+            return self.send_json(dict(id=str(uuid4()),accountId=account,state="failed" if partial else "succeeded",
+                result=proof,kind="message_forward" if forward else "message_recall"),202)
         if self.path != path_prefix + "/sends":
             return super().do_POST()
         if not self.control_allowed():
@@ -112,12 +177,15 @@ class Sidecar(Handler):
         item = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         key = self.headers["Idempotency-Key"]
         sends.append(item)
-        if item["text"] == "uncertain":
+        if item.get("text") == "uncertain":
             self.close_connection = True
             return
         data = dict(id="send-" + key, state="accepted", destination=item["threadId"], serverId="receipt-" + key)
+        if item.get("kind") == "file":
+            data = dict(id="send-" + key, accountId=account, state="accepted", threadId=item["threadId"],
+                        serverMessageId="receipt-" + key)
         receipts[key] = data
-        if item["text"] == "recover after lost HTTP receipt":
+        if item.get("text") == "recover after lost HTTP receipt":
             self.close_connection = True
         else:
             self.send_json(data, 202)
@@ -135,7 +203,7 @@ def wait(action, explanation, seconds=22):
     raise AssertionError(explanation)
 
 def run(backend, fixture, web):
-    username = f"replay-{test_namespace}-a"
+    username = f"{prefix}{test_namespace}-a"
     web_origin = f"http://127.0.0.1:{web}"
     origin = f"http://127.0.0.1:{backend}"
     opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(http.cookiejar.CookieJar()))
@@ -149,11 +217,11 @@ def run(backend, fixture, web):
     wait(lambda: req("/api/health"), "Backend failed startup")
     req("/api/session", {"username": username, "password": password_a})
     try:
-        req("/api/wechat/enable", {"provider": "fixture", "model": "wechat-check"})
+        req("/api/wechat/enable", choice)
         raise AssertionError("Unauthorized owner could enable")
     except HTTPError as e:
         assert e.code == 503
-    req("/api/session", {"username": f"replay-{test_namespace}-b", "password": password_b})
+    req("/api/session", {"username": f"{prefix}{test_namespace}-b", "password": password_b})
 
     def directory():
         view = req("/api/wechat")
@@ -175,7 +243,7 @@ def run(backend, fixture, web):
          "a removed group remained available")
     assert not req("/control/records", side=True) and not sends
     print("Passed read-only directory discovery, pagination, rename, removal and pre-enable display", flush=True)
-    req("/api/wechat/enable", {"provider": "fixture", "model": "wechat-check"})
+    req("/api/wechat/enable", choice)
 
     def plan(match, actions, gate=None):
         if gate: actions[0]["gate"] = gate
@@ -184,9 +252,9 @@ def run(backend, fixture, web):
     def reply(match, text, gate=None, *, include=()):
         plan([match, *include], [{"text": text}, {"finish": "stop"}], gate)
 
-    def tool(match, name, arguments, *, include=()):
+    def tool(match, name, arguments, *, include=(), call=None):
         plan([match, *include], [{"event": {"choices": [{"index": 0, "delta": {"tool_calls": [{
-            "index": 0, "id": name, "type": "function", "function": {
+            "index": 0, "id": call or name, "type": "function", "function": {
                 "name": name, "arguments": json.dumps(arguments)}}]}, "finish_reason": "tool_calls"}]}}])
 
     def wechat_thread(title):
@@ -217,12 +285,219 @@ def run(backend, fixture, web):
 
     web_chat = req("/api/conversations", {})["id"]
     def web_turn(question, conversation=web_chat):
-        submission = {"clientMessageId": str(uuid4()), "text": question, "provider": "fixture", "model": "wechat-check"}
+        submission = {"clientMessageId": str(uuid4()), "text": question, **choice}
+        if live: submission["reasoningEffort"] = "high" if terra else "low"
         turn = req(f"/api/conversations/{conversation}/turns", submission)["turnId"]
         def completed():
             result = req("/api/turns/" + turn)
+            if result["turn"]["state"] not in ("RUNNING","QUEUED","COMPLETED"):
+                raise AssertionError((result["turn"],result["tools"]))
             return result if result["turn"]["state"] == "COMPLETED" else None
-        return wait(completed, "ordinary Web turn failed")
+        return wait(completed, "ordinary Web turn failed", 165 if live else 25)
+
+    if "--channel" in sys.argv:
+        main = req("/api/conversations/main", {})["id"]
+        target = available["group-a"]["id"]
+        peer = available["friend"]["id"]
+        path = "/api/channel/notices"
+        access = req("/api/channel")["permissions"]
+        assert not access["archiveRead"] and not access["directSend"]
+        def grant(**changes):
+            nonlocal access
+            access = req("/api/channel/permissions", access | changes)["permissions"]
+        def read(**extra):
+            return dict(kind="MESSAGES", thread="group-a", message=None, offset=0, cursor=None, search=None) | extra
+        def approve(row):
+            return req(path+"/"+row["id"],dict(action="APPROVE",version=row["version"]))
+        def current(row, state):
+            def check():
+                result=req(path+"/"+row["id"])
+                if result["state"] in ("CANCELLED","FAILED") and state!=result["state"]:
+                    raise AssertionError(result)
+                return result if result["state"]==state else None
+            return wait(check,"missing "+state,95 if live else 22)
+        def history(i,thread,body,author="wang"):
+            messages[i]=dict(id=i,threadId=thread,body=body,senderId=author,serverId="9876543210123456789"+i[-1],
+                             direction="outgoing" if author=="assistant" else "incoming",type=1,
+                             createdAt=datetime.now(timezone.utc).isoformat(),mentions=dict(state="known",self=False,all=False))
+        code=token_hex(4)
+        history("old-1","departed","archived original")
+        history("out-1","group-a","previous reminder","assistant")
+        history("promise-7","group-a","周五可以交付。核对码 "+code)
+        grant(archiveRead=True,receiveReplies=False,recordMemory=False)
+        if live:
+            if terra:
+                result=web_turn("帮我查已保存的会话 group-a（threadId 就是 group-a）中最近一条消息的核对码。只回复这个码，不发消息。",main)
+                assert code in result["replies"][-1]["text"],result["replies"]
+                assert result["turn"]["reasoningEffort"]=="high"
+            else:
+                result=web_turn("查一下 group-a 群最近提到周五交付的那条原话，引用它并原生 @ 发言人，问问交付有无风险。请先提交这条发送请求让我审核，不要直接发。",main)
+                rows=req(path+"?main="+main)
+                assert rows and rows[0]["state"]=="REVIEW" and rows[0]["target"]==target, result
+                opts=json.loads(rows[0]["composition"])
+                assert opts["replyTo"]=="promise-7" and opts["mentions"]==["wang"],opts
+            assert not sends and any(t["tool"]=="read_channel" and t["state"]=="SUCCEEDED" for t in result["tools"])
+            print("Passed",result["turn"],[(t["tool"],t["state"]) for t in result["tools"]])
+            if not terra:
+                approve(rows[0])
+                current(rows[0],"ACCEPTED")
+                assert len(sends)==1 and sends[0]["quote"]["messageId"]=="promise-7" and sends[0]["mentions"]["userIds"]==["wang"]
+                print("Passed reviewed native quote + mention",sends[0])
+            return
+        for n in range(25): history("more-"+str(n),"group-b","page "+str(n))
+        history("long-2","group-b","a"*9000+"tail-end")
+        read_ids=[]
+        def query(args):
+            prompt=str(uuid4())
+            tool(prompt,"read_channel",args)
+            reply(prompt,"checked")
+            result=web_turn(prompt,main)
+            assert result["tools"][0]["state"]=="SUCCEEDED",result
+            op=result["tools"][0]["operationId"]
+            read_ids.append(op)
+            assert result["tools"][0].get("receipt") is None
+            source=req("/api/channel/sources/"+op)
+            assert source==prior_receipt(prompt,"read_channel")
+            return source
+        assert [m["id"] for m in query(read(author="wang",**{"from":"2000-01-01T00:00:00Z"}))["items"]]==["promise-7"]
+        first=query(read(thread="group-b"))
+        assert first["more"] and len(first["items"])==20 and first["items"][0]["truncated"],first
+        assert len(query(read(thread="group-b",cursor=first["nextCursor"]))["items"])==6
+        detail=read(thread="group-b",kind="MESSAGE",message="long-2")
+        assert "tail-end" in query(detail | dict(offset=query(detail)["nextOffset"]))["fragment"]
+        assert query(read(thread=None,search="archived"))["items"][0]["threadId"]=="departed"
+        assert query(read(kind="MEMBERS"))["items"][0]["id"]=="wang"
+        grant(mediaRead=True)
+        media=read(thread="departed",kind="MEDIA",message="old-1")
+        assert "final note" in query(media | dict(offset=query(media)["nextOffset"]))["assets"][0]["text"]
+        assert not sends and not activities("group-a")
+        print("Passed old/ordinary messages, former groups, pagination, long details, directory and no receipt side effects")
+        def propose(target_id,material,*,reply_id=None,mentions=None,review=True,action=None):
+            prompt=str(uuid4())
+            if reply_id or action:
+                tool(prompt,"read_channel",read())
+            name="propose_channel_action" if action else "propose_message"
+            tool(prompt,name,dict(target=target_id,**(action or dict(mode="EXACT",material=material,replyTo=reply_id,
+                                                                       mentions=mentions or [],review=review))))
+            reply(prompt,"queued")
+            result=web_turn(prompt,main)
+            assert result["tools"][-1]["state"]=="SUCCEEDED",result["tools"]
+            return req(path+"?main="+main)[0]
+        text="🙂 @小王"+chr(0x2005)+"交付有风险吗？"
+        row=propose(target,text,reply_id="promise-7",mentions=["wang"])
+        assert row["state"]=="REVIEW" and not sends
+        reply("交付有风险吗",text)
+        approve(row)
+        current(row,"ACCEPTED")
+        assert sends[-1]==dict(threadId="group-a",text=text,quote=dict(messageId="promise-7",serverId=messages["promise-7"]["serverId"]),
+                              mentions=dict(userIds=["wang"],positions=[dict(index=0,start=3,end=7)])),sends
+        grant(directSend=True)
+        reply("direct literal","direct literal",include=("approvedMaterial",))
+        direct=propose(peer,"direct literal",review=False)
+        current(direct,"ACCEPTED")
+        assert sends[-1]==dict(threadId="friend",text="direct literal")
+        print("Passed owner review, exact UTF-16 native mention and quote, granted direct contact delivery")
+        for kind,source,dest in [("COMBINE","promise-7",peer),("RECALL","out-1",target)]:
+            row=propose(dest,kind,action=dict(kind=kind,sourceThread="group-a",messageIds=[source],value=None,title=None))
+            assert row["state"]=="REVIEW"
+            approve(row)
+            current(row,"ACCEPTED")
+        assert sends[-2]["mode"]=="combine" and sends[-1]["serverId"]==messages["out-1"]["serverId"]
+        row=propose(target,"cancelled by recall",reply_id="promise-7")
+        messages["promise-7"]["recall"]=dict(recalled=True)
+        reply("cancelled by recall","cancelled by recall")
+        approve(row)
+        current(row,"FAILED")
+        assert len(sends)==4
+        assert query(read(kind="MESSAGE",message="promise-7"))["unavailable"]
+        boundary="attachment-test"
+        payload=('--attachment-test\r\nContent-Disposition: form-data; name="file"; filename="minutes.txt"\r\n'
+                 'Content-Type: text/plain\r\n\r\nmeeting minutes\r\n--attachment-test--\r\n').encode()
+        upload=Request(origin+"/api/wechat/uploads?connection="+access["connection"],payload,
+                {"Content-Type":"multipart/form-data; boundary="+boundary,"Origin":web_origin})
+        with opener.open(upload,timeout=5) as response:
+            staged=json.load(response)
+        assert staged["bytes"]==15 and staged["filename"]=="minutes.txt"
+        upload_notice=propose(peer,"FILE",action=dict(kind="FILE",sourceThread=None,messageIds=[],value=staged["id"],title=None))
+        assert upload_notice["state"]=="REVIEW" and len(sends)==4
+        approve(upload_notice)
+        current(upload_notice,"ACCEPTED")
+        assert sends[-1]==dict(kind="file",threadId="friend",sourceId="verified-file")
+        mark=propose(target,"MARK_READ",action=dict(kind="MARK_READ",sourceThread=None,messageIds=[],value="unread-v1",title=None))
+        approve(mark)
+        assert json.loads(current(mark,"ACCEPTED")["composition"])["evidence"]==dict(localRead=True,phoneReceipt=False)
+        history("again-1","group-a","first forwarded text")
+        history("again-2","group-a","second forwarded text")
+        multi=propose(peer,"FORWARD",action=dict(kind="FORWARD",sourceThread="group-a",messageIds=["again-1","again-2"],value=None,title=None))
+        approve(multi)
+        proof=json.loads(current(multi,"UNKNOWN")["composition"])["evidence"]
+        assert proof["partial"] and [i["state"] for i in proof["items"]]==["accepted","failed"]
+
+        # Block the upstream response until the owner has withdrawn access.
+        secret="race-token/" + token_hex(8)
+        history("race-4","group-a",secret)
+        prompt=str(uuid4())
+        tool(prompt,"read_channel",read(search="race-token"))
+        reply(prompt,"stopped")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending=pool.submit(web_turn,prompt,main)
+            try:
+                assert history_started.wait(12), "history read never started"
+                grant(archiveRead=False,directSend=False,receiveReplies=True,mediaRead=False)
+            finally:
+                history_release.set()
+            stopped=pending.result(timeout=30)
+        assert stopped["tools"][0]["state"]=="SKIPPED",stopped["tools"]
+        assert secret not in json.dumps(stopped) and secret not in json.dumps(req("/control/records",side=True))
+        print("Passed revocation while upstream history request in flight")
+        try:
+            req("/api/channel/sources/"+read_ids[0])
+            raise AssertionError("revoked history still returned")
+        except HTTPError as e:
+            assert e.code==410
+        reply("revoked check","no history")
+        web_turn("revoked check",main)
+        last=req("/control/records",side=True)[-1]["request"]
+        assert code not in json.dumps(last) and "read_channel" not in [t["function"]["name"] for t in last["tools"]]
+        print("Passed combined forwarding, recall, protected attachment uploads and revoked read access")
+        tool("ask-reply","decide_reply",dict(decision="QUOTE_AND_MENTION",text="收到"))
+        event("group-a","ask-1","ask-reply",mention=True,sender="wang")
+        wait(lambda: item("group-a","ask-reply",sendState="ACCEPTED"),"native original reply")
+        assert sends[-1]==dict(threadId="group-a",text="收到",quote=dict(messageId="ask-1",serverId="90001"),
+                               mentions=dict(userIds=["wang"]))
+        def subscribe(label):
+            prompt="Watch discussion "+label
+            goal="Keep tracking "+label
+            tool(prompt,"accept_work",dict(title=label,goal=goal))
+            reply(prompt,"started "+label,include=("workId",))
+            tool(goal,"wait_for_work_input",dict(question=None,eventKey="channel"))
+            web_turn(prompt,main)
+            work=wait(lambda:next((w for w in req("/api/conversations/"+main+"/work?openOnly=true")
+                     if w["title"]==label and w["state"]=="WAITING"),None),"waiting for "+label)
+            req("/api/channel/work/"+work["id"]+"/sources/"+target,dict(version=work["version"],replyScope=None),method="PUT")
+            return work["id"]
+        access=req("/api/channel/resource-access",dict(permissions=access,access=dict(id=target,history=True,observeAll=True)))["permissions"]
+        assert query(read())["items"]
+        prompt="check unrelated conversation"
+        tool(prompt,"read_channel",read(thread="group-b"))
+        reply(prompt,"denied")
+        assert web_turn(prompt,main)["tools"][0]["state"]=="SKIPPED"
+        jobs=[subscribe("project-"+label) for label in ["alpha","beta"]]
+        for title in ["alpha","beta"]:
+            tool("unaddressed update","report_work_update",dict(text="observed "+title),include=("Keep tracking project-"+title,))
+        event("group-a","observed-1","unaddressed update",sender="wang")
+        event("group-a","observed-1","unaddressed update",sender="wang")
+        for job in jobs:
+            wait(lambda:any(d["text"].startswith("observed ") for d in req("/api/work/"+job)["deliveries"]), "missing fanout")
+            records=req("/api/activity/records?work="+job)["entries"]
+            assert sum(r["text"]=="unaddressed update" and r["decision"]=="OBSERVE" for r in records)==1,records
+        assert len(sends)==8
+        if "--browser" in sys.argv:
+            subprocess.run(["node","../scripts/replay-notice-ui.mjs"],cwd=ROOT/"frontend",check=True,
+                    env=os.environ | dict(NOTICE_WEB=str(web),NOTICE_OWNER=f"{prefix}{test_namespace}-b",
+                                          NOTICE_PASSWORD=password_b,NOTICE_ID="settings",LINKMIND_HTTP_PORT=str(backend)))
+        print("Passed original native reply, scoped history and two independent subscribers with one unmentioned input")
+        return
 
     if "--notices" in sys.argv:
         main = req("/api/conversations/main", {})["id"]
@@ -234,8 +509,8 @@ def run(backend, fixture, web):
         private = str(uuid4())
         def propose(mode, material):
             prompt = "private " + private + " " + str(uuid4())
-            tool(prompt, "find_wechat_groups", {"query":"group-a", "offset":0})
-            tool(prompt, "propose_wechat_notice", {"target":target,"mode":mode,"material":material}, include=(target,))
+            tool(prompt, "find_conversations", {"query":"group-a", "offset":0})
+            tool(prompt, "propose_message", {"target":target,"mode":mode,"material":material}, include=(target,))
             reply(prompt, "Review privately", include=("noticeId",))
             result = web_turn(prompt, main)
             assert len(result["tools"]) == 2, result["tools"]
@@ -266,11 +541,11 @@ def run(backend, fixture, web):
         status(exact,"FAILED")
         assert len(sends)==1
         send = propose("SEND","four PM update")
-        tool("four PM update","decide_wechat_message",{"decision":"ASK","text":"Which meeting?"})
+        tool("four PM update","decide_reply",{"decision":"ASK","text":"Which meeting?"})
         reply("design review","recover after lost HTTP receipt",include=("local meeting question","four PM update"))
         if "--browser" in sys.argv:
             subprocess.run(["node",str(ROOT/"scripts/replay-notice-ui.mjs")],cwd=ROOT/"frontend",check=True,
-                    env=os.environ | dict(NOTICE_WEB=str(web),NOTICE_OWNER=f"replay-{test_namespace}-b",
+                    env=os.environ | dict(NOTICE_WEB=str(web),NOTICE_OWNER=f"{prefix}{test_namespace}-b",
                                           NOTICE_PASSWORD=password_b,NOTICE_ID=send["id"],LINKMIND_HTTP_PORT=str(backend)))
         else:
             review(send)
@@ -319,7 +594,7 @@ def run(backend, fixture, web):
         work_id = w["id"]
         w = req(f"/api/wechat/work/{work_id}/sources/{target}",{"version":w["version"],"replyScope":"Public release times"},method="PUT")
         directive = "Announce public release time"
-        tool(directive,"propose_wechat_notice",{"target":target,"mode":"SEND","material":"Release at 17:00"})
+        tool(directive,"propose_message",{"target":target,"mode":"SEND","material":"Release at 17:00"})
         tool(directive,"wait_for_work_input",{"question":None,"eventKey":"delivery"},include=("noticeId",))
         req(f"/api/work/{work_id}/reply",{"operationId":str(uuid4()),"version":w["version"],"text":directive})
         wait(lambda: worker()["state"]=="WAITING","worker did not wait for delivery")
@@ -390,7 +665,7 @@ def run(backend, fixture, web):
     assert len(payloads) == 4, len(payloads)
     assert identity_fact not in payloads[0]
     assert {t["function"]["name"] for t in records[0]["request"]["tools"]} == {
-        "get_agent_profile", "decide_wechat_message"}
+        "get_agent_profile", "decide_reply"}
     profile = next(json.loads(message["content"])["receipt"]
                    for message in records[1]["request"]["messages"] if message["role"] == "tool")
     assert profile["section"] == "identity" and identity_fact in profile["content"]
@@ -402,7 +677,7 @@ def run(backend, fixture, web):
     assert len(sends) == 3
     print("Passed on-demand Profile, ordinary reply, group-mention filtering, isolation and deduplication", flush=True)
 
-    tool("request decision", "decide_wechat_message", dict(decision="ASK", text="Ask owner privately"))
+    tool("request decision", "decide_reply", dict(decision="ASK", text="Ask owner privately"))
     event("group-a", "g-question", "request decision", sender="another", mention=True)
     question = wait(lambda: item("group-a", "request decision", canAnswer=True), "Question not shown")
     assert len(sends) == 3
@@ -445,7 +720,7 @@ def run(backend, fixture, web):
     assert {x["entry"] for x in req("/api/conversations")} <= {"MAIN", "CHAT"}
     print("Passed private owner clarification, revoke, unknown/no retry, receipt reconciliation and hidden external threads", flush=True)
 
-    req("/api/wechat/enable", {"provider": "fixture", "model": "wechat-check"})
+    req("/api/wechat/enable", choice)
     friend_path = "/api/wechat/threads/" + wechat_thread("friend")["id"]
     token = req(friend_path + "/owner-link", {})["code"]
     event("group-a", "bad-link", token, sender="member", mention=True)
@@ -648,7 +923,7 @@ def run(backend, fixture, web):
 
     public_event = "Can you confirm whether you will attend?"
     channel_question = "项目群问你是否参加，你怎么答复？"
-    tool(public_event, "decide_wechat_message", {"decision": "ASK", "text": channel_question}, include=(scope,))
+    tool(public_event, "decide_reply", {"decision": "ASK", "text": channel_question}, include=(scope,))
     event("group-watch-b", "watch-invite", public_event, sender="organizer", mention=True)
     question = wait(lambda: item("项目协调群", public_event, canAnswer=True), "watched WeChat scope did not admit a reply decision")
     assert req("/api/activity/attention")["pending"] == 2
@@ -667,7 +942,7 @@ def run(backend, fixture, web):
     assert req("/api/activity/attention")["pending"] == 1
 
     stale_event = "Should we share a second attendance update?"
-    tool(stale_event, "decide_wechat_message", {"decision": "ASK", "text": "还有更新吗？"}, include=(scope,))
+    tool(stale_event, "decide_reply", {"decision": "ASK", "text": "还有更新吗？"}, include=(scope,))
     event("group-watch-b", "watch-stale-question", stale_event, sender="organizer", mention=True)
     stale = wait(lambda: item("项目协调群", stale_event, canAnswer=True), "second WeChat question did not open")
     queued_event = "Please share the confirmed meeting location."
@@ -711,7 +986,7 @@ def run(backend, fixture, web):
     assert req("/api/activity/attention")["pending"] == 0 and records(work=watch)["entries"] == []
     denied("/api/activity/records/" + question["id"], 404)
     denied(source_path + observe_id + f"?version={detached['version']}", 404, method="DELETE")
-    req("/api/session", {"username": f"replay-{test_namespace}-b", "password": password_b})
+    req("/api/session", {"username": f"{prefix}{test_namespace}-b", "password": password_b})
     req("/api/wechat/disable", {})
     print("Passed Activity watch binding, event wake-up, scoped reply, pending count, pause, historical paging and owner isolation", flush=True)
 
@@ -732,11 +1007,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Sidecar) as stub, TemporaryDirectory(
     Thread(target=stub.serve_forever, daemon=True).start()
     port = stub.server_port
     env = os.environ | {
+        "LINKMIND_CONNECTOR_KEY_FILE": str(Path(temp) / "connectors.key"),
         "SPRING_PROFILES_ACTIVE": "replay", "LINKMIND_HTTP_PORT": str(backend),
         "LINKMIND_WEB_ORIGIN": f"http://127.0.0.1:{web}",
         "LINKMIND_REPLAY_NAMESPACE": test_namespace, "LINKMIND_REPLAY_PASSWORD_A": password_a,
         "LINKMIND_REPLAY_PASSWORD_B": password_b,
-        "LINKMIND_WECHAT_OWNER": f"replay-{test_namespace}-b",
+        "LINKMIND_WECHAT_OWNER": f"{prefix}{test_namespace}-b",
         "LINKMIND_WECHAT_PORT": str(port), "AGENTWECHAT_CLI_KEY": key,
         "LINKMIND_MODEL_URL": f"http://127.0.0.1:{port}/v1/chat/completions",
         "LINKMIND_MODEL_PROVIDER": "fixture", "LINKMIND_MODEL_ID": "wechat-check",
@@ -746,15 +1022,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Sidecar) as stub, TemporaryDirectory(
         "LINKMIND_WECHAT_ACCOUNT": account,
         "LINKMIND_ALT_MODEL_URL": "", "LINKMIND_ALT_MODEL_PROVIDER": "", "LINKMIND_ALT_MODEL_ID": "",
     }
+    if live:
+        secret = "OPENAI_API_KEY" if terra else "DEEPSEEK_API_KEY"
+        credential = os.environ.get(secret)
+        if not credential and os.environ.get("LINKMIND_MODEL_KEYS"):
+            lines = Path(os.environ["LINKMIND_MODEL_KEYS"]).read_text().splitlines()
+            credential = next((x.split("=",1)[1].strip().strip('"').strip("'") for x in lines if x.startswith(secret+"=")),None)
+        if not credential: raise SystemExit("Missing "+secret)
+        env.update(SPRING_PROFILES_ACTIVE="model-integration",LINKMIND_MODEL_PROVIDER=choice["provider"],
+                   LINKMIND_MODEL_ID=choice["model"],LINKMIND_MODEL_KEY=credential,
+                   LINKMIND_MODEL_PROTOCOL="openai-responses" if terra else "deepseek-chat",
+                   LINKMIND_MODEL_REASONING_EFFORTS="none,low,high,max", LINKMIND_MODEL_THINKING="true",
+                   LINKMIND_MODEL_URL="https://api.openai.com/v1/responses" if terra else "https://api.deepseek.com/chat/completions",
+                   LINKMIND_TURN_TIMEOUT_SECONDS="150", LINKMIND_STREAM_IDLE_SECONDS="60",
+                   LINKMIND_TURN_COST_USD="0.10",LINKMIND_MAX_STEPS="3" if terra else "7",LINKMIND_OUTPUT_TOKENS="1500")
     with open(Path(temp) / "backend.log", "w+") as log:
-        process = subprocess.Popen([java, "-jar", os.environ.get("LINKMIND_REPLAY_JAR","backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar")],
+        # A concurrent local build may replace the original JAR while Spring is still loading classes.
+        jar=shutil.copyfile(os.environ.get("LINKMIND_REPLAY_JAR","backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar"),
+                            Path(temp) / "replay.jar")
+        process = subprocess.Popen([java, "-jar", str(jar)],
                                    env=env, cwd=ROOT, stdout=log, stderr=log)
         try:
             # Replay password A checks isolation. B is the one configured hardware owner.
             run(backend, port, web)
         except BaseException:
             log.seek(0)
-            print(log.read()[-11000:], file=sys.stderr)
+            print(log.read()[-8000:].replace(env["LINKMIND_MODEL_KEY"],"[redacted]"), file=sys.stderr)
             raise
         finally:
             process.terminate()

@@ -18,17 +18,38 @@ try {
         await page.getByLabel('密码').fill(NOTICE_PASSWORD);
         await page.getByRole('button', {name: '登录', exact: true}).click();
         await page.getByLabel('消息', {exact:true}).waitFor();
-        const card = page.locator('[data-notice="' + NOTICE_ID + '"]');
-        await card.getByText('four PM update', {exact:true}).waitFor();
-        assert((await card.innerText()).includes('group-a'));
-        await card.getByRole('button', {name:'授权本次发送'}).click();
-        await card.getByText('Which meeting?', {exact:true}).waitFor();
-        const submit = card.getByRole('button', {name:'授权本次发送'});
-        assert(await submit.isDisabled());
-        await card.getByLabel('本次通知的公开答复').fill('design review');
-        await submit.click();
-        await card.getByText('平台已接受，未核实群成员实收', {exact:true}).waitFor();
-        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-        console.log('Passed mobile notice review, private answer and receipt');
+        if (NOTICE_ID === 'settings') {
+            await page.setViewportSize({width: 1280, height: 860});
+            await page.getByRole('button', {name:'设置', exact:true}).first().click();
+            await page.getByRole('button', {name:'应用连接', exact:true}).click();
+            const control = name => page.getByRole('switch', {name, exact:true});
+            const read = control('读取账号全部聊天记录');
+            await read.waitFor();
+            assert.equal(await read.getAttribute('aria-checked'), 'false');
+            await read.click();
+            await page.getByRole('switch', {name:'读取账号全部聊天记录', checked:true}).waitFor();
+            assert.equal(await control('按本人指示直接发文字').getAttribute('aria-checked'), 'false');
+            await page.setViewportSize({width: 390, height: 844});
+            await page.getByLabel('微信会话', {exact:true}).selectOption({label:'群聊 · group-a'});
+            assert.equal(await control('让关注事项接收普通群消息').getAttribute('aria-checked'), 'true');
+            await read.click();
+            await page.getByRole('switch', {name:'读取账号全部聊天记录', checked:false}).waitFor();
+            assert.equal(await control('授权此会话读取历史').getAttribute('aria-checked'), 'true');
+            assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+            console.log('Passed desktop and narrow-screen channel settings and independent history grants');
+        } else {
+            const card = page.locator('[data-notice="' + NOTICE_ID + '"]');
+            await card.getByText('four PM update', {exact:true}).waitFor();
+            assert((await card.innerText()).includes('group-a'));
+            await card.getByRole('button', {name:'授权本次发送'}).click();
+            await card.getByText('Which meeting?', {exact:true}).waitFor();
+            const submit = card.getByRole('button', {name:'授权本次发送'});
+            assert(await submit.isDisabled());
+            await card.getByLabel('本次通知的公开答复').fill('design review');
+            await submit.click();
+            await card.getByText('平台已接受，未核实对方实收', {exact:true}).waitFor();
+            assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+            console.log('Passed mobile notice review, private answer and receipt');
+        }
     } finally { await browser.close(); }
 } finally { await server.close(); }

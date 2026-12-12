@@ -702,6 +702,7 @@ async function evaluateRuntime() {
     };
     const selected = process.env.LINKMIND_TERRA_CASE ?? 'compound';
     assert(Object.hasOwn(tasks, selected), 'Unknown comparison case');
+    const failures = [];
     for (const model of models.toReversed()) {
         for (const [label, task] of Object.entries(tasks)) {
             if (live && model.responses && label !== selected) continue;
@@ -718,14 +719,22 @@ async function evaluateRuntime() {
             const answer = row.replies.map(r => r.text).join('').trim();
             console.log(JSON.stringify({label, model: model.model, turn: receipt.turnId, requests: requests.length,
                 calls: row.tools.map(t => [t.tool, t.state]), live}));
-            assert.equal(requests.length, task.profile ? 2 : 1);
+            // Keep cost and protocol limits fail-fast. Report independent answer failures together.
+            assert(requests.length <= 2);
             assert(requests.every(r => (r.max_output_tokens ?? r.max_tokens) <= 1024));
             if (model.responses) assert(requests.every(r => r.reasoning.effort === 'high'));
-            assert.deepEqual(row.tools.map(t => [t.tool,t.state]), task.profile ? [['get_agent_profile','SUCCEEDED']] : []);
-            if (task.profile) assert(answer.includes(model.model));
-            assert.deepEqual(answer.replace(model.model, '').match(/[0-9]+/g), [task.answer]);
+            try {
+                assert.equal(requests.length, task.profile ? 2 : 1);
+                assert.deepEqual(row.tools.map(t => [t.tool,t.state]), task.profile ? [['get_agent_profile','SUCCEEDED']] : []);
+                if (task.profile) assert(answer.includes(model.model));
+                assert.deepEqual(answer.replace(model.model, '').match(/[0-9]+/g), [task.answer]);
+            } catch (error) {
+                if (error.code !== 'ERR_ASSERTION') throw error;
+                failures.push(`${model.model} ${label} ${receipt.turnId} ${error.message}`);
+            }
         }
     }
+    assert.equal(failures.length, 0, failures.join('\n'));
 }
 
 async function replayRoomTools() {
