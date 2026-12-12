@@ -1,6 +1,8 @@
 package com.linkmind.channel;
 
 import com.linkmind.conversation.ConversationStore;
+import com.linkmind.conversation.NoticeMapper;
+import com.linkmind.conversation.NoticeService;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.memory.MemoryService;
 import com.linkmind.memory.social.CollaborationSources;
@@ -22,15 +24,19 @@ class WechatInbox {
     private static final String LINK_PREFIX = "LinkMind-";
     private final WechatMapper mapper;
     private final ConversationStore conversations;
+    private final NoticeMapper notices;
+    private final NoticeService instructions;
     private final ObjectMapper json;
     private final CollaborationSources sources;
     private final MemoryService memory;
 
-    WechatInbox(WechatMapper mapper, ConversationStore conversations, ObjectMapper json,
+    WechatInbox(WechatMapper mapper, ConversationStore conversations, ObjectMapper json, NoticeMapper notices, NoticeService instructions,
                 CollaborationSources sources, MemoryService memory) {
         this.mapper = mapper;
         this.conversations = conversations;
         this.json = json;
+        this.notices = notices;
+        this.instructions = instructions;
         this.sources = sources;
         this.memory = memory;
     }
@@ -63,14 +69,28 @@ class WechatInbox {
                 UUID id = UUID.randomUUID();
                 boolean ownerMessage = link != null && "direct".equals(selected.kind()) && selected.threadId().equals(link.threadId())
                         && selected.threadId().equals(message.sender());
+                Watch watch = ownerMessage ? null : mapper.watch(selected.conversationId()).orElse(null);
                 var receipt = conversations.queueWechat(current.ownerId(),
                         ownerMessage ? conversations.main(current.ownerId()).id() : selected.conversationId(),
                         new Choice(current.provider(), current.model()),
                         ownerMessage ? message.text() : json.writeValueAsString(content), id, ownerMessage);
                 mapper.admit(new Inbound(id, current.ownerId(), message.thread(), message.id(), message.sender(),
                         receipt.turnId(), current.version(), message.text(), null, null, null,
-                        null, null, null, null, ownerMessage));
-                if ("group".equals(selected.kind())) observeGroup(current.ownerId(), receipt.turnId(), message);
+                        null, null, null, null, ownerMessage, watch == null ? null : watch.workId(), watch == null ? null : watch.id()));
+                if (watch != null) {
+                    var event = content.put("application", "wechat").put("conversation", selected.title())
+                            .put("conversationKind", selected.kind()).put("replyHandledInWechat", watch.replyScope() != null);
+                    boolean watching = watch.accountId().equals(current.accountId()) && conversations.receiveWatchedWechat(
+                            current.ownerId(), watch, id, json.writeValueAsString(event));
+                    if (!watching || watch.replyScope() == null) {
+                        mapper.decide(id, "OBSERVE", null);
+                        conversations.observeWechatTurn(receipt.turnId());
+                    }
+                }
+                if ("group".equals(selected.kind())) {
+                    observeGroup(current.ownerId(), receipt.turnId(), message);
+                    instructions.refresh(current,selected.conversationId());
+                }
             }
         }
         mapper.advance(current.ownerId(), current.version(), cursor);
@@ -166,6 +186,7 @@ class WechatInbox {
         var thread = mapper.ownedThread(owner, id).orElseThrow(WechatInbox::missing);
         if (!thread.guidance().equals(guidance)) {
             mapper.guidance(owner, id, guidance);
+            notices.invalidate(id);
             mapper.cancelPending(owner, thread.threadId());
         }
     }
@@ -174,7 +195,8 @@ class WechatInbox {
     public void answer(String owner, UUID id, UUID turn, String text) {
         var connection = mapper.lockConnection(owner).filter(Connection::enabled).orElseThrow(WechatInbox::inactive);
         var item = mapper.lockInbound(owner, id).orElseThrow(WechatInbox::missing);
-        if (!"ASK".equals(item.decision()) || !turn.equals(item.turnId()) || item.grantVersion() != connection.version()) {
+        if (!"ASK".equals(item.decision()) || !turn.equals(item.turnId()) || item.grantVersion() != connection.version()
+                || !conversations.wechatReplyAllowed(owner, item)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "这条请示已处理或已失效");
         }
         var thread = mapper.thread(owner, item.threadId()).orElseThrow(WechatInbox::missing);
@@ -191,7 +213,7 @@ class WechatInbox {
         var current = mapper.lockConnection(observed.ownerId()).orElseThrow();
         var item = mapper.lockInbound(current.ownerId(), id).orElseThrow();
         if (!"QUEUED".equals(item.sendState())) return false;
-        if (!current.enabled() || item.grantVersion() != current.version()) {
+        if (!current.enabled() || item.grantVersion() != current.version() || !conversations.wechatReplyAllowed(current.ownerId(), item)) {
             mapper.sendState(id, "CANCELLED", null, null);
             return false;
         }

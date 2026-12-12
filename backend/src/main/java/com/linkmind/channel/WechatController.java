@@ -1,6 +1,9 @@
 package com.linkmind.channel;
 
 import com.linkmind.conversation.ConversationSchema;
+import com.linkmind.conversation.NoticeMapper;
+import com.linkmind.conversation.NoticeService;
+import com.linkmind.conversation.ConversationStore;
 import com.linkmind.local.LocalAccess;
 import com.linkmind.model.ModelCatalog.Choice;
 import jakarta.servlet.http.HttpServletRequest;
@@ -17,17 +20,27 @@ class WechatController {
     private final LocalAccess access;
     private final WechatChannel channel;
     private final WechatMapper mapper;
+    private final NoticeMapper notices;
+    private final NoticeService instructions;
     private final WechatInbox inbox;
     private final WechatDirectory directory;
     private final ConversationSchema schema;
+    private final ConversationStore conversations;
+    private final ActivityMapper activity;
 
-    WechatController(LocalAccess access, WechatChannel channel, WechatMapper mapper, WechatInbox inbox, WechatDirectory directory, ConversationSchema schema) {
+    WechatController(LocalAccess access, WechatChannel channel, WechatMapper mapper, WechatInbox inbox, NoticeMapper notices, NoticeService instructions,
+                     WechatDirectory directory, ConversationSchema schema, ConversationStore conversations,
+                     ActivityMapper activity) {
         this.access = access;
         this.channel = channel;
         this.mapper = mapper;
+        this.notices = notices;
+        this.instructions = instructions;
         this.inbox = inbox;
         this.directory = directory;
         this.schema = schema;
+        this.conversations = conversations;
+        this.activity = activity;
     }
 
     @GetMapping
@@ -38,6 +51,22 @@ class WechatController {
         return new View(channel.status(owner), mapper.connection(owner).map(WechatMapper.Connection::enabled).orElse(false),
                 directoryStatus, mapper.threads(owner).stream().map(thread -> new ThreadView(thread.conversationId(),
                         thread.title(), thread.kind(), thread.guidance(), thread.threadId().equals(linked))).toList());
+    }
+
+    @GetMapping("/notices")
+    List<NoticeMapper.Notice> notices(HttpServletRequest request, @RequestParam UUID main) {
+        return notices.list(owner(request),main);
+    }
+
+    @GetMapping("/notices/{id}")
+    NoticeMapper.Notice notice(HttpServletRequest request, @PathVariable UUID id) {
+        return notices.find(owner(request),id).orElseThrow(WechatInbox::missing);
+    }
+
+    @PostMapping("/notices/{id}")
+    NoticeMapper.Notice review(HttpServletRequest request, @PathVariable UUID id,
+                               @RequestBody NoticeService.Action action) {
+        return instructions.review(owner(request),id,action);
     }
 
     @PostMapping("/enable")
@@ -53,14 +82,27 @@ class WechatController {
     }
 
     @GetMapping("/threads/{id}")
-    List<Activity> activity(HttpServletRequest request, @PathVariable UUID id) {
+    List<ActivityController.Record> threadActivity(HttpServletRequest request, @PathVariable UUID id) {
         String owner = owner(request);
-        var thread = mapper.ownedThread(owner, id).orElseThrow(WechatInbox::missing);
-        var connection = mapper.connection(owner).orElseThrow(WechatInbox::missing);
-        return mapper.activity(owner, thread.threadId()).stream().map(item -> new Activity(
-                item.id(), item.turnId(), item.text(), item.decision(), item.decisionText(), item.sendState(),
-                mapper.turnState(item.turnId()), channel.configuredFor(owner) && connection.enabled()
-                        && connection.version() == item.grantVersion() && "ASK".equals(item.decision()))).toList();
+        mapper.ownedThread(owner, id).orElseThrow(WechatInbox::missing);
+        boolean configured = channel.configuredFor(owner);
+        return activity.records(owner, "wechat", id, null, false, null, null, 30).stream()
+                .map(row -> ActivityController.view(row, configured)).toList();
+    }
+
+    @PutMapping("/work/{work}/sources/{thread}")
+    ConversationStore.WorkView saveSource(HttpServletRequest request, @PathVariable UUID work, @PathVariable UUID thread,
+                                          @RequestBody WatchChange change) {
+        String owner = owner(request);
+        if (!channel.configuredFor(owner)) throw WechatInbox.inactive();
+        return conversations.saveWechatSource(owner, work, thread, change.version(),
+                change.replyScope() == null ? null : change.replyScope().strip());
+    }
+
+    @DeleteMapping("/work/{work}/sources/{thread}")
+    ConversationStore.WorkView removeSource(HttpServletRequest request, @PathVariable UUID work, @PathVariable UUID thread,
+                                            @RequestParam long version) {
+        return conversations.removeWechatSource(owner(request), work, thread, version);
     }
 
     @PostMapping("/threads/{id}/owner-link")
@@ -109,8 +151,7 @@ class WechatController {
 
     record View(String status, boolean enabled, String directoryStatus, List<ThreadView> threads) {}
     record ThreadView(UUID id, String title, String kind, String guidance, boolean ownerLinked) {}
-    record Activity(UUID id, UUID turn, String text, String decision, String decisionText, String sendState,
-                    String turnState, boolean canAnswer) {}
+    record WatchChange(long version, String replyScope) {}
     record Text(String text) {}
     record Answer(UUID turn, String text) {}
 }

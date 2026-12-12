@@ -22,8 +22,8 @@ public class MemoryTools {
         this.json = json;
         var list = new ArrayList<Definition>();
         list.add(tool("memory_search", "Look up a missing fact from prior interactions that would change the answer. "
-                + "Matching uses words in eligible statements and passages. Query the missing fact using wording someone might have used to state it, including synonyms. When the task concerns which fact applies on a particular day, supply that day in targetPeriod on each lookup. Dates in query text do not select versions. "
-                + "Results distinguish applicable memories and past statements. Preserve who each statement describes when applying it.",
+                + "Search by task, topic or remembered detail. Matches include topic cues, eligible statements and passages. Query the missing fact using wording someone might have used to state it, including synonyms. When the task concerns which fact applies on a particular day, supply that day in targetPeriod on each lookup. Dates in query text do not select versions. "
+                + "Group related revisions by topic when useful. Topics are navigation hints, not evidence. Results distinguish applicable memories and past statements. Preserve who each statement describes when applying it.",
                 "query", "fallbackQuery", "subject", "namedSubject", "scopeBasis", "kind", "targetPeriod"));
         list.add(tool("memory_get", "Read an item by itemId, or read a history passage by sourceId and quote. "
                 + "To resolve a reference in a passage, read the neighboring fragment of the same sourceId and sourceVersion by ordinal, with quote null. For more of a long passage use nextOffset.",

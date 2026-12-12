@@ -16,8 +16,10 @@ public class WorkTools {
     static final String ACCEPT = "accept_work";
     static final String MANAGE = "manage_work";
     static final String READ = "read_work";
+    static final String SCHEDULE = "schedule_work";
     static final String WAIT = "wait_for_work_input";
     static final String REPORT = "report_work";
+    static final String UPDATE = "report_work_update";
     static final String HAND_BACK = "hand_back_work_input";
     private final List<Tool> main;
     private final List<Tool> worker;
@@ -43,6 +45,11 @@ public class WorkTools {
                     {"workId":{"type":"string"}}
                     """, "\"workId\""));
         worker = List.of(
+            tool(json, SCHEDULE, "Wait until a future ISO 8601 instant with UTC offset within the delegated scope. "
+                    + "Supply the reason to resume. One wake-up only. Waiting releases the worker.",
+                    """
+                    {"at":{"type":"string"},"reason":{"type":"string"}}
+                    """, "\"at\",\"reason\""),
             tool(json, WAIT, "Pause this work. Supply a question if the user must decide and an event key if waiting "
                     + "for a registered external event. A question is published in the user's original conversation.",
                     """
@@ -50,6 +57,11 @@ public class WorkTools {
                     """, "\"question\",\"eventKey\""),
             tool(json, REPORT, "Deliver the completed result to the user's original conversation and close this work. "
                     + "Include the result and any evidence or limitations in the text.",
+                    """
+                    {"text":{"type":"string"}}
+                    """, "\"text\""),
+            tool(json, UPDATE, "Send a progress update to the owner and keep this ongoing assignment open for more input. "
+                    + "Use it for a material change the owner asked to hear about. Include the source and what is confirmed.",
                     """
                     {"text":{"type":"string"}}
                     """, "\"text\""),
@@ -69,11 +81,19 @@ public class WorkTools {
     }
 
     public boolean contains(String name) {
-        return Set.of(ACCEPT, MANAGE, READ, WAIT, REPORT, HAND_BACK).contains(name);
+        return Set.of(ACCEPT, MANAGE, READ, SCHEDULE, WAIT, REPORT, UPDATE, HAND_BACK).contains(name);
     }
 
     Optional<Tool> find(String entry, String name) {
         return forEntry(entry).stream().filter(tool -> tool.definition().name().equals(name)).findFirst();
+    }
+
+    public boolean closesTurn(String name) {
+        return Set.of(SCHEDULE, WAIT, REPORT, UPDATE, HAND_BACK).contains(name);
+    }
+
+    public boolean readOnly(String name) {
+        return READ.equals(name);
     }
 
     public boolean valid(String name, JsonNode args) {
@@ -84,9 +104,10 @@ public class WorkTools {
             case MANAGE -> args.size() == 4 && id(args) != null && args.path("version").isIntegralNumber()
                     && args.path("version").canConvertToLong() && args.path("version").asLong() > 0
                     && validManagement(args);
+            case SCHEDULE -> args.size()==2 && validText(args,"at",64) && validText(args,"reason",1000);
             case WAIT -> args.size() == 2 && nullableText(args, "question", 2000) && nullableText(args, "eventKey", 120)
                     && !(args.path("question").isNull() && args.path("eventKey").isNull());
-            case REPORT, HAND_BACK -> args.size() == 1 && validText(args, "text", 6000);
+            case REPORT, UPDATE, HAND_BACK -> args.size() == 1 && validText(args, "text", 6000);
             default -> false;
         };
     }

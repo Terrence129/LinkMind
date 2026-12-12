@@ -369,7 +369,8 @@
             UNION
             SELECT m.id FROM conversation_message m JOIN conversation c ON c.id=m.conversation_id
             WHERE c.id=#{conversationId} AND (
-                EXISTS (SELECT FROM material d JOIN invalid_operations op ON op.id=d.operation_id
+                NOT memory_background_current(m.id)
+                OR EXISTS (SELECT FROM material d JOIN invalid_operations op ON op.id=d.operation_id
                     WHERE d.message_id=m.id)
                 OR (m.memory_version &lt;&gt; coalesce((SELECT version FROM memory_owner WHERE owner_id=c.owner_id),0)
                     AND NOT EXISTS (SELECT FROM conversation_memory_material d WHERE d.message_id=m.id))
@@ -390,7 +391,8 @@
             SELECT owner_id FROM conversation WHERE id=#{conversationId})
         LEFT JOIN wechat_thread wx_owner ON wx_owner.owner_conversation_id=m.conversation_id
         WHERE m.conversation_id = #{conversationId} AND m.sequence &lt;= #{cutoff}
-          AND ((t.entry &lt;&gt; 'WECHAT' AND wx_owner.owner_conversation_id IS NULL) OR t.id=#{turnId} OR wx.id IS NOT NULL)
+          AND ((t.entry &lt;&gt; 'WECHAT' AND wx_owner.owner_conversation_id IS NULL) OR t.id=#{turnId} OR wx.id IS NOT NULL
+               OR EXISTS (SELECT FROM conversation_notice n WHERE n.reply_id=m.id AND n.target=m.conversation_id AND n.state='ACCEPTED'))
           AND (m.text &lt;&gt; '' OR t.id = #{turnId})
           AND NOT EXISTS (SELECT 1 FROM excluded_message e WHERE e.id = m.id)
           AND (t.id = #{turnId} OR (t.state NOT IN ('QUEUED', 'RUNNING')

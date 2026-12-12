@@ -10,6 +10,35 @@ import java.util.UUID;
 
 @Mapper
 interface ConversationMemoryMapper {
+    @Insert("""
+        INSERT INTO conversation_background(message_id,item_id,revision)
+        SELECT #{message}, item_id, revision FROM conversation_background
+            WHERE NOT independent AND message_id IN (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{inputs} AS jsonb)))
+        UNION
+        SELECT #{message}, "itemId", revision FROM jsonb_to_recordset(CAST(#{refs} AS jsonb))
+            AS ref("itemId" uuid,revision int)
+        ON CONFLICT DO NOTHING
+        """)
+    void recordBackground(UUID message,String inputs,String refs);
+
+    @Update("""
+        UPDATE conversation_background b SET independent=true
+        FROM conversation_message m
+        WHERE b.message_id=m.id AND m.id=#{message} AND m.turn_id=#{turn}
+          AND m.role='assistant' AND m.text=#{verifiedText}
+          AND NOT EXISTS (SELECT FROM conversation_tool_call WHERE turn_id=#{turn})
+          AND NOT EXISTS (SELECT FROM conversation_message other
+              WHERE other.turn_id=m.turn_id AND other.role='assistant' AND other.id<>m.id)
+        """)
+    void markIndependent(UUID turn,UUID message,String verifiedText);
+
+    @Select("""
+        SELECT NOT EXISTS (SELECT FROM jsonb_to_recordset(CAST(#{refs} AS jsonb)) AS ref("itemId" uuid,revision int)
+          WHERE NOT EXISTS (SELECT FROM memory_current_background b WHERE b.owner_id=#{owner}
+            AND b.item_id=ref."itemId" AND b.revision=ref.revision))
+        """)
+    boolean backgroundCurrent(String owner,String refs);
+
     @Select("""
             SELECT CAST(#{source} AS uuid) AS source_id,#{quote} AS quote,CAST(#{revision} AS integer) AS revision,
                    #{pending} AS pending,r.source_version,r.start_offset,r.end_offset
@@ -36,6 +65,46 @@ interface ConversationMemoryMapper {
             ORDER BY p.source_id,p.quote
             """)
     List<ConversationStore.MemoryCitation> reviewCitations(UUID conversation,UUID item,int revision,boolean pending);
+
+    @Select("""
+            WITH requested AS MATERIALIZED (
+                SELECT op.operation_id,op.tool,db.result,c.owner_id
+                FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)) ids
+                JOIN conversation_tool_call op ON op.operation_id=ids.value::uuid
+                JOIN conversation_turn t ON t.id=op.turn_id JOIN conversation c ON c.id=t.conversation_id
+                JOIN memory_operation db ON db.owner_id=c.owner_id AND db.operation_id=op.operation_id
+                WHERE c.entry IN ('MAIN','CHAT') AND op.state='SUCCEEDED'
+                  AND db.fingerprint IS NOT NULL AND db.result=op.receipt AND db.result->>'status'='SUCCEEDED'
+            )
+            SELECT op.operation_id,
+                   CASE WHEN op.tool='memory_forget' THEN 'FORGET'
+                        WHEN op.tool='memory_save' OR (op.tool='memory_confirm' AND r.base_revision=0) THEN 'ADD'
+                        ELSE 'UPDATE' END AS kind,
+                   r.item_id,r.revision,CASE WHEN #{includeText} THEN r.statement END AS text
+            FROM requested op LEFT JOIN memory_supported_revision r ON r.owner_id=op.owner_id
+                AND r.item_id=(op.result->>'itemId')::uuid AND r.revision=(op.result->>'revision')::integer
+                AND r.state='PUBLISHED'
+            WHERE (op.tool='memory_forget' AND coalesce(op.result->>'itemId',op.result->>'sourceId') IS NOT NULL)
+               OR (r.item_id IS NOT NULL AND (
+                   op.tool IN ('memory_save','memory_revise','memory_confirm')
+                   OR (op.tool='memory_support' AND op.result->>'evidenceAdded'='true' AND EXISTS (
+                       SELECT FROM memory_evidence e WHERE e.item_id=r.item_id AND e.revision=r.revision
+                         AND e.source_id=(op.result->>'sourceId')::uuid AND e.source_version=op.result->>'sourceVersion'
+                         AND memory_origin_passage_visible(op.owner_id,e.source_id,e.source_version,e.quote)
+                   ))
+               ))
+            """)
+    List<MemoryActivity.Write> memoryActivityWrites(String operations, boolean includeText);
+
+    @Select("""
+            SELECT e.source_id,e.quote,e.revision,false AS pending,ref.source_version,ref.start_offset,ref.end_offset
+            FROM memory_item i JOIN memory_evidence e ON e.item_id=i.id
+            CROSS JOIN LATERAL memory_resolve_reference(i.owner_id,e.source_id,e.quote) ref
+            WHERE i.owner_id=#{owner} AND i.id=#{item} AND NOT i.forgotten AND e.revision=#{revision}
+              AND ref.source_version=e.source_version
+            ORDER BY e.confirmation,e.source_id,ref.start_offset LIMIT 12
+            """)
+    List<ConversationStore.MemoryCitation> memoryActivityWriteCitations(String owner, UUID item, int revision);
 
     record CitedText(UUID messageId, String text) {}
 
@@ -73,11 +142,12 @@ interface ConversationMemoryMapper {
     // Evaluating it on the tool table before the join can revalidate other turns on every poll.
     @Select("""
             WITH material AS MATERIALIZED (
-                SELECT op.operation_id FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)) requested
+                SELECT op.operation_id,op.memory_version FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)) requested
                 JOIN conversation_tool_call op ON op.operation_id=requested.value::uuid
-                WHERE op.memory_version IS NOT NULL
+                WHERE op.memory_version IS NOT NULL OR op.tool IN ('memory_search','memory_get','memory_list')
             )
-            SELECT operation_id FROM material WHERE NOT conversation_memory_operation_current(operation_id) OR NOT wechat_group_memory_current(operation_id)
+            SELECT operation_id FROM material WHERE memory_version IS NULL
+              OR NOT conversation_memory_operation_current(operation_id) OR NOT wechat_group_memory_current(operation_id)
             """)
     List<UUID> unavailableOperations(String operations);
 

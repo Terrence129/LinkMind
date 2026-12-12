@@ -8,10 +8,25 @@ import java.util.Map;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 /** Each provider-native result keeps its own query window, row order and status. Identical
  * passages already present in this batch can reference the full preceding result. */
 final class ReadReceiptBatch {
+    /** Only the feedback signal ignores a moving clock. Keep requested periods and all actual evidence. */
+    static int evidenceHash(ToolProgress result) {
+        JsonNode value = result.receipt();
+        if (value instanceof ObjectNode receipt && MemoryTools.EVIDENCE_READS.contains(result.tool())
+                && "current".equals(receipt.at("/revisionWindow/basis").asString(null))) {
+            ObjectNode copy = receipt.deepCopy();
+            ObjectNode window = (ObjectNode) copy.get("revisionWindow");
+            window.remove("from");
+            window.remove("until");
+            value = copy;
+        }
+        return java.util.Objects.hash(result.tool(), result.state(), result.reason(), value);
+    }
+
     private record Row(String section,JsonNode value) {}
     private record Position(int result,int index) {}
 

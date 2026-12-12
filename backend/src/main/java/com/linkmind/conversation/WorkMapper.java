@@ -19,7 +19,8 @@ interface WorkMapper {
                    w.question, w.event_key, w.last_turn_id, w.paused_from, t.provider, t.model,
                    coalesce(live.state, t.state) AS turn_state,
                    CASE WHEN live.id IS NULL THEN t.reason ELSE live.reason END AS reason,
-                   CASE WHEN live.state = 'RUNNING' THEN live.id END AS active_turn_id, w.reasoning_effort
+                   CASE WHEN live.state = 'RUNNING' THEN live.id END AS active_turn_id, w.reasoning_effort,
+                   (SELECT a.due_at FROM work_alarm a WHERE a.work_id=w.id AND NOT a.consumed) AS wake_at
             FROM delegated_work w JOIN conversation_turn t ON t.id = w.last_turn_id
             LEFT JOIN LATERAL (
                 SELECT id, state, reason FROM conversation_turn
@@ -40,6 +41,24 @@ interface WorkMapper {
 
     @Select(WORK + " WHERE w.main_id = #{id} ORDER BY w.updated_at DESC, w.id LIMIT 100")
     List<Item> list(UUID id);
+
+    @Select(WORK + """
+             WHERE w.main_id=#{main} AND w.grant_version=#{grant}
+               AND (NOT #{openOnly} OR w.state IN ('ACTIVE','WAITING','PAUSED'))
+               AND (strpos(lower(w.title),lower(#{query}))>0 OR strpos(lower(w.goal),lower(#{query}))>0)
+             ORDER BY (w.question IS NOT NULL) DESC,w.updated_at DESC,w.id LIMIT #{limit} OFFSET #{offset}
+            """)
+    List<Item> discover(UUID main, long grant, boolean openOnly, String query, int limit, int offset);
+
+    @Select(WORK + " WHERE w.main_id = #{id} AND w.state NOT IN ('COMPLETED','WITHDRAWN') ORDER BY w.updated_at DESC, w.id")
+    List<Item> open(UUID id);
+
+    @Select("""
+            SELECT count(*) FROM delegated_work w JOIN conversation main ON main.id=w.main_id
+            WHERE main.owner_id=#{owner} AND w.grant_version=main.fixture_tools_version
+              AND w.state='WAITING' AND w.question IS NOT NULL
+            """)
+    long actionableQuestions(String owner);
 
     @Select(value = """
             INSERT INTO conversation (id, owner_id, entry, title, fixture_tools_allowed, fixture_tools_version)
@@ -95,8 +114,15 @@ interface WorkMapper {
     Optional<Inbox> input(@Param("id") UUID id, @Param("source") String source, @Param("sourceId") String sourceId);
 
     @Select("""
-            SELECT source, source_id, text, turn_id FROM delegated_work_input
-            WHERE work_id = #{id} AND turn_id IS NULL ORDER BY created_at, source_id
+            SELECT input.source, input.source_id, input.text, input.turn_id FROM delegated_work_input input
+            WHERE input.work_id = #{id} AND input.turn_id IS NULL
+              AND (input.source <> 'wechat' OR EXISTS (
+                  SELECT 1 FROM wechat_inbox i JOIN wechat_connection c ON c.owner_id=i.owner_id
+                  JOIN delegated_work_wechat_source watch ON watch.id=i.watch_id AND watch.work_id=i.work_id
+                  WHERE i.id=CASE WHEN input.source='wechat' THEN input.source_id::uuid END AND i.work_id=input.work_id
+                    AND c.enabled AND c.version=i.grant_version AND c.account_id=watch.account_id
+              ))
+            ORDER BY input.created_at, input.source_id
             """)
     List<Inbox> pending(UUID id);
 
@@ -174,9 +200,32 @@ interface WorkMapper {
             """)
     List<InputStatus> inputStatuses(UUID id);
 
+    @Insert("""
+            INSERT INTO work_alarm(id,work_id,due_at,reason)
+            SELECT #{id},#{work},#{due},#{reason} WHERE #{due}>now()
+            ON CONFLICT DO NOTHING
+            """)
+    int schedule(UUID id, UUID work, OffsetDateTime due, String reason);
+
+    @Select("""
+            SELECT a.id,a.work_id,a.reason,a.due_at FROM work_alarm a JOIN delegated_work w ON a.work_id=w.id
+            JOIN conversation m ON m.id=w.main_id
+            WHERE m.owner_id=#{owner} AND NOT a.consumed AND a.due_at<=now() AND w.state<>'PAUSED'
+            ORDER BY a.due_at LIMIT 10
+            """)
+    List<Alarm> due(String owner);
+
+    @Update("UPDATE work_alarm SET consumed=true WHERE id=#{id} AND NOT consumed AND due_at<=now()")
+    int consume(UUID id);
+
+    @Update("UPDATE work_alarm SET consumed=true WHERE work_id=#{work} AND NOT consumed")
+    void clearAlarm(UUID work);
+
+    record Alarm(UUID id, UUID workId, String reason, OffsetDateTime dueAt) {}
+
     record Item(UUID id, UUID mainId, UUID workerId, String title, String goal, long grantVersion, long version,
                 String state, String question, String eventKey, UUID lastTurnId, String pausedFrom, String provider, String model,
-                String turnState, String reason, UUID activeTurnId, String reasoningEffort) {
+                String turnState, String reason, UUID activeTurnId, String reasoningEffort, OffsetDateTime wakeAt) {
         boolean closed() { return state.equals("WITHDRAWN") || state.equals("COMPLETED"); }
     }
     record Activity(UUID id, UUID turnId, String text) {}

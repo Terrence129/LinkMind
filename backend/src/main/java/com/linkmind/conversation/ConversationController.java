@@ -88,6 +88,17 @@ public class ConversationController {
         return store.memorySources(owner(request),turn,operation);
     }
 
+    @GetMapping("/turns/{turn}/memory-activity")
+    List<MemoryActivity.Entry> memoryActivity(HttpServletRequest request, @PathVariable UUID turn) {
+        return store.memoryActivity(owner(request), turn);
+    }
+
+    @GetMapping("/memory/overview")
+    ResponseEntity<JsonNode> memoryOverview(HttpServletRequest request,@RequestParam(required=false) UUID after) {
+        return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
+                .body(store.memoryOverview(owner(request),after));
+    }
+
     @GetMapping("/memory/imports/{id}")
     JsonNode importReceipt(HttpServletRequest request, @PathVariable UUID id) {
         return requireImport(store.importReceipt(owner(request),id));
@@ -177,8 +188,9 @@ public class ConversationController {
     record Organize(String action) {}
 
     @GetMapping("/conversations/{id}/work")
-    List<WorkView> work(HttpServletRequest request, @PathVariable UUID id) {
-        return store.workItems(owner(request), id);
+    List<WorkView> work(HttpServletRequest request, @PathVariable UUID id,
+                        @RequestParam(defaultValue = "false") boolean openOnly) {
+        return store.workItems(owner(request), id, openOnly);
     }
 
     @GetMapping("/work/{id}")

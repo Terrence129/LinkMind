@@ -1,6 +1,8 @@
 package com.linkmind.channel;
 
 import com.linkmind.conversation.ConversationSchema;
+import com.linkmind.conversation.NoticeMapper;
+import com.linkmind.conversation.NoticeService;
 import com.linkmind.conversation.RuntimeSettings;
 import com.linkmind.local.LocalAccess;
 import com.linkmind.model.ModelCatalog;
@@ -29,6 +31,8 @@ class WechatChannel {
     private final ConversationSchema schema;
     private final WechatClient client;
     private final WechatMapper mapper;
+    private final NoticeMapper notices;
+    private final NoticeService instructions;
     private final WechatInbox inbox;
     private final LocalAccess access;
     private final ModelCatalog models;
@@ -39,12 +43,14 @@ class WechatChannel {
     private final AtomicBoolean sending = new AtomicBoolean();
     private volatile String receiveStatus = "CONNECTING";
 
-    WechatChannel(WechatClient client, WechatMapper mapper, WechatInbox inbox, LocalAccess access,
+    WechatChannel(WechatClient client, WechatMapper mapper, WechatInbox inbox, NoticeMapper notices, NoticeService instructions, LocalAccess access,
                   ModelCatalog models, RuntimeSettings runtime, ConversationSchema schema, @Value("${linkmind.wechat.owner}") String owner,
                   @Value("${linkmind.wechat.account}") String accountSetting) {
         this.client = client;
         this.schema = schema;
         this.mapper = mapper;
+        this.notices = notices;
+        this.instructions = instructions;
         this.inbox = inbox;
         this.access = access;
         this.models = models;
@@ -181,6 +187,7 @@ class WechatChannel {
                     if (connection.enabled()) {
                         for (var item : mapper.queued(owner)) dispatch(connection, item);
                     }
+                    for (var task : notices.outbox(owner)) deliverInstruction(connection,task);
                     for (var notice : mapper.workNotices(owner)) deliverWorkNotice(connection, notice);
                 });
             } catch (RuntimeException failure) {
@@ -189,6 +196,41 @@ class WechatChannel {
                 sending.set(false);
             }
         });
+    }
+
+    private void deliverInstruction(Connection connection, NoticeMapper.Notice task) {
+        String account = connection.accountId();
+        if ("READY".equals(task.state())) {
+            try {
+                if (!connection.enabled()) {
+                    notices.cancel(task.id(),task.version());
+                    return;
+                }
+                if (!online(connection)) return;
+                var group = client.read(account,"/groups/" + segment(task.threadId()));
+                boolean member = task.threadId().equals(field(group,"id")) && group.path("isInGroup").isBoolean()
+                        && group.path("isInGroup").asBoolean();
+                if (!instructions.claim(connection,task,member)) return;
+            } catch (WechatClient.Unavailable error) {
+                if (error.status==404) notices.cancel(task.id(),task.version());
+                return;
+            }
+        } else if (!connection.enabled()) return;
+
+        // Only the successful READY claim permits a POST. Restart and uncertain responses are GET-only.
+        try {
+            JsonNode response;
+            if ("READY".equals(task.state())) {
+                response = client.send(account,task.threadId(),task.output(),task.id().toString());
+            } else {
+                if (!sameIdentity(connection,client.read(account,""))) return;
+                response = client.read(account,"/sends/by-idempotency-key?key=" + task.id());
+            }
+            var result = receiptFor(task.threadId(),response);
+            notices.receipt(task.id(),result.state(),result.sendId(),result.serverId());
+        } catch (WechatClient.Unavailable failure) {
+            notices.receipt(task.id(),"UNKNOWN",null,null);
+        }
     }
 
     private void dispatch(Connection connection, Inbound item) {

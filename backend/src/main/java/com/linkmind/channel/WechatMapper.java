@@ -8,6 +8,12 @@ import java.util.UUID;
 
 @Mapper
 public interface WechatMapper {
+    String INBOUND = """
+            SELECT id, owner_id, thread_id, message_id, sender_id, turn_id, grant_version, text, decision,
+                   decision_text, decision_at, send_state, send_id, server_id, checked_at, owner_turn, work_id, watch_id
+            FROM wechat_inbox
+            """;
+
     @Select("SELECT * FROM wechat_connection WHERE owner_id=#{owner}")
     Optional<Connection> connection(String owner);
 
@@ -49,6 +55,38 @@ public interface WechatMapper {
 
     @Select("SELECT * FROM wechat_thread WHERE owner_id=#{owner} AND available ORDER BY kind, title, conversation_id")
     List<Thread> threads(String owner);
+
+    @Select("""
+            SELECT id, work_id, conversation_id, account_id, reply_scope
+            FROM delegated_work_wechat_source WHERE conversation_id=#{conversation}
+            """)
+    Optional<Watch> watch(UUID conversation);
+
+    @Select("""
+            SELECT s.id, 'wechat' AS application, s.conversation_id AS thread_id, h.title, h.kind, s.reply_scope,
+                   h.available AND c.enabled AND c.account_id=s.account_id
+                       AND h.thread_id IS DISTINCT FROM linked.thread_id AS available
+            FROM delegated_work_wechat_source s JOIN wechat_thread h ON h.conversation_id=s.conversation_id
+            JOIN wechat_connection c ON c.owner_id=h.owner_id
+            LEFT JOIN wechat_owner_link linked ON linked.owner_id=h.owner_id
+            WHERE s.work_id=#{work} ORDER BY h.kind, h.title, s.conversation_id
+            """)
+    List<WatchSource> watchSources(UUID work);
+
+    @Insert("""
+            INSERT INTO delegated_work_wechat_source (id, work_id, conversation_id, account_id, reply_scope)
+            VALUES (#{id}, #{workId}, #{conversationId}, #{accountId}, #{replyScope})
+            ON CONFLICT (conversation_id) DO UPDATE SET id=excluded.id, reply_scope=excluded.reply_scope
+            WHERE delegated_work_wechat_source.work_id=excluded.work_id
+              AND delegated_work_wechat_source.account_id=excluded.account_id
+            """)
+    int saveWatch(Watch watch);
+
+    @Delete("DELETE FROM delegated_work_wechat_source WHERE work_id=#{work} AND conversation_id=#{thread}")
+    void removeWatch(UUID work, UUID thread);
+
+    @Update("UPDATE delegated_work_wechat_source SET id=gen_random_uuid() WHERE work_id=#{work}")
+    void invalidateWatchedReplies(UUID work);
 
     @Insert("""
             INSERT INTO conversation(id, owner_id, entry, title, fixture_tools_allowed)
@@ -102,7 +140,7 @@ public interface WechatMapper {
             UPDATE wechat_inbox
             SET decision=CASE WHEN decision IS NULL THEN 'IGNORE' ELSE decision END, send_state='CANCELLED'
             WHERE owner_id=#{owner} AND (#{thread,jdbcType=VARCHAR} IS NULL OR thread_id=#{thread})
-              AND (decision IS NULL OR send_state='QUEUED')
+              AND (decision IS NULL OR send_state='QUEUED' OR (decision='ASK' AND send_state IS NULL))
             """)
     void cancelPending(@Param("owner") String owner, @Param("thread") String thread);
 
@@ -173,24 +211,34 @@ public interface WechatMapper {
     @Select("SELECT wechat_reply_memory_current(#{turn})")
     boolean replyMemoryCurrent(UUID turn);
 
-    @Select("SELECT * FROM wechat_inbox WHERE turn_id=#{turn}")
+    @Select(INBOUND + " WHERE turn_id=#{turn}")
     Optional<Inbound> turn(UUID turn);
 
-    @Select("SELECT * FROM wechat_inbox WHERE owner_id=#{owner} AND message_id=#{message}")
+    @Select(INBOUND + " WHERE owner_id=#{owner} AND message_id=#{message}")
     Optional<Inbound> message(@Param("owner") String owner, @Param("message") String message);
 
-    @Select("SELECT * FROM wechat_inbox WHERE owner_id=#{owner} AND id=#{id} FOR UPDATE")
+    @Select(INBOUND + " WHERE owner_id=#{owner} AND id=#{id} FOR UPDATE")
     Optional<Inbound> lockInbound(@Param("owner") String owner, @Param("id") UUID id);
 
     @Select("""
-            SELECT w.* FROM wechat_inbox w JOIN conversation_turn t ON t.id=w.turn_id
-            WHERE w.owner_id=#{owner} AND w.thread_id=#{thread} ORDER BY t.created_at DESC, t.id DESC LIMIT 30
+            SELECT log.id, log.thread_id, log.thread_title FROM delegated_work_input input
+            JOIN wechat_work_activity log ON log.id=CASE WHEN input.source='wechat' THEN input.source_id::uuid END
+            WHERE input.source='wechat' AND input.work_id=#{work} AND input.turn_id=#{turn}
+            ORDER BY log.received_at DESC, log.id DESC
             """)
-    List<Inbound> activity(@Param("owner") String owner, @Param("thread") String thread);
+    List<WatchEvent> watchEvents(UUID work, UUID turn);
+
+    @Select("SELECT count(*) FROM wechat_work_activity WHERE owner_id=#{owner} AND decision='ASK' AND reply_allowed")
+    long actionableQuestions(String owner);
+
+    @Select("SELECT reply_allowed FROM wechat_work_activity WHERE id=#{id}")
+    boolean replyAllowed(UUID id);
 
     @Insert("""
-            INSERT INTO wechat_inbox(id, owner_id, thread_id, message_id, sender_id, turn_id, grant_version, text, owner_turn)
-            VALUES (#{id}, #{ownerId}, #{threadId}, #{messageId}, #{senderId}, #{turnId}, #{grantVersion}, #{text}, #{ownerTurn})
+            INSERT INTO wechat_inbox(id, owner_id, thread_id, message_id, sender_id, turn_id, grant_version, text,
+                owner_turn, work_id, watch_id)
+            VALUES (#{id}, #{ownerId}, #{threadId}, #{messageId}, #{senderId}, #{turnId}, #{grantVersion}, #{text},
+                #{ownerTurn}, #{workId}, #{watchId})
             """)
     void admit(Inbound inbound);
 
@@ -207,14 +255,14 @@ public interface WechatMapper {
             """)
     void continueQuestion(@Param("id") UUID id, @Param("turn") UUID turn);
 
-    @Select("""
-            SELECT * FROM wechat_inbox WHERE owner_id=#{owner} AND send_state='QUEUED'
+    @Select(INBOUND + """
+            WHERE owner_id=#{owner} AND send_state='QUEUED'
             ORDER BY decision_at, id LIMIT 10
             """)
     List<Inbound> queued(String owner);
 
-    @Select("""
-            SELECT * FROM wechat_inbox WHERE owner_id=#{owner} AND send_state IN ('DISPATCHED','UNKNOWN')
+    @Select(INBOUND + """
+            WHERE owner_id=#{owner} AND send_state IN ('DISPATCHED','UNKNOWN')
               AND (send_state='DISPATCHED' OR send_id IS NOT NULL OR decision_at > now()-interval '1 hour')
               AND (checked_at IS NULL OR checked_at < now()-interval '10 seconds')
             ORDER BY checked_at NULLS FIRST, decision_at LIMIT 10
@@ -277,9 +325,6 @@ public interface WechatMapper {
 
     record WorkNotice(UUID id, String threadId, String text, String state) {}
 
-    @Select("SELECT state FROM conversation_turn WHERE id=#{turn}")
-    String turnState(UUID turn);
-
     record Connection(String ownerId, String accountId, String ownUsername, boolean enabled, long version,
                       long cursor, String provider, String model) {}
     record Thread(String ownerId, String threadId, UUID conversationId, String title, String kind,
@@ -287,5 +332,10 @@ public interface WechatMapper {
     record OwnerLink(String threadId, String challengeThreadId, String challenge, OffsetDateTime expiresAt) {}
     record Inbound(UUID id, String ownerId, String threadId, String messageId, String senderId, UUID turnId,
                    long grantVersion, String text, String decision, String decisionText, OffsetDateTime decisionAt,
-                   String sendState, String sendId, String serverId, OffsetDateTime checkedAt, boolean ownerTurn) {}
+                   String sendState, String sendId, String serverId, OffsetDateTime checkedAt, boolean ownerTurn,
+                   UUID workId, UUID watchId) {}
+    record Watch(UUID id, UUID workId, UUID conversationId, String accountId, String replyScope) {}
+    record WatchSource(UUID id, String application, UUID threadId, String title, String kind, String replyScope,
+                       boolean available) {}
+    record WatchEvent(UUID id, UUID threadId, String threadTitle) {}
 }
