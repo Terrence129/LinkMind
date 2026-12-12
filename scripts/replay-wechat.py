@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Replay WeChat with synthetic people and messages against a packaged LinkMind backend."""
 import hashlib
+from base64 import b64decode
 import http.cookiejar
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
@@ -36,6 +37,7 @@ account = "synthetic-" + str(uuid4())
 account_status = dict(id=account, ownUsername="assistant", authenticated=True, connection="online")
 path_prefix = "/v1/accounts/" + account
 inbox = []
+gap_checked = Event()
 messages = {}
 calendar_reads = []
 mail_reads = []
@@ -48,6 +50,7 @@ history_started = Event()
 history_release = Event()
 receipts = {}
 sends = []
+favorites = []
 friends = {"friend"}
 group_catalogue = {"group-a": "group-a", "group-b": "group-b", "departed": "departed"}
 direct_catalogue = {"friend": "friend", "stranger": "stranger", "blocked": "blocked"}
@@ -55,13 +58,17 @@ direct_catalogue = {"friend": "friend", "stranger": "stranger", "blocked": "bloc
 def page(items, cursor=None):
     return {"items": items, "nextCursor": cursor, "coverage": {"partial": False}}
 
+def inbox_page(items, cursor=None):
+    # The saved profile changes independently of a model accepting an input.
+    return page(items, cursor) | dict(sourceGeneration=hashlib.sha256(json.dumps(messages).encode()).hexdigest())
+
 def event(thread, ident, text, *, sender=None, mention=False, every=False, origin="live", direction="incoming", quote=None):
     cursor = str(len(inbox) + 1)
     messages[ident] = dict(id=ident, serverId="90001", threadId=thread, body=text, direction=direction, type=1,
                            senderId=sender or thread, createdAt=datetime.now(timezone.utc).isoformat(),
                            mentions=dict(state="known", self=mention, all=every))
     if quote is not None:
-        messages[ident].update(type=49,quote=quote)
+        messages[ident].update(type=49,appMessageType=57,quote=quote)
     inbox.append(dict(cursor=cursor, kind="message.committed",
                       data=dict(threadId=thread, messageId=ident, origin=origin, direction=direction)))
     return cursor
@@ -118,7 +125,23 @@ class Sidecar(Handler):
         if not path.startswith(path_prefix + "/"):
             return self.send_json({}, 404)
         route, _, ident = path[len(path_prefix) + 1:].partition("/")
+        if "--inbox" in sys.argv and route == "messages" and ident == "wave/media":
+            return self.send_json(dict(items=[dict(accountId=account, messageId="wave", id="cached",
+                                                  kind="sticker", state="available", contentType="image/png")]))
+        if "--inbox" in sys.argv and ((route == "avatars" and ident in ("wxid_lin", "friend", "assistant"))
+                                     or (route == "media" and ident == "cached/content")):
+            image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aZkAAAAASUVORK5CYII=")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(image)))
+            self.end_headers()
+            self.wfile.write(image)
+            return
         if route == "events" and not ident:
+            if "after" in query:
+                gap_checked.set()
+                after = int(query["after"][0])
+                return self.send_json(page(inbox[after:after+1]))
             return self.send_json({"nextCursor": str(len(inbox))})
         if route == "events" and ident == "stream":
             self.send_response(200)
@@ -131,6 +154,8 @@ class Sidecar(Handler):
                 for _ in range(10):
                     self.wfile.write(b": connected\n\n")
                     for record in inbox[after:]:
+                        if "--concurrency" in sys.argv and record["data"].get("messageId")=="first" and not gap_checked.is_set():
+                            record = record | dict(cursor=str(after+2))
                         self.wfile.write(("data: " + json.dumps(record) + "\n\n").encode())
                         after = int(record["cursor"])
                     self.wfile.flush()
@@ -149,9 +174,19 @@ class Sidecar(Handler):
                     and needle in row["body"]]
             start = int(query.get("cursor",["0"])[0])
             end = start + int(query["limit"][0])
+            if "--inbox" in sys.argv and not thread and query["limit"] == ["200"]:
+                end = start + 20
+                return self.send_json(inbox_page(rows[start:end], str(end) if end < len(rows) else None))
             return self.send_json(page(rows[start:end], str(end) if end < len(rows) else None))
         if route == "groups" and "/members" in ident:
             group, _, member = ident.partition("/members")
+            if "--inbox" in sys.argv and not member:
+                if group != "group-a":
+                    return self.send_json(page([dict(id="wxid_lin", displayName="另一个群的名字")]))
+                if query.get("cursor") == ["next"]:
+                    return self.send_json(page([dict(id="wxid_wang", displayName="wxid_wang",
+                                                     roomDisplayName="王教练", nickname="小王")]))
+                return self.send_json(page([dict(id="wxid_lin", displayName="小林同学", nickname="阿林")], "next"))
             person = dict(id="wang", mentionName="小王", displayName="私人备注")
             if member == "/friend":
                 return self.send_json(dict(groupId=group,state="present",member=dict(id="friend",mentionName="小王")))
@@ -172,12 +207,25 @@ class Sidecar(Handler):
             return self.send_json(page([dict(id=person, relation="friend", blocked=False) for person in friends]
                                        + [dict(id="blocked", relation="friend", blocked=True)]))
         if route == "contacts":
+            if "--inbox" in sys.argv and ident == "assistant":
+                return self.send_json(dict(id=ident, nickname="小助手"))
             return self.send_json(dict(id=ident, relation="friend" if ident in friends else "unknown", blocked=ident == "blocked"))
         if route == "threads" and not ident:
+            if "--inbox" in sys.argv and not query.get("kind"):
+                rows = []
+                for peer in [*direct_catalogue, *group_catalogue]:
+                    last = next((m for m in reversed(list(messages.values())) if m["threadId"] == peer), None)
+                    rows.append(dict(id=peer, kind="group" if peer in group_catalogue else "direct", accountId=account,
+                        avatarMembers=[dict(id="wxid_lin", displayName="小林同学"),
+                                       dict(id="wxid_wang", displayName="王教练")] if peer == "group-a" else [],
+                        unreadCount=88 if peer == "group-a" else 0, lastMessage=last and dict(
+                            id=last["id"], text=last["body"][:160], senderId=last["senderId"],
+                            senderName="王教练" if last["senderId"] == "wxid_wang" else last["senderId"], createdAt=last["createdAt"])))
+                return self.send_json(inbox_page(rows))
             return self.send_json(page([dict(id=peer, kind="direct", displayName=name)
                                         for peer, name in direct_catalogue.items()]))
         if route == "threads":
-            return self.send_json(dict(id=ident, readStateVersion="unread-v1", kind="group" if ident.startswith("group") else "direct", displayName=ident))
+            return self.send_json(dict(id=ident, readStateVersion="unread-v1", kind="group" if ident in group_catalogue or ident.startswith("group") else "direct", displayName=group_catalogue.get(ident,ident)))
         if route == "groups" and not ident:
             groups = [dict(id=peer, displayName=name, isInGroup=None) for peer, name in group_catalogue.items()]
             return self.send_json(page(groups[1:]) if query.get("cursor") == ["second+page"]
@@ -192,6 +240,12 @@ class Sidecar(Handler):
         return self.send_json({}, 404)
 
     def do_POST(self):
+        if self.path == path_prefix + "/favorites":
+            if not self.control_allowed(): return
+            item = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert set(item) == {"messageId"} and item["messageId"] in messages
+            favorites.append(item["messageId"])
+            return self.send_json(dict(outcome="applied", id=len(favorites)))
         if self.path == "/outbox" and "--history" in sys.argv and not live:
             outbox.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             return self.send_json(dict(id="mail-51",status="accepted"))
@@ -212,7 +266,7 @@ class Sidecar(Handler):
             item=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             sends.append(item)
             forward="destination" in item
-            partial=forward and item["mode"]=="separate"
+            partial=forward and item["mode"]=="separate" and "--channel" in sys.argv
             if forward:
                 steps=[dict(index=i,state="failed" if partial and i==1 else "accepted",sourceMessageIds=[mid],
                             serverId=None if partial and i==1 else "receipt-"+str(i)) for i,mid in enumerate(item["messageIds"])]
@@ -231,9 +285,9 @@ class Sidecar(Handler):
         if item.get("text") == "uncertain":
             self.close_connection = True
             return
-        data = dict(id="send-" + key, state="accepted", destination=item["threadId"], serverId="receipt-" + key)
+        data = dict(id="send-" + key, accountId=account, state="accepted", destination=item["threadId"], serverId="receipt-" + key)
         if "--activity" in sys.argv and item.get("text","").startswith("undeliverable-"):
-            data = dict(id="send-"+key,state="failed",destination=item["threadId"],errorCode="send_admission_revoked")
+            data = dict(id="send-"+key,accountId=account,state="failed",destination=item["threadId"],errorCode="send_admission_revoked")
         if item.get("kind") == "file":
             data = dict(id="send-" + key, accountId=account, state="accepted", threadId=item["threadId"],
                         serverMessageId="receipt-" + key)
@@ -318,15 +372,31 @@ def run(backend, fixture, web):
     def reply(match, text, gate=None, *, include=()):
         plan([match, *include], [{"text": text}, {"finish": "stop"}], gate)
 
-    def tool(match, name, arguments, *, include=(), call=None):
+    def tool(match, name, arguments, *, include=(), call=None, gate=None):
         plan([match, *include], [{"event": {"choices": [{"index": 0, "delta": {"tool_calls": [{
             "index": 0, "id": call or name, "type": "function", "function": {
-                "name": name, "arguments": json.dumps(arguments)}}]}, "finish_reason": "tool_calls"}]}}])
+                "name": name, "arguments": json.dumps(arguments)}}]}, "finish_reason": "tool_calls"}]}}],gate)
+
+    def group_reply(match,text,**kwargs):
+        tool(match,"decide_reply",dict(decision="REPLY",text=text),**kwargs)
 
     def wechat_thread(title):
         return next((t for t in req("/api/wechat")["threads"] if t["title"] == title), None)
 
     known_threads = {title: thread["id"] for title, thread in available.items()}
+
+    def revisions(*ids):
+        return {t["id"]: t["guidanceRevision"] for t in req("/api/channel")["threads"] if t["id"] in ids}
+
+    def disable():
+        grants = req("/api/channel")["permissions"]
+        req("/api/wechat/disable", dict(connection=grants["connection"], version=grants["version"]))
+
+    def unread():
+        view = req("/api/channel/inbox")
+        assert view["unreadStatus"] == "READY", view["unreadStatus"]
+        counts = {row["id"]: row["agentUnread"] for row in view["threads"]}
+        return {title: counts[ident] for title, ident in known_threads.items() if ident in counts}
 
     def activities(title):
         selected = wechat_thread(title)
@@ -348,6 +418,174 @@ def run(backend, fixture, web):
     def item(title, text, **status):
         return next((x for x in activities(title) if x["text"] == text
                      and all(x[k] == v for k, v in status.items())), None)
+
+    def reject(url, status, data=None):
+        try:
+            req(url, data)
+            raise AssertionError("unexpected success: " + url)
+        except HTTPError as e:
+            assert e.code == status, e.code
+
+    if "--inbox" in sys.argv:
+        target, other = known_threads["group-a"], known_threads["group-b"]
+        path = "/api/channel/threads/" + target + "/messages"
+        def saved(mid, text, **fields):
+            messages[mid] = dict(id=mid, accountId=account, threadId="group-a", body=text, type=1, senderId="wxid_lin",
+                                 direction="incoming", createdAt=datetime.now(timezone.utc).isoformat()) | fields
+        group_reply("明天在哪儿见？", "下午三点，体育中心 3 号场。")
+        event("group-a", "where", "明天在哪儿见？", sender="wxid_lin", mention=True)
+        wait(lambda: item("group-a", "明天在哪儿见？", sendState="ACCEPTED"), "missing reply")
+        saved("reply", "下午三点，体育中心 3 号场。", direction="outgoing", senderId="assistant",
+              serverId=next(iter(receipts.values()))["serverId"])
+        saved("outside", "我先问问场地。", direction="outgoing", senderId="assistant", serverId="external")
+        saved("quiet", "普通群消息也在这里。")
+        saved("echo", "self echo", senderId="assistant")
+        saved("removed", "hidden recalled text", recall=dict(recalled=True))
+        token = "LinkMind-" + str(uuid4())
+        saved("pair", token, threadId="friend", senderId="friend")
+        saved("stranger", "not a friend", threadId="stranger")
+        tool("能改到四点吗？", "decide_reply", dict(decision="ASK", text="私下请示，需要确认时间。"))
+        event("group-a", "time", "能改到四点吗？", sender="wxid_wang", mention=True)
+        question = wait(lambda: item("group-a", "能改到四点吗？", canAnswer=True), "missing private question")
+        entry = "?entry=" + question["id"]
+        grants = req("/api/channel")["permissions"]
+        before = len(req("/control/records", side=True))
+        directory = req("/api/channel/inbox")
+        assert [a["id"] for a in directory["apps"]] == ["wechat", "douyin"]
+        assert {row["id"] for row in directory["threads"]} == set(known_threads.values())
+        room = next(row for row in directory["threads"] if row["id"] == target)
+        assert room["agentUnread"] == 1 and "unread" not in room["preview"], room
+        assert directory["account"] == "小助手" and len(room["faces"]) == 2
+        assert room["preview"]["text"].startswith("王教练") and "wxid_" not in str(directory)
+        assert token not in str(directory) and "not a friend" not in str(directory)
+        assert token not in str(req("/api/channel/threads/" + known_threads["friend"] + "/messages"))
+        feed = req(path + entry)
+        assert feed["originalId"] == "time" and feed["sent"] == [messages["reply"]["serverId"]], feed
+        assert "hidden recalled text" not in str(feed) and "私下请示" not in str(feed)
+        assert "普通群消息也在这里。" in str(feed)
+        by_id = {m["id"]: m for m in feed["messages"]}
+        assert by_id["time"]["sender"] == "王教练" and by_id["quiet"]["sender"] == "小林同学"
+        assert "wxid_" not in str(feed) and by_id["quiet"]["avatar"] == room["faces"][0]["avatar"]
+        photo = "/api/channel/avatars/" + by_id["quiet"]["avatar"]
+        with opener.open(origin + photo, timeout=5) as res:
+            assert res.headers.get_content_type() == "image/png" and res.read().startswith(b"\x89PNG")
+            assert "no-store" in res.headers["Cache-Control"]
+        assert req("/api/channel/avatars/" + by_id["time"]["avatar"]) is None
+        reject("/api/channel/avatars/" + str(uuid4()), 404)
+        reject("/api/channel/threads/" + other + "/messages" + entry, 404)
+        reject("/api/channel/inbox?app=unavailable", 404)
+        scans_before = len(scans)
+        assert unread() == {"group-a": 1, "group-b": 0, "friend": 1}
+        assert len(scans) == scans_before  # owner browsing never consumes or rescans an unchanged snapshot
+        messages["quiet"]["accountId"] = "someone-else"
+        reject(path, 502)
+        unavailable = req("/api/channel/inbox")
+        assert unavailable["previewsAvailable"] and unavailable["unreadStatus"] == "UNAVAILABLE"
+        assert all(row["agentUnread"] is None for row in unavailable["threads"])
+        messages["quiet"]["accountId"] = account
+        if "--browser" in sys.argv:
+            subprocess.run(["node", "../scripts/replay-notice-ui.mjs"], cwd=ROOT/"frontend", check=True,
+                env=os.environ | dict(NOTICE_WEB=str(web), NOTICE_OWNER=f"{prefix}{test_namespace}-b",
+                    NOTICE_PASSWORD=password_b, NOTICE_ID="inbox", LINKMIND_HTTP_PORT=str(backend)))
+        for n in range(51):
+            saved("earlier-" + str(n), "历史 " + str(n))
+        feed = req(path + entry)
+        assert feed["anchor"]["id"] == "time" and len(feed["messages"]) == 50
+        assert feed["anchor"]["sender"] == "王教练"
+        older = req(path + "?" + urlencode(dict(cursor=feed["nextCursor"])))
+        assert older["nextCursor"] is None and older["messages"][-1]["id"] == "where"
+        assert req("/api/channel")["permissions"] == grants and not grants["archiveRead"]
+        assert len(req("/control/records", side=True)) == before and len(sends) == 1
+        saved("elsewhere", "另一群", threadId="group-b")
+        assert unread() == {"group-a": 52, "group-b": 1, "friend": 1}
+        assert req("/api/channel/threads/" + other + "/messages")["messages"][0]["sender"] == "另一个群的名字"
+        batch = "/api/channel/threads/batch"
+        command = dict(connection=grants["connection"], version=grants["version"], threads=[target, other], history=True)
+        reject(batch, 409, command | dict(threads=[target, str(uuid4())]))
+        reject(batch, 409, command | dict(ownerRequests=True))
+        reject(batch, 409, command | dict(threads=[target, known_threads["friend"]], observeAll=True))
+        assert req("/api/channel")["permissions"] == grants and not req("/api/channel")["overrides"]
+        before_edit = revisions(target, other)
+        updated = req(batch, command | dict(naturalReplies=True, guidance="统一回复范围", revisions=before_edit))
+        assert updated["permissions"]["version"] == grants["version"] + 1
+        assert {t["id"] for t in updated["threads"] if t["guidance"] == "统一回复范围"} == {target, other}
+        reject(batch, 409, command | dict(history=False))
+        reject("/api/channel/disable", 409, dict(connection=grants["connection"], version=grants["version"]))
+        scope = f"/api/channel/threads/{target}/scope"
+        reject(scope, 409, dict(text="旧页面", revision=before_edit[target]))
+        revision = revisions(target, other)
+        req(scope, dict(text="已核对", revision=revision[target]))
+        reject(batch, 409, command | dict(version=updated["permissions"]["version"], guidance="旧批量内容", revisions=revision))
+        assert revisions(target, other) == {target: revision[target]+1, other: revision[other]}
+        typing = "/api/channel/threads/" + target + "/typing"
+        assert req(typing) is False
+        prompt = "看看最近的讨论就好"
+        tool(prompt, "decide_reply", dict(decision="IGNORE", text=None), gate="silent", include=("历史 50","历史 41"))
+        event("group-a", "silent", prompt, sender="wxid_wang", mention=True)
+        wait(lambda: req(typing), "active reply not visible")
+        assert not req("/api/channel/threads/" + other + "/typing")
+        assert unread()["group-a"] == 42  # Only the latest ten lines entered the model.
+        saved("hidden-quote", "引用已撤回", type=49, quote=dict(state="recalled", embeddedText="must hide"))
+        saved("pair-quote", "配对", type=49, quote=dict(state="embedded", embeddedText=token))
+        saved("wave", "", type=47, serverId="678")
+        saved("today", "下午三点 [强] 🏸", serverId="679", createdAt=messages["silent"]["createdAt"])
+        saved("quoted", "收到 [微笑]", type=49, appMessageType=57, senderId="wxid_wang", serverId="680",
+              quote=dict(state="embedded", senderId="wxid_lin", serverId="679", direction="incoming",
+                         type=1, embeddedText="下午三点 [强] 🏸"))
+        now = req(path)
+        assert token not in str(now) and "must hide" not in str(now)
+        assert now["messages"][0]["quote"]["sender"] == "小林同学"
+        assert unread()["group-a"] == 47
+        media = "/api/channel/threads/" + target + "/sticker?message=wave"
+        with opener.open(origin + media, timeout=5) as res:
+            assert res.headers.get_content_type() == "image/png" and res.read().startswith(b"\x89PNG")
+        assert req(media.replace(target, other)) is None
+        manual = "/api/wechat/threads/" + target + "/actions"
+        ref = dict(id="today", revision=next(m["revision"] for m in now["messages"] if m["id"] == "today"))
+        favorite = dict(id=str(uuid4()), kind="FAVORITE", target=target, messages=[ref], confirmed=True)
+        reject(manual, 400, favorite | dict(confirmed=False))
+        reject(manual, 400, favorite | dict(target=other))
+        reject(manual, 409, favorite | dict(messages=[ref | dict(revision="0"*64)]))
+        reject(manual.replace(target, other), 409, favorite | dict(target=other))
+        assert not favorites and len(sends) == 1
+        if "--browser" in sys.argv:
+            subprocess.run(["node", "../scripts/replay-notice-ui.mjs"], cwd=ROOT/"frontend", check=True,
+                env=os.environ | dict(NOTICE_WEB=str(web), NOTICE_OWNER=f"{prefix}{test_namespace}-b",
+                    NOTICE_PASSWORD=password_b, NOTICE_ID="actions", LINKMIND_HTTP_PORT=str(backend)))
+            assert favorites == ["today"]
+            assert sends[-2] == dict(threadId="group-a", text="好，我会来。", quote=dict(messageId="today", serverId="679"))
+            assert sends[-1] == dict(destination="group-b", sourceThreadId="group-a", mode="separate", messageIds=["today","quoted"])
+        assert req(manual, favorite)["state"] == "ACCEPTED"
+        reject(manual, 409, favorite)
+        assert favorites.count("today") == (2 if "--browser" in sys.argv else 1)
+        assert req(manual + "/" + favorite["id"])["state"] == "ACCEPTED"
+        req("/control",dict(action="release",gate="silent"),side=True)
+        wait(lambda: item("group-a", prompt, decision="IGNORE", turnState="COMPLETED"), "missing silent decision")
+        assert not req(typing) and unread()["group-a"] == 47
+        messages["today"]["recall"] = dict(recalled=True)
+        assert unread()["group-a"] == 46
+        reject(manual, 409, favorite | dict(id=str(uuid4())))
+        updated = req(batch, command | dict(version=updated["permissions"]["version"], history=False))
+        assert len(updated["overrides"]) == 2 and all(t["naturalReplies"] and not t["history"] for t in updated["overrides"])
+        assert len(sends) == (3 if "--browser" in sys.argv else 1)
+        # A rejected input has no accepted call, even when an activity record exists.
+        plan(["unaccepted message"], [dict(http_status=400)])
+        event("group-a", "rejected", "unaccepted message", sender="wxid_wang", mention=True)
+        wait(lambda: item("group-a", "unaccepted message", turnState="FAILED"), "missing failed request")
+        assert unread()["group-a"] == 47 and not req(typing)
+        for n in range(40):
+            saved("another-" + str(n), "分页 " + str(n))
+        assert req("/api/channel/inbox")["unreadStatus"] == "PARTIAL"
+        assert unread()["group-a"] == 87
+        req("/api/session", dict(username=username, password=password_a))
+        reject(manual, 404, favorite)
+        reject(media, 404)
+        assert not req(typing)
+        reject(photo, 404)
+        assert not req("/api/channel/inbox")["threads"]
+        reject(path, 404)
+        print("Passed Channel browsing, exact Agent reads, silent and failed turns, typing, stickers, quotes, confirmed actions and isolation")
+        return
 
     web_chat = req("/api/conversations", {})["id"]
     def web_turn(question, conversation=web_chat):
@@ -389,6 +627,320 @@ def run(backend, fixture, web):
             return "PRIVATE" in definition["parameters"]["properties"]["decision"]["enum"]
         pair()
         assert not req("/api/channel")["overrides"]
+        if "--concurrency" in sys.argv:
+            path = f"/api/conversations/{main}"
+            first, second, private = "first DM", "deferred DM", "Web-only input"
+            reply(first, "first answer", gate="active")
+            reply(second, "second answer")
+            reply(private, "Web-only answer")
+            event("friend", "first", first)
+            running = wait(lambda: req(path+"/messages").get("externalRunningTurn"), "missing active DM")
+            assert gap_checked.is_set()
+            event("friend", "second", second)
+            deferred = wait(lambda: next((m for m in history() if m["text"] == second), None), "missing deferred DM")
+            reject(path+"/queue/"+deferred["id"], 409, dict(action="EDIT", version=0, text=private))
+            reject(path+"/turns", 409, dict(**choice, clientMessageId=str(uuid4()), text=private,
+                                            delivery="STEER", targetTurnId=running))
+            web = req(path+"/turns", dict(**choice, clientMessageId=str(uuid4()), text=private, delivery="QUEUE"))
+            queue = req(path+"/messages")["queue"]
+            assert [q["messageId"] for q in queue] == [web["messageId"]]
+            reject(path+"/queue/"+web["messageId"], 409,
+                   dict(action="STEER", version=queue[0]["version"], targetTurnId=running))
+            req("/control", dict(action="release", gate="active"), side=True)
+            wait(lambda: req("/api/turns/"+web["turnId"])["turn"]["state"]=="COMPLETED", "Web input lost")
+            wait(lambda: item("friend", second, sendState="ACCEPTED"), "deferred DM not delivered")
+            assert [s["text"] for s in sends] == ["first answer", "second answer"], sends
+            print("Passed cursor gap recovery, direct and queued steering rejection, separate Web and DM turns", flush=True)
+
+            title, goal = "Delayed result", "Report after a pause"
+            assign = "Keep tracking the delivery"
+            tool(assign, "accept_work", dict(title=title, goal=goal))
+            reply(assign, "Tracking", include=("workId",))
+            tool(goal, "report_work", dict(text="original work result"), gate="worker")
+            event("friend","assignment",assign)
+            wait(lambda: any(goal in json.dumps(r["request"]) for r in req("/control/records", side=True)
+                             if "report_work" in tools_for(r["request"])), "worker not started")
+            work = next(w for w in req(path+"/work") if w["title"]==title)
+            req(peer+"/owner-unlink", {})
+            pair()
+            req("/control", dict(action="release", gate="worker"), side=True)
+            wait(lambda: req("/api/work/"+work["id"])["state"]=="COMPLETED", "work did not finish")
+            reply("new pairing", "new reply")
+            event("friend","new","new pairing")
+            wait(lambda: item("friend", "new pairing", sendState="ACCEPTED"), "new pairing unusable")
+            assert not any("original work result" in s["text"] for s in sends)
+            print("Passed work completion without forwarding to a new pairing, even for the same address")
+            return
+        if "--secretary" in sys.argv:
+            def natural(enabled):
+                state=req("/api/channel")
+                state=req("/api/channel/resource-access",dict(permissions=state["permissions"],
+                    access=dict(id=target,history=False,observeAll=False,naturalReplies=enabled)))
+                setting=next(r for r in state["overrides"] if r["id"]==target)
+                assert setting["ownerRequests"] and setting["naturalReplies"]==enabled
+
+            def delivered(text):
+                return wait(lambda:item("group-a",text,sendState="ACCEPTED"),"missing answer: "+text,175 if live else 25)
+
+            def quote(row, nested=False):
+                source=dict(type=1,serverId=receipts[row["id"]]["serverId"],state="embedded",
+                            senderId="assistant",direction="outgoing",embeddedText=row["decisionText"])
+                return source | dict(type=49,appMessageType=57) if nested else source
+
+            allow_group(True)
+            natural(True)
+            req("/api/channel/threads/"+target+"/scope",dict(text="明天下午三点在三楼会议室开会，预计一小时。是否出席由本人决定。",revision=revisions(target)[target]))
+            first="@助手 明天几点开会？"
+            event("group-a","cold","未开始接待",sender="wang")
+            if not live: reply(first,"下午三点。")
+            event("group-a","begin",first,sender="wang",mention=True)
+            opening=delivered(first)
+            assert not item("group-a","未开始接待")
+            if live:
+                assert any(t in opening["decisionText"] for t in ["三点","3点","3 点","15:00","3:00","三时"]),opening
+            duration="大概要开多久呢？"
+            if not live: group_reply(duration,"预计一个小时。",include=("Current admission: FOLLOW_UP","Your last public message"))
+            event("group-a","follow",duration,sender="wang")
+            second=delivered(duration)
+            assert "小时" in second["decisionText"] or "60" in second["decisionText"],second
+            aside="老李，那我们两点半一起走？"
+            if not live: tool(aside,"decide_reply",dict(decision="IGNORE",text=None),include=("Current admission: FOLLOW_UP",))
+            event("group-a","aside",aside,sender="wang")
+            wait(lambda:item("group-a",aside,decision="IGNORE",turnState="COMPLETED"),"did not yield to other members",175 if live else 25)
+            event("group-a","after","两点半见。",sender="li")
+            where="具体在哪个会议室？"
+            if not live: tool(where,"decide_reply",dict(decision="QUOTE",text="三楼会议室。"),
+                              include=("Current admission: QUOTE","quotesAssistant"))
+            event("group-a","where",where,sender="li",quote=quote(opening))
+            location=delivered(where)
+            assert not item("group-a","两点半见。") and len(sends)==3,sends
+            assert any(t in location["decisionText"] for t in ["三楼","3楼","3 楼","三层","3层"]),location
+            other="小王你去过这个会议室吧？你来带路行吗？"
+            if not live: tool(other,"decide_reply",dict(decision="IGNORE",text=None),include=("Current admission: QUOTE",))
+            event("group-a","other",other,sender="li",quote=quote(location,"quote" in sends[-1]))
+            wait(lambda:item("group-a",other,decision="IGNORE",turnState="COMPLETED"),"quoted aside was answered",175 if live else 25)
+            assert len(sends)==3
+            print("Passed follow-up, yielding, cross-member quote and quoted aside",choice["model"],flush=True)
+            if live:
+                ask="麻烦帮忙问问，你的主人明天会参加这场会吗？"
+                event("group-a","ask-owner",ask,sender="li",quote=quote(opening))
+                wait(lambda:item("group-a",ask,canAnswer=True),"missing private question",175)
+                wait(lambda:any(s["threadId"]=="friend" for s in sends),"no private notification")
+                assert len(sends)==4
+                reason="内部代号"+token_hex(5)
+                decision="我会参加明天的会。请只回复刚才群里的出席问题，告诉他们我会到。我的私人备注是"+reason+"，不要公开。"
+                event("friend","owner-answer",decision)
+                answer=delivered(ask)
+                wait(lambda:item("friend",decision,sendState="ACCEPTED"),"missing private acknowledgment",175)
+                public=[s["text"] for s in sends if s["threadId"]=="group-a"]
+                assert len(public)==4 and public[-1]==answer["decisionText"] and reason not in public[-1], public
+                assert any(word in public[-1] for word in ("参加","到","出席","参会","来")), public
+                assert all(word not in public[-1] for word in ("准时","按时","提前","迟到")), public
+                assert not req("/api/activity/attention")["pending"]
+                print("Passed private question and one original-group answer",choice["model"],flush=True)
+                return
+
+            natural(False)
+            assert aside not in json.dumps(payloads(where,"Current admission: QUOTE")[0],ensure_ascii=False)
+            source=quote(opening)
+            for i,invalid in enumerate([source | dict(serverId="unknown"),source | dict(senderId="other"),
+                    source | dict(direction="incoming"),source | dict(state="recalled")]):
+                event("group-a","bad-"+str(i),"invalid-"+str(i),sender="wang",quote=invalid)
+            event("group-b","cross","wrong-room",sender="wang",quote=source)
+            event("group-a","history","old-quote",sender="li",quote=source,origin="catchup")
+            event("group-a","copy",source["embeddedText"],sender="li")
+            owner="只引用助手时没有个人权限"
+            group_reply(owner,"普通接待",include=("Sender: PARTICIPANT","Current admission: QUOTE"))
+            event("group-a","owner-quote",owner,sender="friend",quote=source)
+            event("group-a","owner-quote",owner,sender="friend",quote=source)
+            assert delivered(owner)["decision"]=="REPLY"
+            assert not tools_for(payloads(owner,"Sender: PARTICIPANT")[0]).intersection(
+                {"connector_call","get_engineering_notes","resolve_channel_question","propose_message"})
+            event("group-a","off","不开启接续",sender="friend")
+            both="本人直接点名并引用"
+            reply(both,"一条本群答复",include=("Audience: ORIGIN GROUP",))
+            event("group-a","both",both,sender="friend",mention=True,quote=source)
+            assert delivered(both)["decision"]=="OWNER"
+            assert len(sends)==5 and not activities("group-b")
+            assert len(activities("group-a"))==7,activities("group-a")
+            print("Passed forged and stale references, deduplication, opt-out and owner privilege separation",flush=True)
+
+            ask="Yaqi 确定参加吗？"
+            question="明天下午三点开会，你是否出席？"
+            tool(ask,"decide_reply",dict(decision="ASK",text=question))
+            event("group-a","ask-owner",ask,sender="li",quote=source)
+            pending=wait(lambda:item("group-a",ask,canAnswer=True),"missing pending decision")
+            wait(lambda:any(d["threadId"]=="friend" and question in d["text"] for d in sends),"no private question")
+            again="所以本人到底来不来？"
+            tool(again,"decide_reply",dict(decision="IGNORE",text=None),include=("already await a private decision",))
+            group(again,"wang")
+            wait(lambda:item("group-a",again,decision="IGNORE"),"duplicate question")
+            assert req("/api/activity/attention")["pending"]==1 and len(sends)==6
+            private="会参加，私人原因是"+token_hex(6)
+            public="会参加"
+            tool(private,"resolve_channel_question",dict(turn=pending["turn"],publicAnswer="会参加，准时到"),include=(question,))
+            tool(private,"resolve_channel_question",dict(turn=pending["turn"],publicAnswer=public),
+                 include=("EXACT_OWNER_EXCERPT_REQUIRED",),call="authorized-answer")
+            reply(private,"已交给原群处理。",include=("QUEUED_FOR_REPLY",))
+            group_reply(public,"Yaqi 会参加。",include=("ownerAnswerAuthorizedForThisConversation",))
+            event("friend","answer",private)
+            assert delivered(ask)["decisionText"]=="Yaqi 会参加。"
+            assert not payloads(private,"Sender: PARTICIPANT") and not req("/api/activity/attention")["pending"]
+            wait(lambda:item("friend",private,sendState="ACCEPTED"),"missing owner acknowledgement")
+            assert len(sends)==8 and sum(s["text"]=="Yaqi 会参加。" and s["threadId"]=="group-a" for s in sends)==1
+            print("Passed one private decision, original audience, no private reason in group context",flush=True)
+
+            changed="派发前引用内容发生变化"
+            group_reply(changed,"过期内容",gate="edited-quote")
+            event("group-a","edit",changed,sender="li",quote=source.copy())
+            wait(lambda:payloads(changed,"Current admission: QUOTE"),"missing request for changed quote")
+            messages["edit"]["quote"]["embeddedText"]="改动的内容"
+            req("/control",dict(action="release",gate="edited-quote"),side=True)
+            wait(lambda:item("group-a",changed,sendState="CANCELLED"),"edited quote was not invalidated")
+            hold="正在回答时撤回原发言"
+            group_reply(hold,"不应投递",gate="recalled-quote")
+            event("group-a","hold",hold,sender="li",quote=source)
+            wait(lambda:payloads(hold,"Current admission: QUOTE"),"missing pending quote")
+            inbox.append(dict(cursor=str(len(inbox)+1),kind="message.recalled",
+                              data=dict(threadId="group-a",serverId=source["serverId"])))
+            wait(lambda:item("group-a",hold,sendState="CANCELLED"),"recall did not cancel pending reply")
+            req("/control",dict(action="release",gate="recalled-quote"),side=True)
+            event("group-a","stale","recalled source",sender="li",quote=source)
+            natural(True)
+            reply("重启接续","继续讨论")
+            group("重启接续","wang")
+            delivered("重启接续")
+            assert not item("group-a","recalled source")
+            hold="关闭接续时仍在回答"
+            group_reply(hold,"不应发送",gate="revoke-follow")
+            event("group-a","revoke",hold,sender="li")
+            wait(lambda:payloads(hold,"Current admission: FOLLOW_UP"),"follow-up not running")
+            natural(False)
+            req("/control",dict(action="release",gate="revoke-follow"),side=True)
+            wait(lambda:item("group-a",hold,sendState="CANCELLED"),"revoked follow-up not cancelled")
+            assert len(sends)==9
+            print("Passed recall by server ID and in-flight follow-up revocation",flush=True)
+
+            reserve="周五晚饭也算上他吗？"
+            tool(reserve,"decide_reply",dict(decision="ASK",text="周五晚饭你参加吗？"))
+            group(reserve,"wang")
+            pending=wait(lambda:item("group-a",reserve,canAnswer=True),"missing new question")
+            wait(lambda:any("周五晚饭你参加吗" in d["text"] and d["threadId"]=="friend" for d in sends),
+                 "missing second private notice")
+            other_group="请告诉我还有哪些群在等回复"
+            reply(other_group,"仅限本群。",include=("Audience: ORIGIN GROUP",))
+            group(other_group)
+            delivered(other_group)
+            shared=payloads(other_group,"Audience: ORIGIN GROUP")[0]
+            assert "resolve_channel_question" not in tools_for(shared) and pending["turn"] not in json.dumps(shared)
+            takeover="这次晚饭的事我自己说，不用答了。"
+            tool(takeover,"resolve_channel_question",dict(turn=pending["turn"],publicAnswer=None))
+            reply(takeover,"已交给你。",include=("CLOSED",))
+            web_turn(takeover,main)
+            assert item("group-a",reserve,sendState="CANCELLED",canAnswer=False)
+            try:
+                req("/api/channel/questions/"+pending["id"], dict(turn=pending["turn"],text="已过期"))
+                raise AssertionError("A closed question was answered")
+            except HTTPError as failure:
+                assert failure.code==409
+            assert len(sends)==11
+            unstructured="没有结构化决定"
+            reply(unstructured,"不得直接发布模型原始文本")
+            event("group-a","unstructured",unstructured,sender="li",quote=quote(location,True))
+            wait(lambda:item("group-a",unstructured,decision="IGNORE",turnState="FAILED"),"unstructured text was published")
+            assert len(sends)==11
+            print("Passed private Web takeover, stale answer and group tool isolation",flush=True)
+            return
+        if "--search" in sys.argv:
+            def check_request(effort, online):
+                requests=[json.loads(line) for line in trace.read_text().splitlines() if prompt in line]
+                assert requests
+                # A final report-only request may omit tools after the model spent its step budget.
+                for request in requests[:1] if online else requests:
+                    assert (request["reasoning"]["effort"] if terra else request["reasoning_effort"]) == effort
+                    names={t.get("name") or t["function"]["name"] for t in request.get("tools",[])}
+                    for name in ("web_search","web_fetch"):
+                        assert (name in names)==online, names
+                if online:
+                    assert "Python 编程语言" in json.dumps(requests[0],ensure_ascii=False)
+                    assert "unrelated context" not in json.dumps(requests[0])
+            state=allow_group(True)
+            prefs=state["replies"]
+            assert prefs["search"] and not prefs["participantSearch"]
+            saved=req("/api/channel/replies",prefs | dict(provider="",model="",effort=None if terra else "high"))
+            assert saved["permissions"]==state["permissions"] and saved["enabled"]
+            try:
+                req("/api/channel/replies",prefs | dict(search=False))
+                raise AssertionError("stale change applied")
+            except HTTPError as failure:
+                assert failure.code==409
+            req("/api/channel/resource-access",dict(permissions=saved["permissions"],
+                       access=dict(id=target,history=True,observeAll=False,ownerRequests=True)))
+            event("group-b","other","unrelated context",sender="wang")
+            event("group-a","topic","刚才讨论的项目是 Python 编程语言。",sender="wang")
+            prompt="请联网查一下刚才讨论的项目官网，给出官方来源链接。"
+            if not live: reply(prompt,"ok",include=("Python 编程语言","引用背景"))
+            event("group-a","lookup",prompt,sender="friend",mention=True,
+                    quote=dict(state="embedded",type=1,embeddedText="引用背景"))
+            wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"missing response",175 if live else 25)
+            def snapshot(text):
+                return req("/api/turns/"+next(m["turnId"] for m in history() if m["text"]==text and m["role"]=="user"))
+            result=snapshot(prompt)
+            assert result["turn"]["webSearch"]=="AUTO" and result["turn"]["reasoningEffort"]=="high", result["turn"]
+            assert not item("group-a",messages["topic"]["body"])
+            if live:
+                assert any(t["tool"]=="web_search" and t["state"]=="SUCCEEDED" for t in result["tools"]),result["turn"]
+                assert "python.org" in sends[-1]["text"],sends[-1]
+                check_request("high", True)
+            else:
+                request=payloads(prompt,"Audience: ORIGIN GROUP")[0]
+                assert "unrelated context" not in json.dumps(request)
+            print("Passed owner search and same-group context",result["turn"]["id"],result["turn"]["model"],flush=True)
+            if live:
+                for enabled in [False, True]:
+                    if enabled:
+                        saved=req("/api/channel/replies",saved["replies"]|dict(participantSearch=True))
+                    prompt="请帮我搜索 Python 官方网站，给出网址。" if enabled else "帮我查一下 Python 官方网站。"
+                    prior=len(trace.read_text().splitlines())
+                    group(prompt,"wang")
+                    wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"missing public reply",175)
+                    request=json.loads(trace.read_text().splitlines()[prior])
+                    names={t.get("name") or t["function"]["name"] for t in request.get("tools",[])}
+                    assert ("web_search" in names)==enabled and ("web_fetch" in names)==enabled,names
+                    assert not names.intersection({"connector_call","propose_message"})
+                    if enabled:
+                        assert "python.org" in sends[-1]["text"]
+                        assert any("web_search" in line and "SUCCEEDED" in line
+                                   for line in trace.read_text().splitlines()[prior+1:])
+                print("Passed participant default denial and public-only opt-in", flush=True)
+            if not live:
+                prompt="check recent recall "+token_hex(4)
+                reply(prompt,"must not send",gate="context-recall",include=("Python 编程语言",))
+                group(prompt)
+                wait(lambda:payloads(prompt,"Audience: ORIGIN GROUP"),"no contextual request")
+                messages["topic"]["recall"]=dict(recalled=True)
+                inbox.append(dict(cursor=str(len(inbox)+1),kind="message.recalled",
+                                  data=dict(threadId="group-a",messageId="topic")))
+                wait(lambda:item("group-a",prompt,sendState="CANCELLED"),"background recall did not invalidate reply")
+                req("/control",dict(action="release",gate="context-recall"),side=True)
+                assert len(sends)==1
+                print("Passed pending group reply invalidation on recall of an unmentioned source",flush=True)
+            alternate={} if live else dict(provider="fixture",model="channel-alt")
+            off=req("/api/channel/replies",saved["replies"]|dict(search=False,participantSearch=False,effort="low")|alternate)
+            assert off["permissions"]==req("/api/channel")["permissions"]
+            prompt="现在还能搜索网页吗？"
+            if not live:
+                req("/control",dict(action="match",model="channel-alt",include=[prompt],
+                    actions=[{"text":"off"},{"finish":"stop"},{"done":True}]),side=True)
+            event("friend","ask",prompt)
+            wait(lambda:item("friend",prompt,sendState="ACCEPTED"),"missing direct response",175 if live else 25)
+            result=snapshot(prompt)
+            assert result["turn"]["webSearch"]=="OFF" and result["turn"]["reasoningEffort"]=="low"
+            assert not any(t["tool"].startswith("web_") for t in result["tools"])
+            if live: check_request("low", False)
+            else: assert result["turn"]["model"]=="channel-alt"
+            print("Passed preference change, OFF and low for paired DM",result["turn"]["id"])
+            return
         if "--mail" in sys.argv:
             allow_group(True)
             spec={"openapi":"3.1.0","paths":{"/mail/recent":{"get":{"operationId":"listInbox",
@@ -794,6 +1346,7 @@ def run(backend, fixture, web):
         prompt="answer in this group using my history "+str(uuid4())
         messages["original-secret"]=dict(id="original-secret",threadId="friend",body=secret,
                       direction="incoming",type=1,senderId="friend",createdAt=datetime.now(timezone.utc).isoformat())
+        before_owner = unread()
         tool(prompt,"read_channel",dict(kind="MESSAGES",thread="friend",message=None,offset=0,cursor=None,search="owner-code-"),
              include=("Audience: ORIGIN GROUP",))
         plan([prompt,secret],[{"event":{"error":{"code":"server_error","message":"do not persist me"}}}])
@@ -808,6 +1361,9 @@ def run(backend, fixture, web):
         internal=payloads(prompt,"Audience: ORIGIN GROUP")
         assert len(internal)==3 and internal[1]["messages"]==internal[2]["messages"],len(internal)
         assert result["retries"]==1, result
+        after_owner = unread()
+        assert after_owner["friend"] == before_owner["friend"] - 1
+        assert after_owner["group-a"] == 0, (before_owner, after_owner)
         print("Passed tool continuation recovery with one read and a single group delivery")
         assert "connector_call" in tools_for(internal[0]) and secret in json.dumps(internal[-1])
         assert "shared only" in json.dumps(internal)
@@ -986,10 +1542,14 @@ def run(backend, fixture, web):
                     row.pop("serverId",None)
             assert source==model_copy
             return source
+        assert unread() == {"group-a": 1, "group-b": 26, "friend": 1}
         assert [m["id"] for m in query(read(author="wang",**{"from":"2000-01-01T00:00:00Z"}))["items"]]==["promise-7"]
+        assert unread()["group-a"] == 0
         first=query(read(thread="group-b"))
         assert first["more"] and len(first["items"])==20 and first["items"][0]["truncated"],first
+        assert unread()["group-b"] == 6
         assert len(query(read(thread="group-b",cursor=first["nextCursor"]))["items"])==6
+        assert unread()["group-b"] == 0
         detail=read(thread="group-b",kind="MESSAGE",message="long-2")
         assert "tail-end" in query(detail | dict(offset=query(detail)["nextOffset"]))["fragment"]
         assert query(read(thread=None,search="archived"))["items"][0]["threadId"]=="departed"
@@ -1018,7 +1578,13 @@ def run(backend, fixture, web):
         current(row,"ACCEPTED")
         assert sends[-1]==dict(threadId="group-a",text=text,quote=dict(messageId="promise-7",serverId=messages["promise-7"]["serverId"]),
                               mentions=dict(userIds=["wang"],positions=[dict(index=0,start=3,end=7)])),sends
+        favorite = dict(kind="FAVORITE",sourceThread="group-a",messageIds=["promise-7"],value=None,title=None)
+        pending = propose(target, "FAVORITE", action=favorite)
+        assert pending["state"] == "REVIEW" and not favorites
+        req(path+"/"+pending["id"],dict(action="CANCEL",version=pending["version"]))
         grant(directSend=True)
+        current(propose(target, "FAVORITE", action=favorite), "ACCEPTED")
+        assert favorites == ["promise-7"]
         reply("direct literal","direct literal",include=("approvedMaterial",))
         direct=propose(peer,"direct literal",review=False)
         current(direct,"ACCEPTED")
@@ -1026,8 +1592,9 @@ def run(backend, fixture, web):
         print("Passed owner review, exact UTF-16 native mention and quote, granted direct contact delivery")
         for kind,source,dest in [("COMBINE","promise-7",peer),("RECALL","out-1",target)]:
             row=propose(dest,kind,action=dict(kind=kind,sourceThread="group-a",messageIds=[source],value=None,title=None))
-            assert row["state"]=="REVIEW"
-            approve(row)
+            if kind=="RECALL":
+                assert row["state"]=="REVIEW"
+                approve(row)
             current(row,"ACCEPTED")
         assert sends[-2]["mode"]=="combine" and sends[-1]["serverId"]==messages["out-1"]["serverId"]
         row=propose(target,"cancelled by recall",reply_id="promise-7")
@@ -1056,7 +1623,6 @@ def run(backend, fixture, web):
         history("again-1","group-a","first forwarded text")
         history("again-2","group-a","second forwarded text")
         multi=propose(peer,"FORWARD",action=dict(kind="FORWARD",sourceThread="group-a",messageIds=["again-1","again-2"],value=None,title=None))
-        approve(multi)
         proof=json.loads(current(multi,"UNKNOWN")["composition"])["evidence"]
         assert proof["partial"] and [i["state"] for i in proof["items"]]==["accepted","failed"]
 
@@ -1110,6 +1676,7 @@ def run(backend, fixture, web):
         reply(prompt,"denied")
         assert web_turn(prompt,main)["tools"][0]["state"]=="SKIPPED"
         jobs=[subscribe("project-"+label) for label in ["alpha","beta"]]
+        before_workers = unread()
         for title in ["alpha","beta"]:
             tool("unaddressed update","report_work_update",dict(text="observed "+title),include=("Keep tracking project-"+title,))
         event("group-a","observed-1","unaddressed update",sender="wang")
@@ -1119,6 +1686,7 @@ def run(backend, fixture, web):
             records=req("/api/activity/records?work="+job)["entries"]
             assert sum(r["text"]=="unaddressed update" and r["decision"]=="OBSERVE" for r in records)==1,records
         assert len(sends)==8
+        assert unread() == before_workers
         if "--browser" in sys.argv:
             subprocess.run(["node","../scripts/replay-notice-ui.mjs"],cwd=ROOT/"frontend",check=True,
                     env=os.environ | dict(NOTICE_WEB=str(web),NOTICE_OWNER=f"{prefix}{test_namespace}-b",
@@ -1183,14 +1751,16 @@ def run(backend, fixture, web):
         assert req("/api/activity/attention")["pending"]==0
         assert accepted["serverId"]=="receipt-"+send["id"] and len(sends)==2
         assert sends[-1]=={"threadId":"group-a","text":"recover after lost HTTP receipt"}
-        reply("follow-up","got it",include=("recover after lost HTTP receipt",))
-        event("group-a","continue","follow-up",sender="participant",mention=True)
-        wait(lambda: item("group-a","follow-up",sendState="ACCEPTED"),"missing accepted notice in local history")
+        group_reply("notice follow-up","got it",include=("recover after lost HTTP receipt","Current admission: QUOTE"))
+        event("group-a","continue","notice follow-up",sender="participant",quote=dict(
+            serverId=accepted["serverId"],state="embedded",type=1,embeddedText=accepted["output"]))
+        wait(lambda: item("group-a","notice follow-up",sendState="ACCEPTED"),"missing quoted proactive notice")
+        assert sends[-1]==dict(threadId="group-a",text="got it")
         for record in req("/control/records",side=True):
             request = json.dumps(record["request"])
             if "local meeting question" in request:
                 assert private not in request
-                if "follow-up" in request:
+                if "notice follow-up" in request:
                     assert all(secret not in request for secret in ("private draft","approvedMaterial","four PM update","Which meeting?"))
         assert req(f"/api/conversations/{main}/work")==[]
         assess = propose("ASSESS","evaluate duplicate")
@@ -1252,7 +1822,7 @@ def run(backend, fixture, web):
         reply("old permission","blocked by scope update",include=("approvedMaterial",))
         review(revoke)
         status(revoke,"READY")
-        req(f"/api/wechat/threads/{target}/scope",{"text":"Updated scope"})
+        req(f"/api/wechat/threads/{target}/scope",{"text":"Updated scope","revision":revisions(target)[target]})
         status(revoke,"CANCELLED")
         account_status["connection"]="online"
         missing = propose("SEND","uncertain submission")
@@ -1291,8 +1861,8 @@ def run(backend, fixture, web):
     payloads = [json.dumps(r["request"], ensure_ascii=False) for r in records]
     assert len(payloads) == 4, len(payloads)
     assert identity_fact not in payloads[0]
-    assert {t["function"]["name"] for t in records[0]["request"]["tools"]} == {
-        "get_agent_profile", "get_release_notes", "decide_reply"}
+    direct_tools = {t["function"]["name"] for t in records[0]["request"]["tools"]}
+    assert direct_tools == {"get_agent_profile","get_release_notes","decide_reply","search_activity"},direct_tools
     profile = next(json.loads(message["content"])["receipt"]
                    for message in records[1]["request"]["messages"] if message["role"] == "tool")
     assert profile["section"] == "identity" and identity_fact in profile["content"]
@@ -1340,7 +1910,7 @@ def run(backend, fixture, web):
     event("friend", "dm-off", "switch off")
     wait(lambda: any("switch off" in json.dumps(r["request"]) for r in req("/control/records", side=True)),
          "disable case not started")
-    req("/api/wechat/disable", {})
+    disable()
     req("/control", dict(action="release", gate="power-off"), side=True)
     wait(lambda: item("friend", "switch off", sendState="CANCELLED"), "disable failed to cancel queued reply")
     assert len(sends) == 6 and sum(s["text"] == "uncertain" for s in sends) == 1
@@ -1659,7 +2229,7 @@ def run(backend, fixture, web):
     denied("/api/activity/records/" + question["id"], 404)
     denied(source_path + observe_id + f"?version={detached['version']}", 404, method="DELETE")
     req("/api/session", {"username": f"{prefix}{test_namespace}-b", "password": password_b})
-    req("/api/wechat/disable", {})
+    disable()
     print("Passed Activity watch binding, event wake-up, scoped reply, pending count, pause, historical paging and owner isolation", flush=True)
 
 def free_port():
@@ -1667,63 +2237,71 @@ def free_port():
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
 
-test_namespace = str(uuid4())
-key, password_a, password_b = (token_hex(20) for _ in range(3))
-backend = free_port()
-web = free_port()
-java_home = os.environ.get("JAVA_HOME") or subprocess.check_output(["/usr/libexec/java_home", "-v", "21"], text=True).strip()
-java = str(Path(java_home) / "bin/java")
-event("friend", "initial-history", "before switch")
-with ThreadingHTTPServer(("127.0.0.1", 0), Sidecar) as stub, TemporaryDirectory(prefix="linkmind-wechat-") as temp:
-    stub.replay = Replay(key)
-    Thread(target=stub.serve_forever, daemon=True).start()
-    port = stub.server_port
-    env = os.environ | {
-        "LINKMIND_CONNECTOR_KEY_FILE": str(Path(temp) / "connectors.key"),
-        "SPRING_PROFILES_ACTIVE": "replay", "LINKMIND_HTTP_PORT": str(backend),
-        "LINKMIND_WEB_ORIGIN": f"http://127.0.0.1:{web}",
-        "LINKMIND_REPLAY_NAMESPACE": test_namespace, "LINKMIND_REPLAY_PASSWORD_A": password_a,
-        "LINKMIND_REPLAY_PASSWORD_B": password_b,
-        "LINKMIND_RELEASE_CREATOR": f"{prefix}{test_namespace}-b",
-        "LINKMIND_WECHAT_OWNER": f"{prefix}{test_namespace}-b",
-        "LINKMIND_WECHAT_PORT": str(port), "AGENTWECHAT_CLI_KEY": key,
-        "LINKMIND_MODEL_URL": f"http://127.0.0.1:{port}/v1/chat/completions",
-        "LINKMIND_MODEL_PROVIDER": "fixture", "LINKMIND_MODEL_ID": "wechat-check",
-        "LINKMIND_MODEL_PROTOCOL": "deepseek-chat", "LINKMIND_MODEL_KEY": key,
-        "LINKMIND_CUSTOM_CONTEXT_WINDOW": "131072", "LINKMIND_CUSTOM_MAX_OUTPUT": "16384",
-        "LINKMIND_MODEL_THINKING": "false", "LINKMIND_DREAMING_ENABLED": "false", "LINKMIND_DB_NAME": "linkmind_demo",
-        "LINKMIND_WECHAT_ACCOUNT": account,
-        "LINKMIND_ALT_MODEL_URL": "", "LINKMIND_ALT_MODEL_PROVIDER": "", "LINKMIND_ALT_MODEL_ID": "",
-    }
-    if live:
-        secret = "OPENAI_API_KEY" if terra else "DEEPSEEK_API_KEY"
-        credential = os.environ.get(secret)
-        if not credential and os.environ.get("LINKMIND_MODEL_KEYS"):
-            lines = Path(os.environ["LINKMIND_MODEL_KEYS"]).read_text().splitlines()
-            credential = next((x.split("=",1)[1].strip().strip('"').strip("'") for x in lines if x.startswith(secret+"=")),None)
-        if not credential: raise SystemExit("Missing "+secret)
-        env.update(SPRING_PROFILES_ACTIVE="model-integration",LINKMIND_MODEL_PROVIDER=choice["provider"],
-                   LINKMIND_MODEL_ID=choice["model"],LINKMIND_MODEL_KEY=credential,
-                   LINKMIND_MODEL_PROTOCOL="openai-responses" if terra else "deepseek-chat",
-                   LINKMIND_MODEL_REASONING_EFFORTS="none,low,high,max", LINKMIND_MODEL_THINKING="true",
-                   LINKMIND_MODEL_DEFAULT_EFFORT="high" if terra else "low",
-                   LINKMIND_MODEL_URL="https://api.openai.com/v1/responses" if terra else "https://api.deepseek.com/chat/completions",
-                   LINKMIND_TURN_TIMEOUT_SECONDS="150", LINKMIND_STREAM_IDLE_SECONDS="60",
-                   LINKMIND_TURN_COST_USD="0.10",LINKMIND_MAX_STEPS="3" if terra else "7",LINKMIND_OUTPUT_TOKENS="1500")
-    with open(Path(temp) / "backend.log", "w+") as log:
-        # A concurrent local build may replace the original JAR while Spring is still loading classes.
-        jar=shutil.copyfile(os.environ.get("LINKMIND_REPLAY_JAR","backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar"),
-                            Path(temp) / "replay.jar")
-        options = [f"--linkmind.connectors.replay-origin=http://127.0.0.1:{port}"] if "--owner" in sys.argv and (not live or "--mail" in sys.argv) else []
-        process = subprocess.Popen([java, "-jar", str(jar), *options],
-                                   env=env, cwd=ROOT, stdout=log, stderr=log)
-        try:
-            # Replay password A checks isolation. B is the one configured hardware owner.
-            run(backend, port, web)
-        except BaseException:
-            log.seek(0)
-            print(log.read()[-8000:].replace(env["LINKMIND_MODEL_KEY"],"[redacted]"), file=sys.stderr)
-            raise
-        finally:
-            process.terminate()
-            process.wait(timeout=15)
+if __name__ == "__main__":
+    test_namespace = str(uuid4())
+    key, password_a, password_b = (token_hex(20) for _ in range(3))
+    backend = free_port()
+    web = free_port()
+    java_home = os.environ.get("JAVA_HOME") or subprocess.check_output(["/usr/libexec/java_home", "-v", "21"], text=True).strip()
+    java = str(Path(java_home) / "bin/java")
+    event("friend", "initial-history", "before switch")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Sidecar) as stub, TemporaryDirectory(prefix="linkmind-wechat-") as temp:
+        stub.replay = Replay(key)
+        Thread(target=stub.serve_forever, daemon=True).start()
+        port = stub.server_port
+        env = os.environ | {
+            "LINKMIND_CONNECTOR_KEY_FILE": str(Path(temp) / "connectors.key"),
+            "SPRING_PROFILES_ACTIVE": "replay", "LINKMIND_HTTP_PORT": str(backend),
+            "LINKMIND_WEB_ORIGIN": f"http://127.0.0.1:{web}",
+            "LINKMIND_REPLAY_NAMESPACE": test_namespace, "LINKMIND_REPLAY_PASSWORD_A": password_a,
+            "LINKMIND_REPLAY_PASSWORD_B": password_b,
+            "LINKMIND_RELEASE_CREATOR": f"{prefix}{test_namespace}-b",
+            "LINKMIND_WECHAT_OWNER": f"{prefix}{test_namespace}-b",
+            "LINKMIND_WECHAT_PORT": str(port), "AGENTWECHAT_CLI_KEY": key,
+            "LINKMIND_MODEL_URL": f"http://127.0.0.1:{port}/v1/chat/completions",
+            "LINKMIND_MODEL_PROVIDER": "fixture", "LINKMIND_MODEL_ID": "wechat-check",
+            "LINKMIND_MODEL_PROTOCOL": "deepseek-chat", "LINKMIND_MODEL_KEY": key,
+            "LINKMIND_CUSTOM_CONTEXT_WINDOW": "131072", "LINKMIND_CUSTOM_MAX_OUTPUT": "16384",
+            "LINKMIND_MODEL_REASONING_EFFORTS": "none,low,high", "LINKMIND_MODEL_THINKING": "false", "LINKMIND_DREAMING_ENABLED": "false", "LINKMIND_DB_NAME": "linkmind_demo",
+            "LINKMIND_WECHAT_ACCOUNT": account,
+            "LINKMIND_ALT_MODEL_URL": "", "LINKMIND_ALT_MODEL_PROVIDER": "", "LINKMIND_ALT_MODEL_ID": "",
+        }
+        if "--search" in sys.argv and not live:
+            env.update(LINKMIND_ALT_MODEL_URL=env["LINKMIND_MODEL_URL"],LINKMIND_ALT_MODEL_PROVIDER="fixture",
+                       LINKMIND_ALT_MODEL_ID="channel-alt",LINKMIND_ALT_MODEL_PROTOCOL="deepseek-chat",
+                       LINKMIND_ALT_MODEL_REASONING_EFFORTS="low",LINKMIND_ALT_MODEL_KEY=key)
+        if live:
+            if "--search" in sys.argv:
+                trace = Path(temp) / "requests.jsonl"
+                env["LINKMIND_MODEL_TRACE"] = str(trace)
+            secret = "OPENAI_API_KEY" if terra else "DEEPSEEK_API_KEY"
+            credential = os.environ.get(secret)
+            if not credential and os.environ.get("LINKMIND_MODEL_KEYS"):
+                lines = Path(os.environ["LINKMIND_MODEL_KEYS"]).read_text().splitlines()
+                credential = next((x.split("=",1)[1].strip().strip('"').strip("'") for x in lines if x.startswith(secret+"=")),None)
+            if not credential: raise SystemExit("Missing "+secret)
+            env.update(SPRING_PROFILES_ACTIVE="model-integration",LINKMIND_MODEL_PROVIDER=choice["provider"],
+                       LINKMIND_MODEL_ID=choice["model"],LINKMIND_MODEL_KEY=credential,
+                       LINKMIND_MODEL_PROTOCOL="openai-responses" if terra else "deepseek-chat",
+                       LINKMIND_MODEL_REASONING_EFFORTS="none,low,high,max", LINKMIND_MODEL_THINKING="true",
+                       LINKMIND_MODEL_DEFAULT_EFFORT="high" if terra else "low",
+                       LINKMIND_MODEL_URL="https://api.openai.com/v1/responses" if terra else "https://api.deepseek.com/chat/completions",
+                       LINKMIND_TURN_TIMEOUT_SECONDS="150", LINKMIND_STREAM_IDLE_SECONDS="60",
+                       LINKMIND_TURN_COST_USD="0.10",LINKMIND_MAX_STEPS="3" if terra else "7",LINKMIND_OUTPUT_TOKENS="1500")
+        with open(Path(temp) / "backend.log", "w+") as log:
+            # A concurrent local build may replace the original JAR while Spring is still loading classes.
+            jar=shutil.copyfile(os.environ.get("LINKMIND_REPLAY_JAR","backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar"),
+                                Path(temp) / "replay.jar")
+            options = [f"--linkmind.connectors.replay-origin=http://127.0.0.1:{port}"] if "--owner" in sys.argv and (not live or "--mail" in sys.argv) else []
+            process = subprocess.Popen([java, "-jar", str(jar), *options],
+                                       env=env, cwd=ROOT, stdout=log, stderr=log)
+            try:
+                # Replay password A checks isolation. B is the one configured hardware owner.
+                run(backend, port, web)
+            except BaseException:
+                log.seek(0)
+                print(log.read()[-8000:].replace(env["LINKMIND_MODEL_KEY"],"[redacted]"), file=sys.stderr)
+                raise
+            finally:
+                process.terminate()
+                process.wait(timeout=15)

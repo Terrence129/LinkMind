@@ -23,6 +23,17 @@ sent=[]
 approvals=[]
 executed=[]
 metrics={'list':0,'discover':0,'active':0,'peak':0,'calls':[]}
+# Two synthetic accounts using the same stateless transport. Only read tools are advertised.
+workspace={
+    '/calendar':dict(token=uid(),tool='list_events',
+        args=dict(calendarId='team@example.org',startTime='2027-01-06T09:00:00',endTime='2027-01-06T10:00:00',timeZone='Asia/Singapore'),
+        result=dict(events=[dict(id='fixture-meeting-41')])),
+    '/drive':dict(token=uid(),tool='search_files',
+        args=dict(query="parentId = 'project-27'",excludeContentSnippets=True),
+        result=dict(files=[dict(id='fixture-file-86')]))
+}
+workspace_calls=[]
+workspace_reads=threading.Barrier(len(workspace),timeout=5)
 lock=threading.Lock()
 def stateless(handler, rpc):
     assert handler.headers['MCP-Protocol-Version']=='2026-07-28'
@@ -35,6 +46,18 @@ def stateless(handler, rpc):
     meta=params['_meta']
     assert meta['io.modelcontextprotocol/protocolVersion']=='2026-07-28'
     assert meta['io.modelcontextprotocol/clientCapabilities']['elicitation']=={'form':{}}
+    if handler.path in workspace:
+        source=workspace[handler.path]
+        assert handler.headers['Authorization']=='Bearer '+source['token']
+        if method=='server/discover': return respond({'_meta':{}})
+        if method=='tools/list':
+            fields={k:dict(type='boolean' if isinstance(v,bool) else 'string') for k,v in source['args'].items()}
+            return respond(dict(tools=[dict(name=source['tool'],annotations=dict(readOnlyHint=True),
+                inputSchema=dict(type='object',properties=fields,additionalProperties=False))]))
+        assert method=='tools/call' and params['name']==source['tool'] and params['arguments']==source['args']
+        workspace_calls.append(handler.path)
+        workspace_reads.wait()  # Both connections must have reached the network before either returns.
+        return respond(dict(resultType='complete',structuredContent=source['result']))
     if handler.path=='/many':
         if method=='server/discover':
             metrics['discover']+=1
@@ -117,7 +140,7 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         if helper.handle(self): return
         data=json.loads(self.rfile.read(int(self.headers['Content-Length'])) or '{}')
-        if self.path in ('/stateless','/many'): return stateless(self,data)
+        if self.path in ('/stateless','/many') or self.path in workspace: return stateless(self,data)
         if self.path=='/model':
             return self.reply(model(data),'text/event-stream')
         if self.path=='/lost':
@@ -140,7 +163,7 @@ def test():
             raise AssertionError((path,error.code,error.read()[:300])) from error
     def login():
         if child.poll() is not None: raise AssertionError('Backend exited')
-        try: return api('session/options')
+        try: return api('health')
         except OSError: return False
     def sign_in():
         wait(login,45)
@@ -176,6 +199,27 @@ def test():
         except AssertionError as e:
             assert e.args[0][1] in (400,403,404,409)
         else: raise AssertionError('Stale/foreign action accepted')
+    sources=[]
+    for route,source in workspace.items():
+        service=route[1:]
+        app=api(path+'/catalog?query=google-'+service)['apps'][0]
+        assert app['endpoint']==f'https://{service}mcp.googleapis.com/mcp/v1'
+        setup=dict(name=app['name'],account='fixture',endpoint=fixture+route,auth='TOKEN',token=source['token'])
+        blocked(path+'/connect',dict(setup,appId=app['id']))
+        account=api(path+'/connect',setup)['connection']
+        assert account['automatic']==[source['tool']]
+        sources.append((account,('connector_call',dict(id=account['id']+':'+str(account['version'])+':0',
+            arguments=json.dumps(source['args']),reason='只读核对已选日程和目录'))))
+    assert not workspace_calls and not api(path)['watches']
+    submit('核对会议与材料',[call for account,call in sources],'已查到')
+    reply=json.dumps(received[-1])
+    assert 'fixture-meeting-41' in reply and 'fixture-file-86' in reply and sorted(workspace_calls)==sorted(workspace)
+    assert all(source['token'] not in reply for source in workspace.values())
+    for account,call in sources:
+        api(path+'/'+account['id']+'/disconnect',dict(version=account['version']))
+    submit('原查询已撤权',sources[0][1],'无权限')
+    assert len(workspace_calls)==2 and 'fixture-meeting-41' not in json.dumps(received[-1])
+    print('PASS: Calendar and Drive catalog endpoint binding, parallel loopback reads, no implicit watch, disconnected source excluded')
     mailbox=api(path+'/connect',dict(name='审批测试',account='fixture',endpoint=fixture+'/stateless',auth='NONE'))['connection']
     base=path+'/'+mailbox['id']+'/'
     mailbox=api(base+'activate',dict(version=mailbox['version'],allowed=['submit'],automatic=[]))['connection']
@@ -222,7 +266,8 @@ def test():
     assert not api(path,which=1)['requests']
     setup={**proposal,'appId':None,'account':'team','auth':'TOKEN','token':uid(),'requestId':rid}
     row=api(path+'/connect',setup)['connection']
-    assert row['status']=='REVIEW' and not sent
+    assert row['status']=='READY' and row['automatic']==['lookup'] and not sent
+    assert row['allowed']==['create','lookup','submitOnce']
     route=path+'/'+row['id']+'/'
     # A pending proposal and the encrypted bearer must survive the loss of process memory.
     restart()
@@ -235,7 +280,7 @@ def test():
     assert api(route+'probe',probe('denied'))['status']=='DENIED'
     assert api(route+'probe',probe('missing'))['status']=='NOT_FOUND'
     assert api(route+'probe',probe(''))['data']['ids']==['existing-1']
-    assert sent==['GET'] and not api(path)['connections'][0]['allowed']
+    assert sent==['GET'] and api(path)['connections'][0]['allowed']==row['allowed']
     sent.clear()
     grants=dict(version=row['version'],allowed=['lookup','create','submitOnce'],automatic=['lookup'],requestId=rid)
     blocked(route+'activate',grants,1)
@@ -419,7 +464,10 @@ if __name__=='__main__':
         try:
             env['LINKMIND_CONNECTOR_KEY_FILE']=temp+'/test.key'
             def start():
-                return subprocess.Popen(['java','-jar',str(jar),'--linkmind.connectors.replay-origin='+fixture, '--linkmind.connectors.stateless-mcp='+fixture+'/stateless,'+fixture+'/many','--linkmind.connectors.parallel-read-endpoints='+fixture+'/many'],cwd=temp,env=env,stdout=log,stderr=log)
+                parallel=','.join(fixture+path for path in ['/many',*workspace])
+                return subprocess.Popen(['java','-jar',str(jar),'--linkmind.connectors.replay-origin='+fixture,
+                    '--linkmind.connectors.stateless-mcp='+fixture+'/stateless,'+parallel,
+                    '--linkmind.connectors.parallel-read-endpoints='+parallel],cwd=temp,env=env,stdout=log,stderr=log)
             def restart():
                 global child
                 child.terminate()

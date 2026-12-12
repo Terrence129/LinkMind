@@ -22,7 +22,7 @@ async function review(viewport, colorScheme) {
         {name:'write', description:'新建工单', readOnly:false, inputSchema:{}},
         ...Array.from({length:1498}, (_,i) => ({name:'extra-'+i, description:'示例', readOnly:true, inputSchema:{}}))];
     const connection = {id: 'one', name: app.name, endpoint: app.endpoint, account: '工作账号', auth: 'NONE',
-        kind: 'MCP', status:'REVIEW', tools, version: 1, allowed: [], automatic: []};
+        kind: 'MCP', status:'READY', tools, version: 1, allowed: tools.map(t=>t.name), automatic: tools.filter(t=>t.readOnly).map(t=>t.name)};
     const request = {id:'r1', conversationId:'main', kind:'CONNECT', name:app.name, reason:'需要核对项目', appId:app.id,
         endpoint:app.endpoint, createdAt:'2026-12-12T12:00:00Z'};
     const state = {requests:[request], history:[], watches:[], connections:[]};
@@ -35,7 +35,10 @@ async function review(viewport, colorScheme) {
         const path = url.pathname;
         if (path === '/' || path.startsWith('/assets/')) return route.fulfill({path: dist + (path === '/' ? '/index.html' : path)});
         const ok = json => route.fulfill({json});
-        if (path === '/api/session') return ok({owner:'local'});
+        if (path === '/api/releases') return ok({versions:[],readings:[]});
+        if (path === '/api/activity/attention') return ok({pending:0});
+        if (path === '/api/session') return ok({owner:'test-owner', username:'demo', role:'USER'});
+        if (path.startsWith('/api/voice/web/')) return ok({messages:[],choice:{enabled:false,mode:'OFF'}});
         if (path === '/api/models') return ok([{provider:'local', model:'synthetic'}]);
         if (path === '/api/health') return ok({status:'UP'});
         if (path === '/api/conversations/main') return ok(main);
@@ -121,21 +124,24 @@ async function review(viewport, colorScheme) {
     await button('检查并连接').click();
     await page.getByLabel('账号或工作区备注').fill(connection.account);
     await page.getByLabel('认证方式').selectOption('NONE');
-    await button('检查可用工具').click();
+    await button('连接并启用全部工具').click();
     assert.equal(posts.length, 0);
     await page.getByRole('checkbox', {name:/我信任/}).check();
     await noOverflow();
-    await button('检查可用工具').click();
-    await page.getByRole('checkbox', {name:/lookup/}).check();
+    await button('连接并启用全部工具').click();
+    await page.getByText('已选 1500 项 · 自动读取 1499 项').waitFor();
+    assert.ok(await page.getByRole('checkbox', {name:/lookup/}).isChecked());
     assert.deepEqual(await page.locator('.cx-tool .settings-switch').first()
         .evaluate(el => [el.offsetWidth, el.offsetHeight]), [40, 24]);
     assert.equal(await page.locator('.cx-tool').count(),20);
     await button('显示更多工具').click();
     assert.equal(await page.locator('.cx-tool').count(),40);
-    await page.getByRole('checkbox', {name:/允许此工具自动读取/}).check();
-    await page.getByText(/按工具授权，不限制不同查询参数/).waitFor();
-    await page.getByRole('checkbox', {name:/write/}).check();
-    assert.equal(await page.getByRole('checkbox',{name:/允许此工具自动读取/}).count(), 1);
+    const reads = page.getByRole('checkbox', {name:/允许此工具自动读取/});
+    assert.ok(await reads.first().isChecked());
+    await reads.first().uncheck();
+    await page.getByText(/按工具授权，不限制不同查询参数/).first().waitFor();
+    await page.getByRole('checkbox', {name:/write/}).uncheck();
+    assert.equal(await page.getByRole('checkbox',{name:/允许此工具自动读取/}).count(), 39);
     await page.getByLabel('搜索工具').fill('查询');
     assert.equal(await page.getByRole('checkbox', {name:/write/}).count(), 0);
     await page.getByRole('checkbox', {name:/我已核对/}).check();
@@ -143,7 +149,13 @@ async function review(viewport, colorScheme) {
     await button('授权并继续原任务').click();
     await page.getByRole('dialog').waitFor({state:'hidden'});
     assert.equal(posts[0].fields.requestId, 'r1');
-    assert.deepEqual(posts[1].fields, {version:1, requestId:'r1', allowed:['lookup','write'], automatic:['lookup']});
+    assert.deepEqual(posts[1].fields, {version:1, requestId:'r1', allowed:tools.filter(t=>t.name!=='write').map(t=>t.name), automatic:tools.filter(t=>t.readOnly && t.name!=='lookup').map(t=>t.name)});
+    if (process.env.LINKMIND_GRANTS_ONLY === '1') {
+        assert.deepEqual(errors, []);
+        await page.close();
+        console.log('Passed connector grants at ' + viewport.width + 'px');
+        return;
+    }
     state.requests = [{...request, id:'r2', connectionId:'one', kind:'CALL', tool:'write', arguments:{title:'单据'+'长'.repeat(100)}}];
     state.watches = [{id:'p1',connectionId:'one',tool:'lookup',status:'ACTIVE',intervalSeconds:120}];
     await page.reload();
@@ -168,7 +180,7 @@ async function review(viewport, colorScheme) {
     await button('停止关注').click();
     await button('确认停止').click();
     await page.getByText('已停止关注。').waitFor();
-    await page.getByText('连接微信账号').waitFor();
+
     const manage = button('管理 项目工具 工作账号');
     await manage.focus();
     await page.keyboard.press('Enter');
@@ -204,7 +216,7 @@ async function review(viewport, colorScheme) {
     await page.getByLabel('账号或工作区备注').fill('测试');
     await page.getByLabel('认证方式').selectOption('NONE');
     await page.getByRole('checkbox',{name:/我信任/}).check();
-    await button('检查可用工具').click();
+    await button('连接并启用全部工具').click();
     await page.getByRole('alert').filter({hasText:/512 KB/}).waitFor();
     assert.equal(await page.getByLabel('应用名称').inputValue(), '预约');
     await noOverflow();
@@ -220,7 +232,14 @@ async function review(viewport, colorScheme) {
     await button('连接 项目工具').click();
     await page.getByLabel('账号或工作区备注').fill('另一个账号');
     await page.getByRole('checkbox',{name:/我信任/}).check();
+    await page.context().route('https://auth.invalid/authorize', route => route.fulfill({body:'Login'}));
+    const popup = page.waitForEvent('popup');
     await button('开始登录').click();
+    const login = await popup;
+    await login.waitForURL('https://auth.invalid/authorize');
+    assert.equal(await login.evaluate(() => window.opener), null);
+    assert.equal(await login.evaluate(() => document.referrer), '');
+    await login.close();
     const launch = page.getByRole('link', {name:/打开授权页/});
     assert.equal(await launch.getAttribute('href'), 'https://auth.invalid/authorize');
     assert.equal(await launch.getAttribute('rel'), 'noopener noreferrer');
@@ -261,7 +280,7 @@ async function review(viewport, colorScheme) {
     Object.assign(state.connections[0], {status:'READY',version:6,allowed:['lookup']});
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await button('调整权限').click();
-    assert.equal(await probe.count(),0);
+    assert.equal(await probe.count(),1);
     state.history = [{id:'unknown1', connectionId:'oauth',tool:'write',status:'UNKNOWN',createdAt:request.createdAt}];
     state.requests = [{...request,id:'r3',compatibleIds:['oauth']}];
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));

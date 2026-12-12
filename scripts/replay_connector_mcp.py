@@ -193,7 +193,9 @@ def replay(api, provider):
     denied(0)
     assert provider.grants == ['authorization_code','refresh_token'], provider.grants
     row = next(a for a in api('connectors')['connections'] if a['id']==draft['id'])
-    assert row['status'] == 'REVIEW' and not provider.calls, row['status']
+    assert row['status'] == 'READY' and not provider.calls, row['status']
+    assert row['allowed'] == sorted(t['name'] for t in row['tools'])
+    assert row['automatic'] == sorted(t['name'] for t in row['tools'] if t['readOnly'])
     assert row['tools'][0]['name'] == 'case_status' and row['tools'][0]['readOnly']
     active = api(path+'activate',dict(version=row['version'], allowed=['case_status'],
                                      automatic=['case_status']))['connection']

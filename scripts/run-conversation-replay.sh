@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 root=$(pwd)
 mode=${1:---text}
 case "$mode" in
-    --text|--tools|--live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live|--memory|--memory-live|--memory-quality-live) ;;
-    *) printf 'Usage: %s [--text|--tools|--live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live|--memory|--memory-live|--memory-quality-live]\n' "$0" >&2; exit 2 ;;
+    --text|--tools|--live|--web-live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live|--memory|--memory-live|--memory-quality-live) ;;
+    *) printf 'Usage: %s [--text|--tools|--live|--web-live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live|--memory|--memory-live|--memory-quality-live]\n' "$0" >&2; exit 2 ;;
 esac
 if ! node scripts/replay-conversations.mjs --check-browser; then
     printf 'Replay requires Playwright and Chromium. From any directory, run:\n' >&2
@@ -19,10 +19,19 @@ if ! node scripts/replay-conversations.mjs --check-browser; then
 fi
 logs=$(mktemp -d "${TMPDIR:-/tmp}/linkmind-conversations.XXXXXX")
 pids=''
+account_schema=''
+replay_sql() {
+    PGPASSWORD="${LINKMIND_DB_PASSWORD:-}" psql -X -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "${LINKMIND_DB_PORT:-5432}" \
+        -U "${LINKMIND_DB_USER:-$(id -un)}" -d linkmind_demo -c "$1"
+}
 cleanup() {
     for pid in $pids; do
         kill -TERM "$pid" 2>/dev/null || true
     done
+    if [ -n "$account_schema" ]; then
+        wait || true
+        replay_sql "DROP SCHEMA $account_schema CASCADE" > "$logs/account-cleanup.log" 2>&1
+    fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -58,7 +67,7 @@ peer=false
 if [ "$mode" = --text ] || [ "$mode" = --tools ] \
     || { [ "$mode" = --runtime ] && [ "${LINKMIND_REPLAY_CASE:-}" = stream ]; }; then peer=true; fi
 ports="$web_port $http_port"
-if [ "$mode" != --catalog ]; then ports="$ports $fixture_port"; fi
+if [ "$mode" != --catalog ] && [ "$mode" != --web-live ]; then ports="$ports $fixture_port"; fi
 if [ "$mode" = --text ]; then ports="$ports $normal_web_port $normal_port"; fi
 if [ "$peer" = true ]; then ports="$ports $peer_port"; fi
 for port in $ports; do
@@ -206,11 +215,29 @@ if [ "$mode" = --compact-live ]; then
             {provider:"DeepSeek",model:process.env.LINKMIND_ALT_MODEL_ID,capacity}]));
     ')
 fi
-if [ "$mode" = --catalog ]; then
+# A normal-profile test must never service the owner's real tasks or leave registered users behind.
+if [ "$mode" = --text ] || [ "$mode" = --catalog ]; then
+    candidate="account_replay_$(openssl rand -hex 12)"
+    replay_sql "CREATE SCHEMA $candidate" >/dev/null
+    account_schema=$candidate
+    account_url="jdbc:postgresql://127.0.0.1:${LINKMIND_DB_PORT:-5432}/linkmind_demo?currentSchema=$account_schema"
+fi
+if [ "$mode" = --web-live ]; then
+    profile=model-integration
+    export LINKMIND_REPLAY_NAMESPACE=$(node -e 'console.log(crypto.randomUUID())')
+    export LINKMIND_MODEL_PROVIDER=OpenAI LINKMIND_MODEL_PROTOCOL=openai-responses
+    export LINKMIND_MODEL_URL=https://api.openai.com/v1/responses LINKMIND_MODEL_KEY='${OPENAI_API_KEY}'
+    export LINKMIND_MODEL_ID="${LINKMIND_OPENAI_MODEL:-gpt-6.1-terra}"
+    export LINKMIND_ALT_MODEL_PROVIDER=DeepSeek LINKMIND_ALT_MODEL_PROTOCOL=deepseek-chat
+    export LINKMIND_ALT_MODEL_URL=https://api.deepseek.com/chat/completions LINKMIND_ALT_MODEL_KEY='${DEEPSEEK_API_KEY}'
+    export LINKMIND_ALT_MODEL_ID="${LINKMIND_DEEPSEEK_MODEL:-deepseek-flash}"
+    export LINKMIND_STREAM_IDLE_SECONDS=90 LINKMIND_TURN_TIMEOUT_SECONDS=120 LINKMIND_MAX_STEPS=8
+    export LINKMIND_MODEL_TRACE="$logs/model-requests.ndjson"
+elif [ "$mode" = --catalog ]; then
     profile=default
     export LINKMIND_MODEL_URL='' LINKMIND_MODEL_PROVIDER='' LINKMIND_MODEL_ID='' LINKMIND_MODEL_KEY=''
     export LINKMIND_ALT_MODEL_URL='' LINKMIND_ALT_MODEL_PROVIDER='' LINKMIND_ALT_MODEL_ID='' LINKMIND_ALT_MODEL_KEY=''
-    export LINKMIND_LOCAL_QUICK_LOGIN=auto LINKMIND_LOCAL_PASSWORD=''
+    export SPRING_DATASOURCE_URL="$account_url" LINKMIND_INITIAL_ADMIN_PASSWORD='' AGENTWECHAT_CLI_KEY=''
 else
     start fixture python3 scripts/conversation_model_fixture.py --port "$fixture_port"
 fi
@@ -226,7 +253,7 @@ if [ "$mode" = --text ]; then
     start "backend-$normal_port" env SPRING_PROFILES_ACTIVE=default LINKMIND_HTTP_PORT="$normal_port" \
         LINKMIND_WEB_ORIGIN="$LINKMIND_NORMAL_WEB" LINKMIND_MODEL_ID=replay-normal \
         OPENAI_API_KEY='' DEEPSEEK_API_KEY='' \
-        LINKMIND_LOCAL_PASSWORD= LINKMIND_LOCAL_QUICK_LOGIN=auto \
+        SPRING_DATASOURCE_URL="$account_url" LINKMIND_INITIAL_ADMIN_PASSWORD="$LINKMIND_REPLAY_PASSWORD_B" AGENTWECHAT_CLI_KEY='' \
         LINKMIND_ALT_MODEL_URL='' LINKMIND_ALT_MODEL_PROVIDER='' LINKMIND_ALT_MODEL_ID='' LINKMIND_ALT_MODEL_KEY='' \
         "$JAVA_HOME/bin/java" -jar "$jar"
 fi
@@ -263,6 +290,7 @@ case "$mode" in
     --inflight|--inflight-live) node scripts/replay-inflight.mjs "$mode" ;;
     --delivery|--delivery-live) node scripts/replay-delivery.mjs "$mode" ;;
     --text) node scripts/replay-conversations.mjs ;;
+    --web-live) node scripts/replay-web-search.mjs ;;
     --catalog) node scripts/replay-model-catalog.mjs ;;
     *) node scripts/replay-model-tools.mjs "$mode" ;;
 esac

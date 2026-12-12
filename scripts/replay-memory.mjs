@@ -201,8 +201,10 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
                 {itemId, expectedRevision: 49, statement: first, quote: first}]], '版本已变化。');
             assert.equal(failed.tools[0].state, 'FAILED');
             assert.equal(failed.tools[0].memoryActivity, undefined);
-            await page.locator(`[data-operation-id="${failed.tools[0].operationId}"]`).getByRole('status')
-                .getByText('纠正记忆失败 · 版本已变化', {exact: true}).waitFor();
+            const conflict = page.locator(`[data-operation-id="${failed.tools[0].operationId}"]`);
+            const failedProcess = page.locator('.turn-process').filter({has: conflict});
+            await failedProcess.locator('summary').first().getByText('处理过程 · 1 次失败').click();
+            await conflict.getByText('纠正记忆失败 · 版本已变化', {exact: true}).waitFor();
 
             await openChat(model);
             const anotherQuote = `确认仍把漆纸样品 ${tag} ${model.provider} 放在东柜。`;
@@ -281,7 +283,11 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
         const grant = await run(model,`允许${project}知道这个时段。`, [['memory_grant',{itemId,expectedRevision:1,
             audienceId,field:'time',continuous:true,sourceId:null}]],'已授权。');
         assert.equal(grant.tools[0].state,'SUCCEEDED',JSON.stringify(grant.tools));
-        const args = {audienceId,itemIds:[itemId],targetDate:new Date().toISOString().slice(0,10)};
+        // memory_save defaults to the current day in the configured memory zone.
+        const targetDate = new Intl.DateTimeFormat('en-CA', {
+            timeZone: process.env.LINKMIND_MEMORY_TIME_ZONE || undefined, year: 'numeric', month: '2-digit', day: '2-digit'
+        }).format(new Date());
+        const args = {audienceId, itemIds: [itemId], targetDate};
         await plan(model,toolsReply(model,[{id:randomUUID(),name:'compose_draft',args:JSON.stringify(args)}]));
         await plan(model,textReply(model,`我们约在${safe}。`));
         await plan(model,textReply(model,'草稿可供查看。'));

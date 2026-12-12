@@ -78,8 +78,8 @@ const release = gate => control({action: 'release', gate});
 async function open(model, useMain = false, width = 1200) {
     const page = await browser.newPage({viewport: {width, height: 900}});
     await page.goto(web);
-    await page.getByLabel('身份').fill(live ? 'model-check-a' : 'replay-a');
-    await page.getByLabel('密码').fill(process.env.LINKMIND_REPLAY_PASSWORD_A);
+    await page.getByLabel('用户名', {exact: true}).fill(live ? 'model-check-a' : 'replay-a');
+    await page.getByLabel('密码', {exact: true}).fill(process.env.LINKMIND_REPLAY_PASSWORD_A);
     await page.getByRole('button', {name: '登录', exact: true}).click();
     if (width <= 1000) await page.getByRole('button', {name: '会话列表'}).click();
     await page.getByRole('button', {name: '私人助手', exact: true}).waitFor();

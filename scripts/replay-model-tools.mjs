@@ -73,8 +73,8 @@ async function allRequests() {
 
 async function login(account = owner, password = process.env.LINKMIND_REPLAY_PASSWORD_A) {
     await page.goto(web);
-    await page.getByLabel('身份').fill(account);
-    await page.getByLabel('密码').fill(password);
+    await page.getByLabel('用户名', {exact: true}).fill(account);
+    await page.getByLabel('密码', {exact: true}).fill(password);
     await page.getByRole('button', {name: '登录', exact: true}).click();
     await page.getByRole('button', {name: '私人助手', exact: true}).waitFor();
 }

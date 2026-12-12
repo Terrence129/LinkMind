@@ -78,8 +78,8 @@ async function freshPage(account = owner) {
     const context = await browser.newContext({viewport: {width: 1200, height: 900}});
     const page = await context.newPage();
     await page.goto(web);
-    await page.getByLabel('身份').fill(account);
-    await page.getByLabel('密码').fill(account.endsWith('-b') ? process.env.LINKMIND_REPLAY_PASSWORD_B : process.env.LINKMIND_REPLAY_PASSWORD_A);
+    await page.getByLabel('用户名', {exact: true}).fill(account);
+    await page.getByLabel('密码', {exact: true}).fill(account.endsWith('-b') ? process.env.LINKMIND_REPLAY_PASSWORD_B : process.env.LINKMIND_REPLAY_PASSWORD_A);
     await page.getByRole('button', {name: '登录', exact: true}).click();
     await page.getByRole('button', {name: '私人助手', exact: true}).waitFor({timeout});
     return page;
@@ -374,12 +374,12 @@ async function delegation(page, model, tag) {
     if ([model.provider, 'both'].includes(process.env.LINKMIND_REPLAY_RESTART)) await restart();
     page = await context.newPage();
     await page.goto(`${web}/?chat=${id}`);
-    const loginField = page.getByLabel('身份');
+    const loginField = page.getByLabel('用户名', {exact: true});
     const workspace = page.getByRole('button', {name: '私人助手', exact: true});
     await loginField.or(workspace).first().waitFor({timeout});
     if (await loginField.isVisible()) {
-        await page.getByLabel('身份').fill(owner);
-        await page.getByLabel('密码').fill(process.env.LINKMIND_REPLAY_PASSWORD_A);
+        await page.getByLabel('用户名', {exact: true}).fill(owner);
+        await page.getByLabel('密码', {exact: true}).fill(process.env.LINKMIND_REPLAY_PASSWORD_A);
         await page.getByRole('button', {name: '登录', exact: true}).click();
     }
     const card = page.locator(`[data-work-id="${first.id}"]`);
@@ -563,14 +563,14 @@ async function historyFlow(page, model, tag) {
     const {view: quotedView} = await sendComplete(page, `逐字回显下面这行，不加其他字：${quoteSource}`);
     const quotedMessage = quotedView.replies.find(message => message.text.includes(quoteSource));
     assert(quotedMessage, 'The source must contain the emoji and both repeated fragments');
-    await page.locator(`[data-message-id="${quotedMessage.id}"]`).getByRole('button', {name: '引用选区'}).click();
-    const quote = page.getByLabel('选择原文');
     const selected = `重复🙂-保留这处-${tag}`;
-    await quote.evaluate((element, selectedText) => {
-        const start = element.value.lastIndexOf(selectedText);
-        element.setSelectionRange(start, start + selectedText.length);
+    await page.locator(`[data-quote-source="${quotedMessage.id}"] [data-quote-offset]`).filter({hasText: selected}).evaluate((element, selectedText) => {
+        const text = element.firstChild;
+        const start = text.data.lastIndexOf(selectedText);
+        window.getSelection().setBaseAndExtent(text, start, text, start + selectedText.length);
     }, selected);
-    await page.getByRole('button', {name: '引用所选文字'}).click();
+    await page.getByRole('button', {name: '引用', exact: true}).click();
+    await page.getByRole('group', {name: '引用内容'}).getByText(selected, {exact: true}).waitFor();
     await match(model, ['逐字输出我选择的原文', '[User-selected source text.'], text(model, selected));
     const {view: answer} = await sendComplete(page, '只逐字输出我选择的原文，不加任何其他文字。');
     assert(answer.replies.some(message => message.text.includes(selected) && !message.text.includes('选这处')));
@@ -579,6 +579,10 @@ async function historyFlow(page, model, tag) {
     await page.getByLabel('搜索聊天').fill(revised);
     await page.getByRole('option', {name: new RegExp(revised)}).first().click();
     await page.waitForURL(url => url.searchParams.get('chat') === child && url.searchParams.has('message'));
+    const hit = page.locator('[data-message-id]:focus');
+    await hit.waitFor({timeout});
+    assert.equal(await hit.getAttribute('data-message-id'), new URL(page.url()).searchParams.get('message'));
+    assert.equal(await hit.evaluate(element => getComputedStyle(element).outlineStyle), 'none');
     await (await conversationActions(page)).getByRole('menuitem', {name: '归档', exact: true}).click();
     await page.getByRole('heading', {name: /已归档/}).waitFor({timeout});
     const found = await body(await page.request.get(`${web}/api/conversations/search?q=${encodeURIComponent(revised)}`));

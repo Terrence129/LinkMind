@@ -1,3 +1,4 @@
+import {checkAccounts} from './replay-accounts.mjs';
 import {selectChatModel} from './replay-workspace-controls.mjs';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -86,8 +87,8 @@ async function json(response, status = 200) {
 
 async function signIn(page, origin, username, password) {
     await page.goto(origin);
-    await page.getByLabel('身份').fill(username);
-    await page.getByLabel('密码').fill(password);
+    await page.getByLabel('用户名', {exact: true}).fill(username);
+    await page.getByLabel('密码', {exact: true}).fill(password);
     if (page.viewportSize().width <= 1000) {
         await page.getByRole('button', {name: '登录', exact: true}).click();
         await page.getByRole('button', {name: '会话列表'}).click();
@@ -155,9 +156,8 @@ async function main() {
     const other = await otherContext.newPage();
     await signIn(page, web, 'replay-a', passwordA);
     await signIn(other, web, 'replay-b', passwordB);
-    assert.deepEqual(await json(await other.request.get(web + '/api/session/options')),
-        {quickLogin: false, passwordLogin: true});
-    assert.equal((await other.request.post(web + '/api/session/local', {headers})).status(), 403);
+    assert.equal((await other.request.get(web + '/api/session/options')).ok(), false);
+    assert.equal((await other.request.post(web + '/api/session/local', {headers})).ok(), false);
     assert.equal((await json(await other.request.get(web + '/api/session'))).owner, 'replay-b');
     const ownerMain = await json(await page.request.post(web + '/api/conversations/main', {headers}));
     const otherMain = await json(await other.request.post(web + '/api/conversations/main', {headers}));
@@ -362,21 +362,16 @@ async function main() {
 async function checkNormal(origin) {
     const normal = await browser.newPage({viewport: {width: 390, height: 844}});
     await normal.goto(origin);
-    const shortcut = normal.getByRole('button', {name: '以 local 进入'});
-    await shortcut.waitFor();
-    assert.equal(await normal.getByLabel('密码').count(), 0);
-    assert.equal((await normal.request.post(origin + '/api/session/local',
-        {headers: {origin: 'https://other.example'}})).status(), 403);
-    assert.equal((await normal.request.post(origin + '/api/session/local',
-        {headers: {origin, 'x-forwarded-for': '198.51.100.23'}})).status(), 403);
-    assert.equal((await normal.request.get(origin + '/api/session')).status(), 401);
-    await shortcut.click();
-    await normal.getByRole('button', {name: '会话列表'}).waitFor();
-    assert.equal((await json(await normal.request.get(origin + '/api/session'))).owner, 'local');
+    await checkAccounts(browser, origin, passwordB, artifacts);
+    const username = 'chat_' + run;
+    const signed = await normal.request.post(origin + '/api/session/register', {
+        headers: {origin}, data: {username, password: passwordA},
+    });
+    assert.equal(signed.status(), 201);
     await normal.reload();
     await normal.getByRole('button', {name: '会话列表'}).click();
     await normal.getByRole('button', {name: '私人助手', exact: true}).waitFor();
-    console.log('PASS local shortcut, session on refresh, origin and forwarded-peer checks, replay isolation');
+    assert.equal((await json(await normal.request.get(origin + '/api/session'))).username, username);
     const chat = await createChat(normal);
     const input = `回放 ${run} · 常规配置文本`;
     const firstPiece = `${run}-normal-first`;
@@ -397,7 +392,10 @@ async function checkNormal(origin) {
     await reply(normal, '常规配置的首段，现在完整了。').waitFor();
     const calls = await callsFor(input);
     assert.equal(calls.length, 1);
-    checkContext(calls[0].request, [input]);
+    // The normal profile declares the unavailable search capability to this text-only model.
+    const [notice, ...messages] = calls[0].request.messages;
+    assert.deepEqual(notice, {role: 'system', content: 'Public web search and page reading are unavailable for this turn.'});
+    checkContext({...calls[0].request, messages}, [input]);
     const view = await history(normal.request, chat, origin);
     assert.equal(view.turns.length, 1);
     assert.equal(await normal.evaluate(() => document.documentElement.scrollWidth), 390);

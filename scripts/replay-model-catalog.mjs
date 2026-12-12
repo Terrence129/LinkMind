@@ -19,8 +19,11 @@ assert(eligible.length > 0, 'The OpenAI account did not return a GPT-6 or later 
 const browser = await chromium.launch(process.env.LINKMIND_CHROMIUM ? {executablePath: process.env.LINKMIND_CHROMIUM} : {});
 try {
     const page = await browser.newPage({viewport: {width: 390, height: 844}});
+    const account = await page.request.post(web + '/api/session/register', {
+        headers: {origin: web}, data: {username: 'catalog', password: process.env.LINKMIND_REPLAY_PASSWORD_A},
+    });
+    assert.equal(account.status(), 201);
     await page.goto(web);
-    await page.getByRole('button', {name: '以 local 进入'}).click();
     await modelControl(page).waitFor();
     const response = await page.request.get(web + '/api/models');
     assert.equal(response.status(), 200);

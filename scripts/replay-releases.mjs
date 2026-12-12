@@ -15,8 +15,8 @@ try {
         page.setDefaultTimeout(15000);
         page.on('pageerror', error => console.error(error.message));
         await page.goto('http://127.0.0.1:' + RELEASE_WEB);
-        await page.getByLabel('身份').fill(creator ? RELEASE_CREATOR : RELEASE_USER);
-        await page.getByLabel('密码').fill(creator ? RELEASE_PASSWORD : RELEASE_USER_PASSWORD);
+        await page.getByLabel('用户名', {exact: true}).fill(creator ? RELEASE_CREATOR : RELEASE_USER);
+        await page.getByLabel('密码', {exact: true}).fill(creator ? RELEASE_PASSWORD : RELEASE_USER_PASSWORD);
         await page.getByRole('button',{name:'登录',exact:true}).click();
         const intro = page.getByLabel('助手升级介绍');
         await intro.waitFor();
