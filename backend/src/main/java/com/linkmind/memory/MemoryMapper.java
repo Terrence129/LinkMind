@@ -8,6 +8,14 @@ import org.apache.ibatis.annotations.*;
 /** Logical references are owner-checked by the calling transaction. */
 @Mapper
 interface MemoryMapper {
+    @Select("""
+        SELECT item_id,revision,statement FROM memory_current_background
+        WHERE owner_id=#{owner}
+        ORDER BY row_number() OVER (PARTITION BY prominence ORDER BY created_at DESC,item_id),
+                 prominence DESC LIMIT 16
+        """)
+    List<PersonalContext.Fact> background(String owner);
+
     List<String> listRevisions(String owner, UUID after, OffsetDateTime asOf);
 
     @Select("""
@@ -336,6 +344,8 @@ interface MemoryMapper {
 
 
     List<String> revisions(String owner,UUID item,String terms,OffsetDateTime from,OffsetDateTime until,boolean includeRelated,String subject,String named);
+    record Neighbor(String receipt,double similarity) {}
+    List<Neighbor> semantic(String owner,String vector,OffsetDateTime from,OffsetDateTime until,String subject,String named);
     String latestUserInput(String owner,UUID turn);
 
     UUID characterAnchor(String owner,String characters,OffsetDateTime from,OffsetDateTime until,String subject,String named,String request);

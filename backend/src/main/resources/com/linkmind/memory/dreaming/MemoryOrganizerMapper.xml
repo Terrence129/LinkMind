@@ -10,6 +10,7 @@
             <arg column="provider" javaType="string"/>
             <arg column="model" javaType="string"/>
             <arg column="configuration" javaType="string"/>
+            <arg column="topic_only" javaType="_boolean"/>
         </constructor>
     </resultMap>
 
@@ -34,11 +35,14 @@
             available_at=now()+interval '2 minutes'
         FROM next, conversation_turn t
         WHERE j.id=next.id AND t.id=j.turn_id
-        RETURNING j.item_id,j.item_revision,j.owner_id,j.claim_id,t.provider,t.model,t.configuration::text
+        RETURNING j.item_id,j.item_revision,j.owner_id,j.claim_id,t.provider,t.model,t.configuration::text,j.topic_only
     </select>
 
     <select id="sourceStatement" resultType="string">
-        SELECT statement FROM memory_organizable WHERE owner_id=#{owner} AND item_id=#{item} AND revision=#{revision}
+        SELECT statement FROM memory_supported_revision r
+        WHERE r.owner_id=#{owner} AND r.item_id=#{item} AND r.revision=#{revision} AND r.state='PUBLISHED'
+          AND EXISTS (SELECT FROM memory_applicability a WHERE a.item_id=r.item_id AND a.revision=r.revision
+                      AND (a.ends IS NULL OR a.ends>now()))
     </select>
 
     <select id="targets" resultMap="entry">

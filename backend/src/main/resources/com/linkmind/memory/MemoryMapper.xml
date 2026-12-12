@@ -58,6 +58,10 @@
     </sql>
     <sql id="revisionReceipt">
         jsonb_strip_nulls(jsonb_build_object('itemId',r.item_id,'revision',r.revision,
+          'topicId',(SELECT t.topic_id FROM memory_topic_member t WHERE t.owner_id=r.owner_id
+                   AND t.item_id=r.item_id AND t.revision=r.revision),
+          'topic',(SELECT t.topic FROM memory_topic_member t WHERE t.owner_id=r.owner_id
+                   AND t.item_id=r.item_id AND t.revision=r.revision),
           'expectedRevision',r.current_revision,'baseRevision',r.base_revision,'statement',r.statement,
           'fields',r.fields,'validFrom',r.starts,'validUntil',r.ends,
           'state',r.state,'sourceId',r.source_id,'quote',r.quote,
@@ -79,19 +83,36 @@
         )
         SELECT <include refid="revisionReceipt"/> FROM verified r ORDER BY r.item_id
     </select>
+    <select id="semantic" resultType="com.linkmind.memory.MemoryMapper$Neighbor">
+        WITH nearest AS MATERIALIZED (
+            SELECT r.*,i.owner_id,i.current_revision,a.starts,a.ends,
+                memory_similarity(t.e5_small_v1,ARRAY(SELECT value::real FROM jsonb_array_elements_text(CAST(#{vector} AS jsonb)))) AS similarity
+            FROM memory_topic_member t JOIN memory_item i ON i.owner_id=t.owner_id AND i.id=t.item_id
+            JOIN memory_revision r ON r.item_id=t.item_id AND r.revision=t.revision
+            JOIN memory_applicability a ON a.item_id=t.item_id AND a.revision=t.revision
+            WHERE t.owner_id=#{owner} AND t.e5_small_v1 IS NOT NULL AND NOT i.forgotten AND r.state='PUBLISHED'
+              AND a.starts&lt;#{until} AND (a.ends IS NULL OR a.ends>#{from})
+            ORDER BY similarity DESC,t.item_id LIMIT 48
+        ), verified AS (
+            <include refid="supportedMatches"><property name="rankedInput" value="nearest"/></include>
+        )
+        SELECT <include refid="revisionReceipt"/> AS receipt,r.similarity FROM verified r
+        ORDER BY r.similarity DESC,r.item_id LIMIT 12
+    </select>
     <select id="revisions" resultType="string">
         WITH matched AS MATERIALIZED (
             SELECT r.*,i.owner_id,i.current_revision,rank.score,a.starts,a.ends
             FROM memory_item i JOIN memory_revision r ON r.item_id=i.id
             JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
+            LEFT JOIN memory_topic_member t ON t.owner_id=i.owner_id AND t.item_id=r.item_id AND t.revision=r.revision
             CROSS JOIN LATERAL (
-                SELECT CASE WHEN i.matter_id IS NULL THEN r.statement ELSE concat_ws(' ',r.statement,
+                SELECT concat_ws(' ', t.topic, t.cues, CASE WHEN i.matter_id IS NULL THEN r.statement ELSE concat_ws(' ',r.statement,
                     (SELECT min(f.matter_label) FROM memory_social_feed f
                      WHERE f.owner_id=i.owner_id AND f.matter_id=i.matter_id AND f.active),
                     (SELECT string_agg(concat_ws(' ',p.mention,p.role,a.person_name),' ')
                      FROM memory_social_participant p LEFT JOIN memory_social_actor a ON a.id=p.actor_id
                       AND a.owner_id=i.owner_id AND a.mapping_version=p.mapping_version
-                     WHERE p.item_id=r.item_id AND p.revision=r.revision)) END AS body
+                     WHERE p.item_id=r.item_id AND p.revision=r.revision)) END) AS body
             ) visible
             CROSS JOIN LATERAL (<include refid="lexicalScore"/>) rank
             WHERE i.owner_id=#{owner} AND NOT i.forgotten
@@ -118,15 +139,24 @@
             <if test="includeRelated">
             UNION ALL
             SELECT DISTINCT ON (related.item_id,related.revision) related.*
-            FROM (SELECT * FROM direct ORDER BY score DESC,created_at DESC,item_id LIMIT 2) anchor
+            FROM (SELECT * FROM direct WHERE (SELECT count(*) FROM direct)&lt;12
+                  ORDER BY score DESC,created_at DESC,item_id LIMIT 2) anchor
             CROSS JOIN LATERAL (
                 SELECT rev.*,i.owner_id,i.current_revision,0::bigint AS score,a.starts,a.ends,
                        e.source_id,e.source_version,e.quote
-                FROM memory_evidence e JOIN memory_item i ON i.id=e.item_id
+                FROM (
+                    SELECT item_id,revision,source_id,source_version,quote FROM memory_evidence
+                    WHERE source_id=anchor.source_id AND source_version=anchor.source_version AND NOT confirmation
+                    UNION
+                    SELECT hit.item_id,hit.revision,hit.source_id,hit.source_version,hit.quote
+                    FROM memory_topic_member seed JOIN memory_topic_member sibling USING(owner_id,topic_id)
+                    JOIN memory_evidence hit ON hit.item_id=sibling.item_id AND hit.revision=sibling.revision
+                    WHERE seed.owner_id=#{owner} AND seed.item_id=anchor.item_id AND seed.revision=anchor.revision
+                      AND NOT hit.confirmation
+                ) e JOIN memory_item i ON i.id=e.item_id
                 JOIN memory_revision rev ON rev.item_id=i.id AND rev.revision=e.revision
                 JOIN memory_applicability a ON a.item_id=rev.item_id AND a.revision=rev.revision
-                WHERE e.source_id=anchor.source_id AND e.source_version=anchor.source_version AND NOT e.confirmation
-                  AND i.owner_id=#{owner} AND NOT i.forgotten AND rev.state='PUBLISHED'
+                WHERE i.owner_id=#{owner} AND NOT i.forgotten AND rev.state='PUBLISHED'
                   AND a.starts&lt;#{until} AND (a.ends IS NULL OR a.ends>#{from})
                   AND NOT EXISTS (SELECT FROM direct d WHERE d.item_id=e.item_id AND d.revision=e.revision)
                   AND EXISTS (SELECT FROM memory_supported_revision supported

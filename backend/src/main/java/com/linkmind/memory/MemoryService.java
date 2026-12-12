@@ -31,6 +31,28 @@ public class MemoryService {
     private final ObjectMapper json;
 
     private final ZoneId zone;
+    private LocalInference inference;
+    private MemoryRanking ranking;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureModels(@Value("${linkmind.memory.models:}") String path) {
+        inference=new LocalInference(json,path);
+        ranking=new MemoryRanking(json,inference);
+    }
+
+    @jakarta.annotation.PreDestroy
+    void closeInference() { inference.close(); }
+
+    public boolean localModelsInstalled() { return inference.installed(); }
+
+    public String embedStatement(String statement) { return inference.vector("passage: "+statement); }
+
+    public List<String> neighbors(String owner,String vector) {
+        if (vector==null) return List.of();
+        var now=OffsetDateTime.now(zone);
+        return db.semantic(owner,vector,now,now.plusNanos(1000),null,null).stream()
+                .map(row->json.readTree(row.receipt()).path("itemId").asString()).toList();
+    }
 
     @Value("${linkmind.memory.published-only:false}")
     private boolean publishedOnly;
@@ -39,6 +61,7 @@ public class MemoryService {
                          @Value("${linkmind.memory.time-zone:}") String configuredZone) {
         this.db = db;
         this.json = json;
+        configureModels("");
         this.zone = configuredZone.isBlank() ? ZoneId.systemDefault() : ZoneId.of(configuredZone);
     }
 
@@ -56,6 +79,14 @@ public class MemoryService {
         for(var ref:cited) db.registerReference(owner,UUID.fromString(ref.get("sourceId").toString()),
                 ref.get("sourceVersion").toString(),ref.get("quote").toString());
         if (!cited.isEmpty()) db.recordReviewPassages(item,revision,json.writeValueAsString(cited),true);
+    }
+
+    @Value("${linkmind.memory.background-bytes:1800}")
+    private int backgroundBytes = 1800;
+
+    public PersonalContext background(String owner) {
+        if (backgroundBytes <= 0) return PersonalContext.EMPTY;
+        return PersonalContext.select(db.background(owner), Math.min(6000,backgroundBytes), json);
     }
 
     public boolean hasApplicablePrivateMemory(String owner) { return db.hasApplicablePrivateMemory(owner); }
@@ -247,6 +278,14 @@ public class MemoryService {
         }
     }
 
+    public JsonNode overview(String owner,UUID after) {
+        var args=json.createObjectNode();
+        if (after!=null) args.put("afterItemId",after.toString());
+        var page=list(owner,args);
+        page.set("background",json.valueToTree(background(owner).facts()));
+        return page;
+    }
+
     private ObjectNode list(String owner, JsonNode args) {
         UUID after = args.hasNonNull("afterItemId") ? uuid(args,"afterItemId") : null;
         var rows = db.listRevisions(owner, after, OffsetDateTime.now(zone));
@@ -315,7 +354,7 @@ public class MemoryService {
             if (basis==null || !db.userNamedSubject(owner,turn,basis)) return status("INVALID")
                     .put("instruction","An earlier lookup was personal. To broaden it, quote the part of the current request that calls for another person's details or a shared matter in scopeBasis. If the task is still personal, leave the missing detail open.");
         }
-        var result = lookup(owner,audience,byId,item,selector,keywords,args,range,named);
+        var result = lookup(owner,audience,byId,item,selector,keywords,args,range,named,args.path("query").asString(""));
         if (!byId && audience==null) result.put("searchedSubject",named!=null ? "named" : scope==null ? "everyone" : scope);
         if (byId) return selectRevisionWindow(owner,audience,args,result);
         String request=audience==null ? db.latestUserInput(owner,turn) : null;
@@ -324,7 +363,7 @@ public class MemoryService {
             boolean weak=!independentEvidence(result,request,selector);
             String alternate=terms(rewrite);
             if (weak && !alternate.equals("[]") && !alternate.equals(keywords) && db.hasSearchSources(owner,audience,turn) && mayRetry.getAsBoolean()) {
-                var other=lookup(owner,audience,false,null,selector,alternate,args,range,named);
+                var other=lookup(owner,audience,false,null,selector,alternate,args,range,named,rewrite);
                 for (String key:List.of("revisions","history")) {
                     if (other.path(key).isEmpty()) continue;
                     var rows=new LinkedHashSet<JsonNode>();
@@ -432,7 +471,7 @@ public class MemoryService {
     }
 
     private ObjectNode lookup(String owner, UUID audience, boolean byId, UUID item, String selector,
-                              String keywords, JsonNode args, Period range, String named) {
+                              String keywords, JsonNode args, Period range, String named,String query) {
         var from=range.from();
         var until=range.until();
         var target=args.path("targetPeriod");
@@ -451,7 +490,10 @@ public class MemoryService {
         }
         String subject=byId ? null : searchSubject(args);
         if (!"history".equals(selector) && (!byId || item!=null)) {
-            add(result,"revisions",db.revisions(owner,item,keywords,from,until,!byId,subject,named));
+            var lexical=db.revisions(owner,item,keywords,from,until,!byId,subject,named);
+            String vector=byId ? null : inference.vector("query: "+query);
+            var semantic=vector==null ? List.<MemoryMapper.Neighbor>of() : db.semantic(owner,vector,from,until,subject,named);
+            add(result,"revisions",byId ? lexical : ranking.select(query,lexical,semantic,12));
         }
         if (!publishedOnly && !"revisions".equals(selector) && (!byId || item==null)) {
             UUID source = byId ? uuid(args,"sourceId") : null;
@@ -460,8 +502,9 @@ public class MemoryService {
             Integer fragment = byId && args.hasNonNull("fragment") ? integer(args,"fragment") : null;
             Integer offset = byId && args.hasNonNull("offset") ? integer(args,"offset") : null;
             if ((offset != null || (byId && quote == null)) && (version == null || fragment == null)) return status("INVALID");
-            add(result,"history",db.history(owner,source,quote,version,fragment,offset,keywords,
-                    date(target,"from",null),target.hasNonNull("from") || target.hasNonNull("until") ? until : null,subject,named,from,until));
+            var history=db.history(owner,source,quote,version,fragment,offset,keywords,
+                    date(target,"from",null),target.hasNonNull("from") || target.hasNonNull("until") ? until : null,subject,named,from,until);
+            add(result,"history",byId ? history : ranking.select(query,history,List.of(),8));
         }
         return result;
     }
@@ -536,8 +579,9 @@ public class MemoryService {
         Evidence source = evidence(owner,turn,args);
         if (source==null) return evidenceFailure(owner,turn,args);
         db.registerReference(owner,source.id(),source.version(),source.quote());
-        db.evidence(item,base,source.id(),source.version(),source.quote());
-        return itemResult("SUCCEEDED",item,base).put("sourceId",source.id().toString()).put("sourceVersion",source.version());
+        boolean added = db.evidence(item,base,source.id(),source.version(),source.quote()) == 1;
+        return itemResult("SUCCEEDED",item,base).put("sourceId",source.id().toString()).put("sourceVersion",source.version())
+                .put("evidenceAdded",added);
     }
 
     private ObjectNode forget(String owner, UUID turn, JsonNode args) {

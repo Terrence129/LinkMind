@@ -560,7 +560,7 @@ public class DreamingWorker {
                 default -> "PUBLISHED";
             };
             jobs.result(job,id,proposal.source(),outcome,null,receipt);
-            if (!job.observed() && "memory_save".equals(proposal.tool()))
+            if (!job.observed() && !"memory_support".equals(proposal.tool()))
                 jobs.enqueueOrganization(job.owner(),job.turn(),UUID.fromString(receipt.path("itemId").asString()),
                         receipt.path("revision").asInt());
         }
