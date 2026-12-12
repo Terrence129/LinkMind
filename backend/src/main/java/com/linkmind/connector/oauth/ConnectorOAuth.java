@@ -54,7 +54,7 @@ public class ConnectorOAuth {
 
     public ConnectorOAuth(ConnectorOAuthDiscovery discovery, ConnectorHttp http, ConnectorVault vault,
                           ConnectorOAuthMapper store, ObjectMapper json,
-                          @Value("${linkmind.local.origin}") String origin) {
+                          @Value("${linkmind.web.origin}") String origin) {
         this.discovery = discovery;
         this.http = http;
         this.vault = vault;

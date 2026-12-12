@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.linkmind.memory.social.CollaborationSourcesMapper">
-    <select id="hasMatter" resultType="boolean">
+    <select id="hasMatter">
         SELECT EXISTS(SELECT FROM memory_social_feed WHERE owner_id=#{owner} AND matter_id=#{matter} AND matter_label=#{label})
     </select>
 
-    <select id="insertFeed" resultType="java.util.UUID" affectData="true" flushCache="true">
+    <select id="insertFeed" affectData="true" flushCache="true">
         INSERT INTO memory_social_feed(id,owner_id,application,account_key,channel_key,matter_id,matter_label,model_turn)
         SELECT #{id},#{owner},#{app},#{account},#{channel},#{matter},#{label},#{turn} FROM conversation_turn t
         JOIN conversation_available c ON c.id=t.conversation_id
@@ -13,7 +13,7 @@
         ON CONFLICT(owner_id,application,account_key,channel_key) DO NOTHING RETURNING id
     </select>
 
-    <select id="upsertActor" resultType="java.util.UUID" affectData="true" flushCache="true">
+    <select id="upsertActor" affectData="true" flushCache="true">
         INSERT INTO memory_social_actor(id,owner_id,application,account_key,speaker_key,source_name)
         SELECT #{newActor},owner_id,application,account_key,#{speaker},#{name} FROM memory_social_feed
         WHERE id=#{feed} AND owner_id=#{owner} AND active
@@ -21,19 +21,19 @@
             DO UPDATE SET speaker_key=excluded.speaker_key RETURNING id
     </select>
 
-    <select id="hasOriginal" resultType="boolean">
+    <select id="hasOriginal">
         SELECT EXISTS(SELECT FROM memory_social_context origin
         JOIN memory_social_feed f ON f.owner_id=origin.owner_id AND f.matter_id=origin.matter_id
         WHERE f.id=#{feed} AND origin.source_id=#{origin,jdbcType=OTHER} AND origin.origin_id IS NULL AND origin.body=#{body}
         AND EXISTS(SELECT FROM memory_fragment v WHERE v.source_id=origin.source_id))
     </select>
 
-    <select id="insertEvent" resultType="java.util.UUID" affectData="true" flushCache="true">
+    <select id="insertEvent" affectData="true" flushCache="true">
         INSERT INTO memory_social_event(id,feed_id,external_message,actor_id,occurred_at,body,origin_id)
         VALUES(#{newSource},#{feed},#{message},#{actor,jdbcType=OTHER},#{at},#{body},#{origin,jdbcType=OTHER}) ON CONFLICT DO NOTHING RETURNING id
     </select>
 
-    <select id="findEvent" resultType="java.util.UUID">
+    <select id="findEvent">
         SELECT id FROM memory_social_event WHERE feed_id=#{feed} AND external_message=#{message} AND actor_id=#{actor,jdbcType=OTHER}
         AND occurred_at=#{at} AND body=#{body} AND origin_id IS NOT DISTINCT FROM #{origin,jdbcType=OTHER}
     </select>
@@ -42,11 +42,11 @@
         INSERT INTO memory_job(turn_id,owner_id) VALUES(#{newSource},#{owner})
     </insert>
 
-    <select id="findPeople" resultType="java.util.UUID">
+    <select id="findPeople">
         SELECT person_id FROM memory_social_actor WHERE owner_id=#{owner} AND id IN (#{a},#{b})
     </select>
 
-    <select id="hasOtherName" resultType="boolean">
+    <select id="hasOtherName">
         SELECT EXISTS(SELECT FROM memory_social_actor WHERE owner_id=#{owner} AND person_id=#{person} AND person_name&lt;&gt;#{name})
     </select>
 

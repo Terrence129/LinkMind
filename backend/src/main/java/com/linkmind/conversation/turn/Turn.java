@@ -18,11 +18,18 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
-public record Turn(UUID turnId, UUID conversationId, String owner, Choice choice, Settings settings, UUID resumedFrom) {
+public record Turn(UUID turnId, UUID conversationId, String owner, Choice choice, Settings settings, UUID resumedFrom,
+                   WebSearch webSearch) {
+    public enum WebSearch { AUTO, SEARCH, OFF }
+
+    public Turn(UUID turnId, UUID conversationId, String owner, Choice choice, Settings settings, UUID resumedFrom) {
+        this(turnId, conversationId, owner, choice, settings, resumedFrom, null);
+    }
+
     public enum StepFinish { FOLLOW_UP, STEERED, STOP }
     public enum ProposalAdmission { ADMITTED, STEERED, STOP }
     public record TurnView(Snapshot turn, List<Message> replies, List<ToolProgress> tools, List<ReasoningPart> reasoning) {}
-    public record Snapshot(UUID id, UUID conversationId, String provider, String model, String state, String reason, long cursor, long eventsPrunedThrough, UUID resumedFrom, String reasoningEffort) {
+    public record Snapshot(UUID id, UUID conversationId, String provider, String model, String state, String reason, long cursor, long eventsPrunedThrough, UUID resumedFrom, String reasoningEffort, WebSearch webSearch) {
         public boolean terminal() {
             return !state.equals("QUEUED") && !state.equals("RUNNING");
         }
@@ -30,7 +37,7 @@ public record Turn(UUID turnId, UUID conversationId, String owner, Choice choice
     public record Event(long sequence, String kind, JsonNode payload) {}
     public record Transition(String state, String reason) {}
     public record Progress(int step, List<UUID> messageIds) {}
-    public record ReasoningPart(UUID turnId, int call, String block, String text, String outcome) {}
+    public record ReasoningPart(@com.fasterxml.jackson.annotation.JsonIgnore UUID conversationId, UUID turnId, int call, String block, String text, String outcome) {}
     public record ReasoningEnd(int call, String outcome) {}
     public record Delta(UUID messageId, long sequence, String text) {}
     /** Exact inputs for one model request, retained across its tool calls. */

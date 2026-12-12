@@ -90,6 +90,21 @@ class MemoryStoreTest {
         return UUID.fromString(result.path("itemId").asString());
     }
 
+    @Test void onlyTheOwnersWordsCanSupportFeedbackMemory() {
+        String suggestion = "Schedule an hour", correction = "Keep my meetings to 30 minutes";
+        UUID reply = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO conversation_message(id,conversation_id,turn_id,sequence,role,text,model_step)
+                VALUES(?,?,?,1,'assistant',?,1)
+                """,reply,conversation,turn,suggestion);
+        UUID feedback = say(correction), selection = say(correction);
+        jdbc.update("INSERT INTO conversation_feedback VALUES (?,?,?)",feedback,reply,"revision");
+        jdbc.update("INSERT INTO conversation_quote VALUES (?,?,?,0,?,?)",selection,reply,"revision",suggestion.length(),suggestion);
+        assertEquals("NOT_AVAILABLE",run("save",source(selection,correction).put("statement",correction)).path("status").asString());
+        assertNotEquals("SUCCEEDED",run("save",source(feedback,suggestion).put("statement",suggestion)).path("status").asString());
+        saved(run("save",source(feedback,correction).put("statement",correction)));
+    }
+
     @Test void topicAndBackgroundFollowEvidenceWithoutAnExplicitRead() {
         String text="I prefer short written updates";
         UUID id=saved(run("save",source(say(text),text).put("statement",text)));
@@ -808,6 +823,16 @@ class MemoryStoreTest {
             assertEquals(1,rows.size(),date);
             assertEquals(date.equals("2027-06-01") ? "Friday" : "Thursday",rows.get(0).path("statement").asString());
         }
+        // Revision 1 applies before and after June. Each matching interval must appear exactly once.
+        String vector="["+"1,".repeat(383)+"1]";
+        jdbc.update("INSERT INTO memory_embedding VALUES(?,?,1,CAST(? AS public.vector))",owner,item,vector);
+        var mapper=context.getBean(MemoryMapper.class);
+        var may=java.time.OffsetDateTime.parse("2027-05-01T00:00:00+08:00");
+        assertEquals(1,mapper.semantic(owner,vector,may,may.plusMonths(1),null,null).size());
+        assertTrue(mapper.semantic(owner,vector,may.plusMonths(1),may.plusMonths(2),null,null).isEmpty());
+        var spans=mapper.semantic(owner,vector,may,may.plusMonths(3),null,null);
+        assertEquals(2,spans.size());
+        assertNotEquals(spans.getFirst().receipt(),spans.getLast().receipt());
         var query=json.createObjectNode().put("query","Thursday").put("kind","history");
         query.putObject("targetPeriod").put("from","2001-01-01").put("until","2002-01-01");
         assertTrue(run("search",query).path("history").isEmpty());

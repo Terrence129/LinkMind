@@ -1,10 +1,10 @@
 package com.linkmind.conversation.notice;
 
+import com.linkmind.account.AccountAccess;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.channel.ChannelTurns;
 import com.linkmind.conversation.session.Session;
-import com.linkmind.model.ModelCatalog.Choice;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -22,9 +22,11 @@ public class NoticeService {
     private final ChannelTurns channels;
     private final ChannelMapper channel;
     private final ObjectMapper json;
+    private final AccountAccess accounts;
 
     NoticeService(NoticeMapper notices, ConversationMapper conversations, ChannelTurns channels,
-                  ChannelMapper channel, ObjectMapper json) {
+                  ChannelMapper channel, ObjectMapper json, AccountAccess accounts) {
+        this.accounts = accounts;
         this.notices = notices;
         this.conversations = conversations;
         this.channels = channels;
@@ -36,8 +38,8 @@ public class NoticeService {
 
     @Transactional
     public NoticeMapper.Notice review(String owner, UUID id, Action action) {
-        var connection = channel.lockConnection(owner).orElseThrow(NoticeService::conflict);
         var n = notices.find(owner,id).orElseThrow(NoticeService::conflict);
+        var connection = channel.lockThread(owner,n.target());
         if (n.version()!=action.version()) throw conflict();
         if ("CANCEL".equals(action.action())) {
             if (notices.cancel(id,n.version())!=1) throw conflict();
@@ -69,7 +71,7 @@ public class NoticeService {
 
     @Transactional
     public void activate(String owner,NoticeMapper.Notice n) {
-        channel.lockConnection(owner);
+        channel.lockThread(owner,n.target());
         if (notices.automatic(n.id(),n.version())) review(owner,n.id(),new Action(n.version(),"APPROVE",null));
     }
 
@@ -87,7 +89,7 @@ public class NoticeService {
     }
 
     private void enqueue(ChannelMapper.Connection connection, NoticeMapper.Notice n, String payload) {
-        var queued = channels.queueChannel(connection.ownerId(),n.target(),new Choice(connection.provider(),connection.model()),
+        var queued = channels.queueChannel(connection.ownerId(),connection.id(),n.target(),
                 payload,UUID.randomUUID(),false);
         if (notices.start(n.id(),n.version(),queued.turnId())!=1) throw conflict();
         notices.attempted(queued.turnId(),n.id(),n.version()+1);
@@ -102,15 +104,16 @@ public class NoticeService {
 
     @Transactional
     public boolean claim(ChannelMapper.Connection expected, NoticeMapper.Notice n,String payload) {
-        var connection = channel.lockConnection(expected.ownerId());
-        if (connection.filter(c -> c.enabled() && c.version()==expected.version()
+        var connection = channel.lockConnection(expected.ownerId(),expected.id());
+        if (connection.filter(c -> c.enabled() && c.id().equals(expected.id()) && c.version()==expected.version()
                 && c.accountId().equals(expected.accountId())).isEmpty()
-                || !Set.of("EXACT","SEND").contains(n.mode()) || !valid(n)
+                || !channel.outboxHead(expected.id(),n.id())) return false;
+        if (!Set.of("EXACT","SEND").contains(n.mode()) || !valid(n)
                 || !Session.validText(n.output(),2000) || ("EXACT".equals(n.mode()) && !n.material().equals(n.output()))) {
             notices.cancel(n.id(),n.version());
             return false;
         }
-        return notices.claim(n.id(),n.version(),payload)==1;
+        return accounts.active(expected.ownerId()) && notices.claim(n.id(),n.version(),payload)==1;
     }
 
     private static ResponseStatusException conflict() {

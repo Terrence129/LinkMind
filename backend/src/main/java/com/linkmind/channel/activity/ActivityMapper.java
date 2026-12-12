@@ -17,15 +17,18 @@ public interface ActivityMapper {
                        (SELECT t.state FROM channel_event i JOIN conversation_turn t ON t.id=i.private_turn_id
                         WHERE i.id=activity.id) ELSE coalesce(execution.state,turn_state) END, received_at, work_id, work_title, reply_allowed,
                    execution.reason, (SELECT count(*) FROM conversation_model_call mc
-                        WHERE mc.turn_id=execution.execution_id AND mc.retry_of IS NOT NULL) AS retries
+                        WHERE mc.turn_id=execution.execution_id AND mc.retry_of IS NOT NULL) AS retries,
+                   voice.verified, voice.total
             FROM (
                 SELECT * FROM assistant_activity_record WHERE owner_id=#{owner}
                 UNION ALL
                 SELECT n.id,n.owner_id,c.application,n.target,n.title,h.kind,coalesce(n.target_turn,n.source_turn),
-                       n.material,'NOTICE',n.output,n.state,t.state,n.created_at,
+                       n.material,'NOTICE',n.output,
+                       CASE WHEN n.state='REVIEW' AND n.composition->>'auto'='true' THEN 'READY' ELSE n.state END,
+                       t.state,n.created_at,
                        CASE WHEN w.grant_version=m.fixture_tools_version THEN w.id END,
                        CASE WHEN w.grant_version=m.fixture_tools_version THEN w.title END,
-                       n.state IN ('REVIEW','QUESTION')
+                       n.state='QUESTION' OR (n.state='REVIEW' AND n.composition->>'auto' IS DISTINCT FROM 'true')
                 FROM conversation_notice n JOIN channel_connection c ON c.id=n.connection_id
                 JOIN channel_resource h ON h.conversation_id=n.target JOIN conversation m ON m.id=n.main_id AND m.owner_id=n.owner_id
                 LEFT JOIN delegated_work w ON w.id=n.work_id
@@ -34,6 +37,12 @@ public interface ActivityMapper {
             ) activity LEFT JOIN channel_owner_origin origin ON origin.event_id=activity.id AND origin.initial
             LEFT JOIN LATERAL (SELECT t.state,t.reason,t.id AS execution_id FROM conversation_turn t
                 WHERE t.id=coalesce(origin.turn_id,activity.turn)) execution ON true
+            LEFT JOIN LATERAL (
+                SELECT sum(coalesce((p.evidence->>'verified')::int,0)) AS verified,
+                       sum(greatest(1,jsonb_array_length(p.evidence->'items'))) AS total
+                FROM channel_voice_part p JOIN channel_connection c ON c.id=p.connection_id
+                WHERE p.operation_id=activity.id AND c.owner_id=activity.owner_id AND p.source_id IS NOT NULL
+            ) voice ON true
             WHERE owner_id=#{owner}
             """;
 
@@ -49,7 +58,10 @@ public interface ActivityMapper {
     List<Entry> records(String owner, String app, UUID thread, UUID work, boolean pending,
                         OffsetDateTime before, UUID beforeId, int limit);
 
-    @Select("SELECT count(*) FROM conversation_notice WHERE owner_id=#{owner} AND state IN ('REVIEW','QUESTION')")
+    @Select("""
+            SELECT count(*) FROM conversation_notice WHERE owner_id=#{owner}
+              AND (state='QUESTION' OR (state='REVIEW' AND composition->>'auto' IS DISTINCT FROM 'true'))
+            """)
     long noticeAttention(String owner);
 
     @Select(RECORDS + " AND id=#{id}")
@@ -75,7 +87,7 @@ public interface ActivityMapper {
 
     record Entry(UUID id, String application,String label, UUID threadId, String threadTitle, String threadKind, UUID turn, String text,
                  String decision, String decisionText, String sendState, String turnState, OffsetDateTime receivedAt,
-                 UUID workId, String workTitle, boolean replyAllowed, String reason, int retries) {}
+                 UUID workId, String workTitle, boolean replyAllowed, String reason, int retries, Integer voiceVerified, Integer voiceTotal) {}
     @Select("SELECT DISTINCT application, label FROM channel_connection WHERE owner_id=#{owner} ORDER BY application,label")
     List<App> applications(String owner);
     record App(String application,String label) {}

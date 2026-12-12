@@ -2,7 +2,7 @@ package com.linkmind.channel.wechat;
 
 import com.linkmind.channel.ChannelInbox;
 import com.linkmind.channel.ChannelMapper;
-import com.linkmind.local.LocalAccess;
+import com.linkmind.account.AccountAccess;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -14,18 +14,7 @@ import org.springframework.web.server.ResponseStatusException;
 import java.util.UUID;
 
 @RestController
-final class WechatUploads {
-    private final LocalAccess access;
-    private final ChannelMapper mapper;
-    private final WechatArchive identity;
-    private final WechatClient client;
-
-    WechatUploads(LocalAccess access,ChannelMapper mapper,WechatArchive identity,WechatClient client) {
-        this.access=access;
-        this.mapper=mapper;
-        this.identity=identity;
-        this.client=client;
-    }
+record WechatUploads(AccountAccess access, ChannelMapper mapper, WechatArchive identity, WechatClient client) {
 
     record Uploaded(UUID id,String filename,long bytes,String sha256) {}
 
@@ -36,8 +25,8 @@ final class WechatUploads {
         if (file.isEmpty() || name==null || name.isBlank() || name.length()>240 || name.equals(".") || name.equals("..")
                 || name.chars().anyMatch(ch -> Character.isISOControl(ch) || ch=='/' || ch=='\\' || ch=='"'))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"文件为空或名称无效");
-        var route=mapper.connection(owner).filter(c -> c.enabled() && c.application().equals(identity.application())).orElseThrow(ChannelInbox::inactive);
-        var grant=mapper.permissions(owner).filter(p -> p.connection().equals(connection) && p.version()==route.version()
+        var route=mapper.connection(owner,connection).filter(c -> c.enabled() && c.application().equals(identity.application())).orElseThrow(ChannelInbox::inactive);
+        var grant=mapper.permissions(owner,connection).filter(p -> p.connection().equals(connection) && p.version()==route.version()
                 && p.canInitiate()).orElseThrow(ChannelInbox::inactive);
         try {
             identity.verify(route);

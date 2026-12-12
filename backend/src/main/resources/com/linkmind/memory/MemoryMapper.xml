@@ -25,11 +25,11 @@
             WHERE s.turn_id&lt;>#{turn}
         )
     </sql>
-    <select id="userNamedSubject" resultType="boolean">
+    <select id="userNamedSubject">
         <include refid="requestPassages"/>
         SELECT EXISTS (SELECT FROM passages WHERE strpos(quote,#{name})>0)
     </select>
-    <select id="latestUserInput" resultType="string">
+    <select id="latestUserInput">
         <include refid="requestPassages"/>
         SELECT string_agg(quote,chr(10) ORDER BY ordinal) FROM passages
     </select>
@@ -67,7 +67,7 @@
           'state',r.state,'sourceId',r.source_id,'quote',r.quote,
           'collaboration',memory_social_roles(r.item_id,r.revision)))::text
     </sql>
-    <select id="listRevisions" resultType="string">
+    <select id="listRevisions">
         <bind name="subject" value="null"/>
         <bind name="named" value="null"/>
         WITH applicable AS NOT MATERIALIZED (
@@ -83,21 +83,22 @@
         )
         SELECT <include refid="revisionReceipt"/> FROM verified r ORDER BY r.item_id
     </select>
-    <select id="semantic" resultType="com.linkmind.memory.MemoryMapper$Neighbor">
+    <select id="semantic">
         WITH nearest AS MATERIALIZED (
             SELECT r.*,i.owner_id,i.current_revision,a.starts,a.ends,
                 t.similarity
-            FROM memory_nearest(#{owner},CAST(#{vector} AS public.vector),#{from},#{until}) t
+            FROM (SELECT DISTINCT * FROM memory_nearest(#{owner},CAST(#{vector} AS public.vector),#{from},#{until})) t
             JOIN memory_item i ON i.owner_id=#{owner} AND i.id=t.item_id
             JOIN memory_revision r ON r.item_id=t.item_id AND r.revision=t.revision
             JOIN memory_applicability a ON a.item_id=t.item_id AND a.revision=t.revision
+              AND a.starts&lt;#{until} AND (a.ends IS NULL OR a.ends>#{from})
         ), verified AS (
             <include refid="supportedMatches"><property name="rankedInput" value="nearest"/></include>
         )
         SELECT <include refid="revisionReceipt"/> AS receipt,r.similarity FROM verified r
         ORDER BY r.similarity DESC,r.item_id LIMIT 12
     </select>
-    <select id="revisions" resultType="string">
+    <select id="revisions">
         WITH matched AS MATERIALIZED (
             SELECT r.*,i.owner_id,i.current_revision,rank.score,a.starts,a.ends
             FROM memory_item i JOIN memory_revision r ON r.item_id=i.id
@@ -169,7 +170,7 @@
     </select>
     <!-- A bounded fallback after word search and its alternate both missed. Frequencies use only
          the current owner's supported, in-scope statements inside the chosen time window. -->
-    <select id="characterAnchor" resultType="java.util.UUID">
+    <select id="characterAnchor">
         WITH recent AS MATERIALIZED (
             SELECT r.*,i.owner_id FROM memory_item i
             JOIN memory_revision r ON r.item_id=i.id AND r.revision=i.current_revision
@@ -189,7 +190,7 @@
         GROUP BY item_id HAVING count(*)>=2 OR max(occurrences)>=2
         ORDER BY sum(ln(1+(n-frequency+0.5)/(frequency+0.5)) * least(occurrences,2)) DESC, item_id LIMIT 1
     </select>
-    <select id="history" resultType="string">
+    <select id="history">
         WITH lexical AS MATERIALIZED (
         SELECT f.*, rank.score, CASE WHEN s.source_id IS NOT NULL THEN
                                   jsonb_strip_nulls(jsonb_build_object('application',s.application,'matterId',s.matter_id,
@@ -271,7 +272,7 @@
                 'sourceId',v.source_id,'quote',v.quote))) AS rows FROM verified v
         ) updates ON true ORDER BY m.score DESC,m.occurred_at DESC,m.source_id,m.ordinal
     </select>
-    <select id="shared" resultType="string">
+    <select id="shared">
         SELECT DISTINCT jsonb_build_object('itemId',r.item_id,'revision',r.revision,
           'statement',visible.body,'validFrom',a.starts,'validUntil',a.ends,'expiresAt',g.expires_at)::text AS result, rank.score
         FROM memory_grant g JOIN memory_supported_revision r ON r.owner_id=g.owner_id AND r.item_id=g.item_id

@@ -7,12 +7,61 @@ import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class ChannelContractTest {
     private final ObjectMapper json = new ObjectMapper();
+
+    @Test
+    void nativeReferencesNeedTheDirectParentReceiptAndNeverAuthenticateTheSpeaker() {
+        var thread=json.createObjectNode().put("id","group").put("kind","group");
+        var message=json.createObjectNode().put("id","reply").put("threadId","group")
+                .put("direction","incoming").put("type",49).put("appMessageType",57)
+                .put("senderId","participant").put("body","When?");
+        var mentions=message.putObject("mentions").put("state","unknown");
+        var quote=message.putObject("quote").put("type",49).put("appMessageType",57)
+                .put("state","embedded").put("serverId","987").put("embeddedText","Meeting");
+        java.util.function.Supplier<WechatMessage> read=() -> WechatMessage.eligible("me","group","reply",
+                thread,message,false,"987"::equals,() -> fail("No implicit fallback for a quote"));
+        assertEquals(ChannelMapper.Trigger.QUOTE,read.get().trigger());
+        assertEquals("Meeting",read.get().quote());
+        assertFalse(read.get().verifiedSender());
+        quote.put("senderId","other").put("direction","outgoing");
+        assertNull(read.get());
+        quote.put("senderId","me").put("direction","incoming");
+        assertNull(read.get());
+        quote.put("direction","outgoing").put("serverId","other-group");
+        assertNull(read.get());
+        quote.put("serverId","987").put("state","recalled");
+        assertNull(read.get());
+        mentions.put("state","known").put("self",true);
+        assertEquals(ChannelMapper.Trigger.MENTION,read.get().trigger());
+        assertNull(read.get().quote());
+        assertNull(read.get().referenceServerId());
+        quote.put("state","embedded");
+        assertEquals(ChannelMapper.Trigger.MENTION,read.get().trigger());
+        assertEquals("987",read.get().referenceServerId());
+    }
+
+    @Test
+    void ordinaryFollowUpRequiresAnActiveExchangeAndCannotBecomeAnOwnerMention() {
+        var thread=json.createObjectNode().put("id","group").put("kind","group");
+        var message=json.createObjectNode().put("id","msg").put("threadId","group")
+                .put("direction","incoming").put("type",1).put("senderId","owner").put("body","How long?");
+        assertNull(WechatMessage.eligible("me","group","msg",thread,message,false));
+        var prior=Optional.of(new ChannelMapper.Speech("previous",java.time.OffsetDateTime.now(),"Tomorrow"));
+        var candidate=WechatMessage.eligible("me","group","msg",thread,message,false,s -> false,() -> prior);
+        assertEquals(ChannelMapper.Trigger.FOLLOW_UP,candidate.trigger());
+        assertEquals("previous",candidate.referenceServerId());
+        assertFalse(candidate.verifiedSender());
+        message.putObject("mentions").put("state","known").put("all",true).put("self",false);
+        assertNull(WechatMessage.eligible("me","group","msg",thread,message,false,s -> false,() -> prior));
+        message.put("senderId","me");
+        assertNull(WechatMessage.eligible("me","group","msg",thread,message,true,s -> true,() -> prior));
+    }
 
     @Test
     void threadOnlyAdapterCannotAcquireSendingOrNativeReplyCapabilities() {
@@ -105,10 +154,17 @@ class ChannelContractTest {
 
     @Test
     void receiptForTheWrongDestinationOrWithoutProofIsNotSuccess() {
-        var result=json.createObjectNode().put("id","op").put("destination","other").put("state","accepted");
-        assertEquals("UNKNOWN", WechatChannel.receiptFor("mine",result).state());
+        var result=json.createObjectNode().put("id","op").put("accountId","account").put("destination","other").put("state","accepted");
+        assertEquals("UNKNOWN", WechatChannel.receiptFor("account","mine",null,result).state());
         result.put("destination","mine");
-        assertEquals("UNKNOWN", WechatChannel.receiptFor("mine",result).state());
-        assertEquals("ACCEPTED", WechatChannel.receiptFor("mine",result.put("serverId","9999999999999999999999")).state());
+        assertEquals("UNKNOWN", WechatChannel.receiptFor("account","mine",null,result).state());
+        assertEquals("ACCEPTED", WechatChannel.receiptFor("account","mine",null,result.put("serverId","9999999999999999999999")).state());
+        assertEquals("UNKNOWN", WechatChannel.receiptFor("account","mine","op",result.put("accountId","other")).state());
+        var mismatch=WechatChannel.receiptFor("account","mine","prior",result.put("accountId","account"));
+        assertEquals("UNKNOWN",mismatch.state());
+        assertEquals("prior",mismatch.sendId());
+        assertEquals("ACCEPTED",WechatChannel.receiptFor("account","mine","op",result).state());
+        result.remove("accountId");
+        assertEquals("UNKNOWN",WechatChannel.receiptFor("account","mine","op",result).state());
     }
 }

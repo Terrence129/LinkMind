@@ -19,7 +19,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /** A browser projection of one committed tool operation, separate from its model receipt. */
-public final class MemoryActivity {
+public record MemoryActivity(ConversationMemoryMapper mapper, ObjectMapper json) {
     public enum Kind { READ, ADD, UPDATE, FORGET }
     public record Summary(Kind kind, int count) {}
     public record Entry(String id, UUID operationId, Kind kind, String text, List<MemoryCitation> sources) {}
@@ -31,14 +31,6 @@ public final class MemoryActivity {
     private static final Set<String> WRITES = Set.of("memory_save", "memory_revise", "memory_confirm", "memory_support", "memory_forget");
     private static final Set<String> SAFE_RECEIPT_FIELDS = Set.of("status", "itemId", "revision", "sourceId",
             "sourceVersion", "originalOperationId", "importId", "evidenceAdded");
-
-    private final ConversationMemoryMapper mapper;
-    private final ObjectMapper json;
-
-    public MemoryActivity(ConversationMemoryMapper mapper, ObjectMapper json) {
-        this.mapper = mapper;
-        this.json = json;
-    }
 
     public Map<UUID, Write> writes(List<ToolProgress> tools, boolean includeText) {
         var ids = tools.stream().filter(tool -> WRITES.contains(tool.tool()) && succeeded(tool))

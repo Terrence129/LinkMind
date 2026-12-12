@@ -22,6 +22,7 @@ import java.util.UUID;
 
 @Service
 public class TurnQueue {
+    public static final int CAPACITY = 8;
     private final ConversationMapper mapper;
     private final ObjectMapper json;
     private final ModelCatalog models;
@@ -44,15 +45,17 @@ public class TurnQueue {
     }
 
     @Transactional
-    public Optional<Turn> claim(Set<String> owners, UUID worker, boolean workerSlot) {
-        Optional<UUID> conversationId = mapper.lockNextQueuedConversation(owners, workerSlot);
+    public Optional<Turn> claim(Set<String> owners, UUID worker) {
+        // Serialize only admission. Read committed needs a fresh statement after acquiring the lock.
+        if (!mapper.tryLockAdmission()) return Optional.empty();
+        Optional<UUID> conversationId = mapper.lockNextQueuedConversation(owners, CAPACITY);
         if (conversationId.isEmpty()) {
             return Optional.empty();
         }
         UUID id = conversationId.get();
         // Recheck in a new statement after taking the same conversation lock used by submit and cancel.
         Optional<Turn> work = mapper.claimNextTurn(id, worker, leaseSeconds).map(turn -> new Turn(turn.id(), id,
-                turn.owner(), new Choice(turn.provider(), turn.model()), json.readValue(turn.configuration(), Settings.class), turn.resumedFrom()));
+                turn.owner(), new Choice(turn.provider(), turn.model()), json.readValue(turn.configuration(), Settings.class), turn.resumedFrom(), turn.webSearch()));
         work.ifPresent(item -> {
             mapper.setExecutionSequence(item.turnId(), mapper.nextMessageSequence(id));
             journal.appendEvent(item.turnId(), "state", new Transition("RUNNING", null));
@@ -83,7 +86,8 @@ public class TurnQueue {
             throw new ResponseStatusException(HttpStatus.CONFLICT,"来源会话已失效");
         Choice choice = new Choice(previous.provider(), previous.model());
         long sequence = mapper.nextMessageSequence(conversation.id());
-        UUID resumed = journal.createTurn(conversation.id(), conversation.entry(), sequence, choice, runtime.snapshot(owner, choice, models.settings(choice)));
+        UUID resumed = journal.createTurn(conversation.id(), conversation.entry(), sequence, choice,
+                runtime.snapshot(owner, choice, models.settings(choice, previous.reasoningEffort())), previous.webSearch());
         mapper.setRecovery(resumed, source);
         mapper.saveRecoveryOperation(conversation.id(), operation, source, resumed);
         return resumed;
@@ -92,7 +96,7 @@ public class TurnQueue {
     public Turn refreshRecovery(Turn work) {
         if (work.resumedFrom()!=null) return work;
         var source = mapper.findScopedTurn(work.conversationId(),work.turnId()).map(Snapshot::resumedFrom);
-        return source.map(id -> new Turn(work.turnId(),work.conversationId(),work.owner(),work.choice(),work.settings(),id))
+        return source.map(id -> new Turn(work.turnId(),work.conversationId(),work.owner(),work.choice(),work.settings(),id,work.webSearch()))
                 .orElse(work);
     }
 

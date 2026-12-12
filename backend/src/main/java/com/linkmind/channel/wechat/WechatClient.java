@@ -15,7 +15,7 @@ import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
-import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 
 @Component
 final class WechatClient {
@@ -42,6 +42,42 @@ final class WechatClient {
         return request("/" + segment(account) + path, null, null);
     }
 
+    com.linkmind.channel.ChannelEndpoint.Picture avatar(String account, String subject) {
+        return image("/" + segment(account) + "/avatars/" + segment(subject), 1024 * 1024);
+    }
+
+    com.linkmind.channel.ChannelEndpoint.Picture sticker(String account, String asset) {
+        return image("/" + segment(account) + "/media/" + segment(asset) + "/content", 8 * 1024 * 1024);
+    }
+
+    private com.linkmind.channel.ChannelEndpoint.Picture image(String path, int limit) {
+        var request = open(path, "image/*");
+        try (var stream = response(request)) {
+            String type = request.getContentType().split(";", 2)[0].strip();
+            if (!java.util.Set.of("image/jpeg", "image/png", "image/webp", "image/gif").contains(type)) {
+                throw new Unavailable(415);
+            }
+            byte[] bytes = stream.readNBytes(limit + 1);
+            if (bytes.length == 0 || bytes.length > limit) throw new Unavailable(413);
+            return new com.linkmind.channel.ChannelEndpoint.Picture(type, bytes);
+        } catch (IOException unavailable) {
+            throw new Unavailable(0);
+        } finally {
+            request.disconnect();
+        }
+    }
+
+    byte[] audio(String account,String id) {
+        var request=open("/"+segment(account)+"/media/"+segment(id)+"/content","audio/wav");
+        try (var stream=response(request)) {
+            int limit=com.linkmind.voice.Wave.MAX_BYTES;
+            var data=stream.readNBytes(limit+1);
+            if (data.length>limit || data.length==0) throw new IllegalArgumentException();
+            return data;
+        } catch (IOException unavailable) { throw new Unavailable(0); }
+        finally { request.disconnect(); }
+    }
+
     String textAsset(String account,String id,int offset) {
         var response=open("/"+segment(account)+"/media/"+segment(id)+"/content","text/plain");
         try (var reader=new InputStreamReader(response(response),StandardCharsets.UTF_8)) {
@@ -65,6 +101,16 @@ final class WechatClient {
     }
 
     JsonNode upload(String account, String filename, String type, org.springframework.web.multipart.MultipartFile file) {
+        return upload(account,filename,type,file.getSize(),file::getInputStream);
+    }
+
+    JsonNode upload(String account,byte[] bytes) {
+        return upload(account,"reply.wav","audio/wav",bytes.length,()->new java.io.ByteArrayInputStream(bytes));
+    }
+
+    private interface Source { InputStream open() throws IOException; }
+
+    private JsonNode upload(String account,String filename,String type,long size,Source file) {
         String boundary="linkmind-"+java.util.UUID.randomUUID();
         byte[] header=("--"+boundary+"\r\nContent-Disposition: form-data; name=\"file\"; filename=\""+filename
                 +"\"\r\nContent-Type: "+type+"\r\n\r\n").getBytes(StandardCharsets.UTF_8);
@@ -75,9 +121,9 @@ final class WechatClient {
             connection.setRequestMethod("POST");
             connection.setRequestProperty("Content-Type","multipart/form-data; boundary="+boundary);
             connection.setDoOutput(true);
-            connection.setFixedLengthStreamingMode(header.length+file.getSize()+tail.length);
+            connection.setFixedLengthStreamingMode(header.length+size+tail.length);
             var hash=java.security.MessageDigest.getInstance("SHA-256");
-            try (var in=new java.security.DigestInputStream(file.getInputStream(),hash);
+            try (var in=new java.security.DigestInputStream(file.open(),hash);
                  var out=connection.getOutputStream()) {
                 out.write(header);
                 in.transferTo(out);
@@ -85,7 +131,7 @@ final class WechatClient {
             }
             try (var response=response(connection)) {
                 JsonNode result=json.readTree(response);
-                if (result.path("byteLength").asLong(-1)!=file.getSize()
+                if (result.path("byteLength").asLong(-1)!=size
                         || !filename.equals(result.path("name").asString(""))
                         || !java.util.HexFormat.of().formatHex(hash.digest()).equals(result.path("sha256").asString(""))
                         || result.path("id").asString("").isBlank()) throw new Unavailable(0);
@@ -111,7 +157,7 @@ final class WechatClient {
                 json.writeValueAsBytes(Map.of("threadId", target, "text", text)), operation);
     }
 
-    void stream(String account, long cursor, Consumer<JsonNode> accept, Runnable heartbeat) {
+    void stream(String account, long cursor, BiConsumer<Long,JsonNode> accept, Runnable heartbeat) {
         HttpURLConnection connection = open("/" + segment(account) + "/events/stream?after=" + cursor, "text/event-stream");
         connection.setReadTimeout(23000);
         try (var body = response(connection);
@@ -130,7 +176,16 @@ final class WechatClient {
                     if (!data.isEmpty()) {
                         JsonNode event = json.readTree(data.toString());
                         if (error) throw new Unavailable(410);
-                        accept.accept(event);
+                        long next=Long.parseLong(WechatMessage.field(event,"cursor"));
+                        if (next>cursor) {
+                            // Media updates can coalesce. Confirm a gap against the ordered log.
+                            if (next!=cursor+1) {
+                                var first=read(account,"/events?after="+cursor+"&limit=1").path("items").path(0);
+                                if (!event.equals(first)) throw new Unavailable(0);
+                            }
+                            accept.accept(cursor,event);
+                            cursor=next;
+                        }
                     }
                     data.setLength(0);
                     error = false;

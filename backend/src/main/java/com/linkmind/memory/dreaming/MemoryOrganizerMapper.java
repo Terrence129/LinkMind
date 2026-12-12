@@ -13,13 +13,11 @@ import java.util.UUID;
 
 @Mapper
 interface MemoryOrganizerMapper {
-    Optional<ClaimedJob> claim(@Param("owners") Set<String> owners, @Param("claim") UUID claim);
+    Optional<ClaimedJob> claim(Set<String> owners, UUID claim);
 
-    Optional<String> sourceStatement(@Param("owner") String owner, @Param("item") UUID item,
-                                     @Param("revision") int revision);
+    Optional<String> sourceStatement(String owner, UUID item, int revision);
 
-    List<Entry> targets(@Param("owner") String owner, @Param("item") UUID item, @Param("revision") int revision,
-                        @Param("related") String related);
+    List<Entry> targets(String owner, UUID item, int revision, String related);
 
     @Select("""
         <script>
@@ -93,25 +91,23 @@ interface MemoryOrganizerMapper {
         """)
     int move(String owner, Member member, UUID id);
 
-    Integer lockClaim(@Param("item") UUID item, @Param("revision") int revision, @Param("claim") UUID claim);
+    Integer lockClaim(UUID item, int revision, UUID claim);
 
-    int copyEvidence(@Param("owner") String owner, @Param("item") UUID item, @Param("revision") int revision,
-                     @Param("target") UUID target);
+    int copyEvidence(String owner, UUID item, int revision, UUID target);
 
-    Integer readableTarget(@Param("owner") String owner, @Param("target") UUID target);
+    Integer readableTarget(String owner, UUID target);
 
-    int redirectRevision(@Param("item") UUID item, @Param("revision") int revision, @Param("target") UUID target);
+    int redirectRevision(UUID item, int revision, UUID target);
 
-    int removeApplicability(@Param("item") UUID item, @Param("revision") int revision);
+    int removeApplicability(UUID item, int revision);
 
-    int retireItem(@Param("owner") String owner, @Param("item") UUID item);
+    int retireItem(String owner, UUID item);
 
     int bumpOwnerVersion(@Param("owner") String owner);
 
-    int finish(@Param("item") UUID item, @Param("revision") int revision, @Param("claim") UUID claim);
+    int finish(UUID item, int revision, UUID claim);
 
-    int retry(@Param("item") UUID item, @Param("revision") int revision, @Param("claim") UUID claim,
-              @Param("reason") String reason);
+    int retry(UUID item, int revision, UUID claim, String reason);
 
     record ClaimedJob(UUID item, int revision, String owner, UUID claim, String provider, String model,
                       String configuration, boolean topicOnly) {}

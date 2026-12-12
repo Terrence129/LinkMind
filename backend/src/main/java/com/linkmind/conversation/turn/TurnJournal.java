@@ -91,9 +91,13 @@ public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.link
     }
 
     public UUID createTurn(UUID session, String entry, long sequence, Choice choice, Settings settings) {
+        return createTurn(session, entry, sequence, choice, settings, null);
+    }
+
+    public UUID createTurn(UUID session, String entry, long sequence, Choice choice, Settings settings, Turn.WebSearch webSearch) {
         UUID id = UUID.randomUUID();
         mapper.insertTurn(id, session, entry, sequence, choice.provider(), choice.model(),
-                json.writeValueAsString(settings));
+                json.writeValueAsString(settings), webSearch);
         return id;
     }
 

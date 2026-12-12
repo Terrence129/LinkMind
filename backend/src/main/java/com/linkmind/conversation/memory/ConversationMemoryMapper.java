@@ -54,7 +54,7 @@ public interface ConversationMemoryMapper {
                 AND NOT EXISTS (SELECT FROM delegated_work_message w WHERE w.id=m.client_message_id)
                 AND NOT EXISTS (SELECT FROM delegated_work_input w WHERE w.message_id=m.id))
             """)
-    boolean hasUserInstruction(@Param("turn") UUID turn, @Param("messages") String messages);
+    boolean hasUserInstruction(UUID turn, String messages);
 
     @Select("""
             SELECT p.source_id,p.quote,p.revision,#{pending} AS pending,p.source_version,NULL::integer AS start_offset,NULL::integer AS end_offset
@@ -127,7 +127,7 @@ public interface ConversationMemoryMapper {
     String recordRevisionOrigins(String owner,UUID item,int revision,String messages,String operations);
 
     @Update("UPDATE conversation_tool_call SET memory_version=#{version} WHERE operation_id=#{operation}")
-    void markTool(@Param("operation") UUID operation, @Param("version") long version);
+    void markTool(UUID operation, long version);
 
     @Select("""
             WITH material AS MATERIALIZED (
@@ -143,7 +143,7 @@ public interface ConversationMemoryMapper {
                 (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb))))
               AND NOT EXISTS (SELECT FROM material WHERE NOT conversation_memory_operation_current(operation_id) OR NOT channel_group_memory_current(operation_id))
             """)
-    boolean currentOperations(@Param("conversation") UUID conversation, @Param("operations") String operations);
+    boolean currentOperations(UUID conversation, String operations);
 
     // Resolve the requested operation IDs before evaluating the receipt validity function.
     // Evaluating it on the tool table before the join can revalidate other turns on every poll.
@@ -182,7 +182,7 @@ public interface ConversationMemoryMapper {
     boolean visibleRevisionValue(UUID turn,String visible,String operations,String item,int revision,String source,java.time.LocalDate asOf,String value);
 
     @Update("UPDATE conversation_tool_call SET memory_target_period=CAST(#{period} AS jsonb) WHERE operation_id=#{operation}")
-    void recordPeriod(@Param("operation") UUID operation, @Param("period") String period);
+    void recordPeriod(UUID operation, String period);
 
     @Insert("""
             INSERT INTO conversation_memory_material(message_id,operation_id)
@@ -194,14 +194,14 @@ public interface ConversationMemoryMapper {
                   AND op.operation_id IN (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)))
             ) material ON CONFLICT DO NOTHING
             """)
-    void recordMaterial(@Param("message") UUID message,@Param("messages") String messages,@Param("operations") String operations);
+    void recordMaterial(UUID message, String messages, String operations);
 
     @Insert("""
             INSERT INTO conversation_memory_material(message_id,operation_id)
             SELECT #{message}, operation_id FROM conversation_memory_material WHERE message_id=#{source}
             ON CONFLICT DO NOTHING
             """)
-    void copyMaterial(@Param("message") UUID message, @Param("source") UUID source);
+    void copyMaterial(UUID message, UUID source);
 
     @Update("""
             UPDATE conversation_message dst SET memory_version=(
@@ -214,18 +214,18 @@ public interface ConversationMemoryMapper {
                 ) dependencies)
             WHERE dst.id=#{message}
             """)
-    void markReply(@Param("message") UUID message,@Param("messages") String messages,@Param("operations") String operations);
+    void markReply(UUID message, String messages, String operations);
 
     @Update("""
             UPDATE conversation_message copied SET memory_version=original.memory_version,
                 fork_source_id=coalesce(original.fork_source_id,original.id)
             FROM conversation_message original WHERE copied.id=#{copy} AND original.id=#{original}
             """)
-    void markFork(@Param("copy") UUID copy, @Param("original") UUID original);
+    void markFork(UUID copy, UUID original);
 
     @Update("""
             UPDATE conversation_message selected SET memory_version=original.memory_version
             FROM conversation_message original WHERE selected.id=#{message} AND original.id=#{source}
             """)
-    void markQuote(@Param("message") UUID message, @Param("source") UUID source);
+    void markQuote(UUID message, UUID source);
 }

@@ -87,7 +87,13 @@ public class StepContext {
                 mapper.hasQueuedTurn(work.conversationId()));
         var available = registry.snapshot(scope);
         List<Definition> definitions = available.definitions();
-        var priorCalls = nativeUses.isEmpty() ? List.<ToolRow>of() : mapper.listTurnTools(work.turnId());
+        var required = Set.copyOf(mapper.listRequiredToolResults(work.turnId()));
+        boolean includeHistory = access.allowed() && !reusable.isEmpty();
+        boolean needHistory = includeHistory || !required.isEmpty();
+        var history = needHistory ? mapper.listTools(List.of(work.conversationId())) : List.<ToolRow>of();
+        var priorCalls = nativeUses.isEmpty() ? List.<ToolRow>of()
+                : needHistory ? history.stream().filter(row -> row.turnId().equals(work.turnId())).toList()
+                : mapper.listTurnTools(work.turnId());
         // A private receipt may be followed by more private reads or a reply to this audience only.
         var privateReads = available.tools().values().stream()
                 .filter(t -> t.policy() == AgentTool.Policy.PRIVATE_READ).map(AgentTool::definition).toList();
@@ -97,22 +103,19 @@ public class StepContext {
         }
         List<Message> context = mapper.listModelContext(work.conversationId(), work.turnId(), cutoff);
         var facts = new java.util.ArrayList<ToolProgress>();
-        if (access.allowed()) {
+        if (includeHistory) {
             chats.inheritedFacts(work.conversationId()).stream()
                     .filter(row -> reusable.stream().anyMatch(r -> r.inheritable(work.owner(), row.tool())))
                     .map(journal::progress).forEach(facts::add);
-        }
-        var required = Set.copyOf(mapper.listRequiredToolResults(work.turnId()));
-        boolean includeHistory = access.allowed() && !reusable.isEmpty();
-        if (includeHistory || !required.isEmpty()) {
-            var history = mapper.listTools(work.conversationId());
-            if (includeHistory) history.stream()
+            history.stream()
                     .filter(row -> (reusable.stream().anyMatch(r -> r.inheritable(work.owner(), row.tool())) || HistorySources.SOURCE_TOOL.equals(row.tool())) && !row.turnId().equals(work.turnId()))
                     .filter(row -> row.accessVersion() == access.version())
                     .filter(row -> row.state().equals("SUCCEEDED") || row.state().equals("UNKNOWN"))
                     .map(journal::progress).filter(fact -> sourceStillVisible(fact, context)).forEach(facts::add);
-            // Only an explicit selection can bring a private receipt into a later turn.
-            if (!required.isEmpty()) history.stream()
+        }
+        // Only an explicit selection can bring a private receipt into a later turn.
+        if (!required.isEmpty()) {
+            history.stream()
                     .filter(row -> required.contains(row.operationId()) && isMemoryOperation(row.tool()))
                     .filter(row -> "SUCCEEDED".equals(row.state()) && guard.currentOperations(work, List.of(row.operationId())))
                     .map(journal::progress).forEach(facts::add);
@@ -127,7 +130,7 @@ public class StepContext {
                     if (reads.contains(row.operationId()) && row.receipt().length()<=remaining) {
                         facts.add(journal.progress(row));
                         remaining-=row.receipt().length();
-                    } else if (currentMemoryWrite(work,row) || "UNKNOWN".equals(row.state()) || "DISPATCHED".equals(row.state())
+                    } else if ("UNKNOWN".equals(row.state()) || "DISPATCHED".equals(row.state())
                             || "SUCCEEDED".equals(row.state()) || "FAILED".equals(row.state())) {
                         facts.add(new ToolProgress(row.operationId(),row.turnId(),row.step(),row.tool(),row.state(),row.reason(),null));
                     }
@@ -152,12 +155,10 @@ public class StepContext {
         }
         // A successful mutation can invalidate the read that prompted it. In that case
         // the native exchange is gone, but its independently valid commit receipt survives.
-        if (!nativeUses.isEmpty()) {
-            for (ToolRow row : priorCalls) {
-                if (!usedOperations.contains(row.operationId()) && currentMemoryWrite(work, row)) {
-                    facts.add(journal.progress(row));
-                    usedOperations.add(row.operationId());
-                }
+        for (ToolRow row : priorCalls) {
+            if (!usedOperations.contains(row.operationId()) && currentMemoryWrite(work, row)) {
+                facts.add(journal.progress(row));
+                usedOperations.add(row.operationId());
             }
         }
         if (!usedOperations.containsAll(required)) {

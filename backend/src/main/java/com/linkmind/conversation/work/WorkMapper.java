@@ -5,13 +5,13 @@ import com.linkmind.conversation.session.Session;
 import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
-import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 @Mapper
@@ -22,8 +22,10 @@ interface WorkMapper extends WorkAccess {
                    coalesce(live.state, t.state) AS turn_state,
                    CASE WHEN live.id IS NULL THEN t.reason ELSE live.reason END AS reason,
                    CASE WHEN live.state = 'RUNNING' THEN live.id END AS active_turn_id, w.reasoning_effort,
-                   (SELECT a.due_at FROM work_alarm a WHERE a.work_id=w.id AND NOT a.consumed) AS wake_at
+                   (SELECT a.due_at FROM work_alarm a WHERE a.work_id=w.id AND NOT a.consumed) AS wake_at,
+                   s.revision AS schedule_revision,s.day_mask,s.local_time,s.zone,s.next_at
             FROM delegated_work w JOIN conversation_turn t ON t.id = w.last_turn_id
+            LEFT JOIN work_schedule s ON s.work_id=w.id
             LEFT JOIN LATERAL (
                 SELECT id, state, reason FROM conversation_turn
                 WHERE conversation_id = w.worker_id AND state IN ('RUNNING','QUEUED') AND w.state = 'ACTIVE'
@@ -45,8 +47,13 @@ interface WorkMapper extends WorkAccess {
     @Select(WORK + " WHERE w.worker_id = #{id}")
     Optional<Item> worker(UUID id);
 
-    @Select(WORK + " WHERE w.main_id = #{id} ORDER BY w.updated_at DESC, w.id LIMIT 100")
-    List<Item> list(UUID id);
+    @Select(WORK + """
+             JOIN conversation main ON main.id=w.main_id AND main.fixture_tools_version=w.grant_version
+             WHERE w.main_id=#{id} AND (NOT #{openOnly} OR w.state NOT IN ('COMPLETED','WITHDRAWN'))
+               AND (NOT #{pendingOnly} OR (w.state='WAITING' AND w.question IS NOT NULL))
+             ORDER BY w.updated_at DESC, w.id LIMIT CASE WHEN #{openOnly} THEN NULL ELSE 100 END
+            """)
+    List<Item> list(UUID id, boolean openOnly, boolean pendingOnly);
 
     @Select(WORK + """
              WHERE w.main_id=#{main} AND w.grant_version=#{grant}
@@ -56,9 +63,6 @@ interface WorkMapper extends WorkAccess {
              ORDER BY (w.question IS NOT NULL) DESC,w.updated_at DESC,w.id LIMIT #{limit} OFFSET #{offset}
             """)
     List<Item> discover(UUID main, long grant, boolean openOnly, String query, int limit, int offset);
-
-    @Select(WORK + " WHERE w.main_id = #{id} AND w.state NOT IN ('COMPLETED','WITHDRAWN') ORDER BY w.updated_at DESC, w.id")
-    List<Item> open(UUID id);
 
     @Select("""
             SELECT count(*) FROM delegated_work w JOIN conversation main ON main.id=w.main_id
@@ -73,52 +77,49 @@ interface WorkMapper extends WorkAccess {
             FROM conversation WHERE id = #{main}
             RETURNING id, entry, title, updated_at
             """, affectData = true)
-    Session createWorker(@Param("id") UUID id, @Param("main") UUID main, @Param("title") String title);
+    Session createWorker(UUID id, UUID main, String title);
 
     @Insert("""
             INSERT INTO delegated_work(id, main_id, worker_id, accepted_operation, origin_message_id,
-                title, goal, grant_version, state, last_turn_id)
-            VALUES(#{id}, #{main}, #{worker}, #{operation}, #{origin}, #{title}, #{goal}, #{grant}, 'ACTIVE', #{turn})
+                title, goal, grant_version, state, last_turn_id, reasoning_effort)
+            VALUES(#{id}, #{main}, #{worker}, #{operation}, #{origin}, #{title}, #{goal}, #{grant}, #{state}, #{turn}, #{effort})
             """)
-    void create(@Param("id") UUID id, @Param("main") UUID main, @Param("worker") UUID worker,
-                @Param("operation") UUID operation, @Param("origin") UUID origin, @Param("title") String title,
-                @Param("goal") String goal, @Param("grant") long grant, @Param("turn") UUID turn);
+    void create(UUID id, UUID main, UUID worker, UUID operation, UUID origin, String title, String goal,
+                long grant, UUID turn, String state, String effort);
 
     @Update("""
             UPDATE delegated_work SET version = version + 1, state = #{state}, question = #{question},
                 event_key = #{eventKey}, last_turn_id = #{turn}, paused_from = NULL, updated_at = now()
             WHERE id = #{id}
             """)
-    void transition(@Param("id") UUID id, @Param("state") String state, @Param("question") String question,
-                    @Param("eventKey") String eventKey, @Param("turn") UUID turn);
+    void transition(UUID id, String state, String question, String eventKey, UUID turn);
 
     @Update("""
             UPDATE delegated_work SET state = 'PAUSED', paused_from = state, last_turn_id = #{turn},
                 version = version + 1, updated_at = now() WHERE id = #{id}
             """)
-    void pause(@Param("id") UUID id, @Param("turn") UUID turn);
+    void pause(UUID id, UUID turn);
 
     @Update("UPDATE delegated_work SET version = version + 1, updated_at = now() WHERE id = #{id}")
     void touch(UUID id);
 
     @Select("SELECT fingerprint FROM delegated_work_command WHERE work_id = #{id} AND operation_id = #{operation}")
-    Optional<String> command(@Param("id") UUID id, @Param("operation") UUID operation);
+    Optional<String> command(UUID id, UUID operation);
 
     @Insert("INSERT INTO delegated_work_command(work_id, operation_id, fingerprint) VALUES(#{id}, #{operation}, #{fingerprint})")
-    void record(@Param("id") UUID id, @Param("operation") UUID operation, @Param("fingerprint") String fingerprint);
+    void record(UUID id, UUID operation, String fingerprint);
 
     @Insert("""
             INSERT INTO delegated_work_input(work_id, source, source_id, text, accepted_version)
             VALUES(#{id}, #{source}, #{sourceId}, #{text}, #{version}) ON CONFLICT DO NOTHING
             """)
-    int register(@Param("id") UUID id, @Param("source") String source, @Param("sourceId") String sourceId,
-                 @Param("text") String text, @Param("version") long version);
+    int register(UUID id, String source, String sourceId, String text, long version);
 
     @Select("""
             SELECT source, source_id, text, turn_id FROM delegated_work_input
             WHERE work_id = #{id} AND source = #{source} AND source_id = #{sourceId}
             """)
-    Optional<Inbox> input(@Param("id") UUID id, @Param("source") String source, @Param("sourceId") String sourceId);
+    Optional<Inbox> input(UUID id, String source, String sourceId);
 
     @Select("""
             SELECT input.source, input.source_id, input.text, input.turn_id FROM delegated_work_input input
@@ -138,22 +139,31 @@ interface WorkMapper extends WorkAccess {
             UPDATE delegated_work_input SET turn_id = #{turn}, message_id = #{message} WHERE work_id = #{id} AND source = #{source}
                 AND source_id = #{sourceId}
             """)
-    void delivered(@Param("id") UUID id, @Param("source") String source, @Param("sourceId") String sourceId,
-                   @Param("turn") UUID turn, @Param("message") UUID message);
+    void delivered(UUID id, String source, String sourceId, UUID turn, UUID message);
 
     @Update("UPDATE delegated_work SET reasoning_effort = #{effort}, version = version + 1 WHERE id = #{id}")
-    void setReasoningEffort(@Param("id") UUID id, @Param("effort") String effort);
+    void setReasoningEffort(UUID id, String effort);
 
     @Update("UPDATE delegated_work_input SET turn_id = #{turn}, text = #{text} WHERE work_id = #{id} AND message_id = #{message}")
-    void retargetInput(@Param("id") UUID id, @Param("message") UUID message, @Param("turn") UUID turn,
-                       @Param("text") String text);
+    void retargetInput(UUID id, UUID message, UUID turn, String text);
 
     @Insert("INSERT INTO delegated_work_message(id, work_id, version, kind, text) VALUES(#{id}, #{work}, #{version}, #{kind}, #{text})")
-    void publish(@Param("id") UUID id, @Param("work") UUID work, @Param("version") long version,
-                 @Param("kind") String kind, @Param("text") String text);
+    void publish(UUID id, UUID work, long version, String kind, String text);
 
-    @Select("SELECT id, version, kind, text, created_at FROM delegated_work_message WHERE work_id = #{id} ORDER BY version")
-    List<WorkView.Delivery> deliveries(UUID id);
+    // Keep per-work limits even when the caller lists many assignments.
+    String DETAILS = """
+            <script>
+            SELECT w.id AS work_id, detail.* FROM (VALUES
+                <foreach item="w" collection="list" separator=",">(#{w.id},#{w.workerId})</foreach>
+            ) w(id, worker) CROSS JOIN LATERAL (
+            """;
+
+    @Select(DETAILS + """
+            SELECT id, version, kind, text, created_at FROM delegated_work_message WHERE work_id=w.id
+            ) detail ORDER BY w.id, detail.version
+            </script>
+            """)
+    List<WorkView.Delivery> deliveries(List<Item> items);
 
     @Select("""
             SELECT m.id FROM conversation_message m JOIN conversation_turn t ON t.id = m.turn_id
@@ -161,7 +171,7 @@ interface WorkMapper extends WorkAccess {
             WHERE t.id = #{turn} AND m.role = 'user' AND jsonb_exists(c.message_ids, m.id::text)
             ORDER BY m.sequence DESC LIMIT 1
             """)
-    Optional<UUID> origin(@Param("turn") UUID turn, @Param("step") int step);
+    Optional<UUID> origin(UUID turn, int step);
 
     @Select("""
             SELECT EXISTS (
@@ -169,14 +179,14 @@ interface WorkMapper extends WorkAccess {
                 WHERE m.id = #{origin} AND d.work_id = #{work} AND d.kind = 'HAND_BACK'
             )
             """)
-    boolean returnedBy(@Param("origin") UUID origin, @Param("work") UUID work);
+    boolean returnedBy(UUID origin, UUID work);
 
     @Select("""
             SELECT i.source, i.source_id, i.text, i.turn_id FROM delegated_work_input i
             WHERE i.work_id = #{id} AND i.source = 'human' AND i.turn_id = #{turn}
             ORDER BY i.created_at DESC LIMIT 1
             """)
-    Optional<Inbox> latestHuman(@Param("id") UUID id, @Param("turn") UUID turn);
+    Optional<Inbox> latestHuman(UUID id, UUID turn);
 
     @Select("""
             SELECT id FROM conversation_turn WHERE conversation_id = #{id} AND state IN ('QUEUED','RUNNING')
@@ -184,29 +194,33 @@ interface WorkMapper extends WorkAccess {
             """)
     List<UUID> liveTurns(UUID id);
 
-    @Select("""
-            SELECT id, turn_id, left(text, 4000) AS text FROM conversation_message
-            WHERE conversation_id = #{id} AND role = 'assistant' AND text <> ''
+    @Select(DETAILS + """
+            SELECT id, turn_id, left(text, 4000) AS text, sequence FROM conversation_message
+            WHERE conversation_id=w.worker AND role='assistant' AND text != ''
             ORDER BY sequence DESC LIMIT 4
+            ) detail ORDER BY w.id, detail.sequence DESC
+            </script>
             """)
-    List<WorkView.Activity> activity(UUID id);
+    List<WorkView.Activity> activity(List<Item> items);
 
-    @Select("""
+    @Select(DETAILS + """
             SELECT i.source_id, coalesce(m.text, i.text) AS text, i.turn_id,
                    CASE WHEN m.model_step IS NOT NULL THEN 'APPLIED'
                         WHEN t.state = 'QUEUED' THEN 'QUEUED'
                         WHEN t.state IN ('CANCELLED','FAILED','INTERRUPTED','COMPLETED') THEN 'NOT_APPLIED'
-                        ELSE 'RECEIVED' END AS status
+                        ELSE 'RECEIVED' END AS status, i.created_at
             FROM delegated_work_input i
             LEFT JOIN conversation_turn t ON t.id = i.turn_id
             LEFT JOIN conversation_message m ON m.id = i.message_id
-            WHERE i.work_id = #{id} AND i.source = 'human'
+            WHERE i.work_id=w.id AND i.source='human'
               AND EXISTS (SELECT 1 FROM delegated_work_command command
                           WHERE command.work_id = i.work_id AND command.operation_id::text = i.source_id)
               AND t.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN'
             ORDER BY i.created_at DESC, i.source_id LIMIT 12
+            ) detail ORDER BY w.id, detail.created_at DESC, detail.source_id
+            </script>
             """)
-    List<WorkView.InputStatus> inputStatuses(UUID id);
+    List<WorkView.InputStatus> inputStatuses(List<Item> items);
 
     @Insert("""
             INSERT INTO work_alarm(id,work_id,due_at,reason)
@@ -215,12 +229,37 @@ interface WorkMapper extends WorkAccess {
             """)
     int schedule(UUID id, UUID work, OffsetDateTime due, String reason);
 
-    @Select("""
-            SELECT a.id,a.work_id,a.reason,a.due_at FROM work_alarm a JOIN delegated_work w ON a.work_id=w.id
+    String DUE_ALARM = """
+            FROM work_alarm a JOIN delegated_work w ON a.work_id=w.id
             JOIN conversation m ON m.id=w.main_id
-            WHERE m.owner_id=#{owner} AND NOT a.consumed AND a.due_at<=now() AND w.state<>'PAUSED'
-            ORDER BY a.due_at LIMIT 10
+            WHERE NOT a.consumed AND now()>=a.due_at AND w.state!='PAUSED'
+            """;
+    String DUE_SCHEDULE = """
+            FROM work_schedule s
+            JOIN delegated_work w ON w.id=s.work_id
+            JOIN conversation_available m ON m.id=w.main_id AND m.fixture_tools_version=w.grant_version
+            WHERE w.state IN ('WAITING','ACTIVE') AND now()>=s.next_at
+            """;
+
+    // Include RUNNING even without a current channel route: NoticeMapper.recover can still settle it.
+    @Select("""
+            <script>
+            SELECT DISTINCT owner_id FROM (
+            SELECT m.owner_id
+            """ + DUE_ALARM + " UNION ALL SELECT m.owner_id " + DUE_SCHEDULE + """
+            UNION ALL SELECT owner_id FROM conversation_notice
+              WHERE state IN ('REVIEW','QUESTION','RUNNING','READY')
+                 OR (work_id IS NOT NULL AND state IS DISTINCT FROM returned_state
+                     AND state IN ('ACCEPTED','FAILED','UNKNOWN','CANCELLED','DRAFT','ASSESS','SKIPPED'))
+            ) jobs WHERE owner_id IN
+            <foreach collection="owners" item="owner" open="(" separator="," close=")">#{owner}</foreach>
+            </script>
             """)
+    Set<String> runnableOwners(Set<String> owners);
+
+    @Select("SELECT a.id,a.work_id,a.reason,a.due_at,NULL::bigint AS revision " + DUE_ALARM
+            + " AND m.owner_id=#{owner} UNION ALL SELECT NULL,s.work_id,NULL,s.next_at,s.revision " + DUE_SCHEDULE
+            + " AND m.owner_id=#{owner} ORDER BY due_at,work_id LIMIT 20")
     List<Alarm> due(String owner);
 
     @Update("UPDATE work_alarm SET consumed=true WHERE id=#{id} AND NOT consumed AND due_at<=now()")
@@ -229,7 +268,58 @@ interface WorkMapper extends WorkAccess {
     @Update("UPDATE work_alarm SET consumed=true WHERE work_id=#{work} AND NOT consumed")
     void clearAlarm(UUID work);
 
-    record Alarm(UUID id, UUID workId, String reason, OffsetDateTime dueAt) {}
+    @Insert("""
+            INSERT INTO work_schedule(work_id,day_mask,local_time,zone,next_at)
+            VALUES(#{work},#{rule.dayMask},#{rule.time},#{rule.zone},#{next})
+            """)
+    void addSchedule(UUID work, WorkSchedule rule, OffsetDateTime next);
+
+    @Select("""
+            SELECT r.scheduled_for, r.recorded_at,
+                CASE WHEN t.state='COMPLETED' THEN coalesce((
+                    SELECT CASE WHEN d.kind='QUESTION' THEN 'ASKED' ELSE d.kind END
+                    FROM conversation_tool_call c JOIN delegated_work_message d ON d.id=c.operation_id
+                    WHERE c.turn_id=t.id AND d.work_id=r.work_id ORDER BY d.version DESC LIMIT 1
+                ),'QUIET') ELSE coalesce(t.state,r.outcome) END AS status
+            FROM (SELECT * FROM work_schedule_run WHERE work_id=#{work} ORDER BY recorded_at DESC LIMIT 1) r
+            LEFT JOIN delegated_work_input i ON i.work_id=r.work_id AND i.source='schedule' AND i.source_id=r.id::text
+            LEFT JOIN conversation_turn t ON t.id=i.turn_id
+            """)
+    WorkSchedule.Last lastRun(UUID work);
+
+    @Select("SELECT to_regclass('work_schedule') IS NOT NULL")
+    boolean scheduleTableInstalled();
+
+    @Select("""
+            SELECT EXISTS(SELECT FROM work_schedule s JOIN delegated_work w ON w.id=s.work_id
+                JOIN conversation_available m ON m.id=w.main_id AND m.fixture_tools_version=w.grant_version
+                WHERE m.owner_id=#{owner} AND w.state IN ('WAITING','ACTIVE'))
+            """)
+    boolean hasScheduledWork(String owner);
+
+    @Update("""
+            UPDATE work_schedule SET day_mask=#{rule.dayMask},local_time=#{rule.time},zone=#{rule.zone},
+                next_at=#{next},revision=revision+1 WHERE work_id=#{work}
+            """)
+    void changeSchedule(UUID work, WorkSchedule rule, OffsetDateTime next);
+
+    @Update("UPDATE work_schedule SET next_at=#{next} WHERE work_id=#{work}")
+    void advanceSchedule(UUID work, OffsetDateTime next);
+
+    @Insert("""
+            INSERT INTO work_schedule_run(id,work_id,revision,scheduled_for,outcome)
+            VALUES(#{id},#{work},#{revision},#{slot},#{outcome})
+            ON CONFLICT DO NOTHING
+            """)
+    int recordRun(UUID id, UUID work, long revision, OffsetDateTime slot, String outcome);
+
+    @Select("""
+            SELECT t.id FROM delegated_work_input i JOIN conversation_turn t ON t.id=i.turn_id
+            WHERE i.work_id=#{work} AND i.source='schedule' AND (t.id=#{turn} OR t.state='QUEUED')
+            """)
+    List<UUID> scheduleTurns(UUID work, UUID turn);
+
+    record Alarm(UUID id, UUID workId, String reason, OffsetDateTime dueAt, Long revision) {}
 
     record Inbox(String source, String sourceId, String text, UUID turnId) {}
 }

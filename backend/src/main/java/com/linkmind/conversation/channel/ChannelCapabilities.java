@@ -19,8 +19,10 @@ record ChannelCapabilities(ChannelMapper channel, ChannelTools channels, Archive
         var turn = scope.turn();
         var result = new ArrayList<AgentTool>();
         if ("EXTERNAL".equals(scope.entry())) {
-            var app = channel.connection(turn.owner()).orElseThrow().application();
-            var definition = channels.decision(app, notices.internal(turn.turnId()));
+            var app = channel.forTurn(turn.owner(),turn.turnId()).orElseThrow().application();
+            boolean internal = notices.internal(turn.turnId());
+            boolean required = !internal && channel.turn(turn.turnId()).map(ChannelMapper.Inbound::requiresDecision).orElse(false);
+            var definition = channels.decision(app,internal,required);
             result.add(AgentTool.local(definition, Policy.CLOSE, operations::decideChannel));
         }
         if (archives.available(turn.owner(), turn.conversationId(), scope.entry())) {

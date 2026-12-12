@@ -1,5 +1,6 @@
 package com.linkmind.conversation.memory;
 
+import com.linkmind.agent.tool.AgentTool.Call;
 import com.linkmind.agent.tool.AgentTool.Outcome;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper.ToolRow;
@@ -75,11 +76,9 @@ public class MemoryOperations {
     public void contribute(Turn work, Step step, List<Input> base) {
         if (canWrite(step)) {
             base.add(new Input("system", """
-                    You are the user's ongoing personal assistant. If the conversation already has what the task needs, answer directly.
-                    Use memory to fill a relevant gap. Use write tools during the chat only when the current user requests a memory change.
-                    Reply naturally to ordinary observations. Background learning can keep them without asking the user to save them.
-                    Write saved and revised statements in the original speaker’s language. Keep facts attached to the right person, time, and scope. Preserve qualifications and unresolved disagreements.
-                    Ask when missing information matters to the requested outcome. Report a requested memory change from its actual receipt.
+                    Answer directly when context suffices. Recall missing facts as needed. Clarify material uncertainties.
+                    Write memory in chat only at the user's request. Report the receipt. Background learning handles observations.
+                    Preserve the speaker's language, subject, effective dates, scope and uncertainty.
                     """));
             String selectedReader = drafts.selectedReader(work, step);
             if (!selectedReader.isEmpty()) base.add(new Input("system", selectedReader));
@@ -201,7 +200,7 @@ public class MemoryOperations {
     public ToolProgress executeMemory(Turn work, Step step, String callId, JsonNode arguments, Supplier<String> budgetStop) {
         guard.lockToolScope(work);
         ToolRow row = mapper.findTool(work.turnId(), callId).orElseThrow();
-        return executeMemoryRow(work, step, row, arguments, budgetStop, () -> guard.callInputsCurrent(work, step));
+        return executeMemoryRow(work, step, row, arguments, budgetStop, () -> guard.materialsCurrent(work, step));
     }
 
     /** Called after a failed read transaction has rolled back. Keep successful siblings usable. */
@@ -213,10 +212,8 @@ public class MemoryOperations {
         return "PROPOSED".equals(row.state()) ? journal.settle(row,new Outcome("FAILED","MEMORY_READ_UNAVAILABLE",null)) : journal.progress(row);
     }
 
-    public record ForgetCall(String id, JsonNode arguments) {}
-
     @Transactional
-    public List<ToolProgress> executeForgetBatch(Turn work, Step step, List<ForgetCall> calls,
+    public List<ToolProgress> executeForgetBatch(Turn work, Step step, List<Call> calls,
                                                 Supplier<String> budgetStop) {
         guard.lockToolScope(work);
         memory.lockVersion(work.owner());
@@ -254,6 +251,12 @@ public class MemoryOperations {
         }
         if (!MemoryTools.READS.contains(row.tool()) && !dependencies.hasUserInstruction(work.turnId(), json.writeValueAsString(step.inputs().messages()))) {
             return journal.settle(row, new Outcome("SKIPPED", "MEMORY_SOURCE_REQUIRED", null));
+        }
+        if (MemoryTools.invalidStatement(row.tool(), arguments)) {
+            var failure = json.createObjectNode().put("status", "INVALID").put("instruction",
+                    "Submit a single valid JSON object with statement and quote at the top level, without an arguments wrapper. "
+                    + "Use a JSON string for each date, or null when unspecified.");
+            return journal.settle(row, new Outcome("FAILED", "INVALID", failure));
         }
         long before = memory.version(work.owner());
         var args=memoryArguments(work,step,row,arguments);
@@ -323,7 +326,7 @@ public class MemoryOperations {
                 .anyMatch(t->message.toString().equals(json.readTree(t.receipt()).path("selectedMessageId").asString("")))) return Optional.empty();
         String callId="selected-draft/"+UUID.randomUUID();
         int index=rows.stream().filter(t->t.step()==step.number()).mapToInt(ToolRow::batchIndex).max().orElse(-1)+1;
-        mapper.insertTool(new ToolRow(UUID.randomUUID(),work.turnId(),step.number(),index,callId,"compose_draft",
+        mapper.insertTool(new ToolRow(work.conversationId(), UUID.randomUUID(),work.turnId(),step.number(),index,callId,"compose_draft",
                 1,step.accessVersion(),message.toString(),"PROPOSED",null,null));
         return Optional.of(callId);
     }

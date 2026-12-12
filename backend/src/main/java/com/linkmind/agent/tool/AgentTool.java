@@ -7,9 +7,11 @@ import com.linkmind.conversation.turn.Turn;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelClient.Definition;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.JsonNodeFactory;
 
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** A provider binds the actual definition to its execution policy and handler for one request. */
@@ -18,6 +20,19 @@ public record AgentTool(Definition definition, Policy policy, Handler handler, G
     public AgentTool(Definition definition, Policy policy, Handler handler, Group group) {
         this(definition,policy,handler,group,null);
     }
+    /** Strict tool contracts declare each field once. Nullable fields are still required. */
+    public static Definition define(String name, String description,
+                                    Function<String, JsonNode> property, String... fields) {
+        var schema = JsonNodeFactory.instance.objectNode().put("type", "object").put("additionalProperties", false);
+        var properties = schema.putObject("properties");
+        var required = schema.putArray("required");
+        for (var field : fields) {
+            properties.set(field, property.apply(field));
+            required.add(field);
+        }
+        return new Definition(name, description, schema, 1);
+    }
+
     AgentTool bind(JsonNode arguments) {
         if (parallelRead == null || !parallelRead.test(arguments)) return this;
         return new AgentTool(definition, Policy.PARALLEL, handler, group);

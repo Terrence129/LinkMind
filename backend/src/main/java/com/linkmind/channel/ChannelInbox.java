@@ -1,13 +1,14 @@
 package com.linkmind.channel;
 
+import com.linkmind.account.AccountAccess;
 import com.linkmind.channel.archive.ArchiveMapper;
+import com.linkmind.channel.archive.RecentDiscussion;
 import com.linkmind.conversation.channel.ChannelTurns;
 import com.linkmind.conversation.notice.NoticeMapper;
 import com.linkmind.conversation.notice.NoticeService;
 import com.linkmind.conversation.session.SessionService;
 import com.linkmind.memory.MemoryService;
 import com.linkmind.memory.social.CollaborationSources;
-import com.linkmind.model.ModelCatalog.Choice;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -16,6 +17,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -33,9 +35,15 @@ public class ChannelInbox {
         /** Stable within this connection. Omit when the adapter cannot verify cross-thread identity. */
         default boolean verifiedSender() { return false; }
         String text();
+        default boolean spoken() { return false; }
+        default ChannelEndpoint.Share share() { return null; }
+        default String serverId() { return ""; }
         String quote();
         OffsetDateTime occurredAt();
-        boolean addressed();
+        Trigger trigger();
+        default boolean addressed() { return trigger()!=Trigger.OBSERVE; }
+        default String referenceServerId() { return null; }
+        default boolean mentionsOthers() { return false; }
     }
     public record Peer(String id, String kind, String title) {}
     public record DirectoryPage(String kind,List<Peer> peers,boolean complete) {}
@@ -50,9 +58,16 @@ public class ChannelInbox {
     private final CollaborationSources sources;
     private final MemoryService memory;
     private final ArchiveMapper archive;
+    private final ChannelAudio audio;
+    private final com.linkmind.voice.VoiceService voices;
+    private final AccountAccess accounts;
 
     ChannelInbox(ChannelMapper mapper, SessionService sessions, ChannelTurns channels, ObjectMapper json, NoticeMapper notices, NoticeService instructions,
-                CollaborationSources sources, MemoryService memory, ArchiveMapper archive) {
+                CollaborationSources sources, MemoryService memory, ArchiveMapper archive, ChannelAudio audio,
+                com.linkmind.voice.VoiceService voices, AccountAccess accounts) {
+        this.accounts=accounts;
+        this.audio=audio;
+        this.voices=voices;
         this.mapper = mapper;
         this.sessions = sessions;
         this.channels = channels;
@@ -65,119 +80,203 @@ public class ChannelInbox {
     }
 
     @Transactional
-    public void changed(Connection observed,long cursor,String thread,String id) {
-        var current=mapper.lockConnection(observed.ownerId()).orElseThrow();
-        if (!sameBinding(current,observed) || !current.enabled() || current.version()!=observed.version() || cursor<=current.cursor()) return;
-        archive.changed(current.ownerId(),thread,id,cursor);
-        archive.invalidate(current.ownerId(),thread,id);
-        mapper.cancelChanged(current.ownerId(),thread,id);
-        mapper.advance(current.ownerId(),current.version(),cursor);
+    public void changed(Connection observed,long previous,long cursor,String thread,String id,String serverId) {
+        var current=advance(observed,previous,cursor);
+        if (current==null) return;
+        if (!id.isBlank() || serverId.isBlank()) invalidate(current,cursor,thread,id);
+        if (!serverId.isBlank() && !serverId.equals(id)) invalidate(current,cursor,thread,serverId);
+    }
+
+    // The adapter proves the predecessor, including any provider-specific gaps.
+    // Progress and the event (or its durable media reservation) commit together.
+    private Connection advance(Connection observed,long previous,long cursor) {
+        var current=mapper.lockConnection(observed.ownerId(),observed.id()).orElseThrow();
+        if (!sameBinding(current,observed) || !current.enabled() || current.version()!=observed.version()
+                || cursor<=current.cursor()) return null;
+        if (previous!=current.cursor() || mapper.advance(current,cursor)!=1)
+            throw new IllegalStateException("Channel stream must resume at its committed cursor");
+        return current;
+    }
+
+    private void invalidate(Connection current,long cursor,String thread,String id) {
+        audio.invalidate(current.id(),thread,id);
+        archive.changed(current.id(),thread,id,cursor);
+        archive.invalidate(current.id(),thread,id);
+        mapper.cancelChanged(current.id(),thread,id);
     }
 
     @Transactional
-    public void receive(Connection observed, long cursor, Incoming message) {
-        Connection current = mapper.lockConnection(observed.ownerId()).orElseThrow();
-        if (!sameBinding(current,observed) || !current.enabled() || current.version() != observed.version() || cursor <= current.cursor()) return;
-        var link = mapper.ownerLink(current.ownerId()).orElse(null);
-        if (message != null && linkCode(message.text().strip())) {
-            mapper.advance(current.ownerId(), current.version(), cursor);
+    public void receive(Connection observed, long previous, long cursor, Incoming message, RecentDiscussion.Window recent) {
+        var current=advance(observed,previous,cursor);
+        if (current!=null) accept(current,cursor,message,recent,null,null);
+    }
+
+    @Transactional
+    public void resume(Connection observed, ChannelAudio.Arrival arrival, Incoming message, String digest, RecentDiscussion.Window recent) {
+        var current=mapper.lockConnection(observed.ownerId(),observed.id()).orElseThrow();
+        if (sameBinding(current,observed) && current.enabled() && current.version()==observed.version())
+            accept(current,arrival.cursor(),message,recent,arrival,digest);
+    }
+
+    private void accept(Connection current,long cursor,Incoming message,RecentDiscussion.Window recent,
+                        ChannelAudio.Arrival arrival,String digest) {
+        if (message == null) return;
+        var link = mapper.ownerLink(current.ownerId(),current.id()).orElse(null);
+        if (message.share()==null && !message.spoken() && linkCode(message.text().strip())) {
             if (link != null && message.text().strip().equals(link.challenge())
                     && "direct".equals(message.kind()) && message.thread().equals(link.challengeThreadId())
                     && message.verifiedSender() && !message.sender().isBlank()
                     && link.expiresAt().isAfter(OffsetDateTime.now())) {
-                mapper.lockOwnerConversations(current.ownerId());
-                mapper.link(current.ownerId(), message.thread(), message.sender());
-                mapper.clearOwnerRequests(current.ownerId());
-                mapper.changeAccess(current.ownerId());
-                mapper.cancelPending(current.ownerId(), null);
-                mapper.cancelWorkNotices(current.ownerId());
+                pair(current, message.thread(), message.sender());
             }
             return;
         }
-        if (message != null && mapper.message(current.ownerId(), message.thread(), message.id()).isEmpty()) {
-            var selected = ensureThread(current.ownerId(), new Peer(
+        if (mapper.message(current.ownerId(),current.id(), message.thread(), message.id()).isEmpty()) {
+            var selected = ensureThread(current, new Peer(
                     message.thread(), message.kind(), message.title()));
             if (selected.kind().equals(message.kind())) {
-                mapper.observeThread(current.ownerId(), message.thread());
+                mapper.observeThread(current.id(), message.thread());
                 var content = json.createObjectNode().put("threadId",message.thread()).put("senderId", message.sender()).put("text", message.text());
-                if (message.quote() != null) content.put("quote", message.quote());
+                boolean ownQuote = message.referenceServerId()!=null && message.trigger()!=Trigger.FOLLOW_UP;
+                if (message.quote() != null && !ownQuote) content.put("quote", message.quote());
+                if ("group".equals(selected.kind())) {
+                    content.put("trigger", message.trigger().name());
+                    if (message.occurredAt()!=null) content.put("sentAt", message.occurredAt().toString());
+                    if (message.mentionsOthers()) content.put("mentionsOthers",true);
+                    if (ownQuote) content.put("quotesAssistant",true);
+                }
                 UUID id = UUID.randomUUID();
                 boolean owner = link != null && message.verifiedSender() && link.identifies(message.sender());
                 boolean privateEntry = owner && "direct".equals(selected.kind()) && selected.threadId().equals(link.threadId());
-                boolean ownerAddressed = owner && "group".equals(selected.kind()) && message.addressed();
-                var grants = mapper.permissions(current.ownerId()).orElseThrow();
+                boolean ownerAddressed = owner && "group".equals(selected.kind()) && message.trigger()==Trigger.MENTION;
+                var grants = mapper.permissions(current.ownerId(),current.id()).orElseThrow();
+                boolean following = message.trigger()==Trigger.FOLLOW_UP;
+                boolean addressed = message.addressed() && (!following || mapper.continuation(current.ownerId(),current.id(),message.thread(),null)
+                        .filter(s -> s.serverId().equals(message.referenceServerId())).isPresent());
                 List<Watch> watches = privateEntry ? List.of() : mapper.watches(selected.conversationId());
                 var responders = watches.stream().filter(w -> w.replyScope()!=null).toList();
                 // A single reply authority per event. Never merge distinct scopes.
                 Watch reply = responders.size()==1 ? responders.getFirst() : null;
                 Watch primary = reply!=null ? reply : watches.isEmpty() ? null : watches.getFirst();
-                boolean mayRespond = privateEntry || (message.addressed() &&
+                boolean mayRespond = privateEntry || (addressed &&
                         (watches.isEmpty() ? grants.receiveReplies() : reply!=null));
                 if (!mayRespond && watches.isEmpty()) {
-                    mapper.advance(current.ownerId(),current.version(),cursor);
                     return;
                 }
+                if (arrival==null && (message.spoken() || audio.waiting(grants.connection(),message.thread()))) {
+                    if (!message.spoken() || (grants.mediaRead() && voices.enabled(current.ownerId()))) {
+                        audio.register(new ChannelAudio.Arrival(grants.connection(),message.thread(),message.id(),message.sender(),
+                                message.serverId(),current.version(),cursor,message.trigger().name(),audience(watches),
+                                message.spoken(),0));
+                    }
+                    return;
+                }
+                if (arrival!=null && (!arrival.connection().equals(grants.connection()) || current.version()!=arrival.version()
+                        || !audience(watches).equals(arrival.watches()) || !matches(arrival,message)
+                        || (message.spoken() && (!grants.mediaRead() || !voices.enabled(current.ownerId()))))) {
+                    audio.finish(arrival,"CANCELLED",null,null,null);
+                    return;
+                }
+                if (message.spoken()) content.put("medium","VOICE");
                 content.put("messageId",message.id());
-                var receipt = mayRespond ? channels.queueChannel(current.ownerId(),
+                if (message.share()!=null) {
+                    content.put("application",current.application()).put("medium","SHARE");
+                    content.putObject("share").put("id",message.share().id())
+                            .put("title",message.share().title()).put("author",message.share().author());
+                }
+                var receipt = mayRespond ? channels.queueChannel(current.ownerId(),current.id(),
                         privateEntry ? sessions.main(current.ownerId()).id() : selected.conversationId(),
-                        new Choice(current.provider(),current.model()),
-                        privateEntry ? message.text() : json.writeValueAsString(content),id,privateEntry) : null;
+                        privateEntry && message.share()==null ? message.text() : json.writeValueAsString(content),id,privateEntry) : null;
                 mapper.admit(new Inbound(id,current.ownerId(),message.thread(),message.id(),message.sender(),
                         receipt==null ? null : receipt.turnId(),current.version(),message.text(),null,null,null,
-                        null,null,null,null,privateEntry,primary==null ? null : primary.workId(),primary==null ? null : primary.id(),ownerAddressed,null,null));
+                        null,null,null,null,privateEntry,primary==null ? null : primary.workId(),primary==null ? null : primary.id(),ownerAddressed,null,null,
+                        message.trigger(),message.referenceServerId(),null,current.id()));
+                if (arrival!=null && audio.finish(arrival,"DONE",digest,message.spoken()?message.text():null,id)!=1)
+                    throw new IllegalStateException("Media arrival was invalidated");
+                if (ownQuote && message.quote()!=null) content.put("quote",message.quote());
                 boolean accepted = watches.isEmpty();
+                String event = watches.isEmpty() ? null : json.writeValueAsString(content.put("application",current.application())
+                        .put("conversation",selected.title()).put("conversationKind",selected.kind()).put("replyHandledInChannel",mayRespond));
                 for (var watch : watches) {
                     mapper.deliver(id,watch.workId(),watch.id());
-                    var event=content.put("application",current.application()).put("conversation",selected.title())
-                            .put("conversationKind",selected.kind()).put("replyHandledInChannel",mayRespond);
                     boolean watching=watch.accountId().equals(current.accountId()) && channels.receiveWatchedChannel(
-                            current.ownerId(),watch,id,json.writeValueAsString(event));
+                            current.ownerId(),watch,id,event);
                     if (watch==reply && watching) accepted=true;
                 }
                 if (!mayRespond || !accepted) {
                     mapper.decide(id,"OBSERVE",null);
                     if (receipt!=null) channels.observeChannelTurn(receipt.turnId());
                 }
-                if (accepted && ownerAddressed && receipt!=null && mapper.ownerRequestAllowed(receipt.turnId())) {
+                boolean ownerRequest = accepted && ownerAddressed && receipt != null && mapper.ownerRequestAllowed(receipt.turnId());
+                if (accepted && receipt != null) {
+                    String background = null;
+                    if (recent != null && recent.resource().equals(selected.conversationId())
+                            && (recent.ownerOnly() ? ownerRequest && grants.archiveRead()
+                                : mapper.access(current.ownerId(), selected.conversationId()).orElseThrow().history())) {
+                        String items = json.writeValueAsString(recent.lines());
+                        if (!archive.changedSince(grants.connection(), cursor, items)) background = items;
+                    }
+                    String quote = ownerRequest || privateEntry || ownQuote ? message.quote() : null;
+                    if (background != null || quote != null) mapper.saveBackground(id, quote, background);
+                }
+                if (ownerRequest) {
                     // Record the group input once. Only the bound owner turn runs a model.
-                    channels.startOwnerRequest(current.ownerId(),new Choice(current.provider(),current.model()),
+                    channels.startOwnerRequest(current.ownerId(),current.id(),
                             receipt.turnId(),id,message.text());
                 }
-                if (!privateEntry && receipt!=null && accepted && grants.recordMemory() && "group".equals(selected.kind()))
+                if (message.trigger()==Trigger.MENTION && receipt!=null && accepted && grants.recordMemory() && "group".equals(selected.kind()))
                     observeGroup(current.ownerId(),receipt.turnId(),message);
                 if (!privateEntry && receipt!=null) instructions.refresh(current,selected.conversationId());
             }
         }
-        mapper.advance(current.ownerId(), current.version(), cursor);
+    }
+
+    private static String audience(List<Watch> watches) {
+        return com.linkmind.conversation.session.Session.digest(watches.stream().map(Watch::toString).sorted().toList().toString());
+    }
+
+    public static boolean matches(ChannelAudio.Arrival a,Incoming m) {
+        return m!=null && a.thread().equals(m.thread()) && a.message().equals(m.id()) && a.sender().equals(m.sender())
+                && a.server().equals(m.serverId()) && a.trigger().equals(m.trigger().name()) && a.spoken()==m.spoken();
+    }
+
+    public boolean mayRead(Connection c,ChannelAudio.Arrival a) {
+        if (c.version()!=a.version() || !c.enabled()) return false;
+        var grants=mapper.permissions(c.ownerId(),c.id()).filter(p->p.version()==a.version() && p.connection().equals(a.connection())).orElse(null);
+        var thread=mapper.thread(c.ownerId(),c.id(),a.thread()).filter(ChannelMapper.Thread::available).orElse(null);
+        if (grants==null || thread==null) return false;
+        boolean paired="direct".equals(thread.kind()) && mapper.ownerLink(c.ownerId(),c.id())
+                .filter(l->l.identifies(a.sender()) && a.thread().equals(l.threadId())).isPresent();
+        var watches=paired ? List.<Watch>of() : mapper.watches(thread.conversationId());
+        return audience(watches).equals(a.watches()) && (paired || !watches.isEmpty()
+                || (grants.receiveReplies() && !"OBSERVE".equals(a.trigger())));
     }
 
     private static boolean sameBinding(Connection current,Connection observed) {
-        return current.application().equals(observed.application()) && current.accountId().equals(observed.accountId())
+        return current.id().equals(observed.id()) && current.ownerId().equals(observed.ownerId())
+                && current.application().equals(observed.application()) && current.accountId().equals(observed.accountId())
                 && current.ownUsername().equals(observed.ownUsername());
     }
 
     @Transactional
     public void syncDirectory(Connection observed,List<DirectoryPage> pages,java.util.Set<String> departed,OffsetDateTime started) {
         mapper.bindDirectory(observed);
-        var saved = mapper.lockConnection(observed.ownerId()).orElseThrow(ChannelInbox::missing);
-        if (!sameBinding(saved,observed)) return;
-        String owner=saved.ownerId();
+        var saved = mapper.lockConnection(observed.ownerId(),observed.id()).orElseThrow(ChannelInbox::missing);
+        if (!sameBinding(saved,observed) || saved.version()!=observed.version()) return;
         for (var page:pages) {
-            for (var peer:page.peers()) {
-                if (!page.kind().equals(peer.kind())) throw new IllegalArgumentException();
-                ensureThread(owner,peer);
-                mapper.present(owner,peer.id(),page.kind(),peer.title());
-            }
-            if (page.complete()) mapper.hideMissing(owner,page.kind(),page.peers().stream().map(Peer::id).toList(),started);
+            if (page.peers().stream().anyMatch(peer -> !page.kind().equals(peer.kind()))) throw new IllegalArgumentException();
+            String peers = json.writeValueAsString(page.peers());
+            if (!page.peers().isEmpty()) mapper.present(saved,page.kind(),peers);
+            if (page.complete()) mapper.hideMissing(saved.id(),page.kind(),peers,started);
         }
-        for (String id:departed) mapper.hideDepartedGroup(owner,id,started);
-        mapper.cancelUnavailable(owner);
+        if (!departed.isEmpty()) mapper.hideDepartedGroups(saved.id(),json.writeValueAsString(departed),started);
+        mapper.cancelUnavailable(saved.id());
     }
 
-    private ChannelMapper.Thread ensureThread(String owner, Peer peer) {
-        return mapper.thread(owner, peer.id()).orElseGet(() -> {
-            var thread = new ChannelMapper.Thread(owner, peer.id(), UUID.randomUUID(), peer.title(),
-                    peer.kind(), "", null, true, null);
+    private ChannelMapper.Thread ensureThread(Connection c, Peer peer) {
+        return mapper.thread(c.ownerId(),c.id(), peer.id()).orElseGet(() -> {
+            var thread = new ChannelMapper.Thread(c.ownerId(), peer.id(), UUID.randomUUID(), peer.title(),
+                    peer.kind(), "", null, true, null, 0, c.id());
             mapper.createConversation(thread);
             mapper.createThread(thread);
             return thread;
@@ -203,106 +302,194 @@ public class ChannelInbox {
 
     @Transactional
     public Challenge beginLink(String owner, UUID id) {
-        mapper.lockConnection(owner).filter(Connection::enabled).orElseThrow(ChannelInbox::inactive);
+        var current=mapper.lockThread(owner,id);
+        if (!current.enabled()) throw inactive();
         var thread = mapper.ownedThread(owner, id).orElseThrow(ChannelInbox::missing);
         if (!"direct".equals(thread.kind())) throw ChannelInbox.missing();
         var expires = OffsetDateTime.now().plusMinutes(5);
         String code = LINK_PREFIX + UUID.randomUUID();
-        mapper.challenge(owner, thread.threadId(), code, expires);
+        mapper.challenge(current, thread.threadId(), code, expires);
         return new Challenge(code, expires);
     }
 
     @Transactional
     public void unlink(String owner, UUID id) {
-        mapper.lockConnection(owner).orElseThrow(ChannelInbox::missing);
+        var current=mapper.lockThread(owner,id);
         var thread = mapper.ownedThread(owner, id).orElseThrow(ChannelInbox::missing);
-        var link = mapper.ownerLink(owner).orElseThrow(ChannelInbox::missing);
-        if (Objects.equals(link.threadId(), thread.threadId())) {
-            mapper.lockOwnerConversations(owner);
-            mapper.link(owner, null, null);
-            mapper.clearOwnerRequests(owner);
-            mapper.changeAccess(owner);
-            mapper.cancelPending(owner, null);
-            mapper.cancelWorkNotices(owner);
-        }
+        var link = mapper.ownerLink(owner,current.id()).orElseThrow(ChannelInbox::missing);
+        if (Objects.equals(link.threadId(),thread.threadId())) pair(current,null,null);
+    }
+
+    private void pair(Connection current,String thread,String subject) {
+        mapper.lockOwnerConversations(current.ownerId());
+        mapper.link(current.id(),thread,subject);
+        mapper.clearOwnerRequests(current.id());
+        changeAccess(current);
+    }
+
+    private void changeAccess(Connection current) {
+        if (mapper.changeAccess(current)!=1)
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"连接权限已变化，请核对最新设置");
+        cancelPending(current.id());
+    }
+
+    private void cancelPending(UUID connection) {
+        mapper.cancelPending(connection,null);
+        mapper.cancelWorkNotices(connection);
     }
 
     @Transactional
     public void permissions(String owner, ChannelMapper.Permissions change, ChannelMapper.Access resource) {
-        var connection=mapper.lockConnection(owner).orElseThrow(ChannelInbox::missing);
-        if (change==null || change.version()!=connection.version() || mapper.permissionsChange(owner,change)!=1)
+        if (change==null) throw missing();
+        var connection=mapper.lockConnection(owner,change.connection()).orElseThrow(ChannelInbox::missing);
+        if (change.version()!=connection.version() || mapper.permissionsChange(owner,change)!=1)
             throw new ResponseStatusException(HttpStatus.CONFLICT,"连接权限已变化，请核对最新设置");
-        if (resource!=null && mapper.accessChange(owner,resource)!=1)
+        if (resource!=null && mapper.accessChange(owner,connection.id(),resource)!=1)
             throw missing();
-        mapper.cancelPending(owner,null);
-        mapper.cancelWorkNotices(owner);
+        cancelPending(connection.id());
+    }
+
+    /** A null field leaves that setting untouched on every selected conversation. */
+    public record Batch(UUID connection, long version, List<UUID> threads, Boolean history, Boolean naturalReplies,
+                        Boolean ownerRequests, Boolean observeAll, String guidance, Map<UUID, Long> revisions) {}
+
+    @Transactional
+    public void batch(String owner, Batch change) {
+        var connection=mapper.lockConnection(owner,change.connection()).orElseThrow(ChannelInbox::missing);
+        var grants = mapper.permissions(owner,connection.id()).filter(p -> p.connection().equals(change.connection())
+                && p.version() == change.version()).orElseThrow(() ->
+                new ResponseStatusException(HttpStatus.CONFLICT, "连接权限已变化，请核对最新设置"));
+        boolean groupsOnly = change.naturalReplies() != null || change.ownerRequests() != null || change.observeAll() != null;
+        if (change.threads() == null || change.threads().isEmpty()
+                || (!groupsOnly && change.history() == null && change.guidance() == null)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择会话和要修改的设置");
+        }
+        if (change.guidance() != null && (change.guidance().length() > 4000 || change.guidance().indexOf(0) >= 0)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "回复范围最多 4000 字");
+        }
+        var linked = mapper.ownerLink(owner,connection.id()).filter(link -> link.subjectId() != null).map(OwnerLink::threadId).orElse(null);
+        if (Boolean.TRUE.equals(change.ownerRequests()) && linked == null)
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "请先完成本人配对");
+        if (Boolean.TRUE.equals(change.naturalReplies()) && !grants.receiveReplies())
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "请先开启「接待新消息」");
+
+        var ids = json.writeValueAsString(change.threads());
+        var threads = mapper.selectedThreads(owner,connection.id(),ids);
+        if (threads.size() != change.threads().size() || threads.stream().anyMatch(t ->
+                t.threadId().equals(linked) || groupsOnly && !"group".equals(t.kind()))) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "所选会话已变化或不支持此设置，请重新选择");
+        }
+        if (change.guidance() != null) {
+            String guidance = change.guidance().strip();
+            for (var thread : threads) updateScope(thread, guidance,
+                    change.revisions()==null ? null : change.revisions().get(thread.conversationId()));
+        }
+        if ((groupsOnly || change.history()!=null) && mapper.batchAccess(owner,connection.id(),ids,change)>0)
+            changeAccess(connection);
     }
 
     public record Challenge(String code, OffsetDateTime expiresAt) {}
 
     @Transactional
-    public void disable(String owner, Long expectedVersion) {
-        var found = mapper.lockConnection(owner);
-        if (found.isEmpty() || (expectedVersion != null && found.get().version() != expectedVersion)) return;
+    public void disable(String owner, UUID connection, long expectedVersion) {
+        var current=mapper.lockConnection(owner,connection).filter(c -> c.id().equals(connection) && c.version()==expectedVersion)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT, "连接已变化，请刷新后核对"));
+        if (!current.enabled()) return;
         mapper.lockOwnerConversations(owner);
-        mapper.disable(owner);
-        mapper.cancelPending(owner, null);
-        mapper.cancelWorkNotices(owner);
+        if (mapper.disable(current)!=1) throw missing();
+        cancelPending(current.id());
     }
 
     @Transactional
-    public void scope(String owner, UUID id, String guidance) {
-        mapper.lockConnection(owner).orElseThrow(ChannelInbox::missing);
+    public void scope(String owner, UUID id, String guidance, Long revision) {
+        mapper.lockThread(owner,id);
         var thread = mapper.ownedThread(owner, id).orElseThrow(ChannelInbox::missing);
+        updateScope(thread, guidance, revision);
+    }
+
+    private void updateScope(ChannelMapper.Thread thread, String guidance, Long revision) {
+        if (revision==null || revision!=thread.guidanceRevision())
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "回复范围已变化，请核对最新内容");
         if (!thread.guidance().equals(guidance)) {
-            mapper.guidance(owner, id, guidance);
-            notices.invalidate(id);
-            mapper.cancelPending(owner, thread.threadId());
+            if (mapper.guidance(thread.connectionId(), thread.conversationId(), guidance, revision)!=1)
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "回复范围已变化，请核对最新内容");
+            notices.invalidate(thread.conversationId());
+            mapper.cancelPending(thread.connectionId(), thread.threadId());
         }
     }
 
     @Transactional
     public void answer(String owner, UUID id, UUID turn, String text) {
-        var connection = mapper.lockConnection(owner).filter(Connection::enabled).orElseThrow(ChannelInbox::inactive);
-        var item = mapper.lockInbound(owner, id).orElseThrow(ChannelInbox::missing);
-        if (!"ASK".equals(item.decision()) || !turn.equals(item.turnId()) || item.grantVersion() != connection.version()
-                || !channels.channelReplyAllowed(owner, item)) {
+        if (!resolveQuestion(owner,id,turn,text))
             throw new ResponseStatusException(HttpStatus.CONFLICT, "这条请示已处理或已失效");
-        }
-        var thread = mapper.thread(owner, item.threadId()).orElseThrow(ChannelInbox::missing);
-        String content = json.writeValueAsString(json.createObjectNode()
-                .put("originalMessage", item.text()).put("assistantQuestion", item.decisionText())
-                .put("ownerAnswerAuthorizedForThisConversation", text));
-        var receipt = channels.queueChannel(owner, thread.conversationId(),
-                new Choice(connection.provider(), connection.model()), content, UUID.randomUUID(), false);
-        mapper.continueQuestion(id, receipt.turnId());
     }
 
+    /** The private owner may also take over this question without publishing a response. */
     @Transactional
-    public boolean claimSend(Connection observed, UUID id) {
-        var current = mapper.lockConnection(observed.ownerId()).orElseThrow();
-        var item = mapper.lockInbound(current.ownerId(), id).orElseThrow();
-        if (!"QUEUED".equals(item.sendState())) return false;
-        if (!current.enabled() || item.grantVersion() != current.version() || !channels.channelReplyAllowed(current.ownerId(), item)) {
-            mapper.sendState(id, "CANCELLED", null, null);
-            return false;
+    public boolean resolveQuestion(String owner, UUID id, UUID turn, String publicAnswer) {
+        var connection = mapper.forEvent(owner,id).flatMap(c -> mapper.lockConnection(owner,c.id())).filter(Connection::enabled);
+        var item = mapper.lockInbound(owner, id).orElse(null);
+        if (connection.isEmpty() || item==null || !"ASK".equals(item.decision()) || !turn.equals(item.turnId())
+                || item.grantVersion()!=connection.get().version() || !channels.channelReplyAllowed(owner,item)) return false;
+        mapper.cancelQueuedWorkNotice(turn);
+        if (publicAnswer==null) {
+            mapper.dismissQuestion(id);
+            return true;
         }
-        memory.lockVersion(current.ownerId());
-        UUID source = mapper.ownerExecution(item.id()).orElse(item.privateTurnId()==null ? item.turnId() : item.privateTurnId());
-        if (!sameBinding(current,observed) || !mapper.replyMemoryCurrent(source)) {
-            mapper.sendState(id, "CANCELLED", null, null);
-            return false;
-        }
-        mapper.sendState(id, "DISPATCHED", null, null);
+        var thread = mapper.thread(owner,item.connectionId(),item.threadId()).orElseThrow(ChannelInbox::missing);
+        String content = json.writeValueAsString(json.createObjectNode()
+                .put("originalMessage", item.text()).put("assistantQuestion", item.decisionText())
+                .put("ownerAnswerAuthorizedForThisConversation", publicAnswer));
+        var receipt = channels.queueChannel(owner,item.connectionId(),thread.conversationId(),
+                content, UUID.randomUUID(), false);
+        mapper.continueQuestion(id, receipt.turnId());
         return true;
     }
 
     @Transactional
+    public boolean currentReply(Connection observed,UUID id,boolean work) {
+        var current=mapper.lockConnection(observed.ownerId(),observed.id()).orElseThrow();
+        if (!sameBinding(current,observed) || !current.enabled() || current.version()!=observed.version()) return false;
+        if (work) {
+            memory.lockVersion(current.ownerId());
+            return mapper.workNoticeCurrent(id,current.id()) && accounts.active(current.ownerId());
+        }
+        var item=mapper.lockInbound(current.ownerId(),id).orElse(null);
+        return item!=null && item.sendState()!=null && current.id().equals(item.connectionId())
+                && java.util.Set.of("QUEUED","DISPATCHED","UNKNOWN").contains(item.sendState())
+                && maySend(current,item) && accounts.active(current.ownerId());
+    }
+
+    private boolean maySend(Connection current, Inbound item) {
+        if (!current.enabled() || item.grantVersion()!=current.version()
+                || !channels.channelReplyAllowed(current.ownerId(),item)) return false;
+        memory.lockVersion(current.ownerId());
+        return mapper.eventMemoryCurrent(item.id(),item.privateTurnId(),item.turnId());
+    }
+
+    @Transactional
+    public boolean claimSend(Connection observed, UUID id) {
+        var current = mapper.lockConnection(observed.ownerId(),observed.id()).orElseThrow();
+        if (!sameBinding(current,observed) || current.version()!=observed.version()
+                || !mapper.outboxHead(current.id(),id)) return false;
+        var item = mapper.lockInbound(current.ownerId(), id).orElse(null);
+        if (item==null || !current.id().equals(item.connectionId()) || !"QUEUED".equals(item.sendState())) return false;
+        if (!maySend(current,item)) {
+            mapper.stopQueuedReply(id, "CANCELLED");
+            return false;
+        }
+        return accounts.active(current.ownerId()) && mapper.claimReply(id,current)==1;
+    }
+
+    @Transactional
     public boolean claimWorkNotice(Connection observed, UUID id) {
-        mapper.lockConnection(observed.ownerId()).orElseThrow();
-        memory.lockVersion(observed.ownerId());
-        if (mapper.claimWorkNotice(id) == 1) return true;
-        mapper.cancelQueuedWorkNotice(id);
+        var current=mapper.lockConnection(observed.ownerId(),observed.id()).orElseThrow();
+        if (!sameBinding(current,observed) || !current.enabled() || current.version()!=observed.version()
+                || !mapper.outboxHead(current.id(),id)) return false;
+        memory.lockVersion(current.ownerId());
+        if (!accounts.active(current.ownerId())) return false;
+        if (mapper.claimWorkNotice(id,current.id()) == 1) return true;
+        mapper.cancelInvalidWorkNotice(id,current.id());
         return false;
     }
 

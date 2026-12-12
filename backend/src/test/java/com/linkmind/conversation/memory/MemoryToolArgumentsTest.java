@@ -5,6 +5,18 @@ import tools.jackson.databind.ObjectMapper;
 import static org.junit.jupiter.api.Assertions.*;
 
 class MemoryToolArgumentsTest {
+    @Test void malformedAndWrappedWriteArgumentsAreRejectedWithoutGuessing() {
+        var json = new ObjectMapper();
+        var correct = json.createObjectNode().put("statement", "Always include a total").putNull("validFrom");
+        for (var tool : java.util.List.of("memory_save", "memory_revise")) {
+            assertFalse(MemoryTools.invalidStatement(tool, correct));
+            assertTrue(MemoryTools.invalidStatement(tool, json.nullNode()));
+            assertTrue(MemoryTools.invalidStatement(tool, json.createObjectNode().set("arguments", correct)));
+            assertTrue(MemoryTools.invalidStatement(tool, json.createObjectNode().put("arguments", correct.toString())));
+        }
+        assertFalse(MemoryTools.invalidStatement("memory_search", json.createObjectNode()));
+    }
+
     @Test void explicitPersonalSearchDefaultSurvivesToolNormalization() {
         var json = new ObjectMapper();
         var tools = new MemoryTools(json);

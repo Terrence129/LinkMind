@@ -70,12 +70,20 @@ public final class ArchiveTools {
 
     public Definition definition() { return definition; }
 
+    private java.util.Optional<ChannelMapper.Connection> archiveRoute(String owner, UUID conversation, String entry) {
+        if ("EXTERNAL".equals(entry)) return channels.forThread(owner,conversation)
+                .filter(c -> c.enabled() && archives.containsKey(c.application()));
+        var routes=channels.connections(owner).stream()
+                .filter(c -> c.enabled() && archives.containsKey(c.application())).toList();
+        return routes.size()==1 ? java.util.Optional.of(routes.getFirst()) : java.util.Optional.empty();
+    }
+
     public boolean available(String owner,UUID conversation,String entry) {
         if (!Set.of("MAIN","WORKER","EXTERNAL").contains(entry)) return false;
-        var connection=channels.connection(owner).filter(c -> c.enabled() && archives.containsKey(c.application()));
-        return connection.isPresent() && (("MAIN".equals(entry) && channels.permissions(owner).orElseThrow().archiveRead())
+        var connection=archiveRoute(owner,conversation,entry);
+        return connection.isPresent() && (("MAIN".equals(entry) && channels.permissions(owner,connection.get().id()).orElseThrow().archiveRead())
                 || ("WORKER".equals(entry) && history.progress(conversation).isPresent() && history.current(conversation))
-                || mapper.available(owner,entry,conversation));
+                || mapper.available(owner,connection.get().id(),entry,conversation));
     }
 
     public Grant resolve(String owner,UUID conversation,String entry,JsonNode args) {
@@ -97,11 +105,11 @@ public final class ArchiveTools {
         if (offset<0 || offset>16_000_000 || detail!=(message!=null) || (!detail && kind!=Kind.STICKERS && offset!=0)
                 || ((detail || kind==Kind.STICKERS) && (cursor!=null || search!=null)) || (directory && thread!=null))
             throw new IllegalArgumentException();
-        var route=channels.connection(owner).filter(c -> c.enabled() && archives.containsKey(c.application())).orElseThrow();
-        var access=channels.permissions(owner).orElseThrow();
+        var route=archiveRoute(owner,conversation,entry).orElseThrow();
+        var access=channels.permissions(owner,route.id()).orElseThrow();
         if (!Set.of("MAIN","EXTERNAL","WORKER").contains(entry)) throw new IllegalArgumentException();
         if ((kind==Kind.MEDIA || kind==Kind.ARTICLE || kind==Kind.STICKERS) && !access.mediaRead()) throw new IllegalArgumentException();
-        var resource=thread==null ? null : channels.thread(owner,thread).orElse(null);
+        var resource=thread==null ? null : channels.thread(owner,route.id(),thread).orElse(null);
         UUID watch=null;
         if ("EXTERNAL".equals(entry)) {
             var own=channels.ownedThread(owner,conversation).orElseThrow();

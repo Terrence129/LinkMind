@@ -25,11 +25,13 @@ import java.util.regex.Pattern;
 public class ModelCatalog {
     private static final String OPENAI_RESPONSES = "https://api.openai.com/v1/responses";
     private static final String DEEPSEEK_CHAT = "https://api.deepseek.com/chat/completions";
+    private static final Choice CHAT_DEFAULT = new Choice("OpenAI", "gpt-6.1-terra");
     private static final Pattern GPT_6_OR_LATER = Pattern.compile("gpt-(?:[6-9]|[1-9][0-9]+)(?:[.-].+)?");
     private static final Set<String> DEEPSEEK_MODELS = Set.of("deepseek-v4-pro", "deepseek-flash");
     private final Map<Choice, Endpoint> endpoints = new LinkedHashMap<>();
     private final OpenAiModels openAiModels;
     private final boolean officialCatalog;
+    private final boolean webSearchConfigured;
     private final boolean replay;
     private final Endpoint openAi;
     private final Endpoint deepSeek;
@@ -52,6 +54,7 @@ public class ModelCatalog {
             throw new IllegalArgumentException("Select one conversation test profile");
         }
         this.openAiModels = openAiModels;
+        webSearchConfigured = !environment.matchesProfiles("replay") && !deepSeekKey.isBlank();
         replay = environment.matchesProfiles("replay");
         officialCatalog = !replay && !environment.matchesProfiles("model-integration");
         for (String slot : List.of("primary", "secondary")) {
@@ -125,9 +128,18 @@ public class ModelCatalog {
                 available.putIfAbsent(choice, endpoint);
             }
         });
-        return available.entrySet().stream().map(entry -> new AvailableModel(entry.getKey().provider(),
-                entry.getKey().model(), entry.getValue().cloud(),
-                reasoningEfforts(entry.getKey(), entry.getValue().settings()))).toList();
+        // Only promote a model already available to this account. Keep all other entries in order.
+        if (available.containsKey(CHAT_DEFAULT)) available.putFirst(CHAT_DEFAULT, available.get(CHAT_DEFAULT));
+        return available.entrySet().stream().map(entry -> {
+            Choice choice = entry.getKey();
+            Settings settings = entry.getValue().settings();
+            var efforts = reasoningEfforts(choice, settings);
+            String initial = settings.reasoningEffort();
+            if (initial == null && CHAT_DEFAULT.equals(choice) && efforts.contains("high")) initial = "high";
+            return new AvailableModel(choice.provider(), choice.model(), entry.getValue().cloud(), efforts, initial,
+                    webSearchConfigured && settings.protocol() != Protocol.COMPATIBLE_TEXT,
+                    settings.protocol() != Protocol.COMPATIBLE_TEXT);
+        }).toList();
     }
 
     public Settings settings(Choice choice) {
@@ -241,7 +253,8 @@ public class ModelCatalog {
     }
 
     public record Choice(String provider, String model) {}
-    public record AvailableModel(String provider, String model, boolean cloud, List<String> reasoningEfforts) {}
+    public record AvailableModel(String provider, String model, boolean cloud, List<String> reasoningEfforts,
+                                 String defaultEffort, boolean webSearch, boolean toolCalling) {}
 
     public enum Protocol { COMPATIBLE_TEXT, OPENAI_RESPONSES, DEEPSEEK_CHAT }
 

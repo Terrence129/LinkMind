@@ -1,59 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.linkmind.memory.dreaming.DreamingJobsMapper">
-    <resultMap id="range" type="com.linkmind.memory.dreaming.DreamingJobs$Range">
-        <constructor>
-            <arg column="start_offset" javaType="_int"/>
-            <arg column="end_offset" javaType="_int"/>
-            <arg column="source_version" javaType="string"/>
-            <arg column="failures" javaType="_int"/>
-        </constructor>
-    </resultMap>
-
-    <resultMap id="receipt" type="com.linkmind.memory.dreaming.DreamingJobsMapper$ImportRow">
-        <constructor>
-            <arg column="status" javaType="string"/>
-            <arg column="import_source" javaType="java.util.UUID"/>
-            <arg column="reviewed_pages" javaType="_int"/>
-            <arg column="retry_count" javaType="_int"/>
-            <arg column="source_available" javaType="_boolean"/>
-            <arg column="done" javaType="_long"/>
-            <arg column="todo" javaType="_long"/>
-            <arg column="failed" javaType="_long"/>
-            <arg column="planned" javaType="_long"/>
-            <arg column="claimed" javaType="_boolean"/>
-            <arg column="prepared" javaType="_boolean"/>
-            <arg column="last_failure" javaType="string"/>
-            <arg column="last_retry_reason" javaType="string"/>
-            <arg column="outcome" javaType="string"/>
-            <arg column="item_id" javaType="java.util.UUID"/>
-            <arg column="revision" javaType="int"/>
-            <arg column="readable" javaType="_boolean"/>
-            <arg column="reason" javaType="string"/>
-            <arg column="source_id" javaType="java.util.UUID"/>
-            <arg column="statement" javaType="string"/>
-        </constructor>
-    </resultMap>
-
-    <resultMap id="job" type="com.linkmind.memory.dreaming.DreamingJobs$Job">
-        <constructor>
-            <arg column="turn_id" javaType="java.util.UUID"/>
-            <arg column="claim_id" javaType="java.util.UUID"/>
-            <arg column="owner_id" javaType="string"/>
-            <arg column="conversation_id" javaType="java.util.UUID"/>
-            <arg column="provider" javaType="string"/>
-            <arg column="model" javaType="string"/>
-            <arg column="configuration" javaType="string"/>
-            <arg column="observed" javaType="_boolean"/>
-            <arg column="review_key" javaType="java.util.UUID"/>
-            <arg column="next_source" javaType="_int"/>
-            <arg column="next_offset" javaType="_int"/>
-            <arg column="last_failure" javaType="string"/>
-            <arg column="import_source" javaType="java.util.UUID"/>
-            <arg column="queue_millis" javaType="_long"/>
-        </constructor>
-    </resultMap>
-
     <insert id="enqueue">
         INSERT INTO memory_job(turn_id, owner_id)
         SELECT t.id, c.owner_id FROM conversation_turn t
@@ -70,7 +17,7 @@
         VALUES('ORGANIZE',#{owner},#{turn},#{item},#{revision}) ON CONFLICT DO NOTHING
     </insert>
 
-    <select id="hasRanges" resultType="boolean">
+    <select id="hasRanges">
         SELECT EXISTS(SELECT FROM memory_import_range WHERE turn_id=#{turn})
     </select>
 
@@ -79,7 +26,7 @@
         VALUES(#{turn},#{start},#{end},#{version},#{state}) ON CONFLICT DO NOTHING
     </insert>
 
-    <select id="nextRange" resultMap="range">
+    <select id="nextRange">
         SELECT start_offset,end_offset,source_version,failures FROM memory_import_range
         WHERE turn_id=#{turn} AND state='PENDING' ORDER BY start_offset LIMIT 1
     </select>
@@ -92,26 +39,26 @@
         ON CONFLICT DO NOTHING
     </insert>
 
-    <select id="importIds" resultType="java.util.UUID">
+    <select id="importIds">
         SELECT import_id FROM memory_job WHERE kind='ANALYZE' AND turn_id=#{turn} AND owner_id=#{owner} AND import_source=#{source}
     </select>
 
-    <select id="receipt" resultMap="receipt">
+    <select id="receipt">
         SELECT CASE WHEN j.stopped_at IS NOT NULL THEN 'STOPPED'
                     WHEN j.failed_at IS NOT NULL THEN 'FAILED'
                     WHEN j.completed_at IS NOT NULL THEN 'COMPLETED' ELSE 'PROCESSING' END AS status,
-            j.import_id,j.import_source,j.reviewed_pages,j.last_failure,j.retry_count,j.last_retry_reason,
-            j.claim_id IS NOT NULL AS claimed,j.prepared_analysis IS NOT NULL AS prepared,
+            j.import_source,j.reviewed_pages,j.retry_count,
             EXISTS (SELECT FROM memory_reference_source s WHERE s.owner_id=j.owner_id
                 AND s.turn_id=j.turn_id AND s.source_id=j.import_source) AS source_available,
             coverage.done,coverage.todo,coverage.failed,coverage.planned,
+            j.claim_id IS NOT NULL AS claimed,j.prepared_analysis IS NOT NULL AS prepared,
+            j.last_failure,j.last_retry_reason,
             CASE WHEN p.item_id&lt;&gt;target.item_id AND p.outcome IN ('PUBLISHED','MERGED')
                  THEN 'MERGED' ELSE p.outcome END AS outcome,
-            p.reason,p.source_id,coalesce(target.item_id,p.item_id) AS item_id,
-            coalesce(target.revision,p.revision) AS revision,r.statement,r.state AS revision_state,
+            coalesce(target.item_id,p.item_id) AS item_id,coalesce(target.revision,p.revision) AS revision,
             CASE WHEN r.state='PUBLISHED' THEN EXISTS (
                 SELECT FROM memory_applicability a WHERE a.item_id=r.item_id AND a.revision=r.revision)
-            ELSE false END AS readable
+            ELSE false END AS readable,p.reason,p.source_id,r.statement
         FROM memory_job j JOIN conversation_turn t ON t.id=j.turn_id
         JOIN conversation_available c ON c.id=t.conversation_id AND c.owner_id=j.owner_id
         CROSS JOIN LATERAL (
@@ -128,7 +75,7 @@
         ORDER BY CASE p.outcome WHEN 'PUBLISHED' THEN 0 WHEN 'MERGED' THEN 1 ELSE 2 END,p.operation_id
     </select>
 
-    <select id="recent" resultType="java.util.UUID">
+    <select id="recent">
         SELECT j.import_id FROM memory_job j JOIN conversation_turn t ON t.id=j.turn_id
         JOIN conversation_available c ON c.id=t.conversation_id AND c.owner_id=j.owner_id
         WHERE j.owner_id=#{owner} AND j.import_id IS NOT NULL AND (NOT #{activeOnly} OR j.completed_at IS NULL)
@@ -161,7 +108,7 @@
         WHERE kind='ANALYZE' AND owner_id=#{owner} AND turn_id=#{turn} AND import_id IS NOT NULL AND completed_at IS NULL
     </update>
 
-    <select id="claimed" resultType="boolean">
+    <select id="claimed">
         SELECT EXISTS (SELECT FROM memory_job
         WHERE kind='ANALYZE' AND turn_id=#{turn} AND claim_id=#{claim} AND completed_at IS NULL)
     </select>
@@ -175,7 +122,7 @@
         WHERE memory_operation.outcome IS NULL
     </insert>
 
-    <select id="claim" resultMap="job" affectData="true" flushCache="true">
+    <select id="claim" affectData="true" flushCache="true">
         WITH next AS (
             SELECT turn_id, available_at AS ready_at FROM memory_job
             WHERE kind='ANALYZE' AND owner_id IN
@@ -234,7 +181,7 @@
         ORDER BY r.created_at DESC,r.item_id LIMIT 65
     </select>
 
-    <select id="prepared" resultType="string">
+    <select id="prepared">
         SELECT prepared_analysis::text FROM memory_job
         WHERE kind='ANALYZE' AND turn_id=#{turn} AND claim_id=#{claim} AND completed_at IS NULL
             AND prepared_page=#{page} AND prepared_version=#{version} AND prepared_analysis IS NOT NULL
@@ -245,7 +192,7 @@
         WHERE kind='ANALYZE' AND turn_id=#{turn} AND claim_id=#{claim} AND completed_at IS NULL
     </update>
 
-    <select id="lockClaim" resultType="int">
+    <select id="lockClaim">
         SELECT 1 FROM memory_job WHERE kind='ANALYZE' AND turn_id=#{turn} AND claim_id=#{claim}
          AND completed_at IS NULL FOR UPDATE
     </select>

@@ -3,6 +3,7 @@ package com.linkmind.conversation;
 import com.linkmind.conversation.session.Session.Message;
 import com.linkmind.conversation.session.Session;
 import com.linkmind.conversation.turn.Turn.Snapshot;
+import com.linkmind.conversation.turn.Turn.WebSearch;
 import com.linkmind.conversation.turn.Turn;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -16,14 +17,13 @@ import java.util.UUID;
 public interface ConversationMapper {
     List<Session> listConversations(@Param("owner") String owner);
 
-    Session insertChat(@Param("owner") String owner, @Param("id") UUID id);
+    Session insertChat(String owner, UUID id);
 
-    void insertMainIfMissing(@Param("owner") String owner, @Param("id") UUID id);
+    void insertMainIfMissing(String owner, UUID id);
 
     Session findMain(@Param("owner") String owner);
 
-    Optional<Session> findOwnedConversation(@Param("owner") String owner, @Param("id") UUID id,
-                                                  @Param("lock") boolean lock);
+    Optional<Session> findOwnedConversation(String owner, UUID id, boolean lock);
 
     List<Message> listMessages(@Param("conversationId") UUID conversationId);
 
@@ -31,60 +31,53 @@ public interface ConversationMapper {
 
     List<Message> listReplies(@Param("turnId") UUID turnId);
 
-    Optional<Snapshot> findOwnedTurn(@Param("owner") String owner, @Param("turnId") UUID turnId);
+    Optional<Snapshot> findOwnedTurn(String owner, UUID turnId);
 
-    List<Turn.ReasoningPart> listReasoning(@Param("conversationId") UUID conversationId,
-                                                        @Param("turnId") UUID turnId);
-    void markNativeSteer(@Param("turnId") UUID turnId, @Param("call") int call, @Param("through") Long through);
+    List<Turn.ReasoningPart> listReasoning(List<UUID> conversations, UUID turnId);
+    void markNativeSteer(UUID turnId, int call, Long through);
     boolean hasPendingNativeSteer(@Param("turnId") UUID turnId);
-    boolean needsSteerReceipt(@Param("turnId") UUID turnId, @Param("after") long after, @Param("through") long through);
-    void appendReasoning(@Param("turnId") UUID turnId, @Param("call") int call, @Param("block") String block,
-                         @Param("text") String text);
-    int settleReasoning(@Param("turnId") UUID turnId, @Param("call") int call, @Param("outcome") String outcome);
-    Message moveQueuedMessage(@Param("id") UUID id, @Param("turnId") UUID turnId, @Param("sequence") long sequence);
+    boolean needsSteerReceipt(UUID turnId, long after, long through);
+    void appendReasoning(UUID turnId, int call, String block, String text);
+    int settleReasoning(UUID turnId, int call, String outcome);
+    Message moveQueuedMessage(UUID id, UUID turnId, long sequence);
 
-    List<EventRow> listEvents(@Param("turnId") UUID turnId, @Param("after") long after);
+    List<EventRow> listEvents(UUID turnId, long after);
 
-    Optional<ExistingMessage> findSubmittedMessage(@Param("conversationId") UUID conversationId,
-                                                    @Param("clientId") UUID clientId);
+    Optional<ExistingMessage> findSubmittedMessage(UUID conversationId, UUID clientId);
 
     Optional<Snapshot> findRunning(@Param("conversationId") UUID conversationId);
-    Optional<Snapshot> findScopedTurn(@Param("conversationId") UUID conversationId, @Param("turnId") UUID turnId);
-    void prioritizeTurn(@Param("conversationId") UUID conversationId, @Param("turnId") UUID turnId);
+    Optional<Snapshot> findScopedTurn(UUID conversationId, UUID turnId);
+    void prioritizeTurn(UUID conversationId, UUID turnId);
 
     Optional<Snapshot> findPendingTail(@Param("conversationId") UUID conversationId);
 
-    void updateTitle(@Param("id") UUID id, @Param("title") String title);
+    void updateTitle(UUID id, String title);
 
-    void cancelUnfinishedCalls(@Param("turnId") UUID turnId, @Param("reason") String reason);
+    void cancelUnfinishedCalls(UUID turnId, String reason);
 
-    Optional<UUID> lockNextQueuedConversation(@Param("owners") Set<String> owners, @Param("workerSlot") boolean workerSlot);
+    boolean tryLockAdmission();
+    Optional<UUID> lockNextQueuedConversation(Set<String> owners, int capacity);
 
-    Optional<ClaimedTurn> claimNextTurn(@Param("conversationId") UUID conversationId, @Param("worker") UUID worker,
-                                        @Param("seconds") int seconds);
+    Optional<ClaimedTurn> claimNextTurn(UUID conversationId, UUID worker, int seconds);
 
-    Optional<Snapshot> renewWorker(@Param("turnId") UUID turnId, @Param("worker") UUID worker, @Param("seconds") int seconds);
-    void releaseWorker(@Param("turnId") UUID turnId, @Param("worker") UUID worker);
+    Optional<Snapshot> renewWorker(UUID turnId, UUID worker, int seconds);
+    void releaseWorker(UUID turnId, UUID worker);
     void clearOrphan(@Param("turnId") UUID turnId);
     Optional<Orphan> lockOrphan(@Param("owners") Set<String> owners);
-    void truncateReplies(@Param("turnId") UUID turnId, @Param("cursor") long cursor);
+    void truncateReplies(UUID turnId, long cursor);
     Optional<UUID> findRecovery(@Param("source") UUID source);
-    Optional<UUID> findRecoveryOperation(@Param("conversationId") UUID conversationId, @Param("operation") UUID operation);
-    void setRecovery(@Param("turnId") UUID turnId, @Param("source") UUID source);
-    void saveRecoveryOperation(@Param("conversationId") UUID conversationId, @Param("operation") UUID operation,
-                               @Param("source") UUID source, @Param("successor") UUID successor);
+    Optional<UUID> findRecoveryOperation(UUID conversationId, UUID operation);
+    void setRecovery(UUID turnId, UUID source);
+    void saveRecoveryOperation(UUID conversationId, UUID operation, UUID source, UUID successor);
     int initializeRetention(@Param("seconds") int seconds);
     Optional<UUID> lockExpiredEvents(@Param("scope") UUID scope);
-    int pruneEvents(@Param("turnId") UUID turnId, @Param("limit") int limit);
-    List<SettingsRow> readSettings(@Param("owner") String owner, @Param("provider") String provider, @Param("model") String model);
-    void writeSettings(@Param("owner") String owner, @Param("provider") String provider, @Param("model") String model,
-                       @Param("settings") String settings);
-    void deleteSettings(@Param("owner") String owner, @Param("provider") String provider, @Param("model") String model);
-    void recordCallInput(@Param("turnId") UUID turnId, @Param("step") int step, @Param("ids") String ids,
-                         @Param("sourceIds") String sourceIds, @Param("summary") UUID summary, @Param("tokens") Integer tokens);
-    void recordUsage(@Param("turnId") UUID turnId, @Param("step") int step, @Param("usage") String usage);
-    void finishOpenCall(@Param("turnId") UUID turnId, @Param("step") int step,
-                        @Param("reason") String reason, @Param("usage") String usage);
+    int pruneEvents(UUID turnId, int limit);
+    List<SettingsRow> readSettings(String owner, String provider, String model);
+    void writeSettings(String owner, String provider, String model, String settings);
+    void deleteSettings(String owner, String provider, String model);
+    void recordCallInput(UUID turnId, int step, String ids, String sourceIds, UUID summary, Integer tokens);
+    void recordUsage(UUID turnId, int step, String usage);
+    void finishOpenCall(UUID turnId, int step, String reason, String usage);
     @org.apache.ibatis.annotations.Update("""
             UPDATE conversation_model_call SET decision_number=#{decision},retry_of=#{prior},retry_delay_ms=#{delay}
             WHERE turn_id=#{turn} AND sequence=#{number}
@@ -106,8 +99,8 @@ public interface ConversationMapper {
 
     List<UUID> recoverableReads(@Param("turn") UUID turn);
 
-    void recordCost(@Param("turnId") UUID turnId, @Param("step") int step, @Param("cost") java.math.BigDecimal cost);
-    List<SummaryRow> listSummaries(@Param("conversationId") UUID conversationId, @Param("cutoff") long cutoff);
+    void recordCost(UUID turnId, int step, java.math.BigDecimal cost);
+    List<SummaryRow> listSummaries(UUID conversationId, long cutoff);
     void insertSummary(@Param("row") SummaryRow row);
     record SettingsRow(String provider, String settings) {}
     record Orphan(UUID id, UUID conversationId, String state) {}
@@ -116,19 +109,19 @@ public interface ConversationMapper {
 
     long deferredExecutionSequence(@Param("turnId") UUID turnId);
 
-    void setExecutionSequence(@Param("turnId") UUID turnId, @Param("sequence") long sequence);
+    void setExecutionSequence(UUID turnId, long sequence);
 
-    List<QueueItem> listQueue(@Param("conversationId") UUID conversationId);
+    List<QueueItem> listQueue(@Param("conversations") List<UUID> conversations);
 
     void setDeferred(@Param("turnId") UUID turnId);
 
-    void updateQueuePosition(@Param("turnId") UUID turnId, @Param("position") long position);
+    void updateQueuePosition(UUID turnId, long position);
 
-    void editQueuedMessage(@Param("messageId") UUID messageId, @Param("text") String text);
+    void editQueuedMessage(UUID messageId, String text);
 
-    void recordDelivery(@Param("messageId") UUID messageId, @Param("fingerprint") String fingerprint);
+    void recordDelivery(UUID messageId, String fingerprint);
 
-    void markSteer(@Param("turnId") UUID turnId, @Param("sequence") long sequence);
+    void markSteer(UUID turnId, long sequence);
 
     long steerThrough(@Param("turnId") UUID turnId);
 
@@ -136,57 +129,49 @@ public interface ConversationMapper {
 
     long lastMessageSequence(@Param("conversationId") UUID conversationId);
 
-    boolean inputsCurrent(@Param("conversationId") UUID conversationId, @Param("turnId") UUID turnId,
-                          @Param("cutoff") long cutoff, @Param("versions") String versions, @Param("prefix") boolean prefix);
+    boolean inputsCurrent(UUID conversationId, UUID turnId, long cutoff, String versions, boolean prefix);
 
-    List<Message> steerMessages(@Param("conversationId") UUID conversationId, @Param("turnId") UUID turnId,
-                                @Param("cutoff") long cutoff, @Param("after") long after);
+    List<Message> steerMessages(UUID conversationId, UUID turnId, long cutoff, long after);
 
-    List<Message> listModelContext(@Param("conversationId") UUID conversationId, @Param("turnId") UUID turnId,
-                                   @Param("cutoff") long cutoff);
+    List<Message> listModelContext(UUID conversationId, UUID turnId, long cutoff);
 
     int nextCallSequence(@Param("turnId") UUID turnId);
 
-    void insertModelCall(@Param("turnId") UUID turnId, @Param("sequence") int sequence,
-                         @Param("purpose") String purpose, @Param("cutoff") long cutoff,
-                         @Param("messageIds") String messageIds, @Param("assistantId") UUID assistantId,
-                         @Param("toolDefinitions") String toolDefinitions, @Param("toolResultIds") String toolResultIds);
+    void insertModelCall(UUID turnId, int sequence, String purpose, long cutoff, String messageIds,
+                         UUID assistantId, String toolDefinitions, String toolResultIds);
 
-    void markCallAccepted(@Param("turnId") UUID turnId, @Param("step") int step);
+    void markCallAccepted(UUID turnId, int step);
 
-    List<UUID> markUserMessagesConsumed(@Param("turnId") UUID turnId, @Param("step") int step,
-                                        @Param("ids") String ids);
+    List<UUID> markUserMessagesConsumed(UUID turnId, int step, String ids);
 
     @org.apache.ibatis.annotations.Select("SELECT EXISTS(SELECT FROM conversation_message WHERE id=#{id} AND text='')")
     boolean replyEmpty(UUID id);
 
-    void appendMessageText(@Param("id") UUID id, @Param("text") String text);
+    void appendMessageText(UUID id, String text);
 
-    void finishCall(@Param("turnId") UUID turnId, @Param("step") int step,
-                    @Param("reason") String reason, @Param("usage") String usage);
+    void finishCall(UUID turnId, int step, String reason, String usage);
 
-    boolean hasFollowUp(@Param("turnId") UUID turnId, @Param("cutoff") long cutoff);
+    boolean hasFollowUp(UUID turnId, long cutoff);
 
-    boolean hasUnseenInput(@Param("conversationId") UUID conversationId, @Param("turnId") UUID turnId,
-                           @Param("step") int step);
+    boolean hasUnseenInput(UUID conversationId, UUID turnId, int step);
 
     boolean hasQueuedTurn(@Param("conversationId") UUID conversationId);
 
     ToolAccess toolAccess(@Param("conversationId") UUID conversationId);
 
-    Optional<ToolRow> findTool(@Param("turnId") UUID turnId, @Param("callId") String callId);
+    Optional<ToolRow> findTool(UUID turnId, String callId);
 
-    List<ToolRow> listTools(@Param("conversationId") UUID conversationId);
+    List<ToolRow> listTools(@Param("conversations") List<UUID> conversations);
 
     List<ToolRow> listTurnTools(@Param("turnId") UUID turnId);
 
-    boolean hasPriorEffect(@Param("conversationId") UUID conversationId, @Param("row") ToolRow row);
+    boolean hasPriorEffect(UUID conversationId, ToolRow row);
 
     List<UUID> listInterruptedTurns(@Param("conversationId") UUID conversationId);
 
-    boolean ownsToolResult(@Param("conversationId") UUID conversationId, @Param("operationId") UUID operationId);
+    boolean ownsToolResult(UUID conversationId, UUID operationId);
 
-    void requireToolResult(@Param("messageId") UUID messageId, @Param("operationId") UUID operationId);
+    void requireToolResult(UUID messageId, UUID operationId);
 
     List<UUID> listRequiredToolResults(@Param("turnId") UUID turnId);
 
@@ -194,37 +179,33 @@ public interface ConversationMapper {
 
     void dispatchTool(@Param("operationId") UUID operationId);
 
-    void settleTool(@Param("operationId") UUID operationId, @Param("state") String state,
-                    @Param("reason") String reason, @Param("receipt") String receipt);
+    void settleTool(UUID operationId, String state, String reason, String receipt);
 
-    void insertTurn(@Param("id") UUID id, @Param("conversationId") UUID conversationId, @Param("entry") String entry,
-                    @Param("sequence") long sequence, @Param("provider") String provider, @Param("model") String model,
-                    @Param("configuration") String configuration);
+    void insertTurn(UUID id, UUID conversationId, String entry, long sequence, String provider, String model,
+                    String configuration, WebSearch webSearch);
 
     Optional<UUID> lockConversation(@Param("id") UUID id);
 
     long nextMessageSequence(@Param("conversationId") UUID conversationId);
 
-    Message insertMessage(@Param("id") UUID id, @Param("conversationId") UUID conversationId,
-                          @Param("turnId") UUID turnId, @Param("sequence") long sequence, @Param("role") String role,
-                          @Param("clientId") UUID clientId, @Param("text") String text);
+    Message insertMessage(UUID id, UUID conversationId, UUID turnId, long sequence, String role, UUID clientId,
+                          String text);
 
     boolean isRunning(@Param("turnId") UUID turnId);
 
-    void endTurn(@Param("turnId") UUID turnId, @Param("state") String state, @Param("reason") String reason, @Param("seconds") int seconds);
+    void endTurn(UUID turnId, String state, String reason, int seconds);
 
-    long nextEventSequence(@Param("turnId") UUID turnId, @Param("seconds") int seconds);
+    long nextEventSequence(UUID turnId, int seconds);
 
-    void insertEvent(@Param("turnId") UUID turnId, @Param("sequence") long sequence, @Param("kind") String kind,
-                     @Param("payload") String payload);
+    void insertEvent(UUID turnId, long sequence, String kind, String payload);
 
     record EventRow(long sequence, String kind, String payload) {}
     record ExistingMessage(UUID messageId, UUID turnId, String text, String provider, String model,
                            UUID requiredToolResult, String deliveryFingerprint) {}
-    record QueueItem(UUID messageId, UUID turnId, long position, long version, String text, String provider, String model, String reasoningEffort) {}
-    record ClaimedTurn(UUID id, String provider, String model, String configuration, String owner, UUID resumedFrom) {}
+    record QueueItem(@com.fasterxml.jackson.annotation.JsonIgnore UUID conversationId, UUID messageId, UUID turnId, long position, long version, String text, String provider, String model, String reasoningEffort) {}
+    record ClaimedTurn(UUID id, String provider, String model, String configuration, String owner, UUID resumedFrom, WebSearch webSearch) {}
     record ToolAccess(boolean allowed, long version) {}
-    record ToolRow(UUID operationId, UUID turnId, int step, int batchIndex, String callId, String tool,
+    record ToolRow(UUID conversationId, UUID operationId, UUID turnId, int step, int batchIndex, String callId, String tool,
                    Integer definitionVersion, long accessVersion, String argumentHash,
                    String state, String reason, String receipt) {}
 }

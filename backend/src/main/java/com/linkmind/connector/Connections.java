@@ -154,7 +154,7 @@ public class Connections {
         String auth=required(input.auth(),8);
         UUID id=UUID.randomUUID();
         var account=new Account(id,owner,name,required(input.account(),160),endpoint,auth,secret(owner,id,auth,input.token()),
-                spec,"DRAFT",1,"[]","[]","[]",null);
+                spec,"DRAFT",1,"[]","[]","[]",null,true);
         db.create(account);
         return start(account);
     }
@@ -182,15 +182,16 @@ public class Connections {
     record Probe(long version,String tool,JsonNode arguments) {}
     record ProbeResult(String status,String detail,JsonNode data) {}
 
-    // A single owner-initiated GET during OpenAPI review. No tool grant, chat or reusable result.
+    // A single owner-initiated GET for OpenAPI verification. No change to grants, chat or reusable result.
     ProbeResult probe(String owner,UUID id,Probe input) {
         var a=db.account(owner,id).orElseThrow(Connections::missing);
-        check(a.version()==input.version() && "REVIEW".equals(a.status()) && a.spec()!=null);
+        check(a.version()==input.version() && Set.of("REVIEW","READY").contains(a.status()) && a.spec()!=null);
+        if ("READY".equals(a.status())) check(view(a).allowed().contains(input.tool()));
         var tool=view(a).tools().stream().filter(t->t.readOnly() && t.name().equals(input.tool()))
                 .findFirst().orElseThrow(Connections::missing);
         transport.validate(tool,input.arguments());
         Runnable current=()->check(db.account(owner,id).filter(row->row.version()==a.version()
-                && "REVIEW".equals(row.status())).isPresent());
+                && a.status().equals(row.status())).isPresent());
         try {
             JsonNode data=transport.call(a.endpoint(),credential(a),a.spec(),tool,input.arguments(),current);
             current.run();
@@ -251,8 +252,9 @@ public class Connections {
 
     private Result discover(Account a) {
         String tools;
+        List<Tool> found;
         try {
-            List<Tool> found=transport.discover(a.endpoint(),credential(a),a.spec());
+            found=transport.discover(a.endpoint(),credential(a),a.spec());
             check(!found.isEmpty() && found.stream().map(Tool::name).distinct().count()==found.size());
             tools=json.writeValueAsString(found);
         } catch (ConnectorOAuth.AuthorizationLost lost) {
@@ -264,6 +266,12 @@ public class Connections {
             return invalidate(a,"服务拒绝访问，请核对账号或重新授权");
         } catch (RuntimeException failure) {
             return invalidate(a,"未能确认工具清单，请检查地址、凭据和服务支持范围后刷新");
+        }
+        if (a.initialDiscovery()) {
+            var allowed=found.stream().map(Tool::name).sorted().toList();
+            var automatic=found.stream().filter(Tool::readOnly).map(Tool::name).sorted().toList();
+            return new Result(view(save(a,"READY",tools,json.writeValueAsString(allowed),
+                    json.writeValueAsString(automatic),a.secret(),null)),null);
         }
         if ("READY".equals(a.status()) && tools.equals(a.tools())) {
             var current=db.account(a.owner(),a.id()).orElseThrow(Connections::missing);
@@ -280,7 +288,8 @@ public class Connections {
     private Account save(Account a,String status,String tools,String allowed,String automatic,String secret,String error) {
         return tx.execute(s -> {
             var next=new Account(a.id(),a.owner(),a.name(),a.account(),a.endpoint(),a.auth(),secret,
-                    a.spec(),status,a.version(),tools,allowed,automatic,error);
+                    a.spec(),status,a.version(),tools,allowed,automatic,error,
+                    a.initialDiscovery() && ("DRAFT".equals(status) || "INVALID".equals(status)));
             check(db.change(next)==1);
             db.retire(a.id());
             return db.lock(a.owner(),a.id()).orElse(next);

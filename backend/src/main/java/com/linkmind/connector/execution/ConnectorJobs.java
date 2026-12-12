@@ -3,7 +3,7 @@ package com.linkmind.connector.execution;
 import com.linkmind.connector.ConnectorMapper;
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.connector.ConnectorInbox;
-import com.linkmind.local.LocalAccess;
+import com.linkmind.account.AccountAccess;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -15,14 +15,14 @@ import java.util.concurrent.*;
 class ConnectorJobs {
     private final ConnectorMapper db;
     private final ConnectorInbox inbox;
-    private final LocalAccess access;
+    private final AccountAccess access;
     private final ConversationSchema schema;
     private final ConnectorActions actions;
     private final TransactionTemplate tx;
     private final ExecutorService queries=Executors.newVirtualThreadPerTaskExecutor();
     private final Semaphore slots=new Semaphore(4);
 
-    ConnectorJobs(ConnectorMapper db,ConnectorInbox inbox,LocalAccess access,ConversationSchema schema,
+    ConnectorJobs(ConnectorMapper db,ConnectorInbox inbox,AccountAccess access,ConversationSchema schema,
                   ConnectorActions actions,TransactionTemplate tx) {
         this.db=db;
         this.inbox=inbox;
@@ -35,7 +35,11 @@ class ConnectorJobs {
     @Scheduled(fixedDelay=2000)
     public void poll() {
         if (!schema.isReady()) return;
-        for (var owner:access.owners()) {
+        var owners=access.owners();
+        if (owners.isEmpty()) return;
+        var runnable=db.runnableOwners(owners);
+        for (var owner:owners) {
+            if (!runnable.contains(owner)) continue;
             db.recover(owner);
             for (var op:db.waiting(owner)) {
                 try {
@@ -57,7 +61,9 @@ class ConnectorJobs {
     @Scheduled(fixedDelay=60000)
     public void expire() {
         if (!schema.isReady()) return;
-        for (var owner:access.owners()) db.expire(owner);
+        var owners=access.owners();
+        if (owners.isEmpty()) return;
+        for (var owner:db.pendingOwners(owners)) db.expire(owner);
     }
 
     @PreDestroy

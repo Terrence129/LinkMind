@@ -10,6 +10,8 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -49,6 +51,26 @@ class AppCatalogTest {
         assertEquals("linear",catalog.search("LINEAR",false).apps().getFirst().id());
         assertThrows(IllegalArgumentException.class,() -> catalog.require("https://arbitrary.example/mcp"));
         assertNotNull(catalog.search("资料",true).warning());
+        assertNull(http.lastUrl);
+    }
+
+    @Test void workspaceCatalogUsesTheConfiguredFormApprovalEndpoints() throws IOException {
+        var settings=new Properties();
+        try (var stream=getClass().getResourceAsStream("/application.properties")) {
+            settings.load(stream);
+        }
+        var stateless=Set.of(settings.getProperty("linkmind.connectors.stateless-mcp").split(","));
+        var catalog=new AppCatalog(http,json,"");
+        var calendar=catalog.require("google-calendar");
+        var drive=catalog.require("google-drive");
+        assertEquals("https://calendarmcp.googleapis.com/mcp/v1",calendar.endpoint());
+        assertEquals("https://drivemcp.googleapis.com/mcp/v1",drive.endpoint());
+        assertEquals(calendar,catalog.search("日历",false).apps().getFirst());
+        assertEquals(drive,catalog.search("云盘",false).apps().getFirst());
+        for (var app : java.util.List.of(calendar,drive,catalog.require("gmail"))) {
+            assertEquals(app,catalog.search(app.name(),false).apps().getFirst());
+            assertTrue(stateless.contains(app.endpoint()));
+        }
         assertNull(http.lastUrl);
     }
 

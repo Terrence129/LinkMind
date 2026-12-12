@@ -2,6 +2,8 @@ package com.linkmind.channel.archive;
 
 import org.apache.ibatis.annotations.*;
 import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -28,6 +30,7 @@ public interface HistoryWork {
     boolean current(UUID worker);
 
     @Select("""
+        <script>
         SELECT h.work_id,r.thread_id,h.from_time,h.until_time,
                count(b.sequence)::int AS batches,coalesce(sum(b.reviewed),0) AS messages,
                coalesce(bool_or(b.partial),false) AS partial,
@@ -38,9 +41,16 @@ public interface HistoryWork {
         FROM channel_history_work h JOIN delegated_work w ON w.id=h.work_id
         JOIN channel_resource r ON r.conversation_id=h.resource_id
         LEFT JOIN channel_history_batch b ON b.work_id=w.id
-        WHERE w.worker_id=#{worker} GROUP BY h.work_id,r.thread_id
+        WHERE w.worker_id IN <foreach collection="list" item="id" open="(" separator="," close=")">#{id}</foreach>
+        GROUP BY h.work_id,r.thread_id
+        </script>
         """)
-    Optional<Progress> progress(UUID worker);
+    @MapKey("work")
+    Map<UUID, Progress> progressByWork(List<UUID> workers);
+
+    default Optional<Progress> progress(UUID worker) {
+        return progressByWork(List.of(worker)).values().stream().findFirst();
+    }
 
     @Select("""
         SELECT EXISTS(SELECT FROM channel_history_batch b JOIN channel_read_source s USING(operation_id)

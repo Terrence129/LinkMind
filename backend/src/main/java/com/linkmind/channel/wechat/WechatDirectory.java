@@ -15,6 +15,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.linkmind.channel.wechat.WechatClient.segment;
@@ -22,26 +23,34 @@ import static com.linkmind.channel.wechat.WechatMessage.field;
 import static com.linkmind.channel.wechat.WechatMessage.valid;
 
 @Service
+@org.springframework.core.annotation.Order(0)
 class WechatDirectory implements ChannelEndpoint {
     private static final Logger log = LoggerFactory.getLogger(WechatDirectory.class);
     private final WechatChannel channel;
     private final WechatClient client;
     private final ChannelInbox inbox;
+    private final WechatArchive archive;
     private final AtomicBoolean syncing = new AtomicBoolean();
     private volatile Instant refreshAfter = Instant.MIN;
     private volatile String state = "LOADING";
 
-    WechatDirectory(WechatChannel channel, WechatClient client, ChannelInbox inbox) {
+    WechatDirectory(WechatChannel channel, WechatClient client, ChannelInbox inbox, WechatArchive archive) {
         this.channel = channel;
         this.client = client;
         this.inbox = inbox;
+        this.archive = archive;
     }
 
     public String application() { return "wechat"; }
+    public String label() { return "微信"; }
+    public Reader reader() { return archive; }
+    public boolean supportsBatch() { return true; }
     public boolean configuredFor(String owner) { return channel.configuredFor(owner); }
     public String status(String owner) { return channel.status(owner); }
-    public void enable(String owner,com.linkmind.model.ModelCatalog.Choice choice) { channel.enable(owner,choice); }
-    public void disable(String owner) { channel.disable(owner); }
+    public void enable(String owner,com.linkmind.model.ModelCatalog.Choice choice,UUID connection,Long version) {
+        channel.enable(owner,choice,connection,version);
+    }
+    public void disable(String owner, UUID connection, long version) { channel.disable(owner,connection,version); }
 
     public String refresh(String owner) {
         if (!channel.configuredFor(owner)) return "UNCONFIGURED";
@@ -80,24 +89,22 @@ class WechatDirectory implements ChannelEndpoint {
         var contacts = page(account, "/contacts?relation=friend&blocked=false");
         var directHistory = page(account, "/threads?kind=direct");
         var groups = page(account, "/groups?");
-        var friends = new HashSet<String>();
+        var friends = new LinkedHashMap<String, String>();
         for (JsonNode contact : contacts.rows()) {
             String id = field(contact, "id");
-            if (valid(id, 1024) && !id.equals(ownUsername) && WechatMessage.friend(id, contact)) friends.add(id);
-        }
-
-        var directPeers = new LinkedHashMap<String, Peer>();
-        for (JsonNode thread : directHistory.rows()) {
-            String id = field(thread, "id");
-            if ("direct".equals(field(thread, "kind")) && friends.contains(id)) {
-                directPeers.put(id, new Peer(id, "direct", title(thread, "微信好友")));
+            if (valid(id, 1024) && !id.equals(ownUsername) && WechatMessage.friend(id, contact)) {
+                friends.put(id, WechatArchive.name(contact, "remark", "displayName", "nickname"));
             }
         }
 
-        for (var contact:contacts.rows()) {
-            String id=field(contact,"id");
-            if (friends.contains(id)) directPeers.putIfAbsent(id,new Peer(id,"direct",title(contact,id)));
+        for (JsonNode thread : directHistory.rows()) {
+            String id = field(thread, "id");
+            if ("direct".equals(field(thread, "kind")) && friends.containsKey(id) && friends.get(id).isBlank()) {
+                friends.put(id, title(thread, "微信好友"));
+            }
         }
+        var directPeers = new ArrayList<Peer>();
+        friends.forEach((id, name) -> directPeers.add(new Peer(id, "direct", name.isBlank() ? "微信好友" : name)));
         var groupPeers = new LinkedHashMap<String, Peer>();
         var departed = new HashSet<String>();
         for (JsonNode group : groups.rows()) {
@@ -118,7 +125,7 @@ class WechatDirectory implements ChannelEndpoint {
             else groupPeers.put(id, new Peer(id, "group", title(group, "微信群聊")));
         }
         departed.forEach(groupPeers::remove);
-        return new Snapshot(List.copyOf(directPeers.values()), contacts.complete() && directHistory.complete(),
+        return new Snapshot(List.copyOf(directPeers), contacts.complete() && directHistory.complete(),
                 List.copyOf(groupPeers.values()), groups.complete(), Set.copyOf(departed));
     }
 
@@ -142,7 +149,7 @@ class WechatDirectory implements ChannelEndpoint {
 
     private static String title(JsonNode item, String fallback) {
         String name = field(item, "displayName");
-        return valid(name, 160) ? name : fallback;
+        return valid(name, 160) && !name.startsWith("wxid_") && !name.endsWith("@chatroom") ? name : fallback;
     }
 
     private record Page(List<JsonNode> rows, boolean complete) {}

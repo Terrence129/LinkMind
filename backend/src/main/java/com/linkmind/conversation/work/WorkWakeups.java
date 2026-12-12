@@ -4,7 +4,7 @@ import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.notice.NoticeMapper;
 import com.linkmind.conversation.notice.NoticeService;
-import com.linkmind.local.LocalAccess;
+import com.linkmind.account.AccountAccess;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -12,14 +12,29 @@ import org.springframework.stereotype.Component;
 
 /** The database is the queue. Each wake-up is consumed in the transaction that records its input. */
 @Component
-record WorkWakeups(ConversationSchema schema, LocalAccess access, WorkMapper work, WorkInbox inbox,
+record WorkWakeups(ConversationSchema schema, AccountAccess access, WorkMapper work, WorkInbox inbox,
                    NoticeMapper notices, ChannelMapper channel, NoticeService instructions) {
     private static final Logger log = LoggerFactory.getLogger(WorkWakeups.class);
+
+    // A restarted local service must not wait for an HTTP request to resume scheduled work.
+    @Scheduled(fixedDelay = 30000)
+    public void initialize() {
+        if (schema.isReady()) return;
+        // Preserve lazy migration for a new installation and for databases belonging to another owner.
+        attempt(() -> {
+            if (work.scheduleTableInstalled() && access.owners().stream().anyMatch(work::hasScheduledWork))
+                schema.ensureReady();
+        });
+    }
 
     @Scheduled(fixedDelay = 2000)
     public void poll() {
         if (!schema.isReady()) return;
-        for (String owner : access.owners()) {
+        var owners = access.owners();
+        if (owners.isEmpty()) return;
+        var runnable = work.runnableOwners(owners);
+        for (String owner : owners) {
+            if (!runnable.contains(owner)) continue;
             for (var alarm : work.due(owner)) attempt(() -> inbox.wake(owner,alarm));
             notices.recover(owner);
             for (var n : notices.active(owner)) {

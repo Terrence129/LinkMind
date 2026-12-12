@@ -31,10 +31,10 @@ public interface ArchiveMapper {
 
     @Insert("""
         INSERT INTO channel_source_change(connection_id,thread_id,message_id,event_cursor)
-        SELECT id,#{thread},#{id},#{cursor} FROM channel_route WHERE owner_id=#{owner}
+        VALUES (#{connection},#{thread},#{id},#{cursor})
         ON CONFLICT(connection_id,thread_id,message_id) DO UPDATE SET event_cursor=excluded.event_cursor
         """)
-    void changed(String owner,String thread,String id,long cursor);
+    void changed(UUID connection,String thread,String id,long cursor);
 
     @Select("""
         SELECT EXISTS (SELECT FROM channel_source_change x
@@ -45,11 +45,11 @@ public interface ArchiveMapper {
     boolean changedSince(UUID binding,long cursor,String items);
 
     @Update("""
-        UPDATE channel_read r SET invalidated=true FROM channel_read_source s,channel_route c
-        WHERE r.operation_id=s.operation_id AND c.id=r.connection_id AND c.owner_id=#{owner}
+        UPDATE channel_read r SET invalidated=true FROM channel_read_source s
+        WHERE r.operation_id=s.operation_id AND r.connection_id=#{connection}
           AND s.thread_id=#{thread} AND (#{id}='' OR s.message_id=#{id})
         """)
-    void invalidate(String owner,String thread,String id);
+    void invalidate(UUID connection,String thread,String id);
 
     @Select("""
         SELECT s.id FROM channel_subscription s JOIN delegated_work w ON w.id=s.work_id
@@ -60,10 +60,10 @@ public interface ArchiveMapper {
 
     @Select("""
         SELECT EXISTS (SELECT FROM channel_thread r JOIN channel_route c ON c.id=r.connection_id
-          WHERE r.owner_id=#{owner} AND (r.history_allowed OR (c.archive_read AND #{entry}<>'EXTERNAL'))
+          WHERE r.owner_id=#{owner} AND r.connection_id=#{connection} AND (r.history_allowed OR (c.archive_read AND #{entry}<>'EXTERNAL'))
             AND (#{entry}='MAIN' OR (#{entry}='EXTERNAL' AND r.conversation_id=#{conversation})
               OR EXISTS (SELECT FROM channel_subscription s JOIN delegated_work w ON w.id=s.work_id
                         WHERE s.conversation_id=r.conversation_id AND w.worker_id=#{conversation})))
         """)
-    boolean available(String owner,String entry,UUID conversation);
+    boolean available(String owner,UUID connection,String entry,UUID conversation);
 }

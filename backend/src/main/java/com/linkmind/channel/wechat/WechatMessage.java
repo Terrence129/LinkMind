@@ -1,13 +1,19 @@
 package com.linkmind.channel.wechat;
 
 import com.linkmind.channel.ChannelInbox;
+import com.linkmind.channel.ChannelMapper.Speech;
+import com.linkmind.channel.ChannelMapper.Trigger;
 import tools.jackson.databind.JsonNode;
 
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.Optional;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 record WechatMessage(String thread, String kind, String title, String id, String sender,
-                     String text, String quote, OffsetDateTime occurredAt, boolean addressed, String serverId, boolean verifiedSender) implements ChannelInbox.Incoming {
+                     String text, String quote, OffsetDateTime occurredAt, Trigger trigger, String serverId,
+                     boolean verifiedSender, String referenceServerId, boolean mentionsOthers, boolean spoken) implements ChannelInbox.Incoming {
     static boolean liveIncoming(JsonNode event) {
         var data = event.path("data");
         return "message.committed".equals(field(event, "kind"))
@@ -16,38 +22,83 @@ record WechatMessage(String thread, String kind, String title, String id, String
 
     static WechatMessage eligible(String ownUsername, String threadId, String messageId,
                                   JsonNode thread, JsonNode message, boolean observe) {
-        boolean addressed=true;
+        return eligible(ownUsername, threadId, messageId, thread, message, observe, ignored -> false, Optional::empty);
+    }
+
+    static WechatMessage eligible(String ownUsername, String threadId, String messageId,
+                                  JsonNode thread, JsonNode message, boolean observe,
+                                  Predicate<String> sentHere, Supplier<Optional<Speech>> continuation) {
         String kind = field(thread, "kind");
         String sender = field(message, "senderId");
         if (!threadId.equals(field(thread, "id")) || !threadId.equals(field(message, "threadId"))
                 || !messageId.equals(field(message, "id")) || !"incoming".equals(field(message, "direction"))
                 || sender.isBlank() || sender.equals(ownUsername) || message.path("recall").isObject()) return null;
+        var quote = message.path("quote");
+        int type = message.path("type").asInt(0);
+        String body = field(message, "body");
+        if (type==34) body=null;
+        else if ((type != 1 && (type != 49 || !quote.isObject())) || !valid(body, 12000)) return null;
+        String visibleQuote = quoteText(quote);
+        Trigger trigger;
+        String reference = null;
+        boolean others = false;
         if ("direct".equals(kind)) {
             if (!threadId.equals(sender)) return null;
+            trigger = Trigger.DIRECT;
         } else if ("group".equals(kind)) {
             var mentions = message.path("mentions");
-            if (!"known".equals(field(mentions, "state")) || !mentions.path("self").isBoolean()
-                    || !mentions.path("self").asBoolean()) {
-                if (!observe) return null;
-                addressed=false;
+            boolean mentioned = "known".equals(field(mentions, "state")) && mentions.path("self").isBoolean()
+                    && mentions.path("self").asBoolean();
+            others = mentions.path("all").asBoolean(false);
+            for (var member : mentions.path("userIds")) {
+                if (!ownUsername.equals(member.asString(""))) others = true;
+            }
+            if (visibleQuote != null && type == 49 && message.path("appMessageType").asInt(0) == 57)
+                reference = ownReference(quote,ownUsername,sentHere);
+            if (mentioned) trigger = Trigger.MENTION;
+            else if (reference != null) trigger = Trigger.QUOTE;
+            else {
+                var prior = type == 1 && !message.hasNonNull("quote") && !others
+                        ? continuation.get().orElse(null) : null;
+                if (prior == null && !observe) return null;
+                trigger = prior == null ? Trigger.OBSERVE : Trigger.FOLLOW_UP;
+                if (prior != null) reference = prior.serverId();
             }
         } else {
             return null;
         }
-        var quote = message.path("quote");
-        int type = message.path("type").asInt(0);
-        String body = field(message, "body");
-        if ((type != 1 && (type != 49 || !quote.isObject())) || !valid(body, 12000)) return null;
-        String quotedText = field(quote, "embeddedText");
-        String visibleQuote = "embedded".equals(field(quote, "state")) && quote.path("type").asInt(0) == 1
-                && valid(quotedText, 4000) && !ChannelInbox.linkCode(quotedText.strip()) ? quotedText : null;
         String title = field(thread, "displayName");
         if (!valid(title, 160)) title = "group".equals(kind) ? "微信群聊" : "微信好友";
-        return new WechatMessage(threadId, kind, title, messageId, sender, body, visibleQuote, occurredAt(message), addressed, field(message,"serverId"), false);
+        return new WechatMessage(threadId, kind, title, messageId, sender, body, visibleQuote, occurredAt(message),
+                trigger, field(message,"serverId"), false, reference, others, type==34);
+    }
+
+    private static String quoteText(JsonNode quote) {
+        int type = quote.path("type").asInt(0);
+        if (type!=1 && !(type==49 && quote.path("appMessageType").asInt(0)==57)) return null;
+        String text = field(quote,"embeddedText");
+        if (!"embedded".equals(field(quote,"state")) || !valid(text,16384) || ChannelInbox.linkCode(text.strip())) return null;
+        return text.codePointCount(0,text.length()) <= 4000 ? text : text.substring(0,text.offsetByCodePoints(0,4000));
+    }
+
+    // Both sender and direction come from the embedded payload. Only a receipt
+    // on this account and in this room establishes our own speech.
+    private static String ownReference(JsonNode quote, String ownUsername, Predicate<String> sentHere) {
+        if (quote.hasNonNull("senderId") && !ownUsername.equals(field(quote,"senderId"))) return null;
+        if (quote.hasNonNull("direction") && !"outgoing".equals(field(quote,"direction"))) return null;
+        String server = field(quote,"serverId");
+        return valid(server,512) && sentHere.test(server) ? server : null;
     }
 
     WechatMessage withVerifiedSender() {
-        return new WechatMessage(thread,kind,title,id,sender,text,quote,occurredAt,addressed,serverId,true);
+        return new WechatMessage(thread,kind,title,id,sender,text,quote,occurredAt,trigger,serverId,true,
+                referenceServerId,mentionsOthers,spoken);
+    }
+
+    WechatMessage transcript(String value) {
+        if (!spoken || !valid(value,20000)) throw new IllegalArgumentException();
+        return new WechatMessage(thread,kind,title,id,sender,value,quote,occurredAt,trigger,serverId,
+                verifiedSender,referenceServerId,mentionsOthers,true);
     }
 
     private static OffsetDateTime occurredAt(JsonNode message) {

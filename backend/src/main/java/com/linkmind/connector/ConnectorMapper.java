@@ -4,6 +4,7 @@ import org.apache.ibatis.annotations.*;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 @Mapper
@@ -21,13 +22,13 @@ public interface ConnectorMapper {
     int savePreference(String owner,String email,UUID revision);
 
     record Account(UUID id, String owner, String name, String account, String endpoint, String auth, String secret,
-                   String spec, String status, long version, String tools, String allowed, String automatic, String error) {}
+                   String spec, String status, long version, String tools, String allowed, String automatic, String error, boolean initialDiscovery) {}
     record Operation(UUID id, String owner, UUID conversation, UUID turn, long cutoff, UUID connection,
                      Long revision, String kind, String payload, String state, String detail, String result,
                      boolean resume, OffsetDateTime created, String lastHash, long tick) {}
 
     String ACCOUNTS = """
-            SELECT id,owner_id,name,account,endpoint,auth,secret,spec,status,version,tools,allowed,automatic,error
+            SELECT id,owner_id,name,account,endpoint,auth,secret,spec,status,version,tools,allowed,automatic,error,initial_discovery
             FROM app_connection WHERE owner_id=#{owner} AND status <> 'DISCONNECTED'
             """;
     String OPS = """
@@ -36,8 +37,8 @@ public interface ConnectorMapper {
             """;
 
     @Insert("""
-            INSERT INTO app_connection(id,owner_id,name,account,endpoint,auth,secret,spec,status)
-            VALUES(#{id},#{owner},#{name},#{account},#{endpoint},#{auth},#{secret},#{spec},'DRAFT')
+            INSERT INTO app_connection(id,owner_id,name,account,endpoint,auth,secret,spec,status,initial_discovery)
+            VALUES(#{id},#{owner},#{name},#{account},#{endpoint},#{auth},#{secret},#{spec},'DRAFT',#{initialDiscovery})
             """)
     void create(Account row);
 
@@ -83,7 +84,7 @@ public interface ConnectorMapper {
 
     @Update("""
             UPDATE app_connection SET version=version+1,status=#{status},tools=#{tools},allowed=#{allowed},
-                automatic=#{automatic},secret=#{secret},error=#{error},spec=CASE WHEN #{status}='DISCONNECTED' THEN NULL ELSE spec END
+                initial_discovery=#{initialDiscovery},automatic=#{automatic},secret=#{secret},error=#{error},spec=CASE WHEN #{status}='DISCONNECTED' THEN NULL ELSE spec END
             WHERE owner_id=#{owner} AND id=#{id} AND version=#{version} AND status<>'DISCONNECTED'
             """)
     int change(Account next);
@@ -101,6 +102,11 @@ public interface ConnectorMapper {
             WHERE conversation_id=#{worker} AND state IN ('PENDING','ACTIVE','RETRYING')
             """)
     void stopForWork(UUID worker);
+
+    // Acquire the insert's FK lock before the connection, matching dispatch order.
+    // KEY SHARE is compatible with sibling proposals, including reads on other accounts.
+    @Select("SELECT id FROM conversation WHERE owner_id=#{owner} AND id=#{conversation} FOR KEY SHARE")
+    Optional<UUID> holdConversation(Operation row);
 
     @Insert("""
             INSERT INTO connector_operation(id,owner_id,conversation_id,source_turn,cutoff,connection_id,revision,kind,payload,state)
@@ -121,9 +127,9 @@ public interface ConnectorMapper {
     @Select(OPS+" AND id=#{id} FOR UPDATE")
     Optional<Operation> lockOperation(String owner, UUID id);
 
-    // EXISTS here can become a semi-join that checks the entire history before filtering.
-    // Keep the full visibility check as a scalar lookup on a single candidate ID.
-    String CURRENT = "(SELECT true FROM connector_current_operation cur WHERE cur.id=o.id LIMIT 1) IS TRUE";
+    // Pin both keys. Otherwise PostgreSQL can check each turn's memory visibility
+    // before joining the requested operation to its actual source turn.
+    String CURRENT = "(SELECT true FROM connector_current_operation cur WHERE cur.id=o.id AND cur.source_turn=o.source_turn LIMIT 1) IS TRUE";
     String PENDING = "state='PENDING' AND " + CURRENT;
 
     @Options(timeout=5)
@@ -181,7 +187,7 @@ public interface ConnectorMapper {
             """)
     int transition(UUID id,String expected,String state,String detail,String result,boolean resume);
 
-    @Select("SELECT EXISTS (SELECT FROM connector_current_operation WHERE id=#{id} AND owner_id=#{owner})")
+    @Select("SELECT EXISTS (SELECT FROM connector_current_operation WHERE id=#{id} AND source_turn=#{turn} AND owner_id=#{owner})")
     boolean current(Operation row);
 
     @Update("UPDATE connector_operation SET receipt_turn=#{turn} WHERE id=#{id}")
@@ -192,6 +198,21 @@ public interface ConnectorMapper {
 
     @Update("UPDATE connector_operation SET resume=false WHERE id=#{id} AND resume")
     int consumed(UUID id);
+
+    String RECOVERABLE = "state IN ('AUTOMATIC','DISPATCHED') AND now()-interval '3 minutes' > changed_at";
+    String DUE = "state IN ('ACTIVE','RETRYING') AND now() >= due_at";
+    String JOB_OWNERS = """
+            <script>
+            SELECT DISTINCT owner_id FROM connector_operation WHERE owner_id IN
+            <foreach collection="owners" item="owner" open="(" separator="," close=")">#{owner}</foreach>
+            AND
+            """;
+
+    @Select(JOB_OWNERS + "(resume OR (" + RECOVERABLE + ") OR (" + DUE + "))</script>")
+    Set<String> runnableOwners(Set<String> owners);
+
+    @Select(JOB_OWNERS + "state='PENDING'</script>")
+    Set<String> pendingOwners(Set<String> owners);
 
     @Options(timeout=5)
     @Update("""
@@ -204,20 +225,20 @@ public interface ConnectorMapper {
             UPDATE connector_operation SET state=CASE WHEN state='AUTOMATIC' THEN 'FAILED' ELSE 'UNKNOWN' END,
                 resume=(state='DISPATCHED'),
                 detail=CASE WHEN state='AUTOMATIC' THEN '派发前中断' ELSE '提交中断，先核对外部记录' END,changed_at=now()
-            WHERE owner_id=#{owner} AND state IN ('AUTOMATIC','DISPATCHED') AND changed_at<now()-interval '3 minutes'
-            """)
+            WHERE owner_id=#{owner} AND
+            """ + RECOVERABLE)
     void recover(String owner);
 
     @Insert("INSERT INTO connector_read VALUES(#{operation},#{connection},#{revision}) ON CONFLICT DO NOTHING")
     void read(UUID operation,UUID connection,long revision);
 
-    @Select(OPS+" AND state IN ('ACTIVE','RETRYING') AND due_at<=now() ORDER BY due_at LIMIT 16")
+    @Select(OPS+" AND "+DUE+" ORDER BY due_at LIMIT 16")
     List<Operation> due(String owner);
 
     @Update("""
             UPDATE connector_operation SET due_at=now()+interval '3 minutes', tick=tick+1
-            WHERE id=#{id} AND tick=#{tick} AND state IN ('ACTIVE','RETRYING') AND due_at<=now()
-            """)
+            WHERE id=#{id} AND tick=#{tick} AND
+            """ + DUE)
     int claim(UUID id,long tick);
 
     @Update("""

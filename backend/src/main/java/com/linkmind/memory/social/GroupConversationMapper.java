@@ -1,7 +1,6 @@
 package com.linkmind.memory.social;
 
 import org.apache.ibatis.annotations.Mapper;
-import org.apache.ibatis.annotations.Param;
 
 import java.util.List;
 import java.util.Optional;
@@ -9,17 +8,15 @@ import java.util.UUID;
 
 @Mapper
 interface GroupConversationMapper {
-    List<HistoryRow> recentReplies(@Param("owner") String owner, @Param("feed") UUID feed,
-                                   @Param("source") UUID source);
+    List<HistoryRow> recentReplies(String owner, UUID feed, UUID source);
 
-    int saveReply(@Param("source") UUID source, @Param("feed") UUID feed, @Param("answer") String answer,
-                  @Param("deps") String deps);
+    int saveReply(UUID source, UUID feed, String answer, String deps);
 
-    Optional<ReplyRow> cachedReply(@Param("source") UUID source, @Param("feed") UUID feed);
+    Optional<ReplyRow> cachedReply(UUID source, UUID feed);
 
-    List<SourceRow> sourceText(@Param("owner") String owner, @Param("feed") UUID feed, @Param("id") UUID id);
+    List<SourceRow> sourceText(String owner, UUID feed, UUID id);
 
-    Optional<FrameRow> frame(@Param("owner") String owner, @Param("feed") UUID feed, @Param("source") UUID source);
+    Optional<FrameRow> frame(String owner, UUID feed, UUID source);
 
     record HistoryRow(String answer, String deps, String speaker) {}
     record ReplyRow(String answer, String deps) {}

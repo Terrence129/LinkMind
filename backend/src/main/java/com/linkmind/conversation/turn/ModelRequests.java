@@ -102,12 +102,19 @@ public class ModelRequests {
         return mapper.listSummaries(work.conversationId(), step.cutoff());
     }
 
+    private boolean lockAccess(Turn work, Step step) {
+        journal.lock(work.conversationId());
+        return mapper.isRunning(work.turnId()) && mapper.toolAccess(work.conversationId()).version() == step.accessVersion();
+    }
+
+    private boolean lockUnsteered(Turn work, Step step) {
+        journal.lock(work.conversationId());
+        return mapper.isRunning(work.turnId()) && journal.steerThrough(work.turnId()) <= step.cutoff();
+    }
+
     @Transactional
     public boolean publishSummary(Turn work, Step step, SummaryRow row, List<Message> sources) {
-        journal.lock(work.conversationId());
-        if (!mapper.isRunning(work.turnId()) || mapper.toolAccess(work.conversationId()).version() != step.accessVersion()) {
-            return false;
-        }
+        if (!lockAccess(work, step)) return false;
         if (!guard.current(work, step.cutoff(), guard.versions(sources), true)) return false;
         mapper.insertSummary(row);
         return true;
@@ -115,20 +122,14 @@ public class ModelRequests {
 
     @Transactional
     public boolean acceptSummary(Turn work, Step step) {
-        journal.lock(work.conversationId());
-        if (!mapper.isRunning(work.turnId()) || mapper.toolAccess(work.conversationId()).version() != step.accessVersion()) {
-            return false;
-        }
+        if (!lockAccess(work, step)) return false;
         mapper.markCallAccepted(work.turnId(), step.number());
         return true;
     }
 
     @Transactional
     public boolean accepted(Turn work, Step step) {
-        journal.lock(work.conversationId());
-        if (!mapper.isRunning(work.turnId()) || journal.steerThrough(work.turnId()) > step.cutoff()) {
-            return false;
-        }
+        if (!lockUnsteered(work, step)) return false;
         acceptInput(work.turnId(), step.number(), step.decision(), json.writeValueAsString(step.inputs().messages()));
         return true;
     }
@@ -143,10 +144,7 @@ public class ModelRequests {
 
     @Transactional
     public boolean acceptedSocket(Turn work, Step step) {
-        journal.lock(work.conversationId());
-        if (!mapper.isRunning(work.turnId()) || mapper.toolAccess(work.conversationId()).version() != step.accessVersion()) {
-            return false;
-        }
+        if (!lockAccess(work, step)) return false;
         acceptInput(work.turnId(), step.number(), step.decision(), json.writeValueAsString(step.inputs().messages()));
         return true;
     }
@@ -214,17 +212,12 @@ public class ModelRequests {
 
     private boolean lockSteerScope(Turn work, Step step) {
         guard.lockToolScope(work);
-        return mapper.isRunning(work.turnId()) && chats.available(work.conversationId()) && guard.callInputsCurrent(work, step)
-                && mapper.toolAccess(work.conversationId()).version() == step.accessVersion()
-                && works.worker(work.conversationId()).map(guard::validGrant).orElse(true);
+        return guard.callInputsCurrent(work, step);
     }
 
     @Transactional
     public boolean delta(Turn work, Step step, String text) {
-        journal.lock(work.conversationId());
-        if (!mapper.isRunning(work.turnId()) || journal.steerThrough(work.turnId()) > step.cutoff()) {
-            return false;
-        }
+        if (!lockUnsteered(work, step)) return false;
         Message assistant = step.assistant();
         mapper.appendMessageText(assistant.id(), text);
         journal.appendEvent(work.turnId(), "delta", new Delta(assistant.id(), assistant.sequence(), text));
@@ -233,10 +226,9 @@ public class ModelRequests {
 
     @Transactional
     public boolean reasoning(Turn work, Step step, String block, String text) {
-        journal.lock(work.conversationId());
-        if (!mapper.isRunning(work.turnId()) || journal.steerThrough(work.turnId()) > step.cutoff()) return false;
+        if (!lockUnsteered(work, step)) return false;
         mapper.appendReasoning(work.turnId(), step.number(), block, text);
-        journal.appendEvent(work.turnId(), "reasoning", new ReasoningPart(work.turnId(), step.number(), block, text, null));
+        journal.appendEvent(work.turnId(), "reasoning", new ReasoningPart(work.conversationId(), work.turnId(), step.number(), block, text, null));
         return true;
     }
 

@@ -1,7 +1,7 @@
 package com.linkmind.memory.dreaming;
 
 import com.linkmind.conversation.ConversationSchema;
-import com.linkmind.local.LocalAccess;
+import com.linkmind.account.AccountAccess;
 import com.linkmind.memory.MemoryService;
 import com.linkmind.memory.dreaming.DreamingJobs.Job;
 import com.linkmind.memory.dreaming.DreamingJobs.Range;
@@ -59,14 +59,14 @@ public class DreamingWorker {
     private boolean organizeFirst;
     private final ObjectMapper json;
     private final ConversationSchema schema;
-    private final LocalAccess access;
+    private final AccountAccess access;
     private final TransactionTemplate tx;
     private final CollaborationRoles roles;
     private final int importReviewSeconds;
     private final AtomicBoolean active = new AtomicBoolean();
 
     public DreamingWorker(DreamingJobs jobs, MemoryService memory, ModelClient client, MemoryOrganizer organizer, ObjectMapper json,
-                          ConversationSchema schema, LocalAccess access, TransactionTemplate tx, CollaborationRoles roles,
+                          ConversationSchema schema, AccountAccess access, TransactionTemplate tx, CollaborationRoles roles,
                           @org.springframework.beans.factory.annotation.Value("${linkmind.memory.import-review-seconds}") int importReviewSeconds) {
         this.jobs = jobs;
         this.memory = memory;

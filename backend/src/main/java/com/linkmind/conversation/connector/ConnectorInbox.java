@@ -17,6 +17,10 @@ import java.util.Optional;
 @Component
 public record ConnectorInbox(TurnJournal journal, InputGuard guard, WorkInbox inbox, SessionService sessions,
                              WorkAccess works, ConversationMapper conversations, ConnectorMapper db) {
+    public boolean ownerActive(Operation op) {
+        return guard.accounts().active(op.owner());
+    }
+
     public boolean current(Operation op) {
         var worker=works.worker(op.conversation());
         worker.ifPresent(w->journal.lock(w.mainId()));

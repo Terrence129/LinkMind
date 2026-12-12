@@ -133,9 +133,10 @@ final class ModelStep {
                 + "Use the user's description of the target. Include only confirmed outcomes; omit internal identifiers and speculation."));
         var ids = new ArrayList<UUID>();
         var visible = new HashSet<>(plan.visibleIds());
+        var content = history.content(step.context());
         for (Message message : step.context()) {
             if (visible.contains(message.id()) && turn.turnId().equals(message.turnId()) && "user".equals(message.role())) {
-                inputs.add(new Input("user",history.withQuote(message)));
+                inputs.add(new Input("user",content.apply(message)));
                 ids.add(message.id());
             }
         }

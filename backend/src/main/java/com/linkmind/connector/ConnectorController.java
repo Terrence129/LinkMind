@@ -2,8 +2,7 @@ package com.linkmind.connector;
 
 import com.linkmind.connector.catalog.AppCatalog;
 import com.linkmind.connector.execution.ConnectorActions;
-import com.linkmind.conversation.ConversationSchema;
-import com.linkmind.local.LocalAccess;
+import com.linkmind.account.AccountAccess;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.*;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -13,18 +12,12 @@ import static com.linkmind.connector.Connections.*;
 
 @RestController
 @RequestMapping("/api/connectors")
-public record ConnectorController(LocalAccess access, ConversationSchema schema, ConnectorMapper db,
+public record ConnectorController(AccountAccess access, ConnectorMapper db,
                                   Connections connections, ConnectorActions actions, AppCatalog catalog,
                                   TransactionTemplate tx) {
-    private String owner(HttpServletRequest request) {
-        String owner=access.requireOwner(request);
-        schema.ensureReady();
-        return owner;
-    }
-
     @PostMapping("/delivery-preference")
     ConnectorMapper.Preference preference(HttpServletRequest req,@RequestBody ConnectorMapper.Preference input) {
-        String user=owner(req);
+        String user=access.requireWorkspace(req);
         String email=input.email()==null ? null : input.email().strip();
         if (email==null || email.length()>254 || (!email.isEmpty() &&
                 !email.matches("[^@\\s,;<>\\p{Cntrl}]+@[^@\\s,;<>\\p{Cntrl}]+")))
@@ -37,13 +30,13 @@ public record ConnectorController(LocalAccess access, ConversationSchema schema,
     @GetMapping("/catalog")
     AppCatalog.Results catalog(HttpServletRequest req,@RequestParam(defaultValue="") String query,
                                @RequestParam(defaultValue="false") boolean remote) {
-        owner(req);
+        access.requireWorkspace(req);
         return catalog.search(query,remote);
     }
 
     @GetMapping({"","/activity"})
     Map<String,?> list(HttpServletRequest req) {
-        String user=owner(req);
+        String user=access.requireWorkspace(req);
         boolean activity=req.getRequestURI().endsWith("/activity");
         return Map.of("connections",activity ? db.identities(user) : connections.list(user),
                 "delivery",activity ? Map.of() : db.preference(user).orElse(new ConnectorMapper.Preference("",null)),
@@ -54,29 +47,29 @@ public record ConnectorController(LocalAccess access, ConversationSchema schema,
 
     @GetMapping("/requests")
     List<ConnectorActions.Request> requests(HttpServletRequest req,@RequestParam(required=false) UUID conversationId) {
-        return actions.requests(owner(req),conversationId);
+        return actions.requests(access.requireWorkspace(req),conversationId);
     }
 
     @GetMapping("/receipts")
     List<UUID> receipts(HttpServletRequest req,@RequestParam UUID conversationId) {
-        return db.receipts(owner(req),conversationId);
+        return db.receipts(access.requireWorkspace(req),conversationId);
     }
 
     @PostMapping("/connect")
     Result add(HttpServletRequest req,@RequestBody Setup setup) {
-        String user=owner(req);
+        String user=access.requireWorkspace(req);
         actions.checkSetup(user,setup);
         return connections.add(user,setup);
     }
 
     @PostMapping("/{id}/probe")
     ProbeResult probe(HttpServletRequest req,@PathVariable UUID id,@RequestBody Probe input) {
-        return connections.probe(owner(req),id,input);
+        return connections.probe(access.requireWorkspace(req),id,input);
     }
 
     @PostMapping("/{id}/{action}")
     Object change(HttpServletRequest req,@PathVariable UUID id,@PathVariable String action,@RequestBody Change change) {
-        String user=owner(req);
+        String user=access.requireWorkspace(req);
         if ("activate".equals(action) && change.requestId()!=null) {
             return tx.execute(status->{
                 actions.lockSetup(user,change.requestId());
@@ -93,13 +86,13 @@ public record ConnectorController(LocalAccess access, ConversationSchema schema,
 
     @PostMapping("/requests/{id}/{action}")
     Map<String,?> decide(HttpServletRequest req,@PathVariable UUID id,@PathVariable String action,@RequestBody Decision body) {
-        var confirmation=actions.decide(owner(req),id,action,body.connectionId(),body.version(),body.confirmationId());
+        var confirmation=actions.decide(access.requireWorkspace(req),id,action,body.connectionId(),body.version(),body.confirmationId());
         return confirmation==null ? Map.of() : Map.of("confirmation",confirmation);
     }
 
     @PostMapping("/watches/{id}/stop")
     Map<String,?> stop(HttpServletRequest req,@PathVariable UUID id) {
-        String user=owner(req);
+        String user=access.requireWorkspace(req);
         tx.executeWithoutResult(s->{
             var op=db.lockOperation(user,id).filter(o->"WATCH".equals(o.kind())).orElseThrow(Connections::missing);
             if (Set.of("ACTIVE","RETRYING").contains(op.state()))
@@ -133,7 +126,7 @@ public record ConnectorController(LocalAccess access, ConversationSchema schema,
     record Grant(String state,String code,String issuer) {}
     @PostMapping("/oauth/callback")
     Map<String,?> authorize(HttpServletRequest req,@RequestBody Grant grant) {
-        connections.complete(owner(req),grant.state(),grant.code(),grant.issuer());
+        connections.complete(access.requireWorkspace(req),grant.state(),grant.code(),grant.issuer());
         return Map.of();
     }
 

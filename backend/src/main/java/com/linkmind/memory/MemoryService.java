@@ -1,8 +1,6 @@
 package com.linkmind.memory;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import com.linkmind.Sha256;
 import java.text.BreakIterator;
 import java.time.DateTimeException;
 import java.time.LocalDate;
@@ -10,7 +8,6 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.ZoneId;
 import org.springframework.beans.factory.annotation.Value;
-import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -118,7 +115,7 @@ public class MemoryService {
         }
         return "Current server date " + now.toLocalDate() + " in " + zone.getId()
                 + ". Current user source timestamps in conversation order: " + json.writeValueAsString(sources)
-                + ". Resolve relative dates against the timestamp of the relevant message. For dated tasks, use the resulting targetPeriod to retrieve the applicable revision. Source timestamps describe when someone spoke; a statement can announce a change effective on a different date.";
+                + ". Resolve relative dates at each message time. Effective dates may differ.";
     }
 
     public List<Map<String,Object>> related(String owner, String query) {
@@ -709,10 +706,7 @@ public class MemoryService {
     private String fingerprint(String tool,JsonNode args) {
         @SuppressWarnings("unchecked") var canonical = new TreeMap<String,Object>(json.convertValue(args,Map.class));
         if (canonical.get("fields") instanceof Map<?,?> fields) canonical.put("fields",new TreeMap<>(fields));
-        try {
-            var data=(tool+"\n"+json.writeValueAsString(canonical)).getBytes(StandardCharsets.UTF_8);
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
-        } catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+        return Sha256.hex(tool+"\n"+json.writeValueAsString(canonical));
     }
     private record Evidence(UUID id,String version,String quote) {}
     private record Period(OffsetDateTime from, OffsetDateTime until) {}

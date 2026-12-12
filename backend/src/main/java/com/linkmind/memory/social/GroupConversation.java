@@ -22,30 +22,16 @@ import static org.springframework.http.HttpStatus.*;
 
 /** A channel turn can read the feed's grants. Its members cannot act as the private memory owner. */
 @Service
-public class GroupConversation {
-    private final GroupConversationMapper mapper;
-    private final MemoryService memory;
-    private final ModelClient models;
-    private final ObjectMapper json;
-    private final TransactionTemplate tx;
-
-    public GroupConversation(GroupConversationMapper mapper, MemoryService memory, ModelClient models,
-                             ObjectMapper json,TransactionTemplate tx) {
-        this.mapper = mapper;
-        this.memory=memory;
-        this.models=models;
-        this.json=json;
-        this.tx=tx;
-    }
-
-    public record Reply(UUID sourceId,String text) {}
+record GroupConversation(GroupConversationMapper mapper, MemoryService memory, ModelClient models,
+                         ObjectMapper json, TransactionTemplate tx) {
+    record Reply(UUID sourceId,String text) {}
     private record Source(String id,String version,String text) {}
     private record Field(UUID item,int revision,String text) {}
     private record Dependencies(List<Source> sources,List<Field> fields) {}
     private record Cached(String answer,Dependencies dependencies) {}
     private record Frame(Source message,String speaker,Choice choice,Settings settings) {}
 
-    public Reply answer(String owner,UUID feed,UUID source) {
+    Reply answer(String owner,UUID feed,UUID source) {
         for (int attempt=0;attempt<3;attempt++) {
             long version=memory.version(owner);
             var frame = frame(owner, feed, source);

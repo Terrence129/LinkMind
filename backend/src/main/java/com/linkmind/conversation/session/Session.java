@@ -1,8 +1,10 @@
 package com.linkmind.conversation.session;
 
+import com.linkmind.Sha256;
 import com.linkmind.conversation.ConversationMapper.QueueItem;
 import com.linkmind.conversation.turn.Turn.ReasoningPart;
 import com.linkmind.conversation.turn.Turn.Snapshot;
+import com.linkmind.conversation.turn.Turn.WebSearch;
 import com.linkmind.conversation.turn.Turn.ToolProgress;
 import com.linkmind.memory.draft.AudienceDraft;
 import com.linkmind.model.ModelCatalog.Choice;
@@ -25,7 +27,11 @@ public record Session(UUID id, String entry, String title, OffsetDateTime update
                              @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
                              String reasoningEffort,
                              @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-                             AudienceDraft.Selection draftSelection) {}
+                             AudienceDraft.Selection draftSelection,
+                             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                             WebSearch webSearch,
+                             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                             UUID voiceClip) {}
     public record QueueChange(QueueAction action, Long version, String text, UUID neighborId, UUID targetTurnId) {}
     public record Receipt(UUID messageId, UUID turnId) {}
     public record Message(UUID id, UUID turnId, long sequence, String role, String text, Integer modelStep, UUID clientMessageId) {
@@ -33,9 +39,19 @@ public record Session(UUID id, String entry, String title, OffsetDateTime update
         public String revision() { return digest(text); }
         public String reference() { return "S" + sequence; }
     }
-    public record History(Session conversation, List<Message> messages, List<Snapshot> turns, List<ToolProgress> tools, boolean archived, Parent parent, List<QueueItem> queue, List<ReasoningPart> reasoning) {}
-    public record Quote(UUID messageId, String revision, int start, int end) {}
-    public record ForkRequest(UUID operationId, UUID messageId, String revision, String provider, String model, String text) {}
+    public record History(Session conversation, List<Message> messages, List<Snapshot> turns, List<ToolProgress> tools,
+                          boolean archived, Parent parent, List<QueueItem> queue, List<ReasoningPart> reasoning,
+                          UUID externalRunningTurn) {}
+    public record Quote(UUID messageId, String revision, int start, int end,
+                        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                        Boolean feedback) {
+        public Quote { if (Boolean.FALSE.equals(feedback)) feedback = null; }
+    }
+    public record ForkRequest(UUID operationId, UUID messageId, String revision, String provider, String model, String text,
+                             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                             String reasoningEffort,
+                             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                             WebSearch webSearch) {}
     public record ForkReceipt(UUID conversationId, UUID turnId) {}
     public record Parent(UUID conversationId, UUID messageId, long cutoff) {}
     public record SearchCursor(OffsetDateTime before, UUID beforeId) {}
@@ -43,11 +59,6 @@ public record Session(UUID id, String entry, String title, OffsetDateTime update
     public record SearchPage(List<Hit> hits, SearchCursor next) {}
 
     public static String digest(String text) {
-        try {
-            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-        } catch (java.security.NoSuchAlgorithmException unavailable) {
-            throw new IllegalStateException(unavailable);
-        }
+        return Sha256.hex(text);
     }
 }

@@ -2,7 +2,6 @@ package com.linkmind.memory.draft;
 
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Insert;
-import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 
 import java.util.List;
@@ -20,14 +19,14 @@ public interface AudienceDirectory {
                 FROM memory_social_feed WHERE owner_id=#{owner} AND active
             ) a WHERE position(lower(#{query}) in lower(label)) > 0 ORDER BY label,id LIMIT 20
             """)
-    List<Audience> find(@Param("owner") String owner, @Param("query") String query);
+    List<Audience> find(String owner, String query);
 
     @Select("""
             SELECT id, label FROM memory_audience WHERE owner_id=#{owner} AND active AND id=#{id}
             UNION ALL SELECT id,coalesce(matter_label,channel_key)||' ('||application||'/'||channel_key||')' AS label
             FROM memory_social_feed WHERE owner_id=#{owner} AND id=#{id} AND active
             """)
-    Optional<Audience> get(@Param("owner") String owner, @Param("id") UUID id);
+    Optional<Audience> get(String owner, UUID id);
 
     @Insert("""
             INSERT INTO memory_draft_selection (message_id,audience_id,source_hash,passage)
@@ -56,5 +55,5 @@ public interface AudienceDirectory {
             ON CONFLICT (owner_id, label) DO UPDATE SET label=excluded.label WHERE memory_audience.active
             RETURNING id, label
             """, affectData = true)
-    Optional<Audience> register(@Param("owner") String owner, @Param("id") UUID id, @Param("label") String label);
+    Optional<Audience> register(String owner, UUID id, String label);
 }

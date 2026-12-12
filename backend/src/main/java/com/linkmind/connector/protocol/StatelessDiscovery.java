@@ -1,10 +1,9 @@
 package com.linkmind.connector.protocol;
 
-import java.nio.charset.StandardCharsets;
-import java.security.*;
+import com.linkmind.Sha256;
+import com.linkmind.connector.protocol.ConnectorTransport.Tool;
 import java.util.*;
 import java.util.concurrent.*;
-import com.linkmind.connector.protocol.ConnectorTransport.Tool;
 
 /** Only stateless directory requests share a flight. Results never contain a session or token. */
 final class StatelessDiscovery {
@@ -16,7 +15,7 @@ final class StatelessDiscovery {
     });
 
     List<Tool> load(String endpoint,String version,String credential,McpSession session) {
-        var key=new Key(endpoint,version,fingerprint(credential));
+        var key=new Key(endpoint,version,credential==null ? "" : Sha256.hex(credential));
         var cached=recent.get(key);
         if (cached!=null && cached.expires()>System.nanoTime()) return cached.tools();
         var result=new CompletableFuture<List<Tool>>();
@@ -45,12 +44,5 @@ final class StatelessDiscovery {
         } finally {
             pending.remove(key,result);
         }
-    }
-
-    private static String fingerprint(String token) {
-        if (token==null) return "";
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
     }
 }

@@ -16,15 +16,8 @@ import static com.linkmind.channel.wechat.WechatMessage.field;
 
 /** Construct a native action from trusted targets, never from a model-provided HTTP path. */
 @Component
-final class WechatDispatch {
+record WechatDispatch(WechatClient client, ObjectMapper json) {
     record Request(String path, ObjectNode body) {}
-    private final WechatClient client;
-    private final ObjectMapper json;
-
-    WechatDispatch(WechatClient client,ObjectMapper json) {
-        this.client=client;
-        this.json=json;
-    }
 
     Request reply(String account, WechatMessage original, String style, String text) {
         var body=json.createObjectNode().put("threadId",original.thread()).put("text",text);
@@ -63,23 +56,26 @@ final class WechatDispatch {
     }
 
     Request prepare(String account, Notice task) {
-        String target=task.threadId();
-        JsonNode options=json.readTree(task.composition());
+        return prepare(account, task.threadId(), task.kind(), task.output(), task.mode().equals("EXACT"),
+                json.readTree(task.composition()));
+    }
+
+    Request prepare(String account, String target, String conversationKind, String text, boolean exact, JsonNode options) {
         String kind=options.path("kind").asString("TEXT");
         String value=field(options,"value");
         JsonNode group=null;
-        if ("group".equals(task.kind())) {
+        if ("group".equals(conversationKind)) {
             group=client.read(account,"/groups/"+segment(target));
             require(target.equals(field(group,"id")) && group.path("isInGroup").isBoolean()
                     && group.get("isInGroup").asBoolean(),"NOT_IN_GROUP");
         } else {
-            require("direct".equals(task.kind()) && WechatMessage.friend(target,
+            require("direct".equals(conversationKind) && WechatMessage.friend(target,
                     client.read(account,"/contacts/"+segment(target))),"NOT_A_FRIEND");
         }
         var body=json.createObjectNode().put("threadId",target);
         switch (kind) {
             case "TEXT" -> {
-                body.put("text",task.output());
+                body.put("text",text);
                 if (options.hasNonNull("replyTo")) {
                     var original=checked(account,target,field(options,"replyTo"),options);
                     require(!field(original,"serverId").isBlank(),"QUOTE_UNAVAILABLE");
@@ -98,7 +94,7 @@ final class WechatDispatch {
                         }
                         names.add(memberName(account,target,id));
                     }
-                    mentions(body,options.get("mentions"),names,all,task.mode().equals("EXACT"));
+                    mentions(body,options.get("mentions"),names,all,exact);
                 }
                 int limit=body.has("quote") ? 16384 : 65536;
                 require(field(body,"text").getBytes(StandardCharsets.UTF_8).length<=limit,"MESSAGE_TOO_LONG");
@@ -114,6 +110,13 @@ final class WechatDispatch {
                 }
                 require(!ids.isEmpty(),"EMPTY_FORWARD");
                 return new Request("/forwards",packet);
+            }
+            case "FAVORITE" -> {
+                var source=options.path("sources").path(0);
+                require(target.equals(field(options,"sourceThread")) && options.path("sources").size()==1,"INVALID_SOURCE");
+                var row=checked(account,target,field(source,"id"),source);
+                require(WechatArchive.actions(row).contains("favorite"),"FAVORITE_UNAVAILABLE");
+                return new Request("/favorites",json.createObjectNode().put("messageId",field(row,"id")));
             }
             case "RECALL" -> {
                 var original=options.path("sources").path(0);
@@ -142,10 +145,14 @@ final class WechatDispatch {
     private JsonNode checked(String account,String thread,String id,JsonNode expected) {
         var row=client.read(account,"/messages/"+segment(id));
         require(!id.isBlank() && id.equals(field(row,"id")) && thread.equals(field(row,"threadId"))
-                && !row.hasNonNull("recall") && (!row.hasNonNull("accountId") || account.equals(field(row,"accountId")))
-                && field(expected,"serverId").equals(field(row,"serverId"))
+                && WechatArchive.usable(row) && (!row.hasNonNull("accountId") || account.equals(field(row,"accountId")))
+                && field(expected,"fingerprint").equals(WechatArchive.fingerprint(row)),"SOURCE_CHANGED");
+        if (expected.has("manual")) {
+            require(WechatArchive.actions(row).contains(field(expected,"manual")),"ACTION_UNAVAILABLE");
+            return row;
+        }
+        require(field(expected,"serverId").equals(field(row,"serverId"))
                 && field(expected,"author").equals(field(row,"senderId"))
-                && field(expected,"fingerprint").equals(WechatArchive.fingerprint(row))
                 && field(row,"body").startsWith(field(expected,"preview")),"SOURCE_CHANGED");
         return row;
     }
@@ -182,6 +189,9 @@ final class WechatDispatch {
 
     JsonNode poll(String account,Notice task) {
         String kind=json.readTree(task.composition()).path("kind").asString("TEXT");
+        if ("VOICE".equals(kind) && task.sendId()!=null) return client.read(account,"/media-jobs/"+segment(task.sendId()));
+        // Favorites have no idempotency lookup. Never POST again after an uncertain response.
+        if ("FAVORITE".equals(kind)) return json.createObjectNode();
         if ("MARK_READ".equals(kind)) return client.read(account,"/threads/"+segment(task.threadId()));
         if (Set.of("COMBINE","FORWARD").contains(kind)) return client.read(account,"/forwards/by-idempotency-key?key="+task.id());
         if ("RECALL".equals(kind)) {
@@ -194,25 +204,39 @@ final class WechatDispatch {
     record Receipt(String state,String sendId,String serverId,String evidence) {}
 
     Receipt result(String account,Notice task,JsonNode response) {
-        var options=json.readTree(task.composition());
+        return result(account, task.threadId(), json.readTree(task.composition()), task.sendId(), response);
+    }
+
+    Receipt result(String account, String target, JsonNode options, String priorSend, JsonNode response) {
         String kind=options.path("kind").asString("TEXT");
         String state=field(response,"state"), id=field(response,"id");
         var unknown=new Receipt("UNKNOWN",null,null,null);
+        if ("VOICE".equals(kind)) return WechatVoiceReceipt.check(client,json,account,target,
+                field(options,"sourceId"),priorSend,response,options.path("evidence"));
         if (response.hasNonNull("accountId") && !account.equals(field(response,"accountId"))) return unknown;
+        if ("FAVORITE".equals(kind)) {
+            String outcome=field(response,"outcome");
+            String result=switch (outcome) {
+                case "applied" -> "ACCEPTED";
+                case "refused" -> "FAILED";
+                default -> "UNKNOWN";
+            };
+            return new Receipt(result,null,null,json.createObjectNode().put("remoteOutcome",outcome).toString());
+        }
         if ("MARK_READ".equals(kind)) {
             // A successful local read projection and a receipt on the phone are separate facts.
-            if (task.threadId().equals(field(response,"threadId")) && "thread".equals(field(response,"readScope"))
+            if (target.equals(field(response,"threadId")) && "thread".equals(field(response,"readScope"))
                     && !field(response,"version").isBlank()) {
                 var proof=json.createObjectNode().put("localRead",true)
                         .put("phoneReceipt",response.path("phoneReceiptSent").asBoolean(false));
                 return new Receipt("ACCEPTED",null,null,proof.toString());
             }
-            boolean confirmed=id.equals(task.threadId()) && response.path("unreadCount").asInt(-1)==0
+            boolean confirmed=id.equals(target) && response.path("unreadCount").asInt(-1)==0
                     && !field(response,"readStateVersion").isBlank()
                     && !field(response,"readStateVersion").equals(field(options,"value"));
             return confirmed ? new Receipt("ACCEPTED",null,null,"{\"localRead\":true}") : unknown;
         }
-        if (id.isBlank() || (task.sendId()!=null && !task.sendId().equals(id))) return unknown;
+        if (id.isBlank() || (priorSend!=null && !priorSend.equals(id))) return unknown;
         if (Set.of("FORWARD","COMBINE","RECALL").contains(kind)) {
             boolean recall="RECALL".equals(kind);
             String expected=recall ? "message_recall" : "message_forward";
@@ -230,14 +254,14 @@ final class WechatDispatch {
             var proof=json.createObjectNode().put("remoteOutcome",field(data,"remoteOutcome"));
             if (recall) {
                 var source=options.path("sources").path(0);
-                if (!task.threadId().equals(field(data,"threadId")) || !field(source,"id").equals(field(data,"messageId"))
+                if (!target.equals(field(data,"threadId")) || !field(source,"id").equals(field(data,"messageId"))
                         || !field(source,"serverId").equals(field(data,"serverId"))) return unknown;
                 if (status.equals("ACCEPTED") && !Set.of("accepted","confirmed").contains(field(data,"remoteOutcome")))
                     status="UNKNOWN";
             } else {
                 var expectedIds=json.createArrayNode();
                 for (var source:options.path("sources")) expectedIds.add(field(source,"id"));
-                if (!task.threadId().equals(field(data,"destination"))
+                if (!target.equals(field(data,"destination"))
                         || !field(options,"sourceThread").equals(field(data,"sourceThreadId"))
                         || !expectedIds.equals(data.path("messageIds"))
                         || !("COMBINE".equals(kind) ? "combine" : "separate").equals(field(data,"mode"))) return unknown;
@@ -257,11 +281,11 @@ final class WechatDispatch {
             }
             return new Receipt(status,id,null,proof.toString());
         }
-        if (task.threadId().equals(field(response,"threadId"))) {
-            response=json.createObjectNode().put("id",id).put("destination",task.threadId())
-                    .put("state",state.equals("running") ? "submitting" : state).put("serverId",field(response,"serverMessageId"));
+        if (target.equals(field(response,"threadId"))) {
+            response=json.createObjectNode().put("id",id).put("destination",target)
+                    .put("accountId",field(response,"accountId")).put("state",state.equals("running") ? "submitting" : state).put("serverId",field(response,"serverMessageId"));
         }
-        var send=WechatChannel.receiptFor(task.threadId(),response);
+        var send=WechatChannel.receiptFor(account,target,priorSend,response);
         return new Receipt(send.state(),send.sendId(),send.serverId(),null);
     }
 

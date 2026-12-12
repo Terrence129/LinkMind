@@ -66,10 +66,18 @@ public class ToolExecution {
     @Transactional
     public Dispatch authorizeTool(Turn work, Step step, String callId, Definition definition, boolean write,
                                       boolean validArguments, String budgetStop) {
+        return authorizeTool(work, step, callId, definition, write, validArguments, budgetStop, null);
+    }
+
+    /** Check provider grants under their resource lock before locking the session. */
+    @Transactional
+    public Dispatch authorizeTool(Turn work, Step step, String callId, Definition definition, boolean write,
+                                  boolean validArguments, String budgetStop, java.util.function.BooleanSupplier authorized) {
+        boolean granted = authorized == null || authorized.getAsBoolean();
         guard.lockToolScope(work);
         ToolRow row = mapper.findTool(work.turnId(), callId).orElseThrow();
         String denial = guard.toolDenial(work, step, row, budgetStop, write);
-        if (!mapper.toolAccess(work.conversationId()).allowed()) denial = "TOOL_ACCESS_CHANGED";
+        if (!granted || (authorized == null && !mapper.toolAccess(work.conversationId()).allowed())) denial = "TOOL_ACCESS_CHANGED";
         if (denial == null && (!row.tool().equals(definition.name()) || !step.definitions().contains(definition))) denial = "TOOL_NOT_DECLARED";
         if (!"PROPOSED".equals(row.state()))
             return new Dispatch(denial == null ? journal.progress(row) : redacted(row, denial), false);
@@ -84,11 +92,17 @@ public class ToolExecution {
 
     @Transactional
     public ToolProgress settleTool(Turn work, String callId, Outcome outcome) {
+        return settleTool(work, callId, outcome, null);
+    }
+
+    @Transactional
+    public ToolProgress settleTool(Turn work, String callId, Outcome outcome, java.util.function.BooleanSupplier authorized) {
+        boolean granted = authorized != null && authorized.getAsBoolean();
         journal.lock(work.conversationId());
         ToolRow row = mapper.findTool(work.turnId(), callId).orElseThrow();
         ToolProgress result = journal.settle(row, outcome);
         var access = mapper.toolAccess(work.conversationId());
-        return access.allowed() && access.version() == row.accessVersion() ? result : redacted(row, "TOOL_ACCESS_CHANGED");
+        return (authorized == null ? access.allowed() : granted) && access.version() == row.accessVersion() ? result : redacted(row, "TOOL_ACCESS_CHANGED");
     }
 
     @Transactional

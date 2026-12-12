@@ -4,7 +4,7 @@ import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.turn.TurnQueue;
-import com.linkmind.local.LocalAccess;
+import com.linkmind.account.AccountAccess;
 import com.linkmind.model.ModelClient;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -30,16 +30,16 @@ public class ConversationScheduler {
     private final UUID worker = UUID.randomUUID();
     private final boolean cleanup;
     private final UUID cleanupScope;
-    private final Semaphore slots = new Semaphore(8);
+    private final Semaphore slots = new Semaphore(TurnQueue.CAPACITY);
     private final ConversationSchema schema;
     private final TurnJournal journal;
     private final TurnQueue queue;
     private final ModelClient model;
     private final ConversationExecutor loop;
-    private final Set<String> owners;
+    private final AccountAccess access;
 
     public ConversationScheduler(ConversationSchema schema, TurnJournal journal, TurnQueue queue, ModelClient model,
-                                ConversationExecutor loop, LocalAccess access,
+                                ConversationExecutor loop, AccountAccess access,
                                 @Value("${linkmind.events.cleanup}") boolean cleanup,
                                 @Value("${linkmind.events.cleanup-scope}") String cleanupScope) {
         this.loop = loop;
@@ -49,19 +49,18 @@ public class ConversationScheduler {
         this.journal = journal;
         this.queue = queue;
         this.model = model;
-        this.owners = access.owners();
+        this.access = access;
     }
 
     @Scheduled(fixedDelay = 150)
     void poll() {
-        if (owners.isEmpty() || !schema.isReady()) {
-            return;
-        }
+        if (!schema.isReady()) return;
+        Set<String> owners = access.owners();
+        if (owners.isEmpty()) return;
         while (slots.tryAcquire()) {
             Optional<Turn> job;
             try {
-                // Keep the final execution slot available for foreground chat.
-                job = queue.claim(owners, worker, slots.availablePermits() > 0);
+                job = queue.claim(owners, worker);
             } catch (RuntimeException failure) {
                 slots.release();
                 log.debug("Session queue temporarily unavailable ({})", failure.getClass().getSimpleName());
@@ -99,11 +98,13 @@ public class ConversationScheduler {
 
     @Scheduled(fixedDelay = 350)
     void maintainWorkers() {
-        if (owners.isEmpty() || !schema.isReady()) return;
+        if (!schema.isReady()) return;
+        Set<String> owners = access.owners();
         for (Turn turn : active.values()) {
-            if (!queue.renew(turn, worker)) model.cancel(turn.turnId());
+            if (!owners.contains(turn.owner()) || !queue.renew(turn, worker)) model.cancel(turn.turnId());
             else model.steer(turn.turnId(), journal.steerThrough(turn.turnId()));
         }
+        if (owners.isEmpty()) return;
         for (int batch = 0; batch < 10 && queue.interruptOrphan(owners); batch++) {
             // Each orphan is reconciled in its own transaction.
         }

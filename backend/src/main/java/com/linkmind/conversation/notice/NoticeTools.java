@@ -35,17 +35,15 @@ public final class NoticeTools implements LocalReadTool {
         this.works = works;
         this.json = json;
         this.capabilities=capabilities;
-        directory = new Definition("find_conversations",
-                "Find available contacts and groups by display name and check recent notice results. Empty query browses. Disambiguate names before proposing.",
-                json.readTree("""
-                    {"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer","minimum":0}},
-                     "required":["query","offset"],"additionalProperties":false}
-                    """), 1);
+        directory = LocalReadTool.search("find_conversations",
+                "Find available contacts and groups by display name and check recent notice results. Empty query browses. Each target belongs to its listed application. Match both the application and the conversation. Disambiguate names before proposing.",
+                false);
         propose = new Definition(PROPOSE, """
                 Use target UUID from find_conversations to delegate a direct or group message to its own conversation.
                 replyTo is a native message id from read_channel in that thread this turn, or null. mentions is an array
                 of verified group member ids (["*"] for everyone, [] for none). Native mentions are added by the adapter.
-                review=true asks the owner to approve before delivery. Use DRAFT for draft-only, not a pending send.
+                Use review=false for a requested send unless the owner asks to review it. The server enforces grants.
+                Use DRAFT for draft-only, not a pending send.
                 Include only facts and constraints intended for this audience. Never copy private reasons.
                 SEND asks for local phrasing, EXACT supplies the user's literal text, DRAFT and ASSESS cannot send.
                 The server decides whether a standing grant covers this. Do not present a proposal as a delivery.
@@ -57,14 +55,17 @@ public final class NoticeTools implements LocalReadTool {
                     "required":["target","mode","material","replyTo","mentions","review"],"additionalProperties":false}
                     """), 2);
         action = new Definition(ACTION, """
-                Request owner review of a non-text operation on a target from find_conversations. Never executes without review.
-                FORWARD or COMBINE: sourceThread and ordered messageIds previously read this turn. RECALL: one own outgoing message.
+                Propose an operation on a target from find_conversations. On a private owner request the server can
+                execute FORWARD, COMBINE or FAVORITE under a standing grant. Other actions need review.
+                Use only messageIds from a read_channel result this turn. FORWARD or COMBINE: sourceThread and ordered
+                messageIds. FAVORITE: save one message to the account's favorites, target the source conversation.
+                RECALL: one own outgoing message. A proposal or pending delivery does not mean success.
                 MARK_READ: value is the observed readStateVersion. SHARE: value is a public URL, title is the title.
                 CONTACT: contact ID. IMAGE, VOICE, FILE and VIDEO: value is an attachment ID from an owner upload.
                 STICKER: saved sticker ID. Use null and [] for unused fields. Never generate references or use paths.
                 """,json.readTree("""
                     {"type":"object","additionalProperties":false,"properties":{"target":{"type":"string"},
-                    "kind":{"type":"string","enum":["FORWARD","COMBINE","RECALL","MARK_READ","SHARE","CONTACT","IMAGE","VOICE","FILE","VIDEO","STICKER"]},
+                    "kind":{"type":"string","enum":["FORWARD","COMBINE","FAVORITE","RECALL","MARK_READ","SHARE","CONTACT","IMAGE","VOICE","FILE","VIDEO","STICKER"]},
                     "sourceThread":{"type":["string","null"]},"messageIds":{"type":"array","items":{"type":"string"}},
                     "value":{"type":["string","null"]},"title":{"type":["string","null"]}},
                     "required":["target","kind","sourceThread","messageIds","value","title"]}
@@ -83,12 +84,12 @@ public final class NoticeTools implements LocalReadTool {
         return new LocalTool() {
             public Definition definition() { return operation ? action : propose; }
             public boolean available(Scope scope) {
-                return NoticeTools.this.available(scope) && (!operation || "MAIN".equals(scope.entry()))
-                        && channel.connection(scope.owner()).filter(c -> operation ? capabilities.hasActions(c.application())
-                            : capabilities.supports(c.application(),"TEXT")).isPresent()
-                        && channel.permissions(scope.owner()).filter(ChannelMapper.Permissions::canInitiate).isPresent();
+                return ("MAIN".equals(scope.entry()) || !operation && "WORKER".equals(scope.entry()))
+                        && channel.connections(scope.owner()).stream().anyMatch(c -> c.enabled()
+                            && (operation ? capabilities.hasActions(c.application()) : capabilities.supports(c.application(),"TEXT"))
+                            && channel.permissions(scope.owner(),c.id()).filter(ChannelMapper.Permissions::canInitiate).isPresent());
             }
-            public void lockResource(String owner) { channel.lockConnection(owner); }
+            public void lockResource(String owner) { channel.lockConnections(owner); }
             public Outcome execute(Scope scope, Turn work, int step, UUID id, JsonNode args) {
                 return propose(work, step, id, args, operation);
             }
@@ -97,9 +98,9 @@ public final class NoticeTools implements LocalReadTool {
 
     public boolean available(Scope scope) {
         return ("MAIN".equals(scope.entry()) || "WORKER".equals(scope.entry()))
-                && channel.connection(scope.owner()).filter(c -> c.enabled() && (capabilities.supports(c.application(),"TEXT")
-                    || capabilities.hasActions(c.application()) || channel.permissions(scope.owner()).filter(ChannelMapper.Permissions::archiveRead).isPresent()
-                    || channel.overrides(scope.owner()).stream().anyMatch(ChannelMapper.Access::history))).isPresent();
+                && channel.connections(scope.owner()).stream().anyMatch(c -> c.enabled() && (capabilities.supports(c.application(),"TEXT")
+                    || capabilities.hasActions(c.application()) || channel.permissions(scope.owner(),c.id()).filter(ChannelMapper.Permissions::archiveRead).isPresent()
+                    || channel.overrides(scope.owner(),c.id()).stream().anyMatch(ChannelMapper.Access::history)));
     }
 
     private Optional<ChannelMapper.Watch> grant(WorkAccess.Item item, UUID target) {
@@ -108,33 +109,40 @@ public final class NoticeTools implements LocalReadTool {
 
     public Optional<JsonNode> read(Scope scope, JsonNode args) {
         var offset = args.path("offset");
-        if (!args.isObject() || args.size()!=2 || !args.path("query").isString() || !offset.isIntegralNumber()
-                || !offset.canConvertToInt() || offset.asInt()<0 || args.path("query").asString().length()>200) return Optional.empty();
+        if (!LocalReadTool.validSearch(args)) return Optional.empty();
         var worker = works.worker(scope.conversationId());
         var query = args.path("query").asString().toLowerCase(Locale.ROOT);
-        var paired=channel.ownerLink(scope.owner()).map(ChannelMapper.OwnerLink::threadId);
-        var grants=channel.permissions(scope.owner()).orElseThrow();
-        var scoped=channel.overrides(scope.owner()).stream().filter(ChannelMapper.Access::history)
-                .map(ChannelMapper.Access::id).collect(java.util.stream.Collectors.toSet());
-        var groups = channel.threads(scope.owner()).stream()
-                .filter(h -> grants.canInitiate() || grants.archiveRead() || scoped.contains(h.conversationId()))
-                .filter(h -> paired.filter(h.threadId()::equals).isEmpty()
-                && h.title().toLowerCase(Locale.ROOT).contains(query))
-                .filter(h -> worker.isEmpty() || channel.watch(h.conversationId(),worker.get().id()).isPresent())
-                .skip(offset.asInt()).limit(13).toList();
         var result = json.createObjectNode();
-        result.put("application",channel.connection(scope.owner()).orElseThrow().label())
-                .put("directTextEnabled",worker.isEmpty() && grants.directSend() && !channel.privateContinuation(scope.turn().turnId()))
-                .put("accountHistory",worker.isEmpty() && grants.archiveRead());
         var targets = result.putArray("conversations");
-        groups.stream().limit(12).forEach(h -> targets.addObject().put("target", h.conversationId().toString()).put("title", h.title()).put("kind",h.kind()).put("threadId",h.threadId()));
-        if (groups.size()>12) result.put("nextOffset",offset.asLong()+12);
+        var routes=channel.connections(scope.owner()).stream().filter(ChannelMapper.Connection::enabled).toList();
+        boolean personal=worker.isEmpty() && !channel.privateContinuation(scope.turn().turnId());
+        int skip=offset.asInt();
+        outer: for (var c:routes) {
+            var grants=channel.permissions(scope.owner(),c.id()).orElseThrow();
+            var paired=channel.ownerLink(scope.owner(),c.id()).map(ChannelMapper.OwnerLink::threadId);
+            var scoped=channel.overrides(scope.owner(),c.id()).stream().filter(ChannelMapper.Access::history)
+                    .map(ChannelMapper.Access::id).collect(java.util.stream.Collectors.toSet());
+            var flags=json.createObjectNode().put("application",c.label())
+                    .put("directTextEnabled",personal && grants.canInitiate() && grants.directSend())
+                    .put("directForwardAndFavoriteEnabled",personal && grants.directSend() && capabilities.supports(c.application(),"FORWARD"))
+                    .put("accountHistory",worker.isEmpty() && grants.archiveRead());
+            if (routes.size()==1) result.setAll(flags);
+            for (var h:channel.threads(scope.owner(),c.id())) {
+                if (!grants.canInitiate() && !grants.archiveRead() && !scoped.contains(h.conversationId())) continue;
+                if (paired.filter(h.threadId()::equals).isPresent() || !h.title().toLowerCase(Locale.ROOT).contains(query)) continue;
+                if (worker.isPresent() && channel.watch(h.conversationId(),worker.get().id()).isEmpty()) continue;
+                if (skip>0) { skip--; continue; }
+                if (targets.size()==12) { result.put("nextOffset",offset.asLong()+12); break outer; }
+                targets.addObject().put("target",h.conversationId().toString()).put("title",h.title())
+                        .put("kind",h.kind()).put("threadId",h.threadId()).setAll(flags);
+            }
+        }
         var recent = result.putArray("notices");
         notices.list(scope.owner(),worker.map(WorkAccess.Item::mainId).orElse(scope.conversationId())).stream()
                 .filter(n -> n.title().toLowerCase(Locale.ROOT).contains(query))
                 .filter(n -> worker.isEmpty() || (worker.get().id().equals(n.workId()) && grant(worker.get(),n.target()).isPresent()))
                 .limit(6).forEach(n -> recent.addObject().put("id",n.id().toString()).put("title",n.title())
-                        .put("mode",n.mode()).put("state",n.state()).put("result",n.output()).put("serverId",n.serverId()));
+                        .put("application",n.label()).put("mode",n.mode()).put("state",n.state()).put("result",n.output()).put("serverId",n.serverId()));
         return Optional.of(result);
     }
 
@@ -150,15 +158,19 @@ public final class NoticeTools implements LocalReadTool {
         if (!Session.validText(material,2000) || !Set.of("SEND","EXACT","DRAFT","ASSESS").contains(mode)) return invalid();
         var h=destination.get();
         var composition=json.createObjectNode().put("kind",operation ? material : "TEXT");
-        var permissions=channel.permissions(work.owner()).orElseThrow();
-        String application=channel.connection(work.owner()).orElseThrow().application();
+        var route=channel.connection(work.owner(),h.connectionId()).filter(ChannelMapper.Connection::enabled);
+        if (route.isEmpty()) return invalid();
+        var permissions=channel.permissions(work.owner(),h.connectionId()).orElseThrow();
+        String application=route.get().application();
         if (!permissions.canInitiate() || !capabilities.supports(application,operation ? material : "TEXT")) return invalid();
+        boolean direct=permissions.directSend() && "MAIN".equals(works.entry(work.conversationId()))
+                && !channel.privateContinuation(work.turnId()) && notices.personalInput(origin.get());
         if (!operation) {
             if (!Set.of("target","mode","material","mentions","replyTo","review").containsAll(args.propertyNames())) return invalid();
             if (args.hasNonNull("replyTo")) {
                 if (!capabilities.supports(application,"QUOTE")) return invalid();
                 String message=args.path("replyTo").asString("");
-                var proof=notices.evidence(work.turnId(),h.threadId(),message).map(json::readTree);
+                var proof=notices.evidence(work.turnId(),target,h.threadId(),message).map(json::readTree);
                 if (proof.isEmpty() || !proof.get().hasNonNull("serverId")) return invalid();
                 composition.put("replyTo",message).put("serverId",proof.get().get("serverId").asString())
                         .put("author",proof.get().path("senderId").asString(""))
@@ -175,7 +187,7 @@ public final class NoticeTools implements LocalReadTool {
             if (!seen.isEmpty() && !capabilities.supports(application,"MENTION")) return invalid();
             if (seen.contains("*") && (seen.size()!=1 || !capabilities.supports(application,"MENTION_ALL"))) return invalid();
             if (!seen.isEmpty()) composition.set("mentions",json.valueToTree(seen));
-            boolean automatic=permissions.directSend() && !channel.privateContinuation(work.turnId()) && works.entry(work.conversationId()).equals("MAIN")
+            boolean automatic=direct
                     && args.path("review").isBoolean() && !args.get("review").asBoolean()
                     && !seen.contains("*") && Set.of("EXACT","SEND").contains(mode);
             composition.put("auto",automatic);
@@ -184,14 +196,15 @@ public final class NoticeTools implements LocalReadTool {
             var ids=args.path("messageIds");
             if (!ids.isArray() || ids.size()>100) return invalid();
             String value=args.path("value").asString("");
-            if (Set.of("FORWARD","COMBINE","RECALL").contains(material)) {
+            if (Set.of("FORWARD","COMBINE","FAVORITE","RECALL").contains(material)) {
                 String source=args.path("sourceThread").asString("");
-                if (ids.isEmpty() || ("RECALL".equals(material) && (ids.size()!=1 || !source.equals(h.threadId())))) return invalid();
+                if (ids.isEmpty() || (Set.of("FAVORITE","RECALL").contains(material)
+                        && (ids.size()!=1 || !source.equals(h.threadId())))) return invalid();
                 var evidence=composition.putArray("sources");
                 var seen=new HashSet<String>();
                 for (var item:ids) {
                     if (!item.isString() || !seen.add(item.asString())) return invalid();
-                    var proof=notices.evidence(work.turnId(),source,item.asString()).map(json::readTree);
+                    var proof=notices.evidence(work.turnId(),target,source,item.asString()).map(json::readTree);
                     if (proof.isEmpty()) return invalid();
                     var row=proof.get();
                     if ("RECALL".equals(material) && (!"outgoing".equals(row.path("direction").asString(""))
@@ -201,6 +214,7 @@ public final class NoticeTools implements LocalReadTool {
                             .put("author",row.path("senderId").asString("")).put("preview",row.path("body").asString(""));
                 }
                 composition.put("sourceThread",source);
+                composition.put("auto",direct && Set.of("FAVORITE","FORWARD","COMBINE").contains(material));
             } else {
                 if (!Set.of("MARK_READ","SHARE","CONTACT","IMAGE","VOICE","FILE","VIDEO","STICKER").contains(material)
                         || !Session.validText(value,2048) || !ids.isEmpty()) return invalid();
@@ -212,7 +226,7 @@ public final class NoticeTools implements LocalReadTool {
                 if (Set.of("IMAGE","VOICE","FILE","VIDEO").contains(material)) {
                     UUID upload;
                     try { upload=UUID.fromString(value); } catch (IllegalArgumentException malformed) { return invalid(); }
-                    var file=channel.attachment(work.owner(),upload);
+                    var file=channel.attachment(work.owner(),target,upload);
                     if (file.isEmpty()) return invalid();
                     var a=file.get();
                     composition.put("sourceId",a.source()).put("fileName",a.filename())

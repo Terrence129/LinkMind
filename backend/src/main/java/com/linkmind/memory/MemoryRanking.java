@@ -5,15 +5,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /** Combines only owner-scoped, independently verified candidates. No model-generated evidence. */
-final class MemoryRanking {
-    private final ObjectMapper json;
-    private final LocalInference inference;
-
-    MemoryRanking(ObjectMapper json, LocalInference inference) {
-        this.json=json;
-        this.inference=inference;
-    }
-
+record MemoryRanking(ObjectMapper json, LocalInference inference) {
     private record Candidate(String raw,String body,String topic,String title,boolean lexical) {}
 
     List<String> select(String query,List<String> lexical,List<MemoryMapper.Neighbor> semantic,int limit) {

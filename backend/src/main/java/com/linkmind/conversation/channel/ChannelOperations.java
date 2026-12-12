@@ -50,7 +50,7 @@ public class ChannelOperations {
 
     @Transactional
     public ArchiveRequest beginArchive(Turn work,Step step,String callId,JsonNode args,String stop) {
-        channel.lockConnection(work.owner());
+        channel.lockConnections(work.owner());
         guard.lockToolScope(work);
         var row=mapper.findTool(work.turnId(),callId).orElseThrow();
         if (!row.state().equals("PROPOSED")) return new ArchiveRequest(null,journal.progress(row));
@@ -71,7 +71,7 @@ public class ChannelOperations {
     @Transactional
     public ToolProgress finishArchive(Turn work,Step step,String callId,JsonNode args,ArchiveTools.Grant grant,
                                       JsonNode response,String stop) {
-        channel.lockConnection(work.owner());
+        channel.lockConnections(work.owner());
         guard.lockToolScope(work);
         var row=mapper.findTool(work.turnId(),callId).orElseThrow();
         if (!row.state().equals("DISPATCHED")) return journal.progress(row);
@@ -96,7 +96,7 @@ public class ChannelOperations {
     @Transactional
     public ToolProgress decideChannel(Turn work, Step step, String callId, JsonNode args, java.util.function.Supplier<String> stop) {
         // Account lock serializes decisions with switch changes and the dispatch claim.
-        var connection = channel.lockConnection(work.owner());
+        var connection = channel.lockTurn(work.owner(),work.turnId());
         guard.lockToolScope(work);
         var row = mapper.findTool(work.turnId(), callId).orElseThrow();
         if (!"PROPOSED".equals(row.state())) return journal.progress(row);
@@ -108,8 +108,10 @@ public class ChannelOperations {
         if (reason != null) return journal.settle(row, new Outcome("SKIPPED", reason, null));
 
         String text = args.path("text").isString() ? args.path("text").asString() : null;
+        var inbound=internal ? null : channel.turn(work.turnId()).orElseThrow();
         boolean valid = args.isObject() && args.size() == 2 && switch (decision) {
             case "ASK" -> Session.validText(text, 2000);
+            case "REPLY" -> inbound!=null && inbound.requiresDecision() && Session.validText(text,2000);
             case "QUOTE","MENTION","QUOTE_AND_MENTION" -> !internal && Session.validText(text,2000)
                     && channelTools.nativeReply(connection.orElseThrow().application(),decision)
                     && ("QUOTE".equals(decision) || channel.ownedThread(work.owner(),work.conversationId())
@@ -119,15 +121,16 @@ public class ChannelOperations {
         };
         if (!valid) return journal.settle(row, new Outcome("SKIPPED","TOOL_ARGUMENTS",null));
         boolean nativeReply=Set.of("QUOTE","MENTION","QUOTE_AND_MENTION").contains(decision);
-        var inbound=internal ? null : channel.turn(work.turnId()).orElseThrow();
         int changed;
         if (internal) {
             changed = notices.finish(work.turnId(),"ASK".equals(decision) ? "QUESTION" : "SKIPPED",text,null);
         } else {
-            if (nativeReply) text = channelTools.format(connection.orElseThrow().application()).render(text,2000);
+            if (nativeReply || "REPLY".equals(decision))
+                text = channelTools.format(connection.orElseThrow().application()).render(text,2000);
             changed = channel.decide(inbound.id(),nativeReply ? "REPLY" : decision,text);
         }
         if (nativeReply && changed==1) channel.setStyle(inbound.id(),decision);
+        if (!internal && changed==1 && "ASK".equals(decision)) channel.notifyQuestion(inbound.id());
         if (changed == 0) {
             return journal.settle(row, new Outcome("SKIPPED", "EXTERNAL_ALREADY_DECIDED", null));
         }

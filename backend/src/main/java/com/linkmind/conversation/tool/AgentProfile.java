@@ -90,14 +90,17 @@ public final class AgentProfile {
         private final AgentProfile profile = new AgentProfile();
         private final ObjectMapper json;
         private final ChannelMapper channel;
+        private final Definition shared, owner;
 
         Lookup(ObjectMapper json, ChannelMapper channel) {
             this.json = json;
             this.channel = channel;
+            shared = profile.definition(json, false);
+            owner = profile.definition(json, true);
         }
 
-        public Definition definition() { return profile.definition(json, false); }
-        public Definition definition(Scope scope) { return profile.definition(json, scope.webOwner()); }
+        public Definition definition() { return shared; }
+        public Definition definition(Scope scope) { return scope.webOwner() ? owner : shared; }
 
         public boolean available(Scope scope) {
             return switch (scope.entry()) {
@@ -111,15 +114,19 @@ public final class AgentProfile {
                 if ("external_collaboration".equals(receipt.path("section").asString(""))) {
                     var channel = receipt.putObject("channelState").put("entry", scope.entry());
                     if (scope.webOwner()) {
-                        var connection=this.channel.connection(scope.owner()).filter(ChannelMapper.Connection::enabled);
-                        channel.put("channelAutoReplyEnabled",connection.isPresent()
-                                && this.channel.permissions(scope.owner()).filter(ChannelMapper.Permissions::receiveReplies).isPresent());
-                        connection.ifPresent(c -> {
-                            channel.put("application",c.application());
-                            this.channel.permissions(scope.owner()).ifPresent(grant -> channel
+                        var routes=this.channel.connections(scope.owner()).stream().filter(ChannelMapper.Connection::enabled).toList();
+                        var accounts=channel.putArray("accounts");
+                        boolean enabled=false;
+                        for (var c:routes) {
+                            var grant=this.channel.permissions(scope.owner(),c.id()).orElseThrow();
+                            var item=accounts.addObject().put("application",c.application())
                                     .put("accountHistory",grant.archiveRead()).put("media",grant.mediaRead())
-                                    .put("initiate",grant.canInitiate()).put("directSend",grant.directSend()));
-                        });
+                                    .put("initiate",grant.canInitiate()).put("directSend",grant.directSend())
+                                    .put("channelAutoReplyEnabled",grant.receiveReplies());
+                            enabled |= grant.receiveReplies();
+                            if (routes.size()==1) channel.setAll(item);
+                        }
+                        channel.put("channelAutoReplyEnabled",enabled);
                     }
                 }
                 return receipt;

@@ -18,7 +18,7 @@ public interface NoticeMapper {
                    n.mode,n.material,n.state,n.version,n.target_turn,n.output,n.send_id,n.server_id,h.kind,c.application,c.label,
                    CASE WHEN EXISTS(SELECT FROM channel_stale_read x WHERE x.turn_id=n.source_turn)
                      THEN (n.composition-'preview'-'sources')::text ELSE n.composition::text END,n.failure_reason
-            FROM conversation_notice n JOIN channel_thread h ON h.conversation_id=n.target AND h.owner_id=n.owner_id
+            FROM conversation_notice n JOIN channel_thread h ON h.connection_id=n.connection_id AND h.conversation_id=n.target AND h.owner_id=n.owner_id
             JOIN channel_route c ON c.id=n.connection_id
             """;
 
@@ -51,22 +51,31 @@ public interface NoticeMapper {
             JOIN channel_read_source s ON s.operation_id=r.operation_id
             JOIN conversation_tool_call t ON t.operation_id=r.operation_id AND t.state='SUCCEEDED'
             CROSS JOIN LATERAL jsonb_array_elements(coalesce(t.receipt->'items',jsonb_build_array(t.receipt))) msg
-            WHERE r.turn_id=#{turn} AND s.thread_id=#{thread} AND s.message_id=#{message}
+            WHERE r.turn_id=#{turn} AND r.connection_id=(SELECT connection_id FROM channel_thread WHERE conversation_id=#{target})
+              AND s.thread_id=#{thread} AND s.message_id=#{message}
               AND msg->>'id'=s.message_id AND msg->>'threadId'=s.thread_id AND NOT jsonb_exists(msg,'unavailable')
+              AND EXISTS(SELECT FROM conversation_model_call mc WHERE mc.turn_id=r.turn_id
+                        AND mc.accepted_at IS NOT NULL AND jsonb_exists(mc.tool_result_ids,r.operation_id::text))
               AND NOT EXISTS(SELECT FROM channel_stale_read x WHERE x.operation_id=r.operation_id)
             LIMIT 1
             """)
-    Optional<String> evidence(UUID turn,String thread,String message);
+    Optional<String> evidence(UUID turn,UUID target,String thread,String message);
 
     @Select("SELECT EXISTS(SELECT FROM notice_attempt WHERE turn_id=#{turn})")
     boolean internal(UUID turn);
+
+    @Select("""
+            SELECT EXISTS (SELECT FROM conversation_message m WHERE m.id=#{origin} AND m.role='user'
+                AND NOT EXISTS (SELECT FROM delegated_work_message d WHERE d.id=m.client_message_id))
+            """)
+    boolean personalInput(UUID origin);
 
     @Insert("""
             INSERT INTO conversation_notice(id,owner_id,main_id,source_turn,source_message,work_id,watch_id,
                 target,title,account_id,grant_version,main_version,mode,material,state,connection_id,composition)
             SELECT #{id},c.owner_id,m.id,#{turn},#{origin},#{work},#{watch},h.conversation_id,h.title,
                 c.account_id,c.version,m.fixture_tools_version,#{mode},#{material},'REVIEW',c.id,CAST(#{composition} AS jsonb)
-            FROM channel_route c JOIN channel_thread h USING(owner_id)
+            FROM channel_route c JOIN channel_thread h ON h.connection_id=c.id AND h.owner_id=c.owner_id
             JOIN conversation m ON m.owner_id=c.owner_id AND m.entry='MAIN'
             WHERE c.owner_id=#{owner} AND c.enabled AND h.available AND c.can_initiate AND NOT EXISTS (SELECT FROM channel_owner_link l WHERE l.connection_id=c.id AND l.thread_id=h.thread_id)
                 AND m.id=#{main} AND h.conversation_id=#{target}
@@ -81,7 +90,7 @@ public interface NoticeMapper {
             SELECT EXISTS(SELECT FROM conversation_notice n
               JOIN conversation m ON m.id=n.main_id AND m.owner_id=n.owner_id AND m.fixture_tools_version=n.main_version
               JOIN channel_route c ON c.id=n.connection_id AND c.can_initiate AND c.enabled AND c.version=n.grant_version AND c.account_id=n.account_id
-              JOIN channel_thread h ON h.conversation_id=n.target AND h.owner_id=c.owner_id AND h.available AND h.title=n.title
+              JOIN channel_thread h ON h.connection_id=n.connection_id AND h.conversation_id=n.target AND h.owner_id=c.owner_id AND h.available AND h.title=n.title
               JOIN conversation_message src ON src.id=n.source_message AND src.turn_id=n.source_turn
               JOIN conversation_turn t ON t.id=n.source_turn
               LEFT JOIN delegated_work w ON w.id=n.work_id
@@ -121,11 +130,18 @@ public interface NoticeMapper {
     int cancel(UUID id, long version);
 
     @Select(ROW + """
-             WHERE n.owner_id=#{owner} AND n.state IN ('READY','UNKNOWN','DISPATCHED')
+             WHERE n.owner_id=#{owner} AND n.connection_id=#{connection} AND n.state IN ('READY','UNKNOWN','DISPATCHED')
+               AND (n.state<>'READY' OR n.id IN (SELECT operation FROM channel_outbox_head WHERE connection_id=#{connection}))
+               AND (n.state<>'UNKNOWN' OR n.composition->>'kind' IS DISTINCT FROM 'FAVORITE')
                AND (n.checked_at IS NULL OR n.checked_at<now()-interval '5 seconds')
+               AND (n.state<>'UNKNOWN' OR n.composition->>'voiceCheckUntil' IS NULL
+                    OR (n.composition->>'voiceCheckUntil')::timestamptz>now())
              ORDER BY n.checked_at NULLS FIRST,n.created_at LIMIT 12
             """)
-    List<Notice> outbox(String owner);
+    List<Notice> outbox(String owner, UUID connection);
+
+    @Update("UPDATE conversation_notice SET checked_at=now() WHERE id=#{id} AND version=#{version}")
+    int check(UUID id, long version);
 
     @Select("""
             SELECT EXISTS(SELECT FROM conversation_notice n JOIN channel_route c ON c.id=n.connection_id
@@ -133,7 +149,7 @@ public interface NoticeMapper {
               JOIN conversation_message m ON m.id=n.source_message AND m.role='user' AND m.turn_id=t.id
               WHERE n.id=#{id} AND n.version=#{version} AND n.state='REVIEW' AND c.enabled AND c.direct_send
                 AND n.grant_version=c.version AND n.work_id IS NULL AND n.composition->>'auto'='true'
-                AND n.composition->>'kind'='TEXT' AND n.mode IN ('SEND','EXACT')
+                AND n.composition->>'kind' IN ('TEXT','FORWARD','COMBINE','FAVORITE') AND n.mode IN ('SEND','EXACT')
                 AND NOT EXISTS(SELECT FROM channel_event e WHERE e.private_turn_id=n.source_turn)
                 AND NOT EXISTS(SELECT FROM channel_owner_origin o WHERE o.turn_id=n.source_turn)
                 AND NOT EXISTS(SELECT FROM delegated_work_message d WHERE d.id=m.client_message_id))
@@ -153,17 +169,22 @@ public interface NoticeMapper {
     void invalid(UUID id,long version,String reason);
 
     @Update("""
-            UPDATE conversation_notice SET state='DISPATCHED',dispatch_payload=CAST(#{payload} AS jsonb),version=version+1,checked_at=now()
+            UPDATE conversation_notice SET state='DISPATCHED',dispatch_payload=CAST(#{payload} AS jsonb),version=version+1,checked_at=now(),
+              composition=CASE WHEN composition->>'kind'='VOICE'
+                  THEN composition || jsonb_build_object('voiceCheckUntil',now()+interval '2 minutes') ELSE composition END
             WHERE id=#{id} AND version=#{version} AND state='READY'
             """)
     int claim(UUID id, long version,String payload);
 
     @Update("""
-            UPDATE conversation_notice SET state=#{state},checked_at=now(),send_id=coalesce(#{send},send_id),
+            UPDATE conversation_notice SET state=CASE WHEN #{state}='DISPATCHED'
+              AND (composition->>'voiceCheckUntil')::timestamptz<=now() THEN 'UNKNOWN' ELSE #{state} END,
+              checked_at=now(),send_id=coalesce(send_id,#{send}),
               server_id=coalesce(#{server},server_id),version=version+1,
               composition=CASE WHEN CAST(#{evidence} AS jsonb) IS NULL THEN composition
                  ELSE jsonb_set(composition,'{evidence}',CAST(#{evidence} AS jsonb)) END
             WHERE id=#{id} AND state IN ('DISPATCHED','UNKNOWN')
+              AND (send_id IS NULL OR CAST(#{send} AS text) IS NULL OR send_id=#{send})
             """)
     void receipt(UUID id, String state, String send, String server,String evidence);
 

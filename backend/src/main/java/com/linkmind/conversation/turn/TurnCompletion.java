@@ -53,7 +53,7 @@ public class TurnCompletion {
     public StepFinish finish(Turn work, Step step, String reason, JsonNode usage) {
         boolean ownerChannel = channel.ownerIngress(work.turnId());
         boolean external = "EXTERNAL".equals(works.entry(work.conversationId()));
-        var connection = external || ownerChannel ? channel.lockConnection(work.owner()) : Optional.<ChannelMapper.Connection>empty();
+        var connection = external || ownerChannel ? channel.lockTurn(work.owner(),work.turnId()) : Optional.<ChannelMapper.Connection>empty();
         journal.lock(work.conversationId());
         if (!mapper.isRunning(work.turnId())) {
             return StepFinish.STOP;
@@ -112,7 +112,7 @@ public class TurnCompletion {
             if (existing.isPresent()) continue;
             Integer version = step.definitions().stream().filter(d -> d.name().equals(proposal.name()))
                     .map(Definition::version).findFirst().orElse(null);
-            pending.add(new ToolRow(UUID.randomUUID(), work.turnId(), step.number(), index, proposal.id(),
+            pending.add(new ToolRow(work.conversationId(), UUID.randomUUID(), work.turnId(), step.number(), index, proposal.id(),
                     proposal.name(), version, step.accessVersion(), proposal.fingerprint(), "PROPOSED", null, null));
         }
         mapper.finishCall(work.turnId(), step.number(), result.reason(), journal.usage(result));

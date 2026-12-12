@@ -1,7 +1,7 @@
 package com.linkmind.channel;
 
 import com.linkmind.channel.archive.ArchiveMapper;
-import com.linkmind.local.LocalAccess;
+import com.linkmind.account.AccountAccess;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -14,16 +14,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.util.UUID;
 
 @RestController
-final class ChannelSources {
-    private final ArchiveMapper archive;
-    private final LocalAccess access;
-    private final ObjectMapper json;
-
-    ChannelSources(ArchiveMapper archive, LocalAccess access, ObjectMapper json) {
-        this.archive=archive;
-        this.access=access;
-        this.json=json;
-    }
+record ChannelSources(ArchiveMapper archive, AccountAccess access, ObjectMapper json) {
 
     @GetMapping("/api/channel/sources/{id}")
     JsonNode sources(HttpServletRequest request, @PathVariable UUID id) {

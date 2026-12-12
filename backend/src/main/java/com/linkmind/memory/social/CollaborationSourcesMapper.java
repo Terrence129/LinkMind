@@ -10,40 +10,33 @@ import java.util.UUID;
 
 @Mapper
 interface CollaborationSourcesMapper {
-    boolean hasMatter(@Param("owner") String owner, @Param("matter") UUID matter, @Param("label") String label);
+    boolean hasMatter(String owner, UUID matter, String label);
 
-    Optional<UUID> insertFeed(@Param("id") UUID id, @Param("owner") String owner, @Param("app") String app,
-                              @Param("account") String account, @Param("channel") String channel,
-                              @Param("matter") UUID matter, @Param("label") String label, @Param("turn") UUID turn);
+    Optional<UUID> insertFeed(UUID id, String owner, String app, String account, String channel, UUID matter,
+                              String label, UUID turn);
 
-    Optional<UUID> upsertActor(@Param("newActor") UUID newActor, @Param("owner") String owner,
-                               @Param("feed") UUID feed, @Param("speaker") String speaker,
-                               @Param("name") String name);
+    Optional<UUID> upsertActor(UUID newActor, String owner, UUID feed, String speaker, String name);
 
-    boolean hasOriginal(@Param("feed") UUID feed, @Param("origin") UUID origin, @Param("body") String body);
+    boolean hasOriginal(UUID feed, UUID origin, String body);
 
-    Optional<UUID> insertEvent(@Param("newSource") UUID newSource, @Param("feed") UUID feed,
-                               @Param("message") String message, @Param("actor") UUID actor,
-                               @Param("at") OffsetDateTime at, @Param("body") String body,
-                               @Param("origin") UUID origin);
+    Optional<UUID> insertEvent(UUID newSource, UUID feed, String message, UUID actor, OffsetDateTime at,
+                               String body, UUID origin);
 
-    List<UUID> findEvent(@Param("feed") UUID feed, @Param("message") String message, @Param("actor") UUID actor,
-                         @Param("at") OffsetDateTime at, @Param("body") String body, @Param("origin") UUID origin);
+    List<UUID> findEvent(UUID feed, String message, UUID actor, OffsetDateTime at, String body, UUID origin);
 
-    int enqueueObserved(@Param("newSource") UUID newSource, @Param("owner") String owner);
+    int enqueueObserved(UUID newSource, String owner);
 
-    List<UUID> findPeople(@Param("owner") String owner, @Param("a") UUID a, @Param("b") UUID b);
+    List<UUID> findPeople(String owner, UUID a, UUID b);
 
-    boolean hasOtherName(@Param("owner") String owner, @Param("person") UUID person, @Param("name") String name);
+    boolean hasOtherName(String owner, UUID person, String name);
 
-    int link(@Param("owner") String owner, @Param("a") UUID a, @Param("b") UUID b, @Param("person") UUID person,
-             @Param("name") String name);
+    int link(String owner, UUID a, UUID b, UUID person, String name);
 
-    int unlink(@Param("owner") String owner, @Param("a") UUID a);
+    int unlink(String owner, UUID a);
 
-    int recheckRoles(@Param("owner") String owner, @Param("a") UUID a, @Param("b") UUID b);
+    int recheckRoles(String owner, UUID a, UUID b);
 
-    int revokeFeed(@Param("owner") String owner, @Param("feed") UUID feed);
+    int revokeFeed(String owner, UUID feed);
 
     int recheckWithdrawnContext(@Param("owner") String owner);
 

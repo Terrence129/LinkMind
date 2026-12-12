@@ -7,7 +7,10 @@ import com.linkmind.connector.oauth.ConnectorVault;
 import com.linkmind.connector.oauth.ConnectorOAuth;
 import com.linkmind.connector.oauth.ConnectorOAuthMapper;
 import com.linkmind.connector.protocol.ConnectorHttp;
+import com.linkmind.connector.protocol.ConnectorTransport;
 import org.junit.jupiter.api.Test;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
 import java.lang.reflect.Proxy;
@@ -20,6 +23,12 @@ class ConnectorGrantTest {
     private final Map<UUID,Account> rows=new LinkedHashMap<>();
     private final ConnectorMapper mapper=(ConnectorMapper) Proxy.newProxyInstance(
             ConnectorMapper.class.getClassLoader(),new Class<?>[]{ConnectorMapper.class},(proxy,method,args)-> {
+                if (args[0] instanceof Account row && Set.of("create","change").contains(method.getName())) {
+                    assertEquals("user",row.owner());
+                    rows.put(row.id(),row);
+                    return 1;
+                }
+                if ("retire".equals(method.getName())) return 0;
                 if (!"user".equals(args[0])) throw new AssertionError("unexpected owner");
                 return switch (method.getName()) {
                     case "accounts" -> List.copyOf(rows.values());
@@ -29,12 +38,44 @@ class ConnectorGrantTest {
             });
     private final Connections connections=new Connections(mapper,null,null,null,null,null,json,null);
 
+    @Test void firstSuccessfulDiscoveryEnablesAllAndOnlyAutomatesReadsOnce() throws Exception {
+        var http=new ConnectorHttp("");
+        try {
+            var transport=new ConnectorTransport(http,Set.of()) {
+                int attempts;
+                @Override public List<Tool> discover(String endpoint,String token,String spec) {
+                    if (++attempts==1) throw new AuthRequired();
+                    var schema=json.createObjectNode().put("type","object");
+                    return List.of(new Tool("write","",schema,false),new Tool("read","",schema,true));
+                }
+            };
+            var tx=new TransactionTemplate() {
+                @Override public <T> T execute(TransactionCallback<T> action) { return action.doInTransaction(null); }
+            };
+            var service=new Connections(mapper,transport,http,null,null,null,json,tx);
+            var setup=new Connections.Setup(null,"App","team","https://example.org/mcp","NONE",null,null,null);
+            var failed=service.add("user",setup).connection();
+            assertEquals("INVALID",failed.status());
+            var refresh=new Connections.Change(failed.version(),null,null,null,null);
+            var ready=service.change("user",failed.id(),"refresh",refresh).connection();
+            assertEquals("READY",ready.status());
+            assertEquals(List.of("read","write"),ready.allowed());
+            assertEquals(List.of("read"),ready.automatic());
+            assertFalse(rows.get(ready.id()).initialDiscovery());
+            var narrow=new Connections.Change(ready.version(),List.of("read"),List.of(),null,null);
+            service.change("user",ready.id(),"activate",narrow);
+            var refreshed=service.change("user",ready.id(),"refresh",refresh).connection();
+            assertEquals(List.of("read"),refreshed.allowed());
+            assertTrue(refreshed.automatic().isEmpty());
+        } finally { http.close(); }
+    }
+
     private String grant(UUID id,long version,String account,boolean allowed) {
         String tools="""
                 [{"name":"lookup","description":"Find an item","inputSchema":{"type":"object"},"readOnly":true}]
                 """;
         var row=new Account(id,"user","Service",account,"https://example.org/mcp","NONE",null,null,
-                "READY",version,tools,allowed?"[\"lookup\"]":"[]","[]",null);
+                "READY",version,tools,allowed?"[\"lookup\"]":"[]","[]",null,false);
         rows.put(id,row);
         return Connections.key(connections.view(row),0);
     }
@@ -83,7 +124,7 @@ class ConnectorGrantTest {
         grant(id,1,"personal",true);
         var original=rows.get(id);
         rows.put(id,new Account(id,"user","Service","personal",original.endpoint(),"OAUTH","ref",null,
-                "READY",1,original.tools(),original.allowed(),"[]",null));
+                "READY",1,original.tools(),original.allowed(),"[]",null,false));
         var store=(ConnectorOAuthMapper) Proxy.newProxyInstance(ConnectorOAuthMapper.class.getClassLoader(),
                 new Class<?>[]{ConnectorOAuthMapper.class},(proxy,method,args)->{
                     assertEquals("active",method.getName());

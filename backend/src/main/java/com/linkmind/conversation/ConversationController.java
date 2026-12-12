@@ -24,7 +24,7 @@ import com.linkmind.conversation.work.WorkView.WorkCommand;
 import com.linkmind.conversation.work.WorkView.WorkEvent;
 import com.linkmind.conversation.work.WorkView.WorkReply;
 import com.linkmind.conversation.work.WorkView;
-import com.linkmind.local.LocalAccess;
+import com.linkmind.account.AccountAccess;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelCatalog;
 import com.linkmind.model.ModelClient;
@@ -56,15 +56,14 @@ public class ConversationController {
     private final SessionService sessions;
     private final TurnQueue queue;
     private final WorkService assignments;
-    private final ConversationSchema schema;
-    private final LocalAccess access;
+    private final AccountAccess access;
     private final ModelCatalog models;
     private final ObjectMapper json;
     private final RuntimeSettings runtime;
     private final ModelClient modelClient;
     private final String fixtureKey;
 
-    public ConversationController(TurnJournal journal, ConversationHistory history, SessionService sessions, TurnQueue queue, WorkService assignments, ConversationSchema schema, LocalAccess access,
+    public ConversationController(TurnJournal journal, ConversationHistory history, SessionService sessions, TurnQueue queue, WorkService assignments, AccountAccess access,
                                   ModelCatalog models, ObjectMapper json, RuntimeSettings runtime, ModelClient modelClient,
                                   org.springframework.core.env.Environment environment,
                                   @org.springframework.beans.factory.annotation.Value("${linkmind.replay.tool-key}") String fixtureKey) {
@@ -73,7 +72,6 @@ public class ConversationController {
         this.sessions = sessions;
         this.queue = queue;
         this.assignments = assignments;
-        this.schema = schema;
         this.access = access;
         this.models = models;
         this.json = json;
@@ -220,8 +218,9 @@ public class ConversationController {
 
     @GetMapping("/conversations/{id}/work")
     List<WorkView> work(HttpServletRequest request, @PathVariable UUID id,
-                        @RequestParam(defaultValue = "false") boolean openOnly) {
-        return assignments.workItems(owner(request), id, openOnly);
+                        @RequestParam(defaultValue = "false") boolean openOnly,
+                        @RequestParam(defaultValue = "false") boolean pendingOnly) {
+        return assignments.workItems(owner(request), id, openOnly, pendingOnly);
     }
 
     @GetMapping("/work/{id}")
@@ -348,13 +347,7 @@ public class ConversationController {
     }
 
     private String owner(HttpServletRequest request) {
-        String owner = access.requireOwner(request);
-        try {
-            schema.ensureReady();
-        } catch (org.flywaydb.core.api.FlywayException unavailable) {
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "对话数据库暂不可用");
-        }
-        return owner;
+        return access.requireWorkspace(request, "对话数据库暂不可用");
     }
 
     private static void send(OutputStream output, HttpServletResponse response, String value) throws IOException {

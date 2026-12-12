@@ -1,6 +1,7 @@
 package com.linkmind.conversation.channel;
 
 import com.linkmind.channel.ChannelMapper;
+import com.linkmind.channel.ChannelReplies;
 import com.linkmind.channel.ChannelTools;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.context.InputGuard;
@@ -16,7 +17,7 @@ import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.conversation.work.WorkInbox;
 import com.linkmind.conversation.work.WorkView;
-import com.linkmind.model.ModelCatalog.Choice;
+import com.linkmind.conversation.turn.Turn.WebSearch;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -32,6 +33,7 @@ public class ChannelTurns {
     private final ConversationMapper mapper;
     private final ChannelMapper channel;
     private final ChannelTools tools;
+    private final ChannelReplies replies;
     private final NoticeMapper notices;
     private final TurnJournal journal;
     private final SessionService sessions;
@@ -39,7 +41,8 @@ public class ChannelTurns {
     private final WorkInbox inbox;
 
     ChannelTurns(ConversationMapper mapper, ChannelMapper channel, ChannelTools tools, NoticeMapper notices,
-                 TurnJournal journal, SessionService sessions, InputGuard guard, WorkInbox inbox) {
+                 TurnJournal journal, SessionService sessions, InputGuard guard, WorkInbox inbox, ChannelReplies replies) {
+        this.replies = replies;
         this.mapper = mapper;
         this.channel = channel;
         this.tools = tools;
@@ -53,11 +56,11 @@ public class ChannelTurns {
     @Transactional
     public WorkView saveChannelSource(String owner, UUID id, UUID threadId, long version, String replyScope) {
         if (replyScope != null && !Session.validText(replyScope, 4000)) throw workError("请填写不超过 4000 字的事项回复范围");
-        var connection = channel.lockConnection(owner).filter(ChannelMapper.Connection::enabled)
-                .orElseThrow(() -> workConflict("请先在应用连接开启外部会话"));
+        var connection = channel.lockThread(owner,threadId);
+        if (!connection.enabled()) throw workConflict("请先在 Channel 开启外部会话");
         var item = inbox.ownWork(owner, id);
         var thread = channel.ownedThread(owner, threadId).filter(ChannelMapper.Thread::available).orElseThrow(TurnJournal::notFound);
-        if (channel.ownerLink(owner).filter(link -> thread.threadId().equals(link.threadId())).isPresent()) {
+        if (channel.ownerLink(owner,connection.id()).filter(link -> thread.threadId().equals(link.threadId())).isPresent()) {
             throw workError("已配对的私聊用于和私人助手对话，请选择其他会话");
         }
         var previous = channel.watch(threadId,id).orElse(null);
@@ -70,20 +73,20 @@ public class ChannelTurns {
         if (channel.saveWatch(new ChannelMapper.Watch(UUID.randomUUID(), id, threadId, connection.accountId(), replyScope)) != 1) {
             throw workConflict();
         }
-        if (previous == null ? channel.watches(threadId).size()==1 : previous.replyScope()!=null) channel.cancelPending(owner, thread.threadId());
+        if (previous == null ? channel.watches(threadId).size()==1 : previous.replyScope()!=null) channel.cancelPending(thread.connectionId(), thread.threadId());
         return inbox.touchAndView(id);
     }
 
     @Transactional
     public WorkView removeChannelSource(String owner, UUID id, UUID threadId, long version) {
-        channel.lockConnection(owner).orElseThrow(TurnJournal::notFound);
+        channel.lockThread(owner,threadId);
         var item = inbox.ownWork(owner, id);
         var thread = channel.ownedThread(owner, threadId).orElseThrow(TurnJournal::notFound);
         var watch = channel.watch(threadId,id).filter(source -> source.workId().equals(id));
         if (watch.isEmpty()) return inbox.workView(item);
         if (item.version() != version) throw workConflict();
         channel.removeWatch(id, threadId);
-        if (watch.orElseThrow().replyScope()!=null) channel.cancelPending(owner, thread.threadId());
+        if (watch.orElseThrow().replyScope()!=null) channel.cancelPending(thread.connectionId(), thread.threadId());
         return inbox.touchAndView(id);
     }
 
@@ -103,25 +106,27 @@ public class ChannelTurns {
     /** The caller holds the connection lock until it commits the decision or dispatch claim. */
     public boolean channelReplyAllowed(String owner, ChannelMapper.Inbound inbound) {
         return (inbound.workId() == null || inbox.lockOwnedWork(owner, inbound.workId()).filter(ChannelTurns::watching).isPresent())
-                && channel.replyAllowed(inbound.id());
+                && channel.mayReply(inbound);
     }
 
     @Transactional
-    public Receipt queueChannel(String owner, UUID conversation, Choice choice, String text, UUID operation, boolean ownerChat) {
+    public Receipt queueChannel(String owner, UUID connection, UUID conversation, String text, UUID operation, boolean ownerChat) {
+        var route = replies.current(owner,connection);
+        var search = route.search() && (ownerChat || route.participantSearch()) ? WebSearch.AUTO : WebSearch.OFF;
         if (ownerChat) {
             var main = journal.ownedConversation(owner, conversation, true);
             if (!"MAIN".equals(main.entry())) throw notFound();
-            var receipt = sessions.deliver(new Input(conversation, "MAIN", owner, choice, text, operation), Optional.empty());
+            var receipt = sessions.deliver(new Input(conversation, "MAIN", owner, route.choice(), text, operation), route.effort(), search);
             mapper.setDeferred(receipt.turnId());
             return receipt;
         }
         channel.ownedThread(owner, conversation).orElseThrow(TurnJournal::notFound);
         journal.lock(conversation);
-        return sessions.deliver(new Input(conversation, "EXTERNAL", owner, choice, text, operation), Optional.empty());
+        return sessions.deliver(new Input(conversation, "EXTERNAL", owner, route.choice(), text, operation), route.effort(), search);
     }
 
-    public void startOwnerRequest(String owner, Choice choice, UUID groupTurn, UUID event, String text) {
-        var receipt = queueChannel(owner,sessions.main(owner).id(),choice,text,event,true);
+    public void startOwnerRequest(String owner, UUID connection, UUID groupTurn, UUID event, String text) {
+        var receipt = queueChannel(owner,connection,sessions.main(owner).id(),text,event,true);
         if (channel.bindOrigin(groupTurn,receipt.turnId()) != 1 || channel.decide(event,"OWNER",null)!=1)
             throw new IllegalStateException("Owner request changed while locked");
         observeChannelTurn(groupTurn);
@@ -193,13 +198,20 @@ public class ChannelTurns {
         }
         var inbound = channel.turn(work.turnId());
         if (inbound.isEmpty() || connection == null || !connection.enabled()
-                || connection.version() != inbound.get().grantVersion() || inbound.get().decision() != null
+                || !connection.id().equals(inbound.get().connectionId()) || connection.version() != inbound.get().grantVersion() || inbound.get().decision() != null
                 || !channelReplyAllowed(work.owner(), inbound.get())) {
             journal.endTurn(work.turnId(), "CANCELLED", "EXTERNAL_ACCESS_CHANGED");
             return false;
         }
         if (!guard.callInputsCurrent(work, step)) {
             journal.endTurn(work.turnId(), "CANCELLED", "MATERIAL_UNAVAILABLE");
+            return false;
+        }
+        // A possible continuation requires an explicit delivery decision. Never
+        // interpret raw model text as a control signal or publish it to the group.
+        if (inbound.get().requiresDecision()) {
+            channel.decide(inbound.get().id(), "IGNORE", null);
+            journal.endTurn(work.turnId(), "FAILED", "EXTERNAL_REPLY_INVALID");
             return false;
         }
         String text = mapper.listReplies(work.turnId()).stream()

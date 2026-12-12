@@ -1,5 +1,6 @@
 package com.linkmind.agent.tool;
 
+import com.linkmind.Sha256;
 import com.linkmind.conversation.turn.Turn.Proposal;
 import com.linkmind.model.ModelClient.Call;
 import com.linkmind.model.ModelFailure;
@@ -9,11 +10,6 @@ import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.SerializationFeature;
-
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 
 @Component
 public record ToolCallParser(ObjectMapper json) {
@@ -36,15 +32,7 @@ public record ToolCallParser(ObjectMapper json) {
                 ? json.writer().with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
                     .writeValueAsString(json.convertValue(arguments, Object.class))
                 : call.arguments();
-        return new ParsedCall(new Proposal(call.id(), call.name(), sha256(fingerprint)), arguments);
-    }
-
-    private static String sha256(String text) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException(impossible);
-        }
+        return new ParsedCall(new Proposal(call.id(), call.name(), Sha256.hex(fingerprint)), arguments);
     }
 
     public record ParsedCall(Proposal proposal, JsonNode raw) {}

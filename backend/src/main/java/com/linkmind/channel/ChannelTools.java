@@ -27,14 +27,23 @@ public class ChannelTools {
     }
 
     public Definition decision(String application, boolean internal) {
+        return decision(application,internal,false);
+    }
+
+    public Definition decision(String application, boolean internal, boolean requiresDecision) {
         var options = json.createArrayNode();
         var instructions = new StringBuilder();
         options.add("ASK").add("IGNORE");
         instructions.append("""
                 ASK requests a missing decision from the owner. Supply a concise question in text.
                 IGNORE drops the request entirely, with no answer anywhere. Pass null text.
-                An ordinary final answer replies in the current conversation.
                 """);
+        if (requiresDecision) {
+            options.add("REPLY");
+            instructions.append("Call this tool to finish. REPLY sends text to this group. Plain final text is discarded.\n");
+        } else {
+            instructions.append("An ordinary final answer replies in the current conversation.\n");
+        }
         var features=capabilities.get(application);
         if (!internal && features!=null && !features.nativeReplies().isEmpty()) {
             features.nativeReplies().stream().sorted().forEach(options::add);

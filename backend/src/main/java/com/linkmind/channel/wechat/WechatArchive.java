@@ -1,6 +1,11 @@
 package com.linkmind.channel.wechat;
 
 import com.linkmind.channel.ChannelInbox;
+import com.linkmind.channel.ChannelEndpoint;
+import com.linkmind.channel.ChannelEndpoint.Incoming;
+import com.linkmind.channel.ChannelEndpoint.Message;
+import com.linkmind.channel.ChannelEndpoint.Page;
+import com.linkmind.channel.ChannelEndpoint.Preview;
 import com.linkmind.channel.archive.HistoryWindow;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.archive.ChannelArchive;
@@ -10,21 +15,30 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
 import static com.linkmind.channel.wechat.WechatClient.segment;
 import static com.linkmind.channel.wechat.WechatMessage.field;
 
 @Component
-final class WechatArchive implements ChannelArchive {
+final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
     private final WechatClient client;
+    private final WechatAudio audio;
     private final ObjectMapper json;
     private final String owner;
     private final String account;
 
-    WechatArchive(WechatClient client, ObjectMapper json, @Value("${linkmind.wechat.owner}") String owner,
+    WechatArchive(WechatClient client, WechatAudio audio, ObjectMapper json, @Value("${linkmind.wechat.owner}") String owner,
                   @Value("${linkmind.wechat.account}") String account) {
         this.client=client;
+        this.audio=audio;
         this.json=json;
         this.owner=owner;
         this.account=account;
@@ -38,6 +52,258 @@ final class WechatArchive implements ChannelArchive {
         var status=client.read(connection.accountId(),"");
         if (!field(status,"id").equals(connection.accountId()) || !field(status,"ownUsername").equals(connection.ownUsername())
                 || !status.path("authenticated").asBoolean(false)) throw new IllegalArgumentException();
+    }
+
+    @Override public ChannelEndpoint.Picture avatar(ChannelMapper.Connection account, String subject) {
+        verify(account);
+        var image = client.avatar(account.accountId(), subject);
+        verify(account);
+        return image;
+    }
+
+    @Override public ChannelEndpoint.Picture sticker(ChannelMapper.Connection account, ChannelMapper.Thread thread, String message) {
+        verify(account);
+        String id = account.accountId();
+        var original = original(id, thread.threadId(), message);
+        if (original.path("type").asInt(0) != 47) throw new IllegalArgumentException();
+        var media = client.read(id, "/messages/" + segment(message) + "/media");
+        for (var asset : media.path("items")) {
+            if (!id.equals(field(asset, "accountId")) || !message.equals(field(asset, "messageId")))
+                throw new IllegalArgumentException();
+            if (!"available".equals(field(asset, "state")) || !"sticker".equals(field(asset, "kind"))
+                    || !WechatMessage.valid(field(asset, "id"), 8192)) continue;
+            var image = client.sticker(id, field(asset, "id"));
+            verify(account);
+            if (!fingerprint(original).equals(fingerprint(original(id, thread.threadId(), message))))
+                throw new IllegalArgumentException();
+            return image;
+        }
+        throw new IllegalArgumentException();
+    }
+
+    JsonNode original(String account, String thread, String message) {
+        if (!WechatMessage.valid(message, 8192)) throw new IllegalArgumentException();
+        var row = client.read(account, "/messages/" + segment(message));
+        checkAccount(row, account);
+        if (!message.equals(field(row, "id")) || !thread.equals(field(row, "threadId")) || !usable(row))
+            throw new IllegalArgumentException();
+        return row;
+    }
+
+    static boolean usable(JsonNode row) {
+        return !row.hasNonNull("recall") && !credential(row.path("body")) && !credential(row.path("quote"))
+                && !"recalled".equals(field(row.path("quote"), "state"));
+    }
+
+    @Override public ChannelEndpoint.Directory previews(ChannelMapper.Connection account, Set<String> threads) {
+        verify(account);
+        // One recent-thread page, never a history request per friend in the directory.
+        var rows = readPage(account.accountId(), "/threads?limit=200", null);
+        var result = new HashMap<String, Preview>();
+        for (var row : rows.path("items")) {
+            var last = row.path("lastMessage");
+            String body = last.isObject() ? displayText(last, "text") : "";
+            String title = name(row, "displayName");
+            var members = new LinkedHashMap<String, ChannelEndpoint.Face>();
+            if ("group".equals(field(row, "kind"))) {
+                for (var member : row.path("avatarMembers")) {
+                    String id = field(member, "id");
+                    if (WechatMessage.valid(id, 1024)) members.putIfAbsent(id, new ChannelEndpoint.Face(name(member, "displayName"), id));
+                    if (members.size() == 4) break;
+                }
+                if (title.isBlank() && field(row, "id").endsWith("@chatroom")) {
+                    title = String.join("、", members.values().stream().filter(f -> !f.avatar().equals(account.ownUsername()))
+                            .map(ChannelEndpoint.Face::name).filter(n -> !n.isBlank()).limit(3).toList());
+                }
+                String by = senderName(last);
+                if (!by.isBlank() && !body.isBlank()) body = by + " · " + body;
+            }
+            result.put(field(row, "id"), new Preview(body, field(last, "createdAt"), title, List.copyOf(members.values())));
+        }
+        String ownName = "";
+        try {
+            var self = client.read(account.accountId(), "/contacts/" + segment(account.ownUsername()));
+            checkAccount(self, account.accountId());
+            if (account.ownUsername().equals(field(self, "id"))) ownName = name(self, "nickname", "displayName");
+        } catch (WechatClient.Unavailable ignored) { /* The local profile may have no self contact. */ }
+        Incoming incoming;
+        try {
+            incoming = incoming(account, threads, field(rows, "sourceGeneration"));
+        } catch (RuntimeException unavailable) {
+            incoming = null;
+        }
+        verify(account);
+        return new ChannelEndpoint.Directory(ownName, result, incoming);
+    }
+
+    // One local profile, IDs only. Resume large histories over successive inbox polls.
+    private record Profile(UUID connection, String account, String username, Set<String> threads, String generation) {}
+    private record Snapshot(Profile profile, Incoming incoming, String cursor, boolean partialCoverage) {}
+    private Snapshot snapshot;
+
+    private synchronized Incoming incoming(ChannelMapper.Connection account, Set<String> threads, String generation) {
+        if (threads.isEmpty()) return new Incoming(Map.of(), false);
+        var profile = new Profile(account.id(), account.accountId(), account.ownUsername(), threads, generation);
+        var ids = new HashMap<String, Set<String>>();
+        String cursor = null;
+        boolean partial = false;
+        if (!generation.isBlank() && snapshot != null && snapshot.profile().equals(profile)) {
+            if (snapshot.cursor() == null) return snapshot.incoming();
+            cursor = snapshot.cursor();
+            partial = snapshot.partialCoverage();
+            snapshot.incoming().ids().forEach((thread, known) -> ids.put(thread, new HashSet<>(known)));
+        }
+        snapshot = null;
+        for (int page = 0; page < 4; page++) {
+            var data = readPage(account.accountId(), "/messages?limit=200" +
+                    (cursor == null ? "" : "&cursor=" + segment(cursor)), cursor);
+            if (!generation.isBlank() && !generation.equals(field(data, "sourceGeneration"))) {
+                throw new IllegalArgumentException("WeChat history changed during the scan");
+            }
+            partial |= data.path("coverage").path("partial").asBoolean(true);
+            for (var row : data.path("items")) {
+                String thread = field(row, "threadId");
+                String sender = field(row, "senderId");
+                int type = row.path("type").asInt(0);
+                if (!threads.contains(thread) || !"incoming".equals(field(row, "direction"))
+                        || sender.isBlank() || sender.equals(account.ownUsername()) || row.hasNonNull("recall")
+                        || type == 10000 || type == 10002 || ChannelInbox.linkCode(field(row, "body").strip())) continue;
+                String id = field(row, "id");
+                if (WechatMessage.valid(id, 1024)) ids.computeIfAbsent(thread, ignored -> new HashSet<>()).add(id);
+                else partial = true;
+            }
+            cursor = data.hasNonNull("nextCursor") ? field(data, "nextCursor") : null;
+            if (cursor == null) break;
+        }
+        var result = new Incoming(ids, partial || cursor != null);
+        if (!generation.isBlank() && (!partial || cursor != null)) snapshot = new Snapshot(profile, result, cursor, partial);
+        return result;
+    }
+
+    @Override public Page messages(ChannelMapper.Connection account, ChannelMapper.Thread selected, String cursor, String anchor) {
+        verify(account);
+        String thread = selected.threadId();
+        String path = "/threads/" + segment(thread) + "/messages?limit=50";
+        var data = readPage(account.accountId(), path + (cursor == null ? "" : "&cursor=" + segment(cursor)), cursor);
+        var names = "group".equals(selected.kind()) ? memberNames(account, thread) : Map.<String, String>of();
+        var messages = new ArrayList<Message>();
+        for (var row : data.path("items")) messages.add(displayMessage(row, thread, names));
+        Message focused = null;
+        if (anchor != null && messages.stream().noneMatch(m -> anchor.equals(m.id()))) {
+            try {
+                var row = client.read(account.accountId(), "/messages/" + segment(anchor));
+                checkAccount(row, account.accountId());
+                if (!anchor.equals(field(row, "id"))) throw new IllegalArgumentException();
+                focused = displayMessage(row, thread, names);
+            } catch (WechatClient.Unavailable e) {
+                if (e.status != 404) throw e;
+            }
+        }
+        verify(account);
+        return new Page(messages, data.hasNonNull("nextCursor") ? field(data, "nextCursor") : null,
+                data.path("coverage").path("partial").asBoolean(true), focused);
+    }
+
+    // NativeMessage usually carries only senderId. Resolve the active room once, including paged and pinned messages.
+    private record Roster(String account, String username, String room, java.time.Instant until, Map<String, String> names) {}
+    private volatile Roster roster;
+
+    private Map<String, String> memberNames(ChannelMapper.Connection account, String room) {
+        var saved = roster;
+        if (saved != null && saved.account().equals(account.accountId()) && saved.username().equals(account.ownUsername())
+                && saved.room().equals(room) && java.time.Instant.now().isBefore(saved.until())) return saved.names();
+        var result = new HashMap<String, String>();
+        var cursors = new HashSet<String>();
+        String cursor = null;
+        try {
+            do {
+                String path = "/groups/" + segment(room) + "/members?limit=200";
+                var page = readPage(account.accountId(), path + (cursor == null ? "" : "&cursor=" + segment(cursor)), cursor);
+                if (page.hasNonNull("groupId") && !room.equals(field(page, "groupId"))) return Map.of();
+                for (var member : page.path("items")) {
+                    String id = field(member, "id");
+                    if (!WechatMessage.valid(id, 1024) || (member.hasNonNull("username") && !id.equals(field(member, "username")))) continue;
+                    String name = name(member, "displayName", "roomDisplayName", "nickname", "mentionName");
+                    if (!name.isBlank()) result.put(id, name);
+                }
+                cursor = field(page, "nextCursor");
+            } while (!cursor.isBlank() && cursors.add(cursor) && cursors.size() < 5);
+        } catch (WechatClient.Unavailable | IllegalArgumentException ignored) {
+            // Names are optional. Never discard readable history or borrow another group's member list.
+            return result;
+        }
+        roster = new Roster(account.accountId(), account.ownUsername(), room, java.time.Instant.now().plusSeconds(60), Map.copyOf(result));
+        return result;
+    }
+
+    static String name(JsonNode row, String... keys) {
+        for (String key : keys) {
+            String value = field(row, key).strip();
+            if (WechatMessage.valid(value, 160) && !value.equals(field(row, "id")) && !value.startsWith("wxid_")
+                    && !value.endsWith("@chatroom")) return value;
+        }
+        return "";
+    }
+
+    private static String senderName(JsonNode row) {
+        String value = name(row, "senderName");
+        return value.equals(field(row, "senderId")) ? "" : value;
+    }
+
+    private static Message displayMessage(JsonNode row, String thread, Map<String, String> names) {
+        if (!thread.equals(field(row, "threadId")) || field(row, "id").isBlank()) throw new IllegalArgumentException();
+        String sender = field(row, "senderId");
+        boolean hidden = row.hasNonNull("recall") || credential(row.path("body"));
+        var quote = hidden ? null : quote(row.path("quote"), names);
+        var actions = hidden ? Set.<String>of() : actions(row);
+        return new Message(field(row, "id"), field(row, "serverId"), names.getOrDefault(sender, senderName(row)), sender,
+                field(row, "direction"), field(row, "createdAt"), displayText(row, "body"), quote,
+                !hidden && row.path("type").asInt(0) == 47, actions, actions.isEmpty() ? null : fingerprint(row));
+    }
+
+    private static ChannelEndpoint.Quote quote(JsonNode quoted, Map<String, String> names) {
+        if (!quoted.isObject()) return null;
+        String text = switch (field(quoted, "state")) {
+            case "recalled" -> "消息已撤回";
+            case "embedded" -> displayText(quoted, "embeddedText");
+            default -> "原消息不可用";
+        };
+        String sender = names.getOrDefault(field(quoted, "senderId"), senderName(quoted));
+        return new ChannelEndpoint.Quote(field(quoted, "serverId"), sender, field(quoted, "direction"), text);
+    }
+
+    static Set<String> actions(JsonNode row) {
+        int type = row.path("type").asInt(0);
+        int app = row.path("appMessageType").asInt(row.hasNonNull("quote") ? 57 : 0);
+        var actions = new HashSet<String>();
+        if (!field(row, "body").isBlank() && type != 47) actions.add("copy");
+        if (!usable(row) || !Set.of("incoming", "outgoing").contains(field(row, "direction"))) return actions;
+        boolean text = type == 1 && !field(row, "body").isBlank();
+        boolean link = type == 49 && app == 5;
+        boolean common = text || link || type == 3 || type == 43 || type == 48;
+        boolean forward = common || type == 47 || (type == 49 && Set.of(1, 3, 4, 6, 8, 19, 51, 57, 87).contains(app));
+        if (forward) actions.add("forward");
+        if (field(row, "serverId").matches("[1-9][0-9]{0,19}")) {
+            if (common) actions.add("favorite");
+            if ((forward || type == 34) && !field(row, "senderId").isBlank()) actions.add("reply");
+        }
+        return actions;
+    }
+
+    private static String displayText(JsonNode row, String key) {
+        String text = field(row, key);
+        if (row.hasNonNull("recall")) return "消息已撤回";
+        if (ChannelInbox.linkCode(text.strip())) return "配对码已隐藏";
+        if (!text.isBlank()) return text;
+        return switch (row.path("type").asInt(0)) {
+            case 3 -> "[图片]";
+            case 34 -> "[语音]";
+            case 43 -> "[视频]";
+            case 47 -> "[表情包]";
+            case 48 -> "[位置]";
+            case 49 -> row.path("appMessageType").asInt(0) == 6 ? "[文件]" : "[分享消息]";
+            default -> "[暂不支持的消息]";
+        };
     }
 
     @Override public JsonNode fetch(ChannelMapper.Connection connection, Query q) {
@@ -54,7 +320,7 @@ final class WechatArchive implements ChannelArchive {
                 yield filtered ? HistoryWindow.read(json,q,(cursor,limit) -> page(id,q,path,cursor,limit))
                                : page(id,q,path);
             }
-            case MESSAGE,ARTICLE,MEDIA -> detail(id,q);
+            case MESSAGE,ARTICLE,MEDIA -> detail(connection,q);
         };
         verify(connection);
         return result;
@@ -74,14 +340,24 @@ final class WechatArchive implements ChannelArchive {
         return page(account,q,path,q.cursor(),20);
     }
 
-    private ObjectNode page(String account, Query q, String path, String cursor, int limit) {
-        String url=path+"?limit="+limit+(q.search()==null ? "" : "&search="+segment(q.search()))
-                +(cursor==null ? "" : "&cursor="+segment(cursor));
+    private static void checkAccount(JsonNode row, String account) {
+        if (row.hasNonNull("accountId") && !account.equals(field(row,"accountId"))) throw new IllegalArgumentException();
+    }
+
+    private JsonNode readPage(String account, String url, String cursor) {
         var data=client.read(account,url);
         if (!data.path("items").isArray() || !data.has("nextCursor")
                 || (data.hasNonNull("nextCursor") && (!data.get("nextCursor").isString()
                     || field(data,"nextCursor").isBlank() || field(data,"nextCursor").equals(cursor))))
             throw new IllegalArgumentException();
+        for (var row : data.path("items")) checkAccount(row, account);
+        return data;
+    }
+
+    private ObjectNode page(String account, Query q, String path, String cursor, int limit) {
+        String url=path+"?limit="+limit+(q.search()==null ? "" : "&search="+segment(q.search()))
+                +(cursor==null ? "" : "&cursor="+segment(cursor));
+        var data=readPage(account,url,cursor);
         var out=json.createObjectNode();
         if (data.hasNonNull("asOfEventCursor")) out.set("asOfEventCursor",data.get("asOfEventCursor"));
         out.put("partial",data.path("coverage").path("partial").asBoolean(true));
@@ -97,7 +373,6 @@ final class WechatArchive implements ChannelArchive {
         boolean ordered=true;
         out.put("scanned",data.path("items").size());
         for (var row:data.path("items")) {
-            if (row.hasNonNull("accountId") && !account.equals(field(row,"accountId"))) throw new IllegalArgumentException();
             if (q.kind()==Kind.MESSAGES) {
                 if (field(row,"threadId").isBlank() || field(row,"id").isBlank()) {
                     out.put("partial",true);
@@ -135,7 +410,8 @@ final class WechatArchive implements ChannelArchive {
         return out;
     }
 
-    private ObjectNode detail(String account, Query q) {
+    private ObjectNode detail(ChannelMapper.Connection connection, Query q) {
+        String account=connection.accountId();
         var path="/messages/"+segment(q.message());
         var row=client.read(account,path);
         if (!q.message().equals(field(row,"id")) || !q.thread().equals(field(row,"threadId"))
@@ -156,6 +432,21 @@ final class WechatArchive implements ChannelArchive {
                     var text=client.textAsset(account,field(asset,"id"),q.offset());
                     if (!ChannelInbox.linkCode(text.strip())) preview.put("text",text);
                     if (text.length()>=4095) out.put("nextOffset",q.offset()+text.length());
+                }
+                if (row.path("type").asInt(0)==34 && !out.has("transcript") && audio.permitted(connection)) {
+                    try {
+                        var recording=audio.read(account,q.message(),asset);
+                        if (recording!=null) {
+                            var text=audio.hear(connection,recording);
+                            var latest=client.read(account,path);
+                            if (!fingerprint(row).equals(fingerprint(latest)) || latest.hasNonNull("recall"))
+                                throw new IllegalArgumentException();
+                            out.put("transcript",text).put("transcriptSource","ASR");
+                            preview.put("sha256",recording.digest());
+                        }
+                    } catch (org.springframework.web.server.ResponseStatusException unavailable) {
+                        preview.put("transcription","UNAVAILABLE");
+                    }
                 }
                 assets.add(preview);
             }

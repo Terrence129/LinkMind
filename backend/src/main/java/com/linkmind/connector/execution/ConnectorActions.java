@@ -1,5 +1,6 @@
 package com.linkmind.connector.execution;
 
+import com.linkmind.Sha256;
 import com.linkmind.connector.Connections.Target;
 import com.linkmind.connector.Connections;
 import com.linkmind.connector.ConnectorMapper.Operation;
@@ -56,7 +57,7 @@ public class ConnectorActions {
 
     // A pending CALL can contain a sealed continuation, never a model-visible tool result.
     private String context(Operation op) {
-        return "mcp-form/"+op.owner()+"/"+op.connection()+"/"+op.revision()+"/"+op.id()+"/"+digest(op.payload());
+        return "mcp-form/"+op.owner()+"/"+op.connection()+"/"+op.revision()+"/"+op.id()+"/"+Sha256.hex(op.payload());
     }
 
     private McpApproval.Form pendingForm(Operation op) {
@@ -66,7 +67,7 @@ public class ConnectorActions {
 
     private Confirmation confirmation(Operation op) {
         var form=pendingForm(op);
-        return form==null ? null : new Confirmation(digest(op.result()),form.question(),form.message());
+        return form==null ? null : new Confirmation(Sha256.hex(op.result()),form.question(),form.message());
     }
 
     public record Request(UUID id,UUID conversationId,String kind,String name,String reason,String appId,String endpoint,
@@ -172,6 +173,7 @@ public class ConnectorActions {
         var saved=tx.execute(status->{
             check(running.getAsBoolean());
             if (op.connection()!=null) {
+                db.holdConversation(op).orElseThrow(Connections::missing);
                 connections.resolve(op.owner(),p.path("id").asString(),true);
                 if (!auto) {
                     var previous=db.duplicate(op);
@@ -226,7 +228,7 @@ public class ConnectorActions {
         if (action.equals("approve") && op.kind().equals("CALL")) {
             check(db.current(op));
             // Never let a repeated click on the first prompt accept a subsequent server challenge.
-            check(Objects.equals(confirmationId,op.result()==null ? null : digest(op.result())));
+            check(Objects.equals(confirmationId,op.result()==null ? null : Sha256.hex(op.result())));
             var result=invoke(op,()->true,true);
             if ("PENDING".equals(result.state())) return confirmation(result);
             check(Set.of("RETURNED","UNKNOWN","DISPATCHED","FAILED").contains(result.state()));
@@ -280,7 +282,7 @@ public class ConnectorActions {
         try (var permit=reviewed ? null : limits.acquire(a.id(),http.endpoint(a.endpoint()).getHost().toLowerCase(Locale.ROOT))) {
             org.slf4j.LoggerFactory.getLogger(ConnectorActions.class).debug("connector operation={} queueMs={}",
                     op.id(),(System.nanoTime()-start)/1000000);
-            check(running.getAsBoolean() && db.current(op));
+            check(running.getAsBoolean() && db.current(op) && inbox.ownerActive(op));
             var form=pendingForm(op);
             JsonNode response=transport.callScoped(a.endpoint(),connections.credential(a),a.spec(),t.tool(),request(op).arguments(),
                     form==null ? null : form.state(),()->{
@@ -288,7 +290,7 @@ public class ConnectorActions {
                     check(running.getAsBoolean() && inbox.current(op));
                     target(op,true);
                     var fresh=db.lockOperation(op.owner(),op.id()).orElseThrow(Connections::missing);
-                    check(Objects.equals(fresh.result(),op.result()));
+                    check(Objects.equals(fresh.result(),op.result()) && inbox.ownerActive(op));
                     check(db.transition(op.id(),op.state(),"DISPATCHED","已声明派发，等待服务响应",null,false)==1);
                 });
                 sent.set(true);
@@ -354,13 +356,6 @@ public class ConnectorActions {
         });
     }
 
-    private String digest(String input) {
-        try {
-            var hash=java.security.MessageDigest.getInstance("SHA-256");
-            return java.util.HexFormat.of().formatHex(hash.digest(input.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-        } catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
-    }
-
     private String bounded(JsonNode result) {
         String raw=result.toString();
         if (raw.length()<=32000) return raw;
@@ -374,15 +369,20 @@ public class ConnectorActions {
             var t=target(op,false);
             check(t.tool().readOnly());
             var a=t.account();
-            Runnable verify=()->tx.executeWithoutResult(s->{
+            Runnable verify=()->{
                 check(inbox.watching(op));
                 target(op,true);
                 var active=db.lockOperation(op.owner(),op.id()).orElseThrow(Connections::missing);
                 check(active.tick()==tick && Set.of("ACTIVE","RETRYING").contains(active.state()));
+            };
+            // Disabling a user blocks the next request, not a receipt already in flight.
+            Runnable dispatch=()->tx.executeWithoutResult(s->{
+                verify.run();
+                check(inbox.ownerActive(op));
             });
-            verify.run();
-            var result=transport.call(a.endpoint(),connections.credential(a),a.spec(),t.tool(),request(op).arguments(),verify);
-            String hash=digest(result.toString());
+            dispatch.run();
+            var result=transport.call(a.endpoint(),connections.credential(a),a.spec(),t.tool(),request(op).arguments(),dispatch);
+            String hash=Sha256.hex(result.toString());
             tx.executeWithoutResult(s->{
                 verify.run();
                 boolean changed=!hash.equals(op.lastHash());

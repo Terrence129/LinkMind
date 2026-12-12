@@ -1,6 +1,7 @@
 package com.linkmind.persistence;
 
 import com.linkmind.LinkMindApplication;
+import com.linkmind.conversation.ConversationMapper;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -11,6 +12,15 @@ import java.util.ArrayList;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MyBatisBoundaryTest {
+    @Test
+    void mapperArgumentsKeepTheirNames() {
+        for (var method : ConversationMapper.class.getDeclaredMethods()) {
+            for (var parameter : method.getParameters()) {
+                assertTrue(parameter.isNamePresent(), "Compile with -parameters for MyBatis: " + method);
+            }
+        }
+    }
+
     @Test
     void businessClassesUseMappersForDatabaseAccess() throws Exception {
         var classes = Path.of(LinkMindApplication.class.getProtectionDomain().getCodeSource().getLocation().toURI());

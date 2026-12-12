@@ -2,9 +2,8 @@ package com.linkmind.channel.activity;
 
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.connector.execution.ConnectorActions;
-import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.work.WorkInbox;
-import com.linkmind.local.LocalAccess;
+import com.linkmind.account.AccountAccess;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -20,17 +19,15 @@ import java.util.UUID;
 @RestController
 public class ActivityController {
     private static final int PAGE_SIZE = 30;
-    private final LocalAccess access;
-    private final ConversationSchema schema;
+    private final AccountAccess access;
     private final WorkInbox assignments;
     private final ChannelMapper inbox;
     private final ActivityMapper activity;
     private final ConnectorActions connectors;
 
-    ActivityController(LocalAccess access, ConversationSchema schema, WorkInbox assignments,
+    ActivityController(AccountAccess access, WorkInbox assignments,
                        ChannelMapper inbox, ActivityMapper activity, ConnectorActions connectors) {
         this.access = access;
-        this.schema = schema;
         this.assignments = assignments;
         this.inbox = inbox;
         this.activity = activity;
@@ -41,7 +38,7 @@ public class ActivityController {
     Attention attention(HttpServletRequest request) {
         String owner = owner(request);
         return new Attention(assignments.workAttention(owner) + connectors.pendingCount(owner)
-                + (inbox.connection(owner).isPresent() ? inbox.actionableQuestions(owner) + activity.noticeAttention(owner) : 0));
+                + (!inbox.connections(owner).isEmpty() ? inbox.actionableQuestions(owner) + activity.noticeAttention(owner) : 0));
     }
 
     @GetMapping("/api/activity/records")
@@ -51,7 +48,7 @@ public class ActivityController {
                  @RequestParam(required = false) OffsetDateTime before, @RequestParam(required = false) UUID beforeId) {
         String owner = owner(request);
         if ((before == null) != (beforeId == null)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少记录分页位置");
-        boolean configured = inbox.connection(owner).isPresent();
+        boolean configured = !inbox.connections(owner).isEmpty();
         if (pending && !configured) return new Page(List.of(), null);
         var rows = activity.records(owner, app, thread, work, pending, before, beforeId, PAGE_SIZE + 1);
         Cursor next = null;
@@ -66,7 +63,7 @@ public class ActivityController {
     @GetMapping("/api/activity/records/{id}")
     Record entry(HttpServletRequest request, @PathVariable UUID id) {
         String owner = owner(request);
-        return activity.entry(owner, id).map(row -> view(row, inbox.connection(owner).isPresent()))
+        return activity.entry(owner, id).map(row -> view(row, !inbox.connections(owner).isEmpty()))
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "找不到这条活动记录"));
     }
 
@@ -79,23 +76,19 @@ public class ActivityController {
     public static Record view(ActivityMapper.Entry row, boolean configured) {
         return new Record(row.id(), row.turn(), row.text(), row.decision(), row.decisionText(), row.sendState(),
                 row.turnState(), configured && row.replyAllowed() && "ASK".equals(row.decision()), row.receivedAt(),
-                row.application(), row.label(), row.threadId(), row.threadTitle(), row.threadKind(), row.workId(), row.workTitle(),row.reason(),row.retries());
+                row.application(), row.label(), row.threadId(), row.threadTitle(), row.threadKind(), row.workId(), row.workTitle(),row.reason(),row.retries(),
+                row.voiceVerified(),row.voiceTotal());
     }
 
     private String owner(HttpServletRequest request) {
-        String owner = access.requireOwner(request);
-        try {
-            schema.ensureReady();
-        } catch (RuntimeException unavailable) {
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "活动暂不可用");
-        }
-        return owner;
+        return access.requireWorkspace(request, "活动暂不可用");
     }
 
     record Attention(long pending) {}
     public record Record(UUID id, UUID turn, String text, String decision, String decisionText, String sendState,
                   String turnState, boolean canAnswer, OffsetDateTime receivedAt, String application, String label, UUID threadId,
-                  String threadTitle, String threadKind, UUID workId, String workTitle, String reason, int retries) {}
+                  String threadTitle, String threadKind, UUID workId, String workTitle, String reason, int retries,
+                  Integer voiceVerified, Integer voiceTotal) {}
     record Page(List<Record> entries, Cursor next) {}
     record Cursor(OffsetDateTime before, UUID beforeId) {}
     record Filters(List<ActivityMapper.ThreadRef> threads, List<ActivityMapper.WorkRef> work,List<ActivityMapper.App> applications) {}

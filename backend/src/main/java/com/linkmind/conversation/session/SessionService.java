@@ -21,6 +21,7 @@ import com.linkmind.conversation.session.Session.SearchCursor;
 import com.linkmind.conversation.session.Session.SearchPage;
 import com.linkmind.conversation.session.Session.Submission;
 import com.linkmind.conversation.turn.Turn.Snapshot;
+import com.linkmind.conversation.turn.Turn.WebSearch;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.memory.draft.AudienceDraft;
@@ -57,12 +58,14 @@ public class SessionService {
     private final AudienceDraft drafts;
     private final ChannelMapper channel;
     private final TurnJournal journal;
+    private final com.linkmind.voice.VoiceService voices;
     private final List<AgentTool.History> reusable;
 
     SessionService(ConversationMapper mapper, ObjectMapper json, ModelCatalog models,
                    RuntimeSettings runtime, WorkAccess works, ChatHistoryMapper chats,
                    ConversationMemoryMapper dependencies, AudienceDraft drafts, ChannelMapper channel,
-                   TurnJournal journal, List<AgentTool.History> reusable) {
+                   TurnJournal journal, List<AgentTool.History> reusable, com.linkmind.voice.VoiceService voices) {
+        this.voices = voices;
         this.mapper = mapper;
         this.json = json;
         this.models = models;
@@ -110,7 +113,8 @@ public class SessionService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "发送方式与目标轮次或显示位置不匹配");
         }
         Choice choice = new Choice(input.provider(), input.model());
-        String fingerprint = mode == null && input.reasoningEffort() == null && input.draftSelection() == null ? null : digest(json.writeValueAsString(input));
+        String fingerprint = mode == null && input.reasoningEffort() == null && input.draftSelection() == null
+                && input.voiceClip() == null && input.webSearch() == null ? null : digest(json.writeValueAsString(input));
 
         // Use the original submitted payload for explicit deliveries even after queue edits.
         Optional<ExistingMessage> existing = mapper.findSubmittedMessage(id, input.clientMessageId());
@@ -121,8 +125,7 @@ public class SessionService {
                     : original.text().equals(input.text()) && original.provider().equals(choice.provider())
                         && original.model().equals(choice.model())
                         && Objects.equals(original.requiredToolResult(), input.requiredToolResult())
-                        && Objects.equals(chats.quoted(original.messageId()).map(ChatHistoryMapper.Quoted::reference)
-                            .orElse(null), input.quote());
+                        && Objects.equals(chats.reference(original.messageId()), input.quote());
             if (!same) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "此发送标识已用于不同的消息");
             }
@@ -139,11 +142,13 @@ public class SessionService {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "当轮改向请使用正在运行的模型");
         }
 
-        if (steer && channel.ownerIngress(target.id())) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "可从网页停止外部会话。网页发出的新消息会在网页回复");
-        }
+        if (steer) requireWebTarget(target.id());
         if (steer && input.reasoningEffort() != null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "当轮改向沿用运行中的思考强度");
+        }
+        WebSearch webSearch = Objects.requireNonNullElse(input.webSearch(), WebSearch.AUTO);
+        if (steer && input.webSearch() != null && input.webSearch() != target.webSearch()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "当轮改向沿用当前联网设置，切换后请排队或打断发送");
         }
         Settings route = steer ? null : models.settings(choice, input.reasoningEffort());
         if (input.requiredToolResult() != null && !mapper.ownsToolResult(id, input.requiredToolResult())) {
@@ -155,10 +160,12 @@ public class SessionService {
         if (mode == null) {
             destination = mapper.findPendingTail(id)
                     .filter(turn -> turn.provider().equals(choice.provider()) && turn.model().equals(choice.model())
-                            && Objects.equals(turn.reasoningEffort(), input.reasoningEffort()));
+                            && Objects.equals(turn.reasoningEffort(), input.reasoningEffort())
+                            && turn.webSearch() == webSearch && webSearch != WebSearch.SEARCH);
         }
         var submitted = new Input(id, conversation.entry(), owner, choice, input.text(), input.clientMessageId());
-        Message message = append(submitted, destination, () -> route);
+        Message message = append(submitted, destination, webSearch, () -> route);
+        if (input.voiceClip() != null) voices.attach(owner,id,message.id(),input.voiceClip(),input.text());
         UUID turnId = message.turnId();
         long sequence = message.sequence();
         if (mode != null && !steer) mapper.setDeferred(turnId);
@@ -181,20 +188,25 @@ public class SessionService {
         return new Receipt(message.id(), turnId);
     }
 
+    public Receipt deliver(Input input, String effort, WebSearch webSearch) {
+        var message = append(input, Optional.empty(), webSearch, () -> models.settings(input.choice(), effort));
+        return new Receipt(message.id(), message.turnId());
+    }
+
     public Receipt deliver(Input input, Optional<Snapshot> destination) {
-        var message = append(input, destination, () -> models.settings(input.choice(),
+        var message = append(input, destination, null, () -> models.settings(input.choice(),
                 works.worker(input.sessionId()).map(WorkAccess.Item::reasoningEffort).orElse(null)));
         return new Receipt(message.id(), message.turnId());
     }
 
     /** All callers already hold the target session lock. The message and SSE event commit together. */
-    private Message append(Input input, Optional<Snapshot> destination, Supplier<Settings> route) {
+    private Message append(Input input, Optional<Snapshot> destination, WebSearch webSearch, Supplier<Settings> route) {
         UUID id = input.sessionId();
         long sequence = mapper.nextMessageSequence(id);
         Choice choice = input.choice();
         UUID turn = destination.filter(t -> t.provider().equals(choice.provider()) && t.model().equals(choice.model()))
                 .map(Snapshot::id).orElseGet(() -> journal.createTurn(id, input.entry(), sequence, choice,
-                        runtime.snapshot(input.owner(), choice, route.get())));
+                        runtime.snapshot(input.owner(), choice, route.get()), webSearch));
         var message = mapper.insertMessage(UUID.randomUUID(), id, turn, sequence, "user", input.operation(), input.text());
         journal.appendEvent(turn, "message", message);
         return message;
@@ -207,11 +219,17 @@ public class SessionService {
         return moved == null ? null : moved.turnId();
     }
 
+    private void requireWebTarget(UUID turn) {
+        if (channel.ownerIngress(turn)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "可从网页停止外部会话。网页发出的新消息会在网页回复");
+        }
+    }
+
     public Message changeQueueLocked(UUID conversationId, UUID messageId, QueueChange change) {
         if (change.action() == null || change.version() == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少队列操作或版本");
         }
-        List<QueueItem> queue = mapper.listQueue(conversationId);
+        List<QueueItem> queue = mapper.listQueue(List.of(conversationId));
         QueueItem item = queue.stream().filter(entry -> entry.messageId().equals(messageId)
                 && entry.version() == change.version()).findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT, "队列已更新，请刷新后再操作"));
@@ -226,6 +244,11 @@ public class SessionService {
                 Snapshot running = mapper.findRunning(conversationId)
                         .filter(turn -> turn.id().equals(change.targetTurnId()))
                         .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT, "运行轮次已更新，请刷新后再操作"));
+                requireWebTarget(running.id());
+                var queued = mapper.findScopedTurn(conversationId, item.turnId()).orElseThrow();
+                if (queued.webSearch() != running.webSearch()) {
+                    throw new ResponseStatusException(HttpStatus.CONFLICT, "联网设置不同，请保留排队发送");
+                }
                 long sequence = mapper.nextMessageSequence(conversationId);
                 Message moved = mapper.moveQueuedMessage(messageId, running.id(), sequence);
                 journal.endTurn(item.turnId(), "CANCELLED", "QUEUE_WITHDRAWN");
@@ -288,13 +311,14 @@ public class SessionService {
         if (!edit && inherited.stream().noneMatch(m -> m.role().equals("user"))) throw new ResponseStatusException(HttpStatus.CONFLICT, "对话内容已变化，请重新读取");
 
         Choice choice = new Choice(input.provider(), input.model());
-        Settings settings = runtime.snapshot(owner, choice, models.settings(choice));
+        Settings settings = runtime.snapshot(owner, choice, models.settings(choice, input.reasoningEffort()));
         Session child = mapper.insertChat(owner, UUID.randomUUID());
         chats.saveFork(child.id(), parent, anchor.id(), cutoff, input.operationId(), fingerprint);
         chats.inheritGuards(child.id(), parent);
         chats.inheritToolAccess(child.id(), parent);
         UUID seed = journal.createTurn(child.id(), child.entry(), mapper.nextMessageSequence(child.id()), choice, settings);
         var copied = new java.util.HashMap<UUID, Message>();
+        var references = chats.references(inherited);
         for (Message message : inherited) {
             long sequence = mapper.nextMessageSequence(child.id());
             var copy = mapper.insertMessage(UUID.randomUUID(), child.id(), seed, sequence, message.role(),
@@ -303,14 +327,13 @@ public class SessionService {
             dependencies.copyMaterial(copy.id(), message.id());
             dependencies.recordBackground(copy.id(), json.writeValueAsString(List.of(message.id())), "[]");
             copied.put(message.id(), copy);
-            chats.quoted(message.id()).ifPresent(quote -> {
-                Message source = copied.get(quote.sourceId());
-                if (source != null) chats.quote(copy.id(), new Quote(source.id(), source.revision(), quote.start(), quote.end()), quote.text());
-            });
+            var quote = references.get(message.id());
+            Message source = quote == null ? null : copied.get(quote.sourceId());
+            if (source != null) chats.quote(copy.id(), quote.reference(source.id(), source.revision()), quote.text());
         }
         journal.endTurn(seed, "COMPLETED", "FORK_SEED");
         var permittedFacts = new java.util.ArrayList<>(chats.inheritedFacts(parent));
-        permittedFacts.addAll(mapper.listTools(parent));
+        permittedFacts.addAll(mapper.listTools(List.of(parent)));
         Set<UUID> exact = decision.map(call -> journal.identifiers(call.toolIds())).orElse(Set.of());
         Set<UUID> prefixTurns = inherited.stream().map(Message::turnId).collect(java.util.stream.Collectors.toSet());
         var access = mapper.toolAccess(parent);
@@ -322,7 +345,8 @@ public class SessionService {
                     : exact.contains(fact.operationId()))) chats.saveFact(child.id(), fact.operationId());
         }
         long sequence = mapper.nextMessageSequence(child.id());
-        UUID turn = journal.createTurn(child.id(), child.entry(), sequence, choice, settings);
+        UUID turn = journal.createTurn(child.id(), child.entry(), sequence, choice, settings,
+                Objects.requireNonNullElse(input.webSearch(), WebSearch.AUTO));
         // 编辑问题需要新用户消息；重新生成回答时，刚复制的历史已含当时的问题。
         if (edit) {
             var revised = mapper.insertMessage(UUID.randomUUID(), child.id(), turn, sequence, "user", input.operationId(), input.text());
@@ -365,6 +389,8 @@ public class SessionService {
         if (!message.revision().equals(quote.revision())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "引用原文已变化，请重新选取");
         }
+        if (Boolean.TRUE.equals(quote.feedback()) && (!"assistant".equals(message.role()) || quote.start() != 0 || quote.end() != text.length()))
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "只能纠正完整的助手回复");
         if (quote.start() < 0 || quote.end() > text.length() || quote.start() >= quote.end()
                 || quote.end() - quote.start() > 8000 || splitsCharacter(text, quote.start())
                 || splitsCharacter(text, quote.end())) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "无效的引用选区");

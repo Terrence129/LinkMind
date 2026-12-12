@@ -11,17 +11,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.util.*;
 
 @Component
-final class ReleaseTools {
-    private final ObjectMapper json;
-    private final ReleaseCatalog catalog;
-    private final ReleaseAccess permissions;
-
-    ReleaseTools(ObjectMapper json, ReleaseCatalog catalog, ReleaseAccess permissions) {
-        this.json = json;
-        this.catalog = catalog;
-        this.permissions = permissions;
-    }
-
+record ReleaseTools(ObjectMapper json, ReleaseCatalog catalog, ReleaseAccess permissions) {
     @Bean
     LocalReadTool productNotes() {
         return new Lookup(false);

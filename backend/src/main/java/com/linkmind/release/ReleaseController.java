@@ -1,7 +1,7 @@
 package com.linkmind.release;
 
 import com.linkmind.conversation.ConversationSchema;
-import com.linkmind.local.LocalAccess;
+import com.linkmind.account.AccountAccess;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
@@ -11,7 +11,7 @@ import java.util.List;
 
 @RestController
 @RequestMapping("/api/releases")
-public record ReleaseController(LocalAccess access, ConversationSchema schema, ReleaseCatalog catalog,
+public record ReleaseController(AccountAccess access, ConversationSchema schema, ReleaseCatalog catalog,
                                 ReleaseMapper mapper, ReleaseAccess permissions) {
     record Index(List<ReleaseCatalog.Header> versions, List<ReleaseMapper.Reading> readings, boolean engineering) {}
     record Product(ReleaseCatalog.Header header, String body) {}

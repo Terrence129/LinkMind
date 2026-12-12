@@ -6,7 +6,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 @Component
-public record ReleaseAccess(@Value("${LINKMIND_RELEASE_CREATOR:local}") String creatorId,
+public record ReleaseAccess(@Value("${LINKMIND_RELEASE_CREATOR:}") String creatorId,
                             ReleaseMapper releases, ChannelMapper channels) {
     boolean creator(String owner) {
         return !creatorId.isBlank() && creatorId.equals(owner);
