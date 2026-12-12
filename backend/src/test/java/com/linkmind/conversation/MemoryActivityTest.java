@@ -1,6 +1,6 @@
 package com.linkmind.conversation;
 
-import com.linkmind.conversation.ConversationStore.ToolProgress;
+import com.linkmind.conversation.Turn.ToolProgress;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
 

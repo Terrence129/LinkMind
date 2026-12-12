@@ -42,8 +42,68 @@ final class WechatClient {
         return request("/" + segment(account) + path, null, null);
     }
 
+    String textAsset(String account,String id,int offset) {
+        var response=open("/"+segment(account)+"/media/"+segment(id)+"/content","text/plain");
+        try (var reader=new InputStreamReader(response(response),StandardCharsets.UTF_8)) {
+            var buffer=new char[4096];
+            while (offset>0) {
+                int n=reader.read(buffer,0,Math.min(offset,buffer.length));
+                if (n<0) return "";
+                offset-=n;
+            }
+            int size=0;
+            while (size<buffer.length) {
+                int n=reader.read(buffer,size,buffer.length-size);
+                if (n<0) break;
+                size+=n;
+            }
+            if (size>0 && Character.isHighSurrogate(buffer[size-1])) size--;
+            return new String(buffer,0,size);
+        } catch (IOException failure) {
+            throw new Unavailable(0);
+        } finally { response.disconnect(); }
+    }
+
+    JsonNode upload(String account, String filename, String type, org.springframework.web.multipart.MultipartFile file) {
+        String boundary="linkmind-"+java.util.UUID.randomUUID();
+        byte[] header=("--"+boundary+"\r\nContent-Disposition: form-data; name=\"file\"; filename=\""+filename
+                +"\"\r\nContent-Type: "+type+"\r\n\r\n").getBytes(StandardCharsets.UTF_8);
+        byte[] tail=("\r\n--"+boundary+"--\r\n").getBytes(StandardCharsets.UTF_8);
+        var connection=open("/"+segment(account)+"/uploads","application/json");
+        try {
+            connection.setReadTimeout(30000);
+            connection.setRequestMethod("POST");
+            connection.setRequestProperty("Content-Type","multipart/form-data; boundary="+boundary);
+            connection.setDoOutput(true);
+            connection.setFixedLengthStreamingMode(header.length+file.getSize()+tail.length);
+            var hash=java.security.MessageDigest.getInstance("SHA-256");
+            try (var in=new java.security.DigestInputStream(file.getInputStream(),hash);
+                 var out=connection.getOutputStream()) {
+                out.write(header);
+                in.transferTo(out);
+                out.write(tail);
+            }
+            try (var response=response(connection)) {
+                JsonNode result=json.readTree(response);
+                if (result.path("byteLength").asLong(-1)!=file.getSize()
+                        || !filename.equals(result.path("name").asString(""))
+                        || !java.util.HexFormat.of().formatHex(hash.digest()).equals(result.path("sha256").asString(""))
+                        || result.path("id").asString("").isBlank()) throw new Unavailable(0);
+                return result;
+            }
+        } catch (IOException | java.security.NoSuchAlgorithmException failure) {
+            throw new Unavailable(0);
+        } finally {
+            connection.disconnect();
+        }
+    }
+
     long newest(String account) {
         return Long.parseLong(read(account, "/events?newest=true&limit=1").path("nextCursor").asString());
+    }
+
+    JsonNode submit(String account,WechatDispatch.Request request,String operation) {
+        return request("/"+segment(account)+request.path(),json.writeValueAsBytes(request.body()),operation);
     }
 
     JsonNode send(String account, String target, String text, String operation) {
@@ -89,7 +149,7 @@ final class WechatClient {
             if (payload != null) {
                 connection.setRequestMethod("POST");
                 connection.setRequestProperty("Content-Type", "application/json");
-                connection.setRequestProperty("Idempotency-Key", operation);
+                if (operation!=null) connection.setRequestProperty("Idempotency-Key", operation);
                 connection.setDoOutput(true);
                 connection.setFixedLengthStreamingMode(payload.length);
                 try (var body = connection.getOutputStream()) {
@@ -127,6 +187,7 @@ final class WechatClient {
     }
 
     static String segment(String text) {
+        if (".".equals(text) || "..".equals(text)) throw new IllegalArgumentException("INVALID_REFERENCE");
         return URLEncoder.encode(text, StandardCharsets.UTF_8).replace("+", "%20");
     }
 

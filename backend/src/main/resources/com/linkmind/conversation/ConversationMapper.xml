@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.linkmind.conversation.ConversationMapper">
-    <resultMap id="conversation" type="com.linkmind.conversation.ConversationStore$Conversation">
+    <resultMap id="conversation" type="com.linkmind.conversation.Session">
         <constructor>
             <idArg column="id" javaType="java.util.UUID"/>
             <arg column="entry" javaType="string"/>
@@ -10,7 +10,7 @@
         </constructor>
     </resultMap>
 
-    <resultMap id="message" type="com.linkmind.conversation.ConversationStore$Message">
+    <resultMap id="message" type="com.linkmind.conversation.Session$Message">
         <constructor>
             <idArg column="id" javaType="java.util.UUID"/>
             <arg column="turn_id" javaType="java.util.UUID"/>
@@ -22,7 +22,7 @@
         </constructor>
     </resultMap>
 
-    <resultMap id="snapshot" type="com.linkmind.conversation.ConversationStore$Snapshot">
+    <resultMap id="snapshot" type="com.linkmind.conversation.Turn$Snapshot">
         <constructor>
             <idArg column="id" javaType="java.util.UUID"/>
             <arg column="conversation_id" javaType="java.util.UUID"/>
@@ -94,7 +94,7 @@
 
     <select id="listConversations" resultMap="conversation">
         SELECT id, entry, title, updated_at FROM conversation_available WHERE owner_id = #{owner} AND entry IN ('MAIN', 'CHAT') AND NOT archived
-          AND NOT EXISTS (SELECT 1 FROM wechat_thread w WHERE w.owner_conversation_id=conversation_available.id)
+          AND NOT EXISTS (SELECT 1 FROM channel_thread w WHERE w.owner_conversation_id=conversation_available.id)
         ORDER BY updated_at DESC, id
     </select>
 
@@ -115,7 +115,7 @@
     <select id="findOwnedConversation" resultMap="conversation">
         SELECT id, entry, title, updated_at FROM conversation WHERE id = #{id} AND owner_id = #{owner} AND entry IN ('MAIN', 'CHAT')
           AND EXISTS (SELECT 1 FROM conversation_available v WHERE v.id = #{id})
-          AND NOT EXISTS (SELECT 1 FROM wechat_thread w WHERE w.owner_conversation_id=#{id})
+          AND NOT EXISTS (SELECT 1 FROM channel_thread w WHERE w.owner_conversation_id=#{id})
         <if test="lock">FOR UPDATE</if>
     </select>
 
@@ -141,11 +141,11 @@
         SELECT t.id, t.conversation_id, t.provider, t.model, t.state, t.reason, t.event_sequence, t.events_pruned_through, t.resumed_from, t.configuration-&gt;&gt;'reasoningEffort' AS reasoning_effort
         FROM conversation_turn t JOIN conversation c ON c.id = t.conversation_id
         WHERE t.id = #{turnId} AND c.owner_id = #{owner} AND c.entry IN ('MAIN', 'CHAT')
-          AND NOT EXISTS (SELECT 1 FROM wechat_thread w WHERE w.owner_conversation_id=c.id)
+          AND NOT EXISTS (SELECT 1 FROM channel_thread w WHERE w.owner_conversation_id=c.id)
           AND EXISTS (SELECT 1 FROM conversation_available v WHERE v.id = c.id)
     </select>
 
-    <resultMap id="reasoningPart" type="com.linkmind.conversation.ConversationStore$ReasoningPart">
+    <resultMap id="reasoningPart" type="com.linkmind.conversation.Turn$ReasoningPart">
         <constructor>
             <idArg column="turn_id" javaType="java.util.UUID"/>
             <arg column="call_sequence" javaType="_int"/>
@@ -233,7 +233,7 @@
         SELECT id, conversation_id, provider, model, state, reason, event_sequence, events_pruned_through, resumed_from, configuration-&gt;&gt;'reasoningEffort' AS reasoning_effort
         FROM conversation_turn WHERE conversation_id = #{conversationId} AND state IN ('QUEUED', 'RUNNING')
           AND (state = 'RUNNING' OR NOT deferred)
-          AND NOT EXISTS (SELECT 1 FROM wechat_inbox w WHERE w.turn_id=conversation_turn.id AND w.owner_turn)
+          AND NOT EXISTS (SELECT 1 FROM channel_event w WHERE w.turn_id=conversation_turn.id AND w.owner_turn)
         ORDER BY first_sequence DESC LIMIT 1
     </select>
 
@@ -252,12 +252,12 @@
         <foreach collection="owners" item="owner" open="(" separator="," close=")">
             #{owner}
         </foreach>
-          AND (c.entry IN ('MAIN', 'CHAT') OR (#{workerSlot} AND (c.entry='WECHAT' OR EXISTS (
+          AND (c.entry IN ('MAIN', 'CHAT') OR (#{workerSlot} AND (c.entry='EXTERNAL' OR EXISTS (
                 SELECT 1 FROM delegated_work w WHERE w.worker_id = c.id AND w.state = 'ACTIVE'))))
           AND t.state = 'QUEUED'
           AND NOT EXISTS (SELECT 1 FROM conversation_turn r WHERE r.conversation_id = c.id
               AND (r.state = 'RUNNING' OR r.worker_until > now()))
-        ORDER BY (c.entry IN ('WORKER', 'WECHAT')), t.created_at, t.first_sequence, t.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
+        ORDER BY (c.entry IN ('WORKER', 'EXTERNAL')), t.created_at, t.first_sequence, t.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
     </select>
 
     <select id="claimNextTurn" resultMap="claimedTurn" affectData="true" flushCache="true">
@@ -343,7 +343,8 @@
         SELECT last_sequence FROM conversation WHERE id = #{conversationId}
     </select>
 
-    <select id="listModelContext" resultMap="message">
+    <!-- One visibility rule for generation, in-flight checks, source reads and summary publication. -->
+    <sql id="visibleMessages">
         WITH RECURSIVE conversation_calls AS MATERIALIZED (
             SELECT mc.assistant_message_id,mc.tool_result_ids,mc.message_ids,mc.source_message_ids
             FROM conversation_turn t JOIN conversation_model_call mc ON mc.turn_id=t.id
@@ -362,7 +363,9 @@
             WHERE EXISTS (
                 SELECT 1 FROM jsonb_array_elements_text(mc.tool_result_ids) AS used(id)
                 JOIN conversation_tool_call tc ON tc.operation_id=used.id::uuid
-                WHERE tc.memory_version IS NULL
+                WHERE EXISTS (SELECT FROM channel_stale_read r WHERE r.operation_id=tc.operation_id)
+                   OR EXISTS (SELECT FROM connector_stale_read r WHERE r.operation_id=tc.operation_id)
+                   OR tc.memory_version IS NULL
                   AND tc.tool &lt;&gt; 'get_agent_profile'
                   AND (NOT c.fixture_tools_allowed OR tc.access_version &lt;&gt; c.fixture_tools_version)
             )
@@ -382,16 +385,16 @@
             JOIN conversation_calls mc ON jsonb_exists(mc.message_ids, e.id::text) OR jsonb_exists(mc.source_message_ids, e.id::text)
         )
         SELECT m.id, m.turn_id, m.sequence, m.role,
-               CASE WHEN wx.send_state='ACCEPTED' AND NOT wx.owner_turn AND t.id &lt;&gt; #{turnId} AND wechat_reply_memory_current(wx.turn_id)
+               CASE WHEN wx.send_state='ACCEPTED' AND NOT wx.owner_turn AND t.id &lt;&gt; #{turnId} AND channel_reply_memory_current(wx.turn_id)
                     THEN m.text || E'\nConfirmed reply sent to this conversation (quoted): ' || to_json(wx.decision_text)::text
                     ELSE m.text END AS text,
                m.model_step, m.client_message_id
         FROM conversation_message m JOIN conversation_turn t ON t.id = m.turn_id
-        LEFT JOIN wechat_inbox wx ON wx.id=m.client_message_id AND m.role='user' AND wx.owner_id=(
+        LEFT JOIN channel_event wx ON wx.id=m.client_message_id AND m.role='user' AND wx.owner_id=(
             SELECT owner_id FROM conversation WHERE id=#{conversationId})
-        LEFT JOIN wechat_thread wx_owner ON wx_owner.owner_conversation_id=m.conversation_id
+        LEFT JOIN channel_thread wx_owner ON wx_owner.owner_conversation_id=m.conversation_id
         WHERE m.conversation_id = #{conversationId} AND m.sequence &lt;= #{cutoff}
-          AND ((t.entry &lt;&gt; 'WECHAT' AND wx_owner.owner_conversation_id IS NULL) OR t.id=#{turnId} OR wx.id IS NOT NULL
+          AND ((t.entry &lt;&gt; 'EXTERNAL' AND wx_owner.owner_conversation_id IS NULL) OR t.id=#{turnId} OR wx.id IS NOT NULL
                OR EXISTS (SELECT FROM conversation_notice n WHERE n.reply_id=m.id AND n.target=m.conversation_id AND n.state='ACCEPTED'))
           AND (m.text &lt;&gt; '' OR t.id = #{turnId})
           AND NOT EXISTS (SELECT 1 FROM excluded_message e WHERE e.id = m.id)
@@ -401,6 +404,28 @@
                 AND (t.state &lt;&gt; 'CANCELLED' OR t.reason = 'WORK_PAUSED' OR m.role = 'assistant' OR m.model_step IS NOT NULL)
                 AND (t.reason IS DISTINCT FROM 'MODEL_STEER_UNCERTAIN' OR m.role = 'assistant' OR m.model_step IS NOT NULL)))
         ORDER BY coalesce(t.execution_sequence, t.first_sequence), m.sequence
+    </sql>
+
+    <select id="listModelContext" resultMap="message">
+        <include refid="visibleMessages"/>
+    </select>
+
+    <select id="steerMessages" resultMap="message">
+        SELECT * FROM (<include refid="visibleMessages"/>) visible
+        WHERE turn_id = #{turnId} AND role = 'user' AND sequence &gt; #{after}
+        ORDER BY sequence
+    </select>
+
+    <select id="inputsCurrent" resultType="boolean" flushCache="true">
+        SELECT count(*) = jsonb_array_length(#{versions}::jsonb)
+        FROM (
+            SELECT * FROM (<include refid="visibleMessages"/>) material
+            <if test="prefix">WHERE text &lt;&gt; '' LIMIT jsonb_array_length(#{versions}::jsonb)</if>
+        ) visible
+        JOIN jsonb_to_recordset(#{versions}::jsonb) AS expected(id uuid, turn uuid, seq bigint, role text, revision text)
+          ON visible.id = expected.id AND visible.turn_id = expected.turn
+         AND visible.sequence = expected.seq AND visible.role = expected.role
+         AND sha256(convert_to(visible.text, 'UTF8')) = decode(expected.revision, 'hex')
     </select>
 
     <select id="nextCallSequence" resultType="integer" affectData="true" flushCache="true">

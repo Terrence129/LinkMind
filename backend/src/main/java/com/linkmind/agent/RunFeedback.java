@@ -1,6 +1,6 @@
 package com.linkmind.agent;
 
-import com.linkmind.conversation.ConversationStore.Step;
+import com.linkmind.conversation.Turn.Step;
 import com.linkmind.model.ModelClient.Input;
 
 import java.util.List;
@@ -33,7 +33,7 @@ final class RunFeedback {
         }
         int current = 1;
         for (var result : batch.results()) {
-            current = 31 * current + ReadReceiptBatch.evidenceHash(result);
+            current = 31 * current + result.evidenceHash();
         }
         repetitions = sameInput(step) && current == fingerprint ? repetitions + 1 : 0;
         previous = step.assistant().id();

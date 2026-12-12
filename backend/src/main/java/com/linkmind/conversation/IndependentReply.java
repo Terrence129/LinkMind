@@ -9,7 +9,7 @@ import java.util.UUID;
 final class IndependentReply {
     private IndependentReply() {}
 
-    static boolean verified(UUID turn,List<ConversationStore.Message> context,String reply) {
+    static boolean verified(UUID turn,List<Session.Message> context,String reply) {
         var inputs=context.stream().filter(m->turn.equals(m.turnId()) && "user".equals(m.role())).toList();
         return inputs.size()==1 && reproducible(inputs.getFirst().text(),reply);
     }

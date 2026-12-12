@@ -1,0 +1,19 @@
+[
+  {"id":"linear","name":"Linear","description":"项目管理，检索和跟进工单、迭代与开发任务","endpoint":"https://mcp.linear.app/mcp","source":"https://linear.app/docs/mcp"},
+  {"id":"github","name":"GitHub","description":"代码仓库、提交、Issue 和 Pull Request，可使用个人令牌","endpoint":"https://api.githubcopilot.com/mcp/","source":"https://github.com/github/github-mcp-server"},
+  {"id":"figma","name":"Figma","description":"设计稿、组件与界面上下文","endpoint":"https://mcp.figma.com/mcp","source":"https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/"},
+  {"id":"notion","name":"Notion","description":"团队知识库、页面、文档和数据库","endpoint":"https://mcp.notion.com/mcp","source":"https://developers.notion.com/guides/mcp/get-started-with-mcp"},
+  {"id":"slack","name":"Slack","description":"团队频道和消息检索，可能需要管理员批准","endpoint":"https://mcp.slack.com/mcp","source":"https://docs.slack.dev/ai/slack-mcp-server"},
+  {"id":"asana","name":"Asana","description":"项目、任务和进度跟进，需要预配置 OAuth 客户端","endpoint":"https://mcp.asana.com/v2/mcp","source":"https://developers.asana.com/docs/connecting-mcp-clients-to-asanas-v2-server"},
+  {"id":"miro","name":"Miro","description":"白板、设计协作和头脑风暴记录","endpoint":"https://mcp.miro.com/","source":"https://developers.miro.com/docs/connecting-to-miro-mcp"},
+  {"id":"intercom","name":"Intercom","description":"客户反馈、支持工单和客服对话","endpoint":"https://mcp.intercom.com/mcp","source":"https://developers.intercom.com/docs/guides/mcp"},
+  {"id":"hubspot","name":"HubSpot","description":"客户管理、联系人与销售跟进","endpoint":"https://mcp.hubspot.com","source":"https://developers.hubspot.com/ai-tools/mcp"},
+  {"id":"stripe","name":"Stripe","description":"支付、订阅和账单管理","endpoint":"https://mcp.stripe.com/","source":"https://docs.stripe.com/mcp"},
+  {"id":"atlassian","name":"Atlassian Rovo","description":"Jira 工单、项目和 Confluence 团队知识库","endpoint":"https://mcp.atlassian.com/v1/mcp/authv2","source":"https://support.atlassian.com/atlassian-ai-gateway/docs/get-started-with-the-atlassian-remote-mcp-server"},
+  {"id":"vercel","name":"Vercel","description":"部署记录、项目环境和开发文档","endpoint":"https://mcp.vercel.com","source":"https://vercel.com/docs/agent-resources/vercel-mcp"},
+  {"id":"supabase","name":"Supabase","description":"数据库项目与开发工具","endpoint":"https://mcp.supabase.com/mcp","source":"https://supabase.com/changelog/39434-supabase-remote-mcp-server"},
+  {"id":"microsoft-learn","name":"Microsoft Learn","description":"搜索 Microsoft 技术文档、Azure 指南和代码示例","endpoint":"https://learn.microsoft.com/api/mcp","source":"https://learn.microsoft.com/training/support/mcp"},
+  {"id":"openai-docs","name":"OpenAI Docs","description":"搜索 OpenAI API 开发文档","endpoint":"https://developers.openai.com/mcp","source":"https://developers.openai.com/api/docs/guides/agents-api/tools/mcp"},
+  {"id":"cloudflare-docs","name":"Cloudflare Docs","description":"搜索 Cloudflare 开发者文档","endpoint":"https://docs.mcp.cloudflare.com/mcp","source":"https://developers.cloudflare.com/changelog/post/2026-10-22-cloudflare-mcp-servers-retire-sse/"},
+  {"id":"astro-docs","name":"Astro Docs","description":"搜索 Astro 框架文档和建站指南","endpoint":"https://mcp.docs.astro.build/mcp","source":"https://docs.astro.build/guides/build-with-ai/"}
+]

@@ -1,5 +1,6 @@
 package com.linkmind.conversation;
 
+import com.linkmind.agent.AgentTool.Scope;
 import com.linkmind.model.ModelClient.Definition;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;

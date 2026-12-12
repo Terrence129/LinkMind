@@ -1,7 +1,9 @@
 package com.linkmind.conversation;
 
-import com.linkmind.action.RoomTools.Tool;
+import com.linkmind.agent.AgentTool;
+import com.linkmind.agent.AgentTool.Policy;
 import com.linkmind.model.ModelClient.Definition;
+import org.springframework.context.annotation.Bean;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -21,8 +23,8 @@ public class WorkTools {
     static final String REPORT = "report_work";
     static final String UPDATE = "report_work_update";
     static final String HAND_BACK = "hand_back_work_input";
-    private final List<Tool> main;
-    private final List<Tool> worker;
+    private final List<Definition> main;
+    private final List<Definition> worker;
 
     WorkTools(ObjectMapper json) {
         main = List.of(
@@ -72,7 +74,7 @@ public class WorkTools {
                     """, "\"text\""));
     }
 
-    List<Tool> forEntry(String entry) {
+    List<Definition> forEntry(String entry) {
         return switch (entry) {
             case "MAIN" -> main;
             case "WORKER" -> worker;
@@ -84,8 +86,8 @@ public class WorkTools {
         return Set.of(ACCEPT, MANAGE, READ, SCHEDULE, WAIT, REPORT, UPDATE, HAND_BACK).contains(name);
     }
 
-    Optional<Tool> find(String entry, String name) {
-        return forEntry(entry).stream().filter(tool -> tool.definition().name().equals(name)).findFirst();
+    Optional<Definition> find(String entry, String name) {
+        return forEntry(entry).stream().filter(tool -> tool.name().equals(name)).findFirst();
     }
 
     public boolean closesTurn(String name) {
@@ -144,10 +146,18 @@ public class WorkTools {
         return args.path(name).isString() && text(args.path(name).asString(), limit);
     }
 
-    private static Tool tool(ObjectMapper json, String name, String description, String properties, String required) {
+    private static Definition tool(ObjectMapper json, String name, String description, String properties, String required) {
         var schema = json.readTree("""
                 {"type":"object","properties":%s,"required":[%s],"additionalProperties":false}
                 """.formatted(properties, required));
-        return new Tool(new Definition(name, description, schema, 1), true);
+        return new Definition(name, description, schema, 1);
+    }
+
+    @Bean
+    AgentTool.Provider workCapabilities(WorkService service) {
+        return scope -> forEntry(scope.entry()).stream().map(def -> {
+            Policy policy = closesTurn(def.name()) ? Policy.CLOSE : readOnly(def.name()) ? Policy.READ : Policy.WRITE;
+            return AgentTool.local(def, policy, service::executeWorkTool);
+        }).toList();
     }
 }

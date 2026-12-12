@@ -1,7 +1,7 @@
 package com.linkmind.conversation;
 
-import com.linkmind.action.RoomTools.Outcome;
-import com.linkmind.conversation.ConversationStore.Work;
+import com.linkmind.agent.AgentTool.Outcome;
+import com.linkmind.agent.AgentTool.Scope;
 import tools.jackson.databind.JsonNode;
 
 import java.util.Optional;
@@ -12,7 +12,7 @@ import java.util.UUID;
 public interface LocalReadTool extends LocalTool {
     Optional<JsonNode> read(Scope scope, JsonNode arguments);
 
-    default Outcome execute(Scope scope, Work work, int step, UUID operationId, JsonNode arguments) {
+    default Outcome execute(Scope scope, Turn work, int step, UUID operationId, JsonNode arguments) {
         return read(scope, arguments).map(value -> new Outcome("SUCCEEDED", null, value))
                 .orElseGet(() -> new Outcome("SKIPPED", "TOOL_ARGUMENTS", null));
     }

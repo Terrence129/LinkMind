@@ -1,0 +1,168 @@
+package com.linkmind.conversation;
+
+import com.linkmind.agent.AgentTool;
+import com.linkmind.agent.ToolRegistry;
+import com.linkmind.channel.ChannelMapper;
+import com.linkmind.conversation.ConversationMapper.ToolRow;
+import com.linkmind.conversation.Session.Message;
+import com.linkmind.conversation.Turn.NativeUse;
+import com.linkmind.conversation.Turn.Step;
+import com.linkmind.conversation.Turn.ToolProgress;
+import com.linkmind.memory.draft.AudienceDraft;
+import com.linkmind.model.ModelClient.Definition;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+
+@Service
+public class StepContext {
+    private final ConversationMapper mapper;
+    private final WorkMapper works;
+    private final ChatHistoryMapper chats;
+    private final ConversationContext conversationContext;
+    private final MemoryTools memoryTools;
+    private final AudienceDraft drafts;
+    private final ChannelMapper channel;
+    private final TurnJournal journal;
+    private final InputGuard guard;
+    private final ToolRegistry registry;
+    private final List<AgentTool.History> reusable;
+
+    StepContext(ConversationMapper mapper, WorkMapper works, ChatHistoryMapper chats,
+                ConversationContext conversationContext, MemoryTools memoryTools, AudienceDraft drafts,
+                ChannelMapper channel, TurnJournal journal, InputGuard guard, ToolRegistry registry, List<AgentTool.History> reusable) {
+        this.mapper = mapper;
+        this.works = works;
+        this.chats = chats;
+        this.conversationContext = conversationContext;
+        this.memoryTools = memoryTools;
+        this.drafts = drafts;
+        this.channel = channel;
+        this.journal = journal;
+        this.guard = guard;
+        this.registry = registry;
+        this.reusable = reusable;
+    }
+
+    @Transactional
+    public Optional<Step> prepare(Turn work, Map<UUID, NativeUse> nativeUses) {
+        journal.lock(work.conversationId());
+        if (!mapper.isRunning(work.turnId())) {
+            return Optional.empty();
+        }
+        if (!chats.available(work.conversationId())) {
+            journal.endTurn(work.turnId(), "CANCELLED", "MATERIAL_UNAVAILABLE");
+            return Optional.empty();
+        }
+        long cutoff = mapper.lastMessageSequence(work.conversationId());
+        var access = mapper.toolAccess(work.conversationId());
+        String entry = works.entry(work.conversationId());
+        var worker = works.worker(work.conversationId());
+        if ("WORKER".equals(entry) != worker.isPresent()
+                || worker.filter(item -> !item.state().equals("ACTIVE") || !guard.validGrant(item)).isPresent()) {
+            journal.endTurn(work.turnId(), "CANCELLED", "WORK_ACCESS_CHANGED");
+            return Optional.empty();
+        }
+        boolean ownerChannel = channel.ownerIngress(work.turnId());
+        boolean external = "EXTERNAL".equals(entry);
+        if ((ownerChannel && !channel.ownerTurnAllowed(work.turnId()))
+                || (external && !guard.externalInputCurrent(work))) {
+            journal.endTurn(work.turnId(), "CANCELLED", "EXTERNAL_ACCESS_CHANGED");
+            return Optional.empty();
+        }
+        var scope = new AgentTool.Scope(work, entry, access.version(), ownerChannel, access.allowed(),
+                mapper.hasQueuedTurn(work.conversationId()));
+        var available = registry.snapshot(scope);
+        List<Definition> definitions = available.definitions();
+        List<Message> context = mapper.listModelContext(work.conversationId(), work.turnId(), cutoff);
+        var facts = new java.util.ArrayList<ToolProgress>();
+        if (access.allowed()) {
+            chats.inheritedFacts(work.conversationId()).stream()
+                    .filter(row -> reusable.stream().anyMatch(r -> r.inheritable(work.owner(), row.tool())))
+                    .map(journal::progress).forEach(facts::add);
+        }
+        var required = Set.copyOf(mapper.listRequiredToolResults(work.turnId()));
+        boolean includeHistory = access.allowed() && !reusable.isEmpty();
+        if (includeHistory || !required.isEmpty()) {
+            var history = mapper.listTools(work.conversationId());
+            if (includeHistory) history.stream()
+                    .filter(row -> (reusable.stream().anyMatch(r -> r.inheritable(work.owner(), row.tool())) || HistorySources.SOURCE_TOOL.equals(row.tool())) && !row.turnId().equals(work.turnId()))
+                    .filter(row -> row.accessVersion() == access.version())
+                    .filter(row -> row.state().equals("SUCCEEDED") || row.state().equals("UNKNOWN"))
+                    .map(journal::progress).filter(fact -> sourceStillVisible(fact, context)).forEach(facts::add);
+            // Only an explicit selection can bring a private receipt into a later turn.
+            if (!required.isEmpty()) history.stream()
+                    .filter(row -> required.contains(row.operationId()) && isMemoryOperation(row.tool()))
+                    .filter(row -> "SUCCEEDED".equals(row.state()) && guard.currentOperations(work, List.of(row.operationId())))
+                    .map(journal::progress).forEach(facts::add);
+        }
+        if (work.resumedFrom() != null) {
+            for (var row : mapper.listTurnTools(work.resumedFrom())) {
+                if (currentMemoryWrite(work, row)) facts.add(new ToolProgress(row.operationId(), row.turnId(),
+                        row.step(), row.tool(), row.state(), null, null));
+            }
+        }
+        var usedOperations = new LinkedHashSet<UUID>();
+        facts.forEach(fact -> usedOperations.add(fact.operationId()));
+        var nativeReplies = new HashSet<UUID>();
+        for (Message message : context) {
+            NativeUse use = nativeUses.get(message.id());
+            if (use != null && use.accessVersion() == access.version()
+                    && guard.currentOperations(work, use.operations())) {
+                nativeReplies.add(message.id());
+                if (use.includesReceipt()) {
+                    usedOperations.addAll(use.operations());
+                }
+            }
+        }
+        // A successful mutation can invalidate the read that prompted it. In that case
+        // the native exchange is gone, but its independently valid commit receipt survives.
+        if (!nativeUses.isEmpty()) {
+            for (ToolRow row : mapper.listTurnTools(work.turnId())) {
+                if (!usedOperations.contains(row.operationId()) && currentMemoryWrite(work, row)) {
+                    facts.add(journal.progress(row));
+                    usedOperations.add(row.operationId());
+                }
+            }
+        }
+        if (!usedOperations.containsAll(required)) {
+            journal.endTurn(work.turnId(), "FAILED", "MATERIAL_UNAVAILABLE");
+            return Optional.empty();
+        }
+
+        long replySequence = mapper.nextMessageSequence(work.conversationId());
+        Message assistant = mapper.insertMessage(UUID.randomUUID(), work.conversationId(), work.turnId(),
+                replySequence, "assistant", null, "");
+        return Optional.of(new Step(0, 0, cutoff, context, assistant, Turn.Inputs.EMPTY, definitions, access.version(), List.copyOf(facts),
+                Set.copyOf(nativeReplies), Set.copyOf(mapper.listInterruptedTurns(work.conversationId())), List.copyOf(usedOperations),
+                conversationContext.capture(scope, worker, available)));
+    }
+
+    private boolean currentMemoryWrite(Turn work, ToolRow row) {
+        return "SUCCEEDED".equals(row.state()) && memoryTools.handles(row.tool())
+                && !MemoryTools.READS.contains(row.tool()) && guard.currentOperations(work, List.of(row.operationId()));
+    }
+
+    private boolean sourceStillVisible(ToolProgress fact, List<Message> context) {
+        if (!HistorySources.SOURCE_TOOL.equals(fact.tool())) return true;
+        if (fact.receipt() == null) return false;
+        String source = fact.receipt().path("messageId").asString("");
+        return context.stream().anyMatch(message -> message.id().toString().equals(source)
+                && message.text().equals(fact.receipt().path("text").asString("")));
+    }
+
+    public Set<UUID> steeredReplies(Turn work) {
+        return Set.copyOf(mapper.listSteeredReplies(work.conversationId()));
+    }
+
+    private boolean isMemoryOperation(String name) {
+        return memoryTools.handles(name) || drafts.handles(name);
+    }
+}

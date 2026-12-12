@@ -6,7 +6,7 @@ import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 
 record WechatMessage(String thread, String kind, String title, String id, String sender,
-                     String text, String quote, OffsetDateTime occurredAt) {
+                     String text, String quote, OffsetDateTime occurredAt, boolean addressed, String serverId) implements ChannelInbox.Incoming {
     static boolean liveIncoming(JsonNode event) {
         var data = event.path("data");
         return "message.committed".equals(field(event, "kind"))
@@ -14,7 +14,8 @@ record WechatMessage(String thread, String kind, String title, String id, String
     }
 
     static WechatMessage eligible(String ownUsername, String threadId, String messageId,
-                                  JsonNode thread, JsonNode message) {
+                                  JsonNode thread, JsonNode message, boolean observe) {
+        boolean addressed=true;
         String kind = field(thread, "kind");
         String sender = field(message, "senderId");
         if (!threadId.equals(field(thread, "id")) || !threadId.equals(field(message, "threadId"))
@@ -25,7 +26,10 @@ record WechatMessage(String thread, String kind, String title, String id, String
         } else if ("group".equals(kind)) {
             var mentions = message.path("mentions");
             if (!"known".equals(field(mentions, "state")) || !mentions.path("self").isBoolean()
-                    || !mentions.path("self").asBoolean()) return null;
+                    || !mentions.path("self").asBoolean()) {
+                if (!observe) return null;
+                addressed=false;
+            }
         } else {
             return null;
         }
@@ -35,10 +39,10 @@ record WechatMessage(String thread, String kind, String title, String id, String
         if ((type != 1 && (type != 49 || !quote.isObject())) || !valid(body, 12000)) return null;
         String quotedText = field(quote, "embeddedText");
         String visibleQuote = "embedded".equals(field(quote, "state")) && quote.path("type").asInt(0) == 1
-                && valid(quotedText, 4000) ? quotedText : null;
+                && valid(quotedText, 4000) && !ChannelInbox.linkCode(quotedText.strip()) ? quotedText : null;
         String title = field(thread, "displayName");
         if (!valid(title, 160)) title = "group".equals(kind) ? "微信群聊" : "微信好友";
-        return new WechatMessage(threadId, kind, title, messageId, sender, body, visibleQuote, occurredAt(message));
+        return new WechatMessage(threadId, kind, title, messageId, sender, body, visibleQuote, occurredAt(message), addressed, field(message,"serverId"));
     }
 
     private static OffsetDateTime occurredAt(JsonNode message) {

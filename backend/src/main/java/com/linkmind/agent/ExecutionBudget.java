@@ -1,28 +1,28 @@
 package com.linkmind.agent;
 
-import com.linkmind.conversation.ConversationStore.Work;
+import com.linkmind.conversation.Turn;
 import com.linkmind.model.ModelClient.Result;
 import com.linkmind.model.ModelFailure;
 
 import java.math.BigDecimal;
 import java.util.concurrent.TimeUnit;
 
-final class ExecutionBudget {
+public final class ExecutionBudget {
     final RunFeedback feedback = new RunFeedback();
-    private final Work work;
+    private final Turn turn;
     final long deadline;
     private BigDecimal cost = BigDecimal.ZERO;
     private boolean missingUsage;
     boolean retriedContinuation;
 
-    ExecutionBudget(Work work) {
-        this.work = work;
-        this.deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(work.settings().turnSeconds());
+    ExecutionBudget(Turn turn) {
+        this.turn = turn;
+        this.deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(turn.settings().turnSeconds());
     }
 
-    String stopped() {
+    public String stopped() {
         if (remaining() <= 0) return "TURN_TIMEOUT";
-        BigDecimal limit = work.settings().costUsd();
+        BigDecimal limit = turn.settings().costUsd();
         if (limit.signum() == 0) return null;
         if (cost.compareTo(limit) >= 0) return "TURN_COST_LIMIT";
         return missingUsage ? "TURN_USAGE_UNKNOWN" : null;
@@ -33,15 +33,15 @@ final class ExecutionBudget {
         if (stop != null) throw new ModelFailure(stop);
     }
 
-    BigDecimal account(Result result) {
-        var capacity = work.settings().capacity();
+    public BigDecimal account(Result result) {
+        var capacity = turn.settings().capacity();
         BigDecimal estimate = capacity == null ? null : capacity.estimateCost(result.usage());
         if (estimate == null) missingUsage = true;
         else cost = cost.add(estimate);
         return estimate;
     }
 
-    long remaining() {
+    public long remaining() {
         return TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
     }
 }

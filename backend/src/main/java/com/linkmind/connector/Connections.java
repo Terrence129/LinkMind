@@ -1,0 +1,238 @@
+package com.linkmind.connector;
+
+import com.linkmind.connector.ConnectorMapper.Account;
+import com.linkmind.connector.ConnectorTransport.Tool;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import java.util.*;
+
+@Service
+public class Connections {
+    public record View(UUID id,String name,String account,String endpoint,String auth,String kind,String status,
+                       long version,List<Tool> tools,List<String> allowed,List<String> automatic,String error) {}
+    public record Setup(String appId,String name,String account,String endpoint,String auth,String token,String spec,UUID requestId) {}
+    public record Change(long version,List<String> allowed,List<String> automatic,UUID requestId,String token) {}
+    public record Result(View connection,String authorizationUrl) {}
+    public record Target(Account account,Tool tool,String key,boolean automatic) {}
+
+    private final ConnectorMapper db;
+    private final ConnectorTransport transport;
+    private final ConnectorHttp http;
+    private final ConnectorVault vault;
+    private final ConnectorOAuth oauth;
+    private final AppCatalog catalog;
+    private final ObjectMapper json;
+    private final TransactionTemplate tx;
+
+    Connections(ConnectorMapper db,ConnectorTransport transport,ConnectorHttp http,ConnectorVault vault,
+                ConnectorOAuth oauth,AppCatalog catalog,ObjectMapper json,TransactionTemplate tx) {
+        this.db=db;
+        this.transport=transport;
+        this.http=http;
+        this.vault=vault;
+        this.oauth=oauth;
+        this.catalog=catalog;
+        this.json=json;
+        this.tx=tx;
+    }
+
+    static String required(String value,int length) {
+        if (value==null || value.isBlank() || value.length()>length || value.indexOf(0)>=0)
+            throw new IllegalArgumentException("请检查必填项和内容长度");
+        return value.strip();
+    }
+
+    static void check(boolean condition) {
+        if (!condition) throw new IllegalArgumentException("请检查连接、授权范围与当前版本");
+    }
+
+    static IllegalArgumentException missing() {
+        return new IllegalArgumentException("目标已失效或不可用，请刷新后重试");
+    }
+
+    public View view(Account a) {
+        return new View(a.id(),a.name(),a.account(),a.endpoint(),a.auth(),a.spec()==null?"MCP":"OPENAPI",
+                a.status(),a.version(),List.of(json.readValue(a.tools(),Tool[].class)),
+                List.of(json.readValue(a.allowed(),String[].class)),List.of(json.readValue(a.automatic(),String[].class)),a.error());
+    }
+
+    public List<View> list(String owner) {
+        return db.accounts(owner).stream().map(this::view).toList();
+    }
+
+    String credential(Account a) {
+        return switch(a.auth()) {
+            case "TOKEN" -> vault.open(context(a.owner(),a.id()),a.secret());
+            case "OAUTH" -> oauth.token(a.owner(),a.secret());
+            default -> null;
+        };
+    }
+
+    private String context(String owner,UUID id) { return "bearer/"+owner+"/"+id; }
+
+    private String secret(String owner,UUID id,String auth,String token) {
+        return switch(auth) {
+            case "TOKEN" -> vault.seal(context(owner,id),required(token,8192));
+            case "OAUTH" -> id+":"+UUID.randomUUID();
+            case "NONE" -> null;
+            default -> throw missing();
+        };
+    }
+
+    public Result add(String owner,Setup input) {
+        var app=input.appId()==null || input.appId().isBlank()?null:catalog.require(input.appId());
+        if (app!=null) check(app.endpoint().equals(input.endpoint()));
+        String name=app==null?required(input.name(),120):app.name();
+        String endpoint=http.endpoint(required(app==null?input.endpoint():app.endpoint(),2048)).toString();
+        String spec=input.spec()==null || input.spec().isBlank()?null:required(input.spec(),524288);
+        if (spec!=null) {
+            check(app==null);
+            transport.inspect(spec);
+        }
+        String auth=required(input.auth(),8);
+        UUID id=UUID.randomUUID();
+        var account=new Account(id,owner,name,required(input.account(),160),endpoint,auth,secret(owner,id,auth,input.token()),
+                spec,"DRAFT",1,"[]","[]","[]",null);
+        db.create(account);
+        return start(account);
+    }
+
+    private Result start(Account a) {
+        if (!a.auth().equals("OAUTH")) return discover(a);
+        try {
+            return new Result(view(a),oauth.start(a.owner(),a.endpoint(),a.secret()));
+        } catch (RuntimeException e) {
+            return invalidate(a,"无法启动授权，请检查服务的 OAuth 支持或客户端配置");
+        }
+    }
+
+    public void complete(String owner,String state,String code,String issuer) {
+        String ref=oauth.finish(owner,state,code,issuer);
+        var id=UUID.fromString(ref.split(":",2)[0]);
+        var a=db.account(owner,id).orElse(null);
+        if (a==null || !a.status().equals("DRAFT") || !ref.equals(a.secret())) {
+            oauth.revoke(owner,ref);
+            throw missing();
+        }
+        discover(a);
+    }
+
+    record Probe(long version,String tool,JsonNode arguments) {}
+    record ProbeResult(String status,String detail,JsonNode data) {}
+
+    // A single owner-initiated GET during OpenAPI review. No tool grant, chat or reusable result.
+    ProbeResult probe(String owner,UUID id,Probe input) {
+        var a=db.account(owner,id).orElseThrow(Connections::missing);
+        check(a.version()==input.version() && "REVIEW".equals(a.status()) && a.spec()!=null);
+        var tool=view(a).tools().stream().filter(t->t.readOnly() && t.name().equals(input.tool()))
+                .findFirst().orElseThrow(Connections::missing);
+        transport.validate(tool,input.arguments());
+        Runnable current=()->check(db.account(owner,id).filter(row->row.version()==a.version()
+                && "REVIEW".equals(row.status())).isPresent());
+        try {
+            JsonNode data=transport.call(a.endpoint(),credential(a),a.spec(),tool,input.arguments(),current);
+            current.run();
+            return new ProbeResult("RETURNED","服务有响应，请与已知记录逐项核对。",data);
+        } catch (ConnectorTransport.AuthRequired denied) {
+            return new ProbeResult("DENIED","服务拒绝访问，请核对账号与资源权限。",null);
+        } catch (ConnectorTransport.NotFound absent) {
+            return new ProbeResult("NOT_FOUND","服务返回 HTTP 404，请核对地址及记录标识。",null);
+        } catch (RuntimeException unavailable) {
+            return new ProbeResult("FAILED","未获得可核对的结果，请检查连接和接口说明。",null);
+        }
+    }
+
+    public Result change(String owner,UUID id,String action,Change change) {
+        var a=db.account(owner,id).orElseThrow(Connections::missing);
+        check(change.version()==a.version());
+        switch(action) {
+            case "activate" -> {
+                check(Set.of("REVIEW","PAUSED","READY").contains(a.status()));
+                var allowed=names(change.allowed());
+                var automatic=names(change.automatic());
+                var tools=view(a).tools();
+                check(!allowed.isEmpty() && allowed.containsAll(automatic));
+                check(tools.stream().map(Tool::name).toList().containsAll(allowed));
+                check(tools.stream().filter(Tool::readOnly).map(Tool::name).toList().containsAll(automatic));
+                if ("READY".equals(a.status()) && allowed.equals(view(a).allowed()) && automatic.equals(view(a).automatic()))
+                    return new Result(view(a),null);
+                var saved=save(a,"READY",a.tools(),json.writeValueAsString(allowed),json.writeValueAsString(automatic),a.secret(),null);
+                return new Result(view(saved),null);
+            }
+            case "refresh" -> {
+                check(!a.status().equals("DRAFT"));
+                return discover(a);
+            }
+            case "pause" -> {
+                check(a.status().equals("READY"));
+                return new Result(view(save(a,"PAUSED",a.tools(),a.allowed(),a.automatic(),a.secret(),null)),null);
+            }
+            case "authorize","disconnect" -> {
+                boolean remove=action.equals("disconnect");
+                check(remove || !a.auth().equals("NONE"));
+                String ref=remove?null:secret(owner,id,a.auth(),change.token());
+                var next=save(a,remove?"DISCONNECTED":"DRAFT","[]","[]","[]",ref,null);
+                if (a.auth().equals("OAUTH")) oauth.revoke(owner,a.secret());
+                return remove?null:start(next);
+            }
+            default -> throw missing();
+        }
+    }
+
+    private List<String> names(List<String> values) {
+        return values==null?List.of():values.stream().map(v->required(v,512)).distinct().sorted().toList();
+    }
+
+    private Result discover(Account a) {
+        String tools;
+        try {
+            List<Tool> found=transport.discover(a.endpoint(),credential(a),a.spec());
+            check(!found.isEmpty() && found.stream().map(Tool::name).distinct().count()==found.size());
+            tools=json.writeValueAsString(found);
+        } catch (ConnectorTransport.AuthRequired auth) {
+            return invalidate(a,"服务拒绝访问，请核对账号或重新授权");
+        } catch (RuntimeException failure) {
+            return invalidate(a,"未能确认工具清单，请检查地址、凭据和服务支持范围后刷新");
+        }
+        if ("READY".equals(a.status()) && tools.equals(a.tools())) {
+            var current=db.account(a.owner(),a.id()).orElseThrow(Connections::missing);
+            check(current.version()==a.version());
+            return new Result(view(current),null);
+        }
+        return new Result(view(save(a,"REVIEW",tools,"[]","[]",a.secret(),null)),null);
+    }
+
+    Result invalidate(Account a,String error) {
+        return new Result(view(save(a,"INVALID","[]","[]","[]",a.secret(),error)),null);
+    }
+
+    private Account save(Account a,String status,String tools,String allowed,String automatic,String secret,String error) {
+        return tx.execute(s -> {
+            var next=new Account(a.id(),a.owner(),a.name(),a.account(),a.endpoint(),a.auth(),secret,
+                    a.spec(),status,a.version(),tools,allowed,automatic,error);
+            check(db.change(next)==1);
+            db.retire(a.id());
+            return db.lock(a.owner(),a.id()).orElse(next);
+        });
+    }
+
+    static String key(View account,int index) {
+        return account.id()+":"+account.version()+":"+index;
+    }
+
+    // Ported from OpenClaw findToolSearchCatalogEntry. A bare name is never an authority.
+    Target resolve(String owner,String id,boolean lock) {
+        String[] parts=required(id,100).split(":",-1);
+        check(parts.length==3);
+        UUID connection=UUID.fromString(parts[0]);
+        Account row=(lock?db.lock(owner,connection):db.account(owner,connection)).orElseThrow(Connections::missing);
+        var a=view(row);
+        int index=Integer.parseInt(parts[2]);
+        check("READY".equals(a.status()) && index>=0 && index<a.tools().size() && key(a,index).equals(id));
+        Tool tool=a.tools().get(index);
+        check(a.allowed().contains(tool.name()));
+        return new Target(row,tool,id,a.automatic().contains(tool.name()) && tool.readOnly());
+    }
+}

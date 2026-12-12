@@ -1,10 +1,11 @@
 package com.linkmind.conversation;
 
-import com.linkmind.channel.WechatMapper;
-import org.springframework.stereotype.Component;
+import com.linkmind.agent.AgentTool.Scope;
+import com.linkmind.channel.ChannelMapper;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelClient.Definition;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
@@ -88,11 +89,11 @@ public final class AgentProfile {
     static final class Lookup implements LocalReadTool {
         private final AgentProfile profile = new AgentProfile();
         private final ObjectMapper json;
-        private final WechatMapper wechat;
+        private final ChannelMapper channel;
 
-        Lookup(ObjectMapper json, WechatMapper wechat) {
+        Lookup(ObjectMapper json, ChannelMapper channel) {
             this.json = json;
-            this.wechat = wechat;
+            this.channel = channel;
         }
 
         public Definition definition() { return profile.definition(json, false); }
@@ -100,7 +101,7 @@ public final class AgentProfile {
 
         public boolean available(Scope scope) {
             return switch (scope.entry()) {
-                case "MAIN", "CHAT", "WECHAT" -> true;
+                case "MAIN", "CHAT", "EXTERNAL" -> true;
                 default -> false;
             };
         }
@@ -109,8 +110,17 @@ public final class AgentProfile {
             return profile.read(json, args, scope.webOwner(), scope.choice()).map(receipt -> {
                 if ("external_collaboration".equals(receipt.path("section").asString(""))) {
                     var channel = receipt.putObject("channelState").put("entry", scope.entry());
-                    if (scope.webOwner()) channel.put("wechatAutoReplyEnabled", wechat.connection(scope.owner())
-                            .map(WechatMapper.Connection::enabled).orElse(false));
+                    if (scope.webOwner()) {
+                        var connection=this.channel.connection(scope.owner()).filter(ChannelMapper.Connection::enabled);
+                        channel.put("channelAutoReplyEnabled",connection.isPresent()
+                                && this.channel.permissions(scope.owner()).filter(ChannelMapper.Permissions::receiveReplies).isPresent());
+                        connection.ifPresent(c -> {
+                            channel.put("application",c.application());
+                            this.channel.permissions(scope.owner()).ifPresent(grant -> channel
+                                    .put("accountHistory",grant.archiveRead()).put("media",grant.mediaRead())
+                                    .put("initiate",grant.canInitiate()).put("directSend",grant.directSend()));
+                        });
+                    }
                 }
                 return receipt;
             });

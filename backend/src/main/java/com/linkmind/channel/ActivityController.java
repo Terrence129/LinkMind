@@ -1,8 +1,9 @@
 package com.linkmind.channel;
 
 import com.linkmind.conversation.ConversationSchema;
-import com.linkmind.conversation.ConversationStore;
+import com.linkmind.conversation.WorkInbox;
 import com.linkmind.local.LocalAccess;
+import com.linkmind.connector.ConnectorActions;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -20,26 +21,26 @@ class ActivityController {
     private static final int PAGE_SIZE = 30;
     private final LocalAccess access;
     private final ConversationSchema schema;
-    private final ConversationStore conversations;
-    private final WechatChannel wechat;
-    private final WechatMapper inbox;
+    private final WorkInbox assignments;
+    private final ChannelMapper inbox;
     private final ActivityMapper activity;
+    private final ConnectorActions connectors;
 
-    ActivityController(LocalAccess access, ConversationSchema schema, ConversationStore conversations,
-                       WechatChannel wechat, WechatMapper inbox, ActivityMapper activity) {
+    ActivityController(LocalAccess access, ConversationSchema schema, WorkInbox assignments,
+                       ChannelMapper inbox, ActivityMapper activity, ConnectorActions connectors) {
         this.access = access;
         this.schema = schema;
-        this.conversations = conversations;
-        this.wechat = wechat;
+        this.assignments = assignments;
         this.inbox = inbox;
         this.activity = activity;
+        this.connectors = connectors;
     }
 
     @GetMapping("/api/activity/attention")
     Attention attention(HttpServletRequest request) {
         String owner = owner(request);
-        return new Attention(conversations.workAttention(owner)
-                + (wechat.configuredFor(owner) ? inbox.actionableQuestions(owner) + activity.noticeAttention(owner) : 0));
+        return new Attention(assignments.workAttention(owner) + connectors.pendingCount(owner)
+                + (inbox.connection(owner).isPresent() ? inbox.actionableQuestions(owner) + activity.noticeAttention(owner) : 0));
     }
 
     @GetMapping("/api/activity/records")
@@ -49,7 +50,7 @@ class ActivityController {
                  @RequestParam(required = false) OffsetDateTime before, @RequestParam(required = false) UUID beforeId) {
         String owner = owner(request);
         if ((before == null) != (beforeId == null)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少记录分页位置");
-        boolean configured = wechat.configuredFor(owner);
+        boolean configured = inbox.connection(owner).isPresent();
         if (pending && !configured) return new Page(List.of(), null);
         var rows = activity.records(owner, app, thread, work, pending, before, beforeId, PAGE_SIZE + 1);
         Cursor next = null;
@@ -64,20 +65,20 @@ class ActivityController {
     @GetMapping("/api/activity/records/{id}")
     Record entry(HttpServletRequest request, @PathVariable UUID id) {
         String owner = owner(request);
-        return activity.entry(owner, id).map(row -> view(row, wechat.configuredFor(owner)))
+        return activity.entry(owner, id).map(row -> view(row, inbox.connection(owner).isPresent()))
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "找不到这条活动记录"));
     }
 
     @GetMapping("/api/activity/filters")
     Filters filters(HttpServletRequest request) {
         String owner = owner(request);
-        return new Filters(activity.recordedThreads(owner), activity.recordedWork(owner));
+        return new Filters(activity.recordedThreads(owner), activity.recordedWork(owner),activity.applications(owner));
     }
 
     static Record view(ActivityMapper.Entry row, boolean configured) {
         return new Record(row.id(), row.turn(), row.text(), row.decision(), row.decisionText(), row.sendState(),
                 row.turnState(), configured && row.replyAllowed() && "ASK".equals(row.decision()), row.receivedAt(),
-                row.application(), row.threadId(), row.threadTitle(), row.threadKind(), row.workId(), row.workTitle());
+                row.application(), row.label(), row.threadId(), row.threadTitle(), row.threadKind(), row.workId(), row.workTitle());
     }
 
     private String owner(HttpServletRequest request) {
@@ -92,9 +93,9 @@ class ActivityController {
 
     record Attention(long pending) {}
     record Record(UUID id, UUID turn, String text, String decision, String decisionText, String sendState,
-                  String turnState, boolean canAnswer, OffsetDateTime receivedAt, String application, UUID threadId,
+                  String turnState, boolean canAnswer, OffsetDateTime receivedAt, String application, String label, UUID threadId,
                   String threadTitle, String threadKind, UUID workId, String workTitle) {}
     record Page(List<Record> entries, Cursor next) {}
     record Cursor(OffsetDateTime before, UUID beforeId) {}
-    record Filters(List<ActivityMapper.ThreadRef> threads, List<ActivityMapper.WorkRef> work) {}
+    record Filters(List<ActivityMapper.ThreadRef> threads, List<ActivityMapper.WorkRef> work,List<ActivityMapper.App> applications) {}
 }

@@ -44,7 +44,7 @@ interface ConversationMemoryMapper {
                    #{pending} AS pending,r.source_version,r.start_offset,r.end_offset
             FROM memory_resolve_reference(#{owner},#{source},#{quote}) r
             """)
-    ConversationStore.MemoryCitation locateCitation(String owner,UUID source,String quote,Integer revision,boolean pending);
+    ConversationHistory.MemoryCitation locateCitation(String owner,UUID source,String quote,Integer revision,boolean pending);
 
     @Select("""
             SELECT EXISTS (SELECT FROM conversation_message m
@@ -64,7 +64,7 @@ interface ConversationMemoryMapper {
               AND memory_origin_passage_visible(c.owner_id,p.source_id,p.source_version,p.quote)
             ORDER BY p.source_id,p.quote
             """)
-    List<ConversationStore.MemoryCitation> reviewCitations(UUID conversation,UUID item,int revision,boolean pending);
+    List<ConversationHistory.MemoryCitation> reviewCitations(UUID conversation,UUID item,int revision,boolean pending);
 
     @Select("""
             WITH requested AS MATERIALIZED (
@@ -104,7 +104,7 @@ interface ConversationMemoryMapper {
               AND ref.source_version=e.source_version
             ORDER BY e.confirmation,e.source_id,ref.start_offset LIMIT 12
             """)
-    List<ConversationStore.MemoryCitation> memoryActivityWriteCitations(String owner, UUID item, int revision);
+    List<ConversationHistory.MemoryCitation> memoryActivityWriteCitations(String owner, UUID item, int revision);
 
     record CitedText(UUID messageId, String text) {}
 
@@ -134,7 +134,11 @@ interface ConversationMemoryMapper {
                 JOIN conversation_tool_call op ON op.operation_id=requested.value::uuid
                 WHERE op.memory_version IS NOT NULL AND EXISTS (SELECT FROM conversation c WHERE c.id=#{conversation})
             )
-            SELECT NOT EXISTS (SELECT FROM material WHERE NOT conversation_memory_operation_current(operation_id) OR NOT wechat_group_memory_current(operation_id))
+            SELECT NOT EXISTS (SELECT FROM connector_stale_read r WHERE r.operation_id IN
+                (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb))))
+              AND NOT EXISTS (SELECT FROM channel_stale_read r WHERE r.operation_id IN
+                (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb))))
+              AND NOT EXISTS (SELECT FROM material WHERE NOT conversation_memory_operation_current(operation_id) OR NOT channel_group_memory_current(operation_id))
             """)
     boolean currentOperations(@Param("conversation") UUID conversation, @Param("operations") String operations);
 
@@ -147,7 +151,11 @@ interface ConversationMemoryMapper {
                 WHERE op.memory_version IS NOT NULL OR op.tool IN ('memory_search','memory_get','memory_list')
             )
             SELECT operation_id FROM material WHERE memory_version IS NULL
-              OR NOT conversation_memory_operation_current(operation_id) OR NOT wechat_group_memory_current(operation_id)
+              OR NOT conversation_memory_operation_current(operation_id) OR NOT channel_group_memory_current(operation_id)
+            UNION SELECT operation_id FROM connector_stale_read WHERE operation_id IN
+                (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)))
+            UNION SELECT operation_id FROM channel_stale_read WHERE operation_id IN
+                (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)))
             """)
     List<UUID> unavailableOperations(String operations);
 

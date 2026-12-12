@@ -1,13 +1,13 @@
 package com.linkmind.memory.draft;
 
-import com.linkmind.conversation.ConversationStore.Step;
-import com.linkmind.conversation.ConversationStore.Work;
+import com.linkmind.conversation.Turn;
+import com.linkmind.conversation.Turn.Step;
 import com.linkmind.memory.MemoryService;
 import com.linkmind.model.ModelClient;
 import com.linkmind.model.ModelClient.Definition;
 import com.linkmind.model.ModelClient.Input;
-import org.springframework.stereotype.Component;
 import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Component;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -36,7 +36,7 @@ public class AudienceDraft {
         this.models = models;
         this.json = json;
         definitions = List.of(new Definition(RESOLVE,
-                "Look up an audience registered by the owner, such as a WeChat group or a draft reader. A match supplies the audience ID for an explicit sharing request. A lookup by itself grants no access.",
+                "Look up an audience registered by the owner, such as an external group or a draft reader. A match supplies the audience ID for an explicit sharing request. A lookup by itself grants no access.",
                 json.readTree("""
                         {"type":"object","properties":{"query":{"type":"string"}},
                          "required":["query"],"additionalProperties":false}
@@ -71,7 +71,7 @@ public class AudienceDraft {
         directory.selectPassage(message, audience.id(), source, source.substring(from,end));
     }
 
-    public String selectedReader(Work work, Step step) {
+    public String selectedReader(Turn work, Step step) {
         return directory.selected(work.owner(), work.turnId(), step.cutoff())
                 .map(reader -> "The user has selected a passage for a draft to audience " + reader.id()
                         + ". The separate reader-facing draft is requested by this form. Its authorized input is available to compose_draft "
@@ -81,13 +81,13 @@ public class AudienceDraft {
 
     public List<Definition> definitions() { return definitions; }
 
-    public java.util.Optional<AudienceDirectory.Selected> selection(Work work, Step step) {
+    public java.util.Optional<AudienceDirectory.Selected> selection(Turn work, Step step) {
         return directory.selected(work.owner(),work.turnId(),step.cutoff());
     }
 
     public boolean handles(String name) { return RESOLVE.equals(name) || COMPOSE.equals(name); }
 
-    public ObjectNode execute(String name, Work work, Step step, JsonNode args, long remainingMillis,
+    public ObjectNode execute(String name, Turn work, Step step, JsonNode args, long remainingMillis,
                             Consumer<ModelClient.Result> account) {
         if (!args.isObject()) return error("TOOL_ARGUMENTS");
         if (RESOLVE.equals(name)) {
@@ -135,7 +135,7 @@ public class AudienceDraft {
         return receipt;
     }
 
-    private List<String> draftFacts(Work work, Step step, UUID audience, List<UUID> items, LocalDate date) {
+    private List<String> draftFacts(Turn work, Step step, UUID audience, List<UUID> items, LocalDate date) {
         var facts = new ArrayList<>(memory.disclosed(work.owner(), audience, items, date));
         if (!items.isEmpty() && facts.isEmpty()) return List.of();
         directory.selected(work.owner(), work.turnId(), step.cutoff()).filter(s -> audience.equals(s.id()))

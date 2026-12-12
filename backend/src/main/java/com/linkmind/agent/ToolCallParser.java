@@ -1,6 +1,6 @@
 package com.linkmind.agent;
 
-import com.linkmind.conversation.ConversationStore.Proposal;
+import com.linkmind.conversation.Turn.Proposal;
 import com.linkmind.model.ModelClient.Call;
 import com.linkmind.model.ModelFailure;
 import org.springframework.stereotype.Component;

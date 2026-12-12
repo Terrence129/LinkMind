@@ -1,8 +1,7 @@
 package com.linkmind.conversation;
 
-import com.linkmind.conversation.ConversationStore.Conversation;
-import com.linkmind.conversation.ConversationStore.Message;
-import com.linkmind.conversation.ConversationStore.Snapshot;
+import com.linkmind.conversation.Session.Message;
+import com.linkmind.conversation.Turn.Snapshot;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 
@@ -13,15 +12,15 @@ import java.util.UUID;
 
 @Mapper
 public interface ConversationMapper {
-    List<Conversation> listConversations(@Param("owner") String owner);
+    List<Session> listConversations(@Param("owner") String owner);
 
-    Conversation insertChat(@Param("owner") String owner, @Param("id") UUID id);
+    Session insertChat(@Param("owner") String owner, @Param("id") UUID id);
 
     void insertMainIfMissing(@Param("owner") String owner, @Param("id") UUID id);
 
-    Conversation findMain(@Param("owner") String owner);
+    Session findMain(@Param("owner") String owner);
 
-    Optional<Conversation> findOwnedConversation(@Param("owner") String owner, @Param("id") UUID id,
+    Optional<Session> findOwnedConversation(@Param("owner") String owner, @Param("id") UUID id,
                                                   @Param("lock") boolean lock);
 
     List<Message> listMessages(@Param("conversationId") UUID conversationId);
@@ -32,7 +31,7 @@ public interface ConversationMapper {
 
     Optional<Snapshot> findOwnedTurn(@Param("owner") String owner, @Param("turnId") UUID turnId);
 
-    List<ConversationStore.ReasoningPart> listReasoning(@Param("conversationId") UUID conversationId,
+    List<Turn.ReasoningPart> listReasoning(@Param("conversationId") UUID conversationId,
                                                         @Param("turnId") UUID turnId);
     void markNativeSteer(@Param("turnId") UUID turnId, @Param("call") int call, @Param("through") Long through);
     boolean hasPendingNativeSteer(@Param("turnId") UUID turnId);
@@ -113,6 +112,12 @@ public interface ConversationMapper {
     List<UUID> listSteeredReplies(@Param("conversationId") UUID conversationId);
 
     long lastMessageSequence(@Param("conversationId") UUID conversationId);
+
+    boolean inputsCurrent(@Param("conversationId") UUID conversationId, @Param("turnId") UUID turnId,
+                          @Param("cutoff") long cutoff, @Param("versions") String versions, @Param("prefix") boolean prefix);
+
+    List<Message> steerMessages(@Param("conversationId") UUID conversationId, @Param("turnId") UUID turnId,
+                                @Param("cutoff") long cutoff, @Param("after") long after);
 
     List<Message> listModelContext(@Param("conversationId") UUID conversationId, @Param("turnId") UUID turnId,
                                    @Param("cutoff") long cutoff);

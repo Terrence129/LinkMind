@@ -1,10 +1,23 @@
 package com.linkmind.conversation;
 
-import com.linkmind.action.RoomTools.Outcome;
-import com.linkmind.channel.WechatMapper;
+import com.linkmind.agent.AgentTool.Outcome;
+import com.linkmind.channel.ChannelMapper;
+import com.linkmind.connector.ConnectorMapper;
 import com.linkmind.conversation.ConversationMapper.ToolRow;
-import com.linkmind.model.ModelCatalog.Choice;
+import com.linkmind.conversation.Session.Input;
+import com.linkmind.conversation.Session.Message;
+import com.linkmind.conversation.Session.QueueChange;
+import com.linkmind.conversation.Session.Receipt;
+import com.linkmind.conversation.Turn.Snapshot;
+import com.linkmind.conversation.Turn.Step;
+import com.linkmind.conversation.Turn.ToolProgress;
+import com.linkmind.conversation.WorkView.WorkAction;
+import com.linkmind.conversation.WorkView.WorkCommand;
+import com.linkmind.conversation.WorkView.WorkEvent;
+import com.linkmind.conversation.WorkView.WorkRejection;
+import com.linkmind.conversation.WorkView.WorkReply;
 import com.linkmind.model.ModelCatalog;
+import com.linkmind.model.ModelCatalog.Choice;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -18,28 +31,41 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 
-import static com.linkmind.conversation.ConversationStore.*;
+import static com.linkmind.conversation.Session.digest;
+import static com.linkmind.conversation.TurnJournal.notFound;
+import static com.linkmind.conversation.TurnJournal.redacted;
+import static com.linkmind.conversation.WorkInbox.workInputText;
+import static com.linkmind.conversation.WorkView.workConflict;
+import static com.linkmind.conversation.WorkView.workError;
 
 @Service
 public class WorkService {
-    private final ConversationStore store;
+    private final TurnJournal journal;
+    private final InputGuard guard;
+    private final SessionService sessions;
+    private final WorkInbox inbox;
     private final WorkMapper works;
     private final WorkTools workTools;
     private final ConversationMapper mapper;
-    private final WechatMapper wechat;
+    private final ChannelMapper channel;
+    private final ConnectorMapper connectors;
     private final NoticeMapper notices;
     private final RuntimeSettings runtime;
     private final ModelCatalog models;
     private final ObjectMapper json;
 
-    WorkService(ConversationStore store, WorkMapper works, WorkTools workTools,
-            ConversationMapper mapper, WechatMapper wechat, NoticeMapper notices,
+    WorkService(TurnJournal journal, InputGuard guard, SessionService sessions, WorkInbox inbox, WorkMapper works, WorkTools workTools,
+            ConversationMapper mapper, ChannelMapper channel, ConnectorMapper connectors, NoticeMapper notices,
             RuntimeSettings runtime, ModelCatalog models, ObjectMapper json) {
-        this.store = store;
+        this.journal = journal;
+        this.guard = guard;
+        this.sessions = sessions;
+        this.inbox = inbox;
         this.works = works;
         this.workTools = workTools;
         this.mapper = mapper;
-        this.wechat = wechat;
+        this.channel = channel;
+        this.connectors = connectors;
         this.notices = notices;
         this.runtime = runtime;
         this.models = models;
@@ -48,90 +74,90 @@ public class WorkService {
 
     @Transactional
     public WorkView changeWorkQueue(String owner, UUID workId, UUID messageId, QueueChange change) {
-        var item = store.ownWork(owner, workId);
+        var item = inbox.ownWork(owner, workId);
         if (item.closed()) throw workConflict();
-        Message moved = store.changeQueueLocked(item.workerId(), messageId, change);
+        Message moved = sessions.changeQueueLocked(item.workerId(), messageId, change);
         if (moved != null) works.retargetInput(workId, moved.id(), moved.turnId(), moved.text());
         works.touch(workId);
-        return store.workView(works.find(workId).orElseThrow());
+        return inbox.workView(works.find(workId).orElseThrow());
     }
 
     @Transactional
     public WorkView setWorkReasoning(String owner, UUID workId, long version, String effort) {
-        var item = store.ownWork(owner, workId);
+        var item = inbox.ownWork(owner, workId);
         if (item.closed() || item.version() != version) throw workConflict();
         models.settings(new Choice(item.provider(), item.model()), effort);
         works.setReasoningEffort(workId, effort);
-        return store.workView(works.find(workId).orElseThrow());
+        return inbox.workView(works.find(workId).orElseThrow());
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public List<WorkView> workItems(String owner, UUID conversationId, boolean openOnly) {
-        return store.ownedConversation(owner, conversationId, false).entry().equals("MAIN")
+        return journal.ownedConversation(owner, conversationId, false).entry().equals("MAIN")
                 ? (openOnly ? works.open(conversationId) : works.list(conversationId)).stream()
-                    .filter(store::validGrant).map(store::workView).toList()
+                    .filter(guard::validGrant).map(inbox::workView).toList()
                 : List.of();
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public WorkView viewWork(String owner, UUID id) {
-        var item = works.find(id).orElseThrow(ConversationStore::notFound);
-        store.ownedConversation(owner, item.mainId(), false);
-        if (!store.validGrant(item)) throw notFound();
-        return store.workView(item);
+        var item = works.find(id).orElseThrow(TurnJournal::notFound);
+        journal.ownedConversation(owner, item.mainId(), false);
+        if (!guard.validGrant(item)) throw notFound();
+        return inbox.workView(item);
     }
 
     @Transactional
-    public ToolProgress executeWorkTool(Work work, Step step, String callId, JsonNode args, Supplier<String> stop) {
-        store.lockToolScope(work);
+    public ToolProgress executeWorkTool(Turn work, Step step, String callId, JsonNode args, Supplier<String> stop) {
+        guard.lockToolScope(work);
         ToolRow row = mapper.findTool(work.turnId(), callId).orElseThrow();
         String name = row.tool();
-        String reason = store.toolDenial(work, step, row, stop.get(), !workTools.readOnly(name));
+        String reason = guard.toolDenial(work, step, row, stop.get(), !workTools.readOnly(name));
         if (reason == null && workTools.find(works.entry(work.conversationId()), name)
-                .filter(t -> step.definitions().contains(t.definition())).isEmpty()) reason = "TOOL_NOT_DECLARED";
+                .filter(step.definitions()::contains).isEmpty()) reason = "TOOL_NOT_DECLARED";
         if (reason == null && !workTools.valid(name, args)) reason = "TOOL_ARGUMENTS";
-        if (!"PROPOSED".equals(row.state())) return reason == null ? store.progress(row) : redacted(row, reason);
-        if (reason != null) return store.settle(row, new Outcome("SKIPPED", reason, null));
+        if (!"PROPOSED".equals(row.state())) return reason == null ? journal.progress(row) : redacted(row, reason);
+        if (reason != null) return journal.settle(row, new Outcome("SKIPPED", reason, null));
         var worker = works.worker(work.conversationId());
         var origin = worker.isEmpty() ? works.origin(work.turnId(), step.number()) : Optional.<UUID>empty();
         return switch (name) {
             case WorkTools.ACCEPT -> origin.map(id -> acceptWork(work, row, args, id, row.accessVersion()))
-                    .orElseGet(() -> store.settle(row, new Outcome("SKIPPED", "WORK_ORIGIN_REQUIRED", null)));
+                    .orElseGet(() -> journal.settle(row, new Outcome("SKIPPED", "WORK_ORIGIN_REQUIRED", null)));
             case WorkTools.MANAGE -> manageWork(work, row, args, origin.orElse(null));
             case WorkTools.READ -> works.find(WorkTools.id(args))
-                    .filter(item -> item.mainId().equals(work.conversationId()) && store.validGrant(item))
-                    .map(item -> store.settle(row, new Outcome("SUCCEEDED", null, json.valueToTree(store.workView(item, true)))))
-                    .orElseGet(() -> store.settle(row, new Outcome("SKIPPED", "WORK_NOT_VISIBLE", null)));
+                    .filter(item -> item.mainId().equals(work.conversationId()) && guard.validGrant(item))
+                    .map(item -> journal.settle(row, new Outcome("SUCCEEDED", null, json.valueToTree(inbox.workView(item, true)))))
+                    .orElseGet(() -> journal.settle(row, new Outcome("SKIPPED", "WORK_NOT_VISIBLE", null)));
             case WorkTools.SCHEDULE, WorkTools.WAIT, WorkTools.REPORT, WorkTools.UPDATE, WorkTools.HAND_BACK -> reportWork(work, worker.orElseThrow(), row, args);
             default -> throw new IllegalStateException("Unexpected work tool");
         };
     }
 
-    private ToolProgress acceptWork(Work main, ToolRow row, JsonNode args, UUID origin, long grant) {
+    private ToolProgress acceptWork(Turn main, ToolRow row, JsonNode args, UUID origin, long grant) {
         UUID id = UUID.randomUUID();
         String title = args.path("title").asString();
         String goal = args.path("goal").asString();
-        Conversation conversation = works.createWorker(UUID.randomUUID(), main.conversationId(), title);
-        Receipt receipt = store.workerMessage(conversation.id(), "WORKER", main.owner(), main.choice(),
-                "Accepted assignment. Goal and limits:\n" + goal, id, false);
+        Session conversation = works.createWorker(UUID.randomUUID(), main.conversationId(), title);
+        Receipt receipt = sessions.deliver(new Input(conversation.id(), "WORKER", main.owner(), main.choice(),
+                "Accepted assignment. Goal and limits:\n" + goal, id), Optional.empty());
         works.create(id, main.conversationId(), conversation.id(), row.operationId(), origin, title, goal, grant, receipt.turnId());
-        return store.settle(row, workOutcome(works.worker(conversation.id()).orElseThrow()));
+        return journal.settle(row, workOutcome(works.worker(conversation.id()).orElseThrow()));
     }
 
-    private ToolProgress manageWork(Work main, ToolRow row, JsonNode args, UUID origin) {
-        var visible = works.find(WorkTools.id(args)).filter(item -> item.mainId().equals(main.conversationId()) && store.validGrant(item));
-        if (origin == null || visible.isEmpty()) return store.settle(row, new Outcome("SKIPPED", "WORK_NOT_VISIBLE", null));
-        store.lock(visible.get().workerId());
+    private ToolProgress manageWork(Turn main, ToolRow row, JsonNode args, UUID origin) {
+        var visible = works.find(WorkTools.id(args)).filter(item -> item.mainId().equals(main.conversationId()) && guard.validGrant(item));
+        if (origin == null || visible.isEmpty()) return journal.settle(row, new Outcome("SKIPPED", "WORK_NOT_VISIBLE", null));
+        journal.lock(visible.get().workerId());
         var item = works.find(visible.get().id()).orElseThrow();
         String action = args.path("action").asString();
         if (action.equals("withdraw")) {
             if (item.version() != args.path("version").asLong() || item.closed()) {
-                return store.settle(row, new Outcome("SKIPPED", "WORK_VERSION_CHANGED", null));
+                return journal.settle(row, new Outcome("SKIPPED", "WORK_VERSION_CHANGED", null));
             }
             withdraw(item);
         } else {
             if (works.returnedBy(origin, item.id())) {
-                return store.settle(row, new Outcome("SKIPPED", "WORK_INPUT_CONFLICT", null));
+                return journal.settle(row, new Outcome("SKIPPED", "WORK_INPUT_CONFLICT", null));
             }
             WorkAction command = action.equals("reply") ? WorkAction.STEER : WorkAction.valueOf(action.toUpperCase(java.util.Locale.ROOT));
             String text = args.path("text").asString();
@@ -140,14 +166,14 @@ public class WorkService {
                 controlWorkLocked(main.owner(), item,
                         new WorkCommand(origin, args.path("version").asLong(), command, text, null), false);
             } catch (WorkRejection rejected) {
-                return store.settle(row, new Outcome("SKIPPED", "WORK_STATE_CHANGED", json.createObjectNode()
+                return journal.settle(row, new Outcome("SKIPPED", "WORK_STATE_CHANGED", json.createObjectNode()
                         .put("version", item.version()).put("state", item.state()).put("message", rejected.getReason())));
             }
         }
-        return store.settle(row, workOutcome(works.find(item.id()).orElseThrow()));
+        return journal.settle(row, workOutcome(works.find(item.id()).orElseThrow()));
     }
 
-    private ToolProgress reportWork(Work worker, WorkMapper.Item item, ToolRow row, JsonNode args) {
+    private ToolProgress reportWork(Turn worker, WorkMapper.Item item, ToolRow row, JsonNode args) {
         String question = args.path("question").asString(null);
         String eventKey = args.path("eventKey").asString(null);
         String report = args.path("text").asString(null);
@@ -157,17 +183,17 @@ public class WorkService {
                 OffsetDateTime due;
                 try { due = OffsetDateTime.parse(args.path("at").asString()); }
                 catch (java.time.DateTimeException invalid) {
-                    return store.settle(row,new Outcome("SKIPPED","INVALID_WAKE_TIME",null));
+                    return journal.settle(row,new Outcome("SKIPPED","INVALID_WAKE_TIME",null));
                 }
                 if (works.schedule(row.operationId(),item.id(),due,args.path("reason").asString())!=1)
-                    return store.settle(row,new Outcome("SKIPPED","INVALID_OR_PENDING_WAKE",null));
+                    return journal.settle(row,new Outcome("SKIPPED","INVALID_OR_PENDING_WAKE",null));
                 works.transition(item.id(),"WAITING",null,null,worker.turnId());
             }
             case WorkTools.WAIT -> {
                 works.transition(item.id(), "WAITING", question, eventKey, worker.turnId());
                 if (question != null) {
                     works.publish(row.operationId(), item.id(), version, "QUESTION", question);
-                    wechat.queueWorkNotice(row.operationId(), worker.turnId());
+                    channel.queueWorkNotice(row.operationId(), worker.turnId());
                 }
             }
             case WorkTools.REPORT, WorkTools.UPDATE -> {
@@ -178,89 +204,90 @@ public class WorkService {
                 if (state.equals("COMPLETED")) {
                     works.clearAlarm(item.id());
                     notices.stopWork(item.id());
-                    wechat.invalidateWatchedReplies(item.id());
+                    connectors.stopForWork(item.workerId());
+                    channel.invalidateWatchedReplies(item.id());
                 }
                 works.publish(row.operationId(), item.id(), version, "RESULT", report);
-                wechat.queueWorkNotice(row.operationId(), worker.turnId());
+                channel.queueWorkNotice(row.operationId(), worker.turnId());
             }
             case WorkTools.HAND_BACK -> {
                 var human = works.latestHuman(item.id(), worker.turnId());
-                if (human.isEmpty()) return store.settle(row, new Outcome("SKIPPED", "WORK_ORIGIN_REQUIRED", null));
-                store.workerMessage(item.mainId(), "MAIN", worker.owner(), worker.choice(), human.get().text(),
-                        row.operationId(), true);
+                if (human.isEmpty()) return journal.settle(row, new Outcome("SKIPPED", "WORK_ORIGIN_REQUIRED", null));
+                sessions.deliver(new Input(item.mainId(), "MAIN", worker.owner(), worker.choice(), human.get().text(),
+                        row.operationId()), mapper.findPendingTail(item.mainId()));
                 works.transition(item.id(), "WAITING", null, item.eventKey(), worker.turnId());
                 works.publish(row.operationId(), item.id(), version, "HAND_BACK", report);
-                wechat.queueWorkNotice(row.operationId(), worker.turnId());
+                channel.queueWorkNotice(row.operationId(), worker.turnId());
             }
             default -> throw new IllegalStateException("Unexpected worker report");
         }
-        var progress = store.settle(row, workOutcome(works.find(item.id()).orElseThrow()));
-        store.skipUnstarted(worker.turnId(), "WORK_REPORTED");
-        store.endTurn(worker.turnId(), "COMPLETED", "WORK_REPORTED");
+        var progress = journal.settle(row, workOutcome(works.find(item.id()).orElseThrow()));
+        journal.skipUnstarted(worker.turnId(), "WORK_REPORTED");
+        journal.endTurn(worker.turnId(), "COMPLETED", "WORK_REPORTED");
         if ((row.tool().equals(WorkTools.UPDATE) || row.tool().equals(WorkTools.SCHEDULE) || (row.tool().equals(WorkTools.WAIT) && question == null))
                 && !works.pending(item.id()).isEmpty()) {
-            store.drain(works.find(item.id()).orElseThrow(), worker.owner());
+            inbox.drain(works.find(item.id()).orElseThrow(), worker.owner());
         }
         return progress;
     }
 
     @Transactional
     public WorkView replyWork(String owner, UUID id, WorkReply reply) {
-        var item = store.ownWork(owner, id);
+        var item = inbox.ownWork(owner, id);
         if (reply.operationId() == null || !WorkTools.text(reply.text(), 6000)) throw workError("请输入有效答复");
         String sourceId = reply.operationId().toString();
         var prior = works.input(id, "human", sourceId);
         if (prior.isPresent()) {
             if (!prior.get().text().equals(reply.text())) throw workConflict();
-            return store.workView(item);
+            return inbox.workView(item);
         }
         if (reply.version() != item.version() || item.closed() || item.question() == null) throw workConflict();
         if (item.state().equals("PAUSED")) throw workConflict();
-        store.receive(item, owner, "human", sourceId, reply.text(), true);
-        return store.workView(works.find(id).orElseThrow());
+        inbox.receive(item, owner, "human", sourceId, reply.text(), true);
+        return inbox.workView(works.find(id).orElseThrow());
     }
 
     @Transactional
     public WorkView withdrawWork(String owner, UUID id, long version) {
-        var item = store.ownWork(owner, id);
-        if (item.state().equals("WITHDRAWN")) return store.workView(item);
+        var item = inbox.ownWork(owner, id);
+        if (item.state().equals("WITHDRAWN")) return inbox.workView(item);
         if (version != item.version() || item.closed()) throw workConflict();
         withdraw(item);
-        return store.workView(works.find(id).orElseThrow());
+        return inbox.workView(works.find(id).orElseThrow());
     }
 
     @Transactional
     public WorkView workEvent(String owner, UUID id, WorkEvent event) {
-        var item = store.ownWork(owner, id);
+        var item = inbox.ownWork(owner, id);
         if (!WorkTools.text(event.eventId(), 128) || !WorkTools.text(event.text(), 6000)
                 || !WorkTools.text(event.eventKey(), 120)) throw workError("事件参数无效");
         var prior = works.input(id, "fixture:" + event.eventKey(), event.eventId());
         if (prior.isPresent()) {
             if (!prior.get().text().equals(event.text())) throw workConflict();
-            return store.workView(item);
+            return inbox.workView(item);
         }
         if (item.closed() || !event.eventKey().equals(item.eventKey())) throw workConflict();
-        store.receive(item, owner, "fixture:" + event.eventKey(), event.eventId(), event.text(), item.question() == null && !item.state().equals("PAUSED"));
-        return store.workView(works.find(id).orElseThrow());
+        inbox.receive(item, owner, "fixture:" + event.eventKey(), event.eventId(), event.text(), item.question() == null && !item.state().equals("PAUSED"));
+        return inbox.workView(works.find(id).orElseThrow());
     }
 
     @Transactional
     public WorkView resumeWork(String owner, UUID id, long version) {
-        var item = store.ownWork(owner, id);
+        var item = inbox.ownWork(owner, id);
         if (item.version() != version || !item.state().equals("ACTIVE")
                 || !Set.of("FAILED", "INTERRUPTED", "COMPLETED").contains(item.turnState())) throw workConflict();
-        Receipt receipt = store.workerMessage(item.workerId(), "WORKER", owner, new Choice(item.provider(), item.model()),
-                "The user resumed this work. Continue with the existing facts and receipts.", UUID.randomUUID(), false);
+        Receipt receipt = sessions.deliver(new Input(item.workerId(), "WORKER", owner, new Choice(item.provider(), item.model()),
+                "The user resumed this work. Continue with the existing facts and receipts.", UUID.randomUUID()), Optional.empty());
         mapper.setRecovery(receipt.turnId(), item.lastTurnId());
         works.transition(id, "ACTIVE", null, item.eventKey(), receipt.turnId());
-        return store.workView(works.find(id).orElseThrow());
+        return inbox.workView(works.find(id).orElseThrow());
     }
 
     @Transactional
     public WorkView controlWork(String owner, UUID id, WorkCommand input) {
-        var item = store.ownWork(owner, id);
+        var item = inbox.ownWork(owner, id);
         controlWorkLocked(owner, item, input, true);
-        return store.workView(works.find(id).orElseThrow());
+        return inbox.workView(works.find(id).orElseThrow());
     }
 
     private void controlWorkLocked(String owner, WorkMapper.Item item, WorkCommand input, boolean fromCard) {
@@ -290,8 +317,8 @@ public class WorkService {
                 if (!item.state().equals("PAUSED")) {
                     notices.stopWork(item.id());
                     works.pause(item.id(), running == null ? item.lastTurnId() : running.id());
-                    wechat.invalidateWatchedReplies(item.id());
-                    if (running != null) store.cancelLocked(running, null, "WORK_PAUSED");
+                    channel.invalidateWatchedReplies(item.id());
+                    if (running != null) journal.cancelLocked(running, null, "WORK_PAUSED");
                 }
             }
             case RESUME -> {
@@ -305,7 +332,7 @@ public class WorkService {
                 } else {
                     acceptWorkInput(owner, item, input, running, null);
                     if (item.question() != null && !works.pending(item.id()).isEmpty()) {
-                        store.drain(works.find(item.id()).orElseThrow(), owner);
+                        inbox.drain(works.find(item.id()).orElseThrow(), owner);
                     }
                 }
             }
@@ -317,6 +344,8 @@ public class WorkService {
                 acceptWorkInput(owner, item, input, null, running);
             }
         }
+        if (input.action()==WorkAction.PAUSE || input.action()==WorkAction.STEER
+                || input.action()==WorkAction.INTERRUPT_AND_SEND) connectors.stopForWork(item.workerId());
         works.record(item.id(), input.operationId(), fingerprint);
     }
 
@@ -327,7 +356,7 @@ public class WorkService {
 
     private void acceptWorkInput(String owner, WorkMapper.Item item, WorkCommand input, Snapshot destination, Snapshot replaced) {
         saveHumanInput(item, input);
-        if (replaced != null) store.cancelLocked(replaced, null, "WORK_REPLACED");
+        if (replaced != null) journal.cancelLocked(replaced, null, "WORK_REPLACED");
         Receipt receipt = appendWorkInput(owner, item, input.text(), input.operationId(), destination);
         if (input.action() == WorkAction.STEER && destination != null && destination.state().equals("RUNNING")) {
             mapper.markSteer(receipt.turnId(), mapper.lastMessageSequence(item.workerId()));
@@ -345,8 +374,8 @@ public class WorkService {
     }
 
     private Receipt appendWorkInput(String owner, WorkMapper.Item item, String text, UUID operation, Snapshot destination) {
-        return store.saveWorkerMessage(item.workerId(), "WORKER", owner, new Choice(item.provider(), item.model()),
-                text, operation, Optional.ofNullable(destination));
+        return sessions.deliver(new Input(item.workerId(), "WORKER", owner, new Choice(item.provider(), item.model()),
+                text, operation), Optional.ofNullable(destination));
     }
 
     private void resumePaused(String owner, WorkMapper.Item item, WorkCommand input) {
@@ -355,7 +384,7 @@ public class WorkService {
         boolean instructed = pending.stream().anyMatch(message -> message.source().equals("human"));
         if ("WAITING".equals(item.pausedFrom()) && !instructed) {
             works.transition(item.id(), "WAITING", item.question(), item.eventKey(), item.lastTurnId());
-            if (item.question() == null && !pending.isEmpty()) store.drain(works.find(item.id()).orElseThrow(), owner);
+            if (item.question() == null && !pending.isEmpty()) inbox.drain(works.find(item.id()).orElseThrow(), owner);
             return;
         }
         var stopped = mapper.findScopedTurn(item.workerId(), item.lastTurnId()).orElseThrow();
@@ -363,13 +392,13 @@ public class WorkService {
         if (next == null && !instructed && !"WORK_PAUSED".equals(stopped.reason())
                 && !works.liveTurns(item.workerId()).isEmpty()) {
             works.transition(item.id(), "ACTIVE", null, item.eventKey(), item.lastTurnId());
-            if (!pending.isEmpty()) store.drain(works.find(item.id()).orElseThrow(), owner);
+            if (!pending.isEmpty()) inbox.drain(works.find(item.id()).orElseThrow(), owner);
             return;
         }
         if (next == null) {
             long sequence = mapper.nextMessageSequence(item.workerId());
             Choice choice = new Choice(item.provider(), item.model());
-            UUID successor = store.createTurn(new Conversation(item.workerId(), "WORKER", item.title(), null),
+            UUID successor = journal.createTurn(item.workerId(), "WORKER",
                     sequence, choice, runtime.snapshot(owner, choice, models.settings(choice, item.reasoningEffort())));
             mapper.prioritizeTurn(item.workerId(), successor);
             if ("WORK_PAUSED".equals(stopped.reason())) mapper.setRecovery(successor, stopped.id());
@@ -389,14 +418,15 @@ public class WorkService {
     }
 
     private void withdraw(WorkMapper.Item item) {
+        connectors.stopForWork(item.workerId());
         notices.stopWork(item.id());
         works.clearAlarm(item.id());
         works.transition(item.id(), "WITHDRAWN", null, null, item.lastTurnId());
-        wechat.invalidateWatchedReplies(item.id());
+        channel.invalidateWatchedReplies(item.id());
         for (UUID turn : works.liveTurns(item.workerId())) {
             mapper.cancelUnfinishedCalls(turn, "WORK_WITHDRAWN");
-            store.skipUnstarted(turn, "WORK_WITHDRAWN");
-            store.endTurn(turn, "CANCELLED", "WORK_WITHDRAWN");
+            journal.skipUnstarted(turn, "WORK_WITHDRAWN");
+            journal.endTurn(turn, "CANCELLED", "WORK_WITHDRAWN");
         }
     }
 

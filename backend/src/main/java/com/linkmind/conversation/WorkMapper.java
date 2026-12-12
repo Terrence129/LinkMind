@@ -1,6 +1,5 @@
 package com.linkmind.conversation;
 
-import com.linkmind.conversation.ConversationStore.Conversation;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -66,7 +65,7 @@ interface WorkMapper {
             FROM conversation WHERE id = #{main}
             RETURNING id, entry, title, updated_at
             """, affectData = true)
-    Conversation createWorker(@Param("id") UUID id, @Param("main") UUID main, @Param("title") String title);
+    Session createWorker(@Param("id") UUID id, @Param("main") UUID main, @Param("title") String title);
 
     @Insert("""
             INSERT INTO delegated_work(id, main_id, worker_id, accepted_operation, origin_message_id,
@@ -116,10 +115,11 @@ interface WorkMapper {
     @Select("""
             SELECT input.source, input.source_id, input.text, input.turn_id FROM delegated_work_input input
             WHERE input.work_id = #{id} AND input.turn_id IS NULL
-              AND (input.source <> 'wechat' OR EXISTS (
-                  SELECT 1 FROM wechat_inbox i JOIN wechat_connection c ON c.owner_id=i.owner_id
-                  JOIN delegated_work_wechat_source watch ON watch.id=i.watch_id AND watch.work_id=i.work_id
-                  WHERE i.id=CASE WHEN input.source='wechat' THEN input.source_id::uuid END AND i.work_id=input.work_id
+              AND (input.source <> 'channel' OR EXISTS (
+                  SELECT 1 FROM channel_event i JOIN channel_route c ON c.id=i.connection_id
+                  JOIN channel_delivery d ON d.event_id=i.id AND d.work_id=input.work_id
+                  JOIN channel_subscription watch ON watch.id=d.subscription_id AND watch.work_id=d.work_id
+                  WHERE i.id=CASE WHEN input.source='channel' THEN input.source_id::uuid END
                     AND c.enabled AND c.version=i.grant_version AND c.account_id=watch.account_id
               ))
             ORDER BY input.created_at, input.source_id

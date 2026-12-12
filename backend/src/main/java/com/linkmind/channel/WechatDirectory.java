@@ -1,5 +1,7 @@
 package com.linkmind.channel;
 
+import com.linkmind.channel.ChannelInbox.Peer;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -19,22 +21,28 @@ import static com.linkmind.channel.WechatMessage.field;
 import static com.linkmind.channel.WechatMessage.valid;
 
 @Service
-class WechatDirectory {
+class WechatDirectory implements ChannelEndpoint {
     private static final Logger log = LoggerFactory.getLogger(WechatDirectory.class);
     private final WechatChannel channel;
     private final WechatClient client;
-    private final WechatInbox inbox;
+    private final ChannelInbox inbox;
     private final AtomicBoolean syncing = new AtomicBoolean();
     private volatile Instant refreshAfter = Instant.MIN;
     private volatile String state = "LOADING";
 
-    WechatDirectory(WechatChannel channel, WechatClient client, WechatInbox inbox) {
+    WechatDirectory(WechatChannel channel, WechatClient client, ChannelInbox inbox) {
         this.channel = channel;
         this.client = client;
         this.inbox = inbox;
     }
 
-    String refresh(String owner) {
+    public String application() { return "wechat"; }
+    public boolean configuredFor(String owner) { return channel.configuredFor(owner); }
+    public String status(String owner) { return channel.status(owner); }
+    public void enable(String owner,com.linkmind.model.ModelCatalog.Choice choice) { channel.enable(owner,choice); }
+    public void disable(String owner) { channel.disable(owner); }
+
+    public String refresh(String owner) {
         if (!channel.configuredFor(owner)) return "UNCONFIGURED";
         if (Instant.now().isAfter(refreshAfter) && syncing.compareAndSet(false, true)) {
             Thread.startVirtualThread(() -> {
@@ -50,7 +58,10 @@ class WechatDirectory {
                         state = "UNAVAILABLE";
                         return;
                     }
-                    inbox.syncDirectory(connection, snapshot, started);
+                    inbox.syncDirectory(connection, List.of(
+                            new ChannelInbox.DirectoryPage("direct",snapshot.direct(),snapshot.directComplete()),
+                            new ChannelInbox.DirectoryPage("group",snapshot.groups(),snapshot.groupsComplete())),
+                            snapshot.departedGroups(),started);
                     state = snapshot.directComplete() && snapshot.groupsComplete() ? "READY" : "PARTIAL";
                 } catch (RuntimeException failure) {
                     log.debug("WeChat directory temporarily unavailable ({})", failure.getClass().getSimpleName());
@@ -82,6 +93,10 @@ class WechatDirectory {
             }
         }
 
+        for (var contact:contacts.rows()) {
+            String id=field(contact,"id");
+            if (friends.contains(id)) directPeers.putIfAbsent(id,new Peer(id,"direct",title(contact,id)));
+        }
         var groupPeers = new LinkedHashMap<String, Peer>();
         var departed = new HashSet<String>();
         for (JsonNode group : groups.rows()) {
@@ -130,7 +145,6 @@ class WechatDirectory {
     }
 
     private record Page(List<JsonNode> rows, boolean complete) {}
-    record Peer(String id, String kind, String title) {}
     record Snapshot(List<Peer> direct, boolean directComplete, List<Peer> groups, boolean groupsComplete,
                     Set<String> departedGroups) {}
 }

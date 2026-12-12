@@ -1,8 +1,9 @@
 package com.linkmind.agent;
 
 import com.linkmind.conversation.ConversationSchema;
-import com.linkmind.conversation.ConversationStore.Work;
-import com.linkmind.conversation.ConversationStore;
+import com.linkmind.conversation.Turn;
+import com.linkmind.conversation.TurnJournal;
+import com.linkmind.conversation.TurnQueue;
 import com.linkmind.local.LocalAccess;
 import com.linkmind.model.ModelClient;
 import jakarta.annotation.PreDestroy;
@@ -25,18 +26,19 @@ import java.util.concurrent.Semaphore;
 public class ConversationScheduler {
     private static final Logger log = LoggerFactory.getLogger(ConversationScheduler.class);
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
-    private final Map<UUID, Work> active = new ConcurrentHashMap<>();
+    private final Map<UUID, Turn> active = new ConcurrentHashMap<>();
     private final UUID worker = UUID.randomUUID();
     private final boolean cleanup;
     private final UUID cleanupScope;
     private final Semaphore slots = new Semaphore(8);
     private final ConversationSchema schema;
-    private final ConversationStore store;
+    private final TurnJournal journal;
+    private final TurnQueue queue;
     private final ModelClient model;
     private final ConversationExecutor loop;
     private final Set<String> owners;
 
-    public ConversationScheduler(ConversationSchema schema, ConversationStore store, ModelClient model,
+    public ConversationScheduler(ConversationSchema schema, TurnJournal journal, TurnQueue queue, ModelClient model,
                                 ConversationExecutor loop, LocalAccess access,
                                 @Value("${linkmind.events.cleanup}") boolean cleanup,
                                 @Value("${linkmind.events.cleanup-scope}") String cleanupScope) {
@@ -44,7 +46,8 @@ public class ConversationScheduler {
         this.cleanup = cleanup;
         this.cleanupScope = cleanupScope.isBlank() ? null : UUID.fromString(cleanupScope);
         this.schema = schema;
-        this.store = store;
+        this.journal = journal;
+        this.queue = queue;
         this.model = model;
         this.owners = access.owners();
     }
@@ -55,37 +58,37 @@ public class ConversationScheduler {
             return;
         }
         while (slots.tryAcquire()) {
-            Optional<Work> job;
+            Optional<Turn> job;
             try {
                 // Keep the final execution slot available for foreground chat.
-                job = store.claim(owners, worker, slots.availablePermits() > 0);
+                job = queue.claim(owners, worker, slots.availablePermits() > 0);
             } catch (RuntimeException failure) {
                 slots.release();
-                log.debug("Conversation queue temporarily unavailable ({})", failure.getClass().getSimpleName());
+                log.debug("Session queue temporarily unavailable ({})", failure.getClass().getSimpleName());
                 return;
             }
             if (job.isEmpty()) {
                 slots.release();
                 return;
             }
-            Work work = job.get();
-            model.begin(work.turnId());
-            active.put(work.turnId(), work);
+            Turn turn = job.get();
+            model.begin(turn.turnId());
+            active.put(turn.turnId(), turn);
             workers.execute(() -> {
                 try {
-                    loop.run(work, workers);
+                    loop.run(turn, workers);
                 } catch (RuntimeException failure) {
-                    log.error("Could not persist execution for turn {} ({})", work.turnId(), failure.getClass().getSimpleName());
+                    log.error("Could not persist execution for turn {} ({})", turn.turnId(), failure.getClass().getSimpleName());
                     try {
-                        store.fail(work, "EXECUTION_ERROR");
+                        queue.fail(turn, "EXECUTION_ERROR");
                     } catch (RuntimeException unavailable) {
-                        log.error("Could not save terminal state for turn {} ({})", work.turnId(), unavailable.getClass().getSimpleName());
+                        log.error("Could not save terminal state for turn {} ({})", turn.turnId(), unavailable.getClass().getSimpleName());
                     }
                 } finally {
-                    active.remove(work.turnId());
-                    model.end(work.turnId());
+                    active.remove(turn.turnId());
+                    model.end(turn.turnId());
                     try {
-                        store.release(work, worker);
+                        queue.release(turn, worker);
                     } finally {
                         slots.release();
                     }
@@ -97,11 +100,11 @@ public class ConversationScheduler {
     @Scheduled(fixedDelay = 350)
     void maintainWorkers() {
         if (owners.isEmpty() || !schema.isReady()) return;
-        for (Work work : active.values()) {
-            if (!store.renew(work, worker)) model.cancel(work.turnId());
-            else model.steer(work.turnId(), store.steerThrough(work.turnId()));
+        for (Turn turn : active.values()) {
+            if (!queue.renew(turn, worker)) model.cancel(turn.turnId());
+            else model.steer(turn.turnId(), journal.steerThrough(turn.turnId()));
         }
-        for (int batch = 0; batch < 10 && store.interruptOrphan(owners); batch++) {
+        for (int batch = 0; batch < 10 && queue.interruptOrphan(owners); batch++) {
             // Each orphan is reconciled in its own transaction.
         }
     }
@@ -109,9 +112,9 @@ public class ConversationScheduler {
     @Scheduled(fixedDelayString = "${linkmind.events.cleanup-interval-ms}")
     void maintainEvents() {
         if (!schema.isReady()) return;
-        store.initializeRetention();
+        queue.initializeRetention();
         if (cleanup) {
-            for (int batch = 0; batch < 10 && store.pruneEvents(cleanupScope) != 0; batch++) {
+            for (int batch = 0; batch < 10 && queue.pruneEvents(cleanupScope) != 0; batch++) {
                 // Each batch advances the replay watermark in the same transaction as its delete.
             }
         }

@@ -1,7 +1,7 @@
 package com.linkmind.conversation;
 
 import com.linkmind.conversation.ConversationMapper.ToolRow;
-import com.linkmind.conversation.ConversationStore.Message;
+import com.linkmind.conversation.Session.Message;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -83,7 +83,7 @@ interface ChatHistoryMapper {
             INSERT INTO conversation_quote(message_id, source_id, revision, selection_start, selection_end, text)
             VALUES(#{message}, #{quote.messageId}, #{quote.revision}, #{quote.start}, #{quote.end}, #{text})
             """)
-    void quote(@Param("message") UUID message, @Param("quote") ConversationStore.Quote quote, @Param("text") String text);
+    void quote(@Param("message") UUID message, @Param("quote") Session.Quote quote, @Param("text") String text);
 
     @Select("SELECT source_id, revision, selection_start, selection_end, text FROM conversation_quote WHERE message_id = #{id}")
     Optional<Quoted> quoted(UUID id);
@@ -102,7 +102,7 @@ interface ChatHistoryMapper {
                         WHERE withdrawn.id = m.turn_id AND withdrawn.reason = 'QUEUE_WITHDRAWN')
                 LEFT JOIN conversation_turn t ON t.id = m.turn_id
                 WHERE c.owner_id = #{owner} AND c.entry = 'CHAT'
-                    AND NOT EXISTS (SELECT 1 FROM wechat_thread w WHERE w.owner_conversation_id=c.id)
+                    AND NOT EXISTS (SELECT 1 FROM channel_thread w WHERE w.owner_conversation_id=c.id)
                     AND (m.id IS NOT NULL OR position(lower(#{query}) in lower(c.title)) &gt; 0)
                 ORDER BY c.id, t.created_at DESC NULLS LAST, m.sequence DESC NULLS LAST
             )
@@ -130,6 +130,6 @@ interface ChatHistoryMapper {
     record Fork(UUID childId, UUID parentId, UUID messageId, long cutoff, String fingerprint) {}
     record Hit(UUID conversationId, String title, boolean archived, UUID messageId, String snippet, OffsetDateTime hitAt) {}
     record Quoted(UUID sourceId, String revision, int start, int end, String text) {
-        ConversationStore.Quote reference() { return new ConversationStore.Quote(sourceId, revision, start, end); }
+        Session.Quote reference() { return new Session.Quote(sourceId, revision, start, end); }
     }
 }

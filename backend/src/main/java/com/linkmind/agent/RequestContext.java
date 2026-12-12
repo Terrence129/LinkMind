@@ -1,12 +1,13 @@
 package com.linkmind.agent;
 
-import com.linkmind.conversation.ConversationStore;
-import com.linkmind.conversation.MemoryOperations;
-import com.linkmind.conversation.ConversationStore.Message;
-import com.linkmind.conversation.ConversationStore.Step;
-import com.linkmind.conversation.ConversationStore.ToolProgress;
-import com.linkmind.conversation.ConversationStore.Work;
 import com.linkmind.agent.ContextWindow.Entry;
+import com.linkmind.conversation.ConversationContext;
+import com.linkmind.conversation.ConversationHistory;
+import com.linkmind.conversation.Session.Message;
+import com.linkmind.conversation.StepContext;
+import com.linkmind.conversation.Turn;
+import com.linkmind.conversation.Turn.Step;
+import com.linkmind.conversation.Turn.ToolProgress;
 import com.linkmind.model.ModelClient;
 import com.linkmind.model.ModelClient.Input;
 import org.springframework.stereotype.Component;
@@ -19,21 +20,19 @@ import java.util.Map;
 import java.util.UUID;
 
 @Component
-record RequestContext(ConversationStore store, ObjectMapper json, MemoryOperations memory) {
+record RequestContext(ConversationHistory history, StepContext contexts, ObjectMapper json, ConversationContext context) {
     record Materials(List<Input> base, List<Entry> entries) {}
 
-    Materials assemble(Work work, Step step, Map<UUID, Input> exchanges, String purpose) {
+    Materials assemble(Turn turn, Step step, Map<UUID, Input> exchanges, String purpose) {
         var base = new ArrayList<Input>();
         if ("RETRY".equals(purpose)) {
             base.add(new Input("system", "The preceding generation reached its output limit before producing a reply "
                     + "or completing another tool call. Continue from the existing verified results. Keep the next "
                     + "answer or necessary action concise."));
         }
-        if (!step.background().facts().isEmpty()) base.add(new Input("system",step.background().prompt(json)));
-        String role = step.instructions();
-        if (!role.isEmpty()) base.add(new Input("system", role));
-        if (work.resumedFrom() != null) {
-            base.add(new Input("system", "The user explicitly resumed interrupted turn " + work.resumedFrom()
+        base.addAll(step.instructions());
+        if (turn.resumedFrom() != null) {
+            base.add(new Input("system", "The user explicitly resumed interrupted turn " + turn.resumedFrom()
                     + ". Continue the interrupted work using current corrections and verified receipts. "
                     + "An operation with an unknown outcome must be checked before any equivalent action can be taken."));
         }
@@ -46,20 +45,20 @@ record RequestContext(ConversationStore store, ObjectMapper json, MemoryOperatio
             var evidence = step.facts().stream()
                     .map(fact -> evidence(fact, true)).toList();
             if (!evidence.isEmpty()) {
-                instructions += "\nExecution records follow as evidence. Current turn: " + work.turnId() + ".\n"
+                instructions += "\nExecution records follow as evidence. Current turn: " + turn.turnId() + ".\n"
                         + json.writeValueAsString(evidence);
             }
             base.add(new Input("system", instructions));
         }
-        memory.contribute(work, step, base);
-        var steeredReplies = store.steeredReplies(work);
-        var citations = memory.citedText(step);
+        context.contribute(turn, step, base);
+        var steeredReplies = contexts.steeredReplies(turn);
+        var citations = context.citations(step);
         var entries = new ArrayList<Entry>();
         for (var message : step.context()) {
             if (step.nativeReplies().contains(message.id())) {
                 entries.add(new Entry(message, exchanges.get(message.id()), null));
             } else if (!message.text().isEmpty()) {
-                String content = "user".equals(message.role()) ? store.withQuote(message) : message.text();
+                String content = "user".equals(message.role()) ? history.withQuote(message) : message.text();
                 if ("assistant".equals(message.role()) && step.interruptedTurns().contains(message.turnId())) {
                     content += "\n[LinkMind: this earlier turn ended without a completed reply.]";
                 } else if (steeredReplies.contains(message.id())) {
@@ -76,17 +75,17 @@ record RequestContext(ConversationStore store, ObjectMapper json, MemoryOperatio
         return new Materials(base, entries);
     }
 
-    ModelClient.SteerBatch steeringInputs(Work work, Step call, long through, List<Message> messages) {
+    ModelClient.SteerBatch steeringInputs(Turn turn, Step call, long through, List<Message> messages) {
         var ids = messages.stream().map(Message::id).toList();
         var inputs = new ArrayList<Map<String,String>>();
-        memory.sourceClock(work, call, ids).ifPresent(clock -> inputs.add(Map.of("role", "system", "content", clock)));
-        for (Message message : messages) inputs.add(Map.of("role","user","content",store.withQuote(message)));
+        context.steeringContext(turn, call, ids).ifPresent(clock -> inputs.add(Map.of("role", "system", "content", clock)));
+        for (Message message : messages) inputs.add(Map.of("role","user","content",history.withQuote(message)));
         return new ModelClient.SteerBatch(through, ids, inputs);
     }
 
     List<JsonNode> results(List<ToolProgress> results) {
         var envelopes = results.stream().map(receipt -> evidence(receipt, false)).toList();
-        ReadReceiptBatch.referenceDuplicates(json, results, envelopes);
+        ToolProgress.referenceDuplicates(json, results, envelopes);
         return envelopes;
     }
 

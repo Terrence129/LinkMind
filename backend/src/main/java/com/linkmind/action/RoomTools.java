@@ -1,5 +1,8 @@
 package com.linkmind.action;
 
+import com.linkmind.agent.AgentTool;
+import com.linkmind.agent.AgentTool.Outcome;
+import com.linkmind.conversation.ToolExecution;
 import com.linkmind.model.ModelClient.Definition;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
@@ -18,16 +21,19 @@ import java.util.UUID;
 
 /** Local tools for conversation acceptance. The configured route never comes from model arguments. */
 @Component
-public class RoomTools {
+@org.springframework.context.annotation.Profile({"replay", "model-integration"})
+public class RoomTools implements AgentTool.Provider, AgentTool.History {
+    private final ToolExecution actions;
     private final ObjectMapper json;
     private final URI origin;
     private final String key;
     private final Set<String> owners;
     private final List<Tool> available;
 
-    public RoomTools(ObjectMapper json, Environment env,
+    public RoomTools(ToolExecution actions, ObjectMapper json, Environment env,
                      @Value("${linkmind.replay.tool-origin}") String origin,
                      @Value("${linkmind.replay.tool-key}") String key) {
+        this.actions = actions;
         this.json = json;
         boolean replay = env.matchesProfiles("replay");
         boolean integration = env.matchesProfiles("model-integration");
@@ -130,5 +136,22 @@ public class RoomTools {
 
     public record Tool(Definition definition, boolean externalEffect) {}
     public record RoomRequest(int hour, int capacity) {}
-    public record Outcome(String state, String reason, JsonNode receipt) {}
+
+    public boolean inheritable(String owner, String name) {
+        return available(owner).stream().anyMatch(t -> t.definition().name().equals(name));
+    }
+
+    public List<AgentTool> tools(AgentTool.Scope scope) {
+        if (!scope.allowed() || "EXTERNAL".equals(scope.entry())) return List.of();
+        return available(scope.turn().owner()).stream()
+                .filter(t -> !t.externalEffect() || (!scope.queued() && !"WORKER".equals(scope.entry())))
+                .map(t -> new AgentTool(t.definition(), t.externalEffect() ? AgentTool.Policy.WRITE : AgentTool.Policy.PARALLEL, c -> {
+                    var request = arguments(c.arguments());
+                    var dispatch = actions.authorizeTool(c.turn(), c.step(), c.id(), t.definition(), t.externalEffect(),
+                            request.isPresent(), c.budget().stopped());
+                    if (!dispatch.acquired()) return dispatch.progress();
+                    var outcome = invoke(t, dispatch.progress().operationId(), request.orElseThrow(), c.budget().remaining());
+                    return actions.settleTool(c.turn(), c.id(), outcome);
+                })).toList();
+    }
 }

@@ -1,0 +1,58 @@
+package com.linkmind.conversation;
+
+import com.linkmind.connector.ConnectorMapper;
+import com.linkmind.connector.ConnectorMapper.Operation;
+import com.linkmind.model.ModelCatalog.Choice;
+import org.springframework.stereotype.Component;
+import java.util.Optional;
+
+/** Called in a short transaction. External payloads stay out of owner messages and memory. */
+@Component
+public record ConnectorInbox(TurnJournal journal, InputGuard guard, WorkInbox inbox, SessionService sessions,
+                             WorkMapper works, ConversationMapper conversations, ConnectorMapper db) {
+    public boolean current(Operation op) {
+        var worker=works.worker(op.conversation());
+        worker.ifPresent(w->journal.lock(w.mainId()));
+        journal.lock(op.conversation());
+        return db.current(op) && works.worker(op.conversation()).map(guard::validGrant).orElse(true);
+    }
+
+    public boolean watching(Operation op) {
+        var item=works.worker(op.conversation()).orElseThrow();
+        journal.lock(item.mainId());
+        journal.lock(item.workerId());
+        return works.worker(op.conversation()).filter(guard::validGrant)
+                .filter(w->!w.closed() && !"PAUSED".equals(w.state())).isPresent();
+    }
+
+    public void changed(Operation op,long tick) {
+        var w=works.worker(op.conversation()).orElseThrow();
+        inbox.receive(w,op.owner(),"connector",op.id()+"-"+tick,
+                "已授权的外部查询结果有变化。使用 connector_describe 读取最新结果，记录号 "+op.id(),
+                w.question()==null);
+    }
+
+    public void resume(Operation op) {
+        boolean current=current(op);
+        var fresh=db.lockOperation(op.owner(),op.id()).orElseThrow();
+        if (!fresh.resume() || !fresh.state().equals(op.state())) return;
+        if (!current) {
+            db.consumed(op.id());
+            return;
+        }
+        var previous=conversations.findOwnedTurn(op.owner(),op.turn()).orElseThrow();
+        if (!previous.terminal() || db.consumed(op.id())!=1) return;
+        var message="【应用连接回执】"+op.detail()+"。记录号 "+op.id()
+                +"。用 connector_describe 查看该记录，按最新指令核对进度，勿重复已提交的操作。";
+        var worker=works.worker(op.conversation());
+        if (worker.isPresent()) {
+            var w=worker.get();
+            inbox.receive(w,op.owner(),"connector",op.id().toString(),message,w.question()==null);
+        } else {
+            var receipt=sessions.deliver(new Session.Input(op.conversation(),works.entry(op.conversation()),op.owner(),
+                    new Choice(previous.provider(),previous.model()),message,op.id()), Optional.empty());
+            db.receipt(op.id(),receipt.turnId());
+            conversations.setDeferred(receipt.turnId());
+        }
+    }
+}

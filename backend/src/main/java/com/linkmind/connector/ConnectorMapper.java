@@ -1,0 +1,187 @@
+package com.linkmind.connector;
+
+import org.apache.ibatis.annotations.*;
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+@Mapper
+public interface ConnectorMapper {
+    record Account(UUID id, String owner, String name, String account, String endpoint, String auth, String secret,
+                   String spec, String status, long version, String tools, String allowed, String automatic, String error) {}
+    record Operation(UUID id, String owner, UUID conversation, UUID turn, long cutoff, UUID connection,
+                     Long revision, String kind, String payload, String state, String detail, String result,
+                     boolean resume, OffsetDateTime created, String lastHash, long tick) {}
+
+    String ACCOUNTS = """
+            SELECT id,owner_id,name,account,endpoint,auth,secret,spec,status,version,tools,allowed,automatic,error
+            FROM app_connection WHERE owner_id=#{owner} AND status <> 'DISCONNECTED'
+            """;
+    String OPS = """
+            SELECT id,owner_id,conversation_id,source_turn,cutoff,connection_id,revision,kind,payload,state,detail,result,
+                   resume,created_at,last_hash,tick FROM connector_operation o WHERE owner_id=#{owner}
+            """;
+
+    @Insert("""
+            INSERT INTO app_connection(id,owner_id,name,account,endpoint,auth,secret,spec,status)
+            VALUES(#{id},#{owner},#{name},#{account},#{endpoint},#{auth},#{secret},#{spec},'DRAFT')
+            """)
+    void create(Account row);
+
+    record Identity(UUID id,String name,String account) {}
+
+    @Select("SELECT id,name,account FROM app_connection WHERE owner_id=#{owner} AND status<>'DISCONNECTED'")
+    List<Identity> identities(String owner);
+
+    @Select("SELECT id FROM app_connection WHERE owner_id=#{owner} AND status<>'DISCONNECTED' AND endpoint=#{url} AND spec IS NOT DISTINCT FROM #{spec}")
+    List<UUID> compatible(String owner,String url,String spec);
+
+    @Select("""
+            SELECT o.id FROM connector_operation o JOIN conversation_message m
+              ON m.conversation_id=o.conversation_id AND m.client_message_id=o.id AND o.receipt_turn=m.turn_id
+              WHERE o.owner_id=#{owner} AND o.conversation_id=#{conversation}
+            """)
+    List<UUID> receipts(String owner,UUID conversation);
+
+    @Select(ACCOUNTS+" ORDER BY name,account,id")
+    List<Account> accounts(String owner);
+
+    @Select(ACCOUNTS+" AND id=#{id}")
+    Optional<Account> account(String owner,UUID id);
+
+    @Select(ACCOUNTS+" AND id=#{id} FOR UPDATE")
+    Optional<Account> lock(String owner,UUID id);
+
+    @Update("""
+            UPDATE app_connection SET version=version+1,status=#{status},tools=#{tools},allowed=#{allowed},
+                automatic=#{automatic},secret=#{secret},error=#{error},spec=CASE WHEN #{status}='DISCONNECTED' THEN NULL ELSE spec END
+            WHERE owner_id=#{owner} AND id=#{id} AND version=#{version} AND status<>'DISCONNECTED'
+            """)
+    int change(Account next);
+
+    @Update("""
+            UPDATE connector_operation SET state=CASE WHEN state='PENDING' THEN 'EXPIRED' ELSE 'STOPPED' END,
+                detail='连接或权限已变更',changed_at=now(),resume=false
+            WHERE connection_id=#{id} AND state IN ('PENDING','ACTIVE','RETRYING')
+            """)
+    void retire(UUID id);
+
+    @Update("""
+            UPDATE connector_operation SET state=CASE WHEN state='PENDING' THEN 'EXPIRED' ELSE 'STOPPED' END,
+                detail='事项指令或状态已变更',changed_at=now(),resume=false,result=NULL
+            WHERE conversation_id=#{worker} AND state IN ('PENDING','ACTIVE','RETRYING')
+            """)
+    void stopForWork(UUID worker);
+
+    @Insert("""
+            INSERT INTO connector_operation(id,owner_id,conversation_id,source_turn,cutoff,connection_id,revision,kind,payload,state)
+            VALUES(#{id},#{owner},#{conversation},#{turn},#{cutoff},#{connection},#{revision},#{kind},#{payload},#{state})
+            """)
+    void insert(Operation operation);
+
+    @Update("""
+            UPDATE connector_operation SET connection_id=#{connection},revision=#{version},result=#{result},
+                state='RESUMED',detail='本人已选择连接，请重新查重和核验资源',resume=true,changed_at=now()
+            WHERE id=#{id} AND state='PENDING'
+            """)
+    int bind(UUID id,UUID connection,long version,String result);
+
+    @Select(OPS+" AND id=#{id}")
+    Optional<Operation> operation(String owner, UUID id);
+
+    @Select(OPS+" AND id=#{id} FOR UPDATE")
+    Optional<Operation> lockOperation(String owner, UUID id);
+
+    String CURRENT = OPS+" AND EXISTS (SELECT FROM connector_current_operation cur WHERE cur.id=o.id)";
+
+    @Select("SELECT count(*) FROM connector_current_operation WHERE owner_id=#{owner} AND state='PENDING'")
+    long pendingCount(String owner);
+
+    @Select(CURRENT+"""
+            AND state='PENDING' AND (CAST(#{conversation} AS uuid) IS NULL OR conversation_id=#{conversation}
+            OR EXISTS (SELECT FROM delegated_work w WHERE w.main_id=#{conversation} AND w.worker_id=o.conversation_id))
+            ORDER BY created_at DESC
+            """)
+    List<Operation> pending(String owner, UUID conversation);
+
+    @Select(OPS+"""
+            AND connection_id=#{connection} AND revision=#{revision}
+            AND (conversation_id=#{conversation} OR (kind='CALL' AND CAST(#{payload} AS jsonb)->>'readOnly'='false'))
+            AND kind=#{kind} AND (state IN ('ACTIVE','RETRYING','DISPATCHED','UNKNOWN') OR
+                (state='PENDING' AND EXISTS (SELECT FROM connector_current_operation cur WHERE cur.id=o.id)) OR
+                (state='RETURNED' AND source_turn=#{turn}))
+            AND payload::jsonb->>'id'=CAST(#{payload} AS jsonb)->>'id'
+            AND payload::jsonb->'arguments'=CAST(#{payload} AS jsonb)->'arguments'
+            ORDER BY created_at DESC LIMIT 1
+            """)
+    Optional<Operation> duplicate(Operation proposal);
+
+    String LOG = """
+            SELECT id,owner_id,conversation_id,source_turn,cutoff,connection_id,revision,kind,
+              jsonb_build_object('name',payload::jsonb->>'name','tool',payload::jsonb->>'tool',
+              'intervalSeconds',payload::jsonb->'intervalSeconds')::text AS payload,
+              state,detail,NULL::text AS result,resume,created_at,last_hash,tick
+            FROM connector_operation WHERE owner_id=#{owner}
+            """;
+    @Select(LOG+"""
+            AND (state='UNKNOWN' OR id IN (SELECT id FROM connector_operation WHERE owner_id=#{owner} ORDER BY created_at DESC LIMIT 80))
+            ORDER BY created_at DESC
+            """)
+    List<Operation> history(String owner);
+
+    @Select(LOG+" AND state IN ('ACTIVE','RETRYING') ORDER BY created_at DESC")
+    List<Operation> watches(String owner);
+
+    @Update("""
+            UPDATE connector_operation SET state=#{state},detail=#{detail},changed_at=now(),
+              result=#{result},resume=#{resume},due_at=CASE WHEN #{state}='ACTIVE' THEN now() END
+            WHERE id=#{id} AND state=#{expected}
+            """)
+    int transition(UUID id,String expected,String state,String detail,String result,boolean resume);
+
+    @Select("SELECT EXISTS (SELECT FROM connector_current_operation WHERE id=#{id} AND owner_id=#{owner})")
+    boolean current(Operation row);
+
+    @Update("UPDATE connector_operation SET receipt_turn=#{turn} WHERE id=#{id}")
+    void receipt(UUID id, UUID turn);
+
+    @Select(OPS+" AND resume ORDER BY changed_at LIMIT 32")
+    List<Operation> waiting(String owner);
+
+    @Update("UPDATE connector_operation SET resume=false WHERE id=#{id} AND resume")
+    int consumed(UUID id);
+
+    @Update("""
+            UPDATE connector_operation SET state='EXPIRED',detail='原指令已变更或过期',changed_at=now()
+            WHERE owner_id=#{owner} AND state='PENDING'
+              AND NOT EXISTS (SELECT FROM connector_current_operation cur WHERE cur.id=connector_operation.id)
+            """)
+    void expire(String owner);
+
+    @Update("""
+            UPDATE connector_operation SET state=CASE WHEN state='AUTOMATIC' THEN 'FAILED' ELSE 'UNKNOWN' END,
+                resume=(state='DISPATCHED'),
+                detail=CASE WHEN state='AUTOMATIC' THEN '派发前中断' ELSE '提交中断，先核对外部记录' END,changed_at=now()
+            WHERE owner_id=#{owner} AND state IN ('AUTOMATIC','DISPATCHED') AND changed_at<now()-interval '3 minutes'
+            """)
+    void recover(String owner);
+
+    @Insert("INSERT INTO connector_read VALUES(#{operation},#{connection},#{revision}) ON CONFLICT DO NOTHING")
+    void read(UUID operation,UUID connection,long revision);
+
+    @Select(OPS+" AND state IN ('ACTIVE','RETRYING') AND due_at<=now() ORDER BY due_at LIMIT 16")
+    List<Operation> due(String owner);
+
+    @Update("""
+            UPDATE connector_operation SET due_at=now()+interval '3 minutes', tick=tick+1
+            WHERE id=#{id} AND tick=#{tick} AND state IN ('ACTIVE','RETRYING') AND due_at<=now()
+            """)
+    int claim(UUID id,long tick);
+
+    @Update("""
+            UPDATE connector_operation SET state=#{state},detail=#{detail},changed_at=now(),last_hash=#{hash},result=#{result},
+            due_at=now()+make_interval(secs=>#{seconds}) WHERE id=#{id} AND tick=#{tick} AND state IN ('ACTIVE','RETRYING')
+            """)
+    int sampled(UUID id,long tick,String state,String detail,String hash,String result,int seconds);
+}

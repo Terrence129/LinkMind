@@ -1,0 +1,129 @@
+package com.linkmind.connector;
+
+import com.linkmind.conversation.ConversationSchema;
+import com.linkmind.local.LocalAccess;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.*;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.bind.annotation.*;
+import java.util.*;
+import static com.linkmind.connector.Connections.*;
+
+@RestController
+@RequestMapping("/api/connectors")
+public record ConnectorController(LocalAccess access, ConversationSchema schema, ConnectorMapper db,
+                                  Connections connections, ConnectorActions actions, AppCatalog catalog,
+                                  TransactionTemplate tx) {
+    private String owner(HttpServletRequest request) {
+        String owner=access.requireOwner(request);
+        schema.ensureReady();
+        return owner;
+    }
+
+    @GetMapping("/catalog")
+    AppCatalog.Results catalog(HttpServletRequest req,@RequestParam(defaultValue="") String query,
+                               @RequestParam(defaultValue="false") boolean remote) {
+        owner(req);
+        return catalog.search(query,remote);
+    }
+
+    @GetMapping({"","/activity"})
+    Map<String,?> list(HttpServletRequest req) {
+        String user=owner(req);
+        return Map.of("connections",req.getRequestURI().endsWith("/activity")?db.identities(user):connections.list(user),
+                "requests",actions.requests(user,null),
+                "history",db.history(user).stream().map(actions::log).toList(),
+                "watches",db.watches(user).stream().map(actions::log).toList());
+    }
+
+    @GetMapping("/requests")
+    List<ConnectorActions.Request> requests(HttpServletRequest req,@RequestParam(required=false) UUID conversationId) {
+        return actions.requests(owner(req),conversationId);
+    }
+
+    @GetMapping("/receipts")
+    List<UUID> receipts(HttpServletRequest req,@RequestParam UUID conversationId) {
+        return db.receipts(owner(req),conversationId);
+    }
+
+    @PostMapping("/connect")
+    Result add(HttpServletRequest req,@RequestBody Setup setup) {
+        String user=owner(req);
+        actions.checkSetup(user,setup);
+        return connections.add(user,setup);
+    }
+
+    @PostMapping("/{id}/probe")
+    ProbeResult probe(HttpServletRequest req,@PathVariable UUID id,@RequestBody Probe input) {
+        return connections.probe(owner(req),id,input);
+    }
+
+    @PostMapping("/{id}/{action}")
+    Object change(HttpServletRequest req,@PathVariable UUID id,@PathVariable String action,@RequestBody Change change) {
+        String user=owner(req);
+        if ("activate".equals(action) && change.requestId()!=null) {
+            return tx.execute(status->{
+                actions.lockSetup(user,change.requestId());
+                var result=connections.change(user,id,action,change);
+                actions.decide(user,change.requestId(),"use",id,result.connection().version());
+                return result;
+            });
+        }
+        var result=connections.change(user,id,action,change);
+        return result==null?Map.of():result;
+    }
+
+    record Decision(UUID connectionId,Long version) {}
+
+    @PostMapping("/requests/{id}/{action}")
+    Map<String,?> decide(HttpServletRequest req,@PathVariable UUID id,@PathVariable String action,@RequestBody Decision body) {
+        actions.decide(owner(req),id,action,body.connectionId(),body.version());
+        return Map.of();
+    }
+
+    @PostMapping("/watches/{id}/stop")
+    Map<String,?> stop(HttpServletRequest req,@PathVariable UUID id) {
+        String user=owner(req);
+        tx.executeWithoutResult(s->{
+            var op=db.lockOperation(user,id).filter(o->"WATCH".equals(o.kind())).orElseThrow(Connections::missing);
+            if (Set.of("ACTIVE","RETRYING").contains(op.state()))
+                db.transition(id,op.state(),"STOPPED","本人已停止关注",null,false);
+        });
+        return Map.of();
+    }
+
+    // The browser returns from a different origin. Keep SameSite=Strict and redeem in a same-origin POST.
+    @GetMapping(value="/oauth/callback",produces="text/html;charset=UTF-8")
+    ResponseEntity<String> callback() {
+        var nonce=UUID.randomUUID().toString();
+        return ResponseEntity.ok().header("Referrer-Policy","no-referrer")
+                .header("Content-Security-Policy","default-src 'none'; script-src 'nonce-"+nonce+"'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+                .body("""
+                    <!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>应用连接 · LinkMind</title>
+                    <meta name="viewport" content="width=device-width, initial-scale=1">
+                    <p role="status">正在核对授权结果…</p>
+                    <script nonce="%s">
+                    const q=new URLSearchParams(location.search);
+                    history.replaceState(null,'',location.pathname);
+                    const statusText=document.querySelector('p');
+                    fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},
+                      body:JSON.stringify({state:q.get('state'),code:q.get('code'),issuer:q.get('iss')})})
+                      .then(r=>{if(!r.ok) throw Error();statusText.textContent='授权已返回。请关闭此页，回到 LinkMind 核对账号和可用工具。'})
+                      .catch(()=>{statusText.textContent='未完成授权或登录已过期。请返回 LinkMind 检查连接。'});
+                    </script></html>
+                    """.formatted(nonce));
+    }
+
+    record Grant(String state,String code,String issuer) {}
+    @PostMapping("/oauth/callback")
+    Map<String,?> authorize(HttpServletRequest req,@RequestBody Grant grant) {
+        connections.complete(owner(req),grant.state(),grant.code(),grant.issuer());
+        return Map.of();
+    }
+
+    @ExceptionHandler({IllegalArgumentException.class,tools.jackson.core.JacksonException.class,IllegalStateException.class})
+    ResponseEntity<Map<String,String>> denied(RuntimeException error) {
+        // Never forward exceptions carrying a URL, credential, provider response, or raw schema.
+        return ResponseEntity.badRequest().body(Map.of("message","无法确认连接或授权。请刷新并核对目标、服务地址、凭据和工具定义。"));
+    }
+}

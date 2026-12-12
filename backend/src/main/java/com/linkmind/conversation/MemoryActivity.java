@@ -1,7 +1,7 @@
 package com.linkmind.conversation;
 
-import com.linkmind.conversation.ConversationStore.MemoryCitation;
-import com.linkmind.conversation.ConversationStore.ToolProgress;
+import com.linkmind.conversation.ConversationHistory.MemoryCitation;
+import com.linkmind.conversation.Turn.ToolProgress;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
@@ -54,6 +54,7 @@ final class MemoryActivity {
     JsonNode publicReceipt(ToolProgress tool) {
         JsonNode receipt = tool.receipt();
         if (receipt == null || receipt.isNull()) return null;
+        if (com.linkmind.channel.ArchiveTools.NAME.equals(tool.tool())) return null;
         if (WorkTools.READ.equals(tool.tool()) && receipt.path("receipts").isArray()) {
             var result = (ObjectNode) receipt.deepCopy();
             for (JsonNode node : result.path("receipts")) {

@@ -1,6 +1,11 @@
 package com.linkmind.conversation;
 
+import com.linkmind.agent.AgentTool;
+import com.linkmind.agent.AgentTool.Policy;
+import com.linkmind.channel.ChannelMapper;
+import com.linkmind.memory.draft.AudienceDraft;
 import com.linkmind.model.ModelClient.Definition;
+import org.springframework.context.annotation.Bean;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -13,6 +18,8 @@ import java.util.Set;
 /** Only arguments describing the request are exposed. Identity and execution IDs belong to the server. */
 @Component
 public class MemoryTools {
+    public static final String VERBATIM_TOOL = "reply_with_source_passage";
+    private final Definition verbatim;
     private final List<Definition> tools;
     private final ObjectMapper json;
     public static final Set<String> EVIDENCE_READS = Set.of("memory_search", "memory_get", "memory_list");
@@ -20,6 +27,19 @@ public class MemoryTools {
 
     public MemoryTools(ObjectMapper json) {
         this.json = json;
+        this.verbatim = new Definition(VERBATIM_TOOL,
+                "Deliver one unchanged value or passage as the entire reply. For a directly usable value from a published revision in this turn, supply the task date as asOf, copy its itemId, revision, sourceId and exact value into passage, and leave before and after empty. Use today for a current value. For a current user message, leave itemId, revision and asOf null. Use when the user's requested output "
+                + "is an exact copy, including when proofreading finds nothing to correct. Identify which characters introduce or surround the requested text and which belong to the text itself. "
+                + "Call alone without accompanying commentary. If edits are needed, write the edited result normally.",
+                json.readTree("""
+                    {"type":"object","properties":{
+                      "asOf":{"type":["string","null"],"description":"ISO local date the delivered value must apply to. Null for a user-message passage."},"itemId":{"type":["string","null"]},"revision":{"type":["integer","null"]},"sourceId":{"type":["string","null"],"description":"Source UUID from the selected revision, or the current user message UUID (null for the sole input)."},
+                      "passage":{"type":["string","null"],"description":"For a retrieved revision, copy the required value exactly from its statement or fields. For a user message, copy the requested text excluding presentation delimiters, or use null with boundaries for a long passage."},
+                      "before":{"type":"string","description":"Unique literal text immediately BEFORE the requested passage, including an opening delimiter if it only presents the passage. Empty for a retrieved value or the start of a message."},
+                      "after":{"type":"string","description":"Unique literal text immediately AFTER the passage, including a closing delimiter if it only presents the passage. Empty for a retrieved value or the end of a message."}},
+                     "required":["itemId","revision","asOf","sourceId","passage","before","after"],"additionalProperties":false}
+                    """),1);
+
         var list = new ArrayList<Definition>();
         list.add(tool("memory_search", "Look up a missing fact from prior interactions that would change the answer. "
                 + "Search by task, topic or remembered detail. Matches include topic cues, eligible statements and passages. Query the missing fact using wording someone might have used to state it, including synonyms. When the task concerns which fact applies on a particular day, supply that day in targetPeriod on each lookup. Dates in query text do not select versions. "
@@ -152,5 +172,46 @@ public class MemoryTools {
             args.set("fields", fields);
         }
         return args;
+    }
+
+    @Bean
+    AgentTool.Provider memoryCapabilities(MemoryOperations memory, ChannelMapper channel, AudienceDraft drafts) {
+        return scope -> {
+            var result = new ArrayList<AgentTool>();
+            var visible = "EXTERNAL".equals(scope.entry()) && channel.groupMemoryFeed(scope.turn().turnId()).isPresent()
+                    ? sharedReadTools() : forEntry(scope.entry());
+            for (var def : visible) {
+                String name = def.name();
+                Policy policy = READS.contains(name) ? Policy.READ : switch (name) {
+                    case "memory_import", "memory_import_stop" -> Policy.ALONE;
+                    default -> Policy.WRITE;
+                };
+                AgentTool.Group group = "memory_forget".equals(name)
+                        ? (turn, step, calls, budget) -> memory.executeForgetBatch(turn, step, calls.stream()
+                            .map(c -> new MemoryOperations.ForgetCall(c.id(), c.arguments())).toList(), budget::stopped)
+                        : null;
+                result.add(new AgentTool(def, policy, call -> {
+                    try {
+                        return memory.executeMemory(call.turn(), call.step(), call.id(), call.arguments(), call.budget()::stopped);
+                    } catch (org.springframework.dao.DataAccessException failure) {
+                        if (!policy.read()) throw failure;
+                        return memory.failedMemoryRead(call.turn(), call.id());
+                    }
+                }, group));
+            }
+            if (scope.personal()) {
+                for (Definition def : drafts.definitions()) {
+                    result.add(new AgentTool(def, Policy.WRITE, c -> {
+                        var progress = memory.beginDraft(c.turn(), c.step(), c.id(), c.budget().stopped());
+                        if (!"DISPATCHED".equals(progress.state())) return progress;
+                        var value = drafts.execute(def.name(), c.turn(), c.step(), c.arguments(),
+                                c.budget().remaining(), c.budget()::account);
+                        return memory.finishDraft(c.turn(), c.step(), c.id(), value);
+                    }));
+                }
+                result.add(AgentTool.local(verbatim, Policy.DIRECT, memory::deliverPassage));
+            }
+            return result;
+        };
     }
 }

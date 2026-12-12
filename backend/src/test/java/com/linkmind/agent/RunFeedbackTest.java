@@ -1,8 +1,9 @@
 package com.linkmind.agent;
 
-import com.linkmind.conversation.ConversationStore.Message;
-import com.linkmind.conversation.ConversationStore.Step;
-import com.linkmind.conversation.ConversationStore.ToolProgress;
+import com.linkmind.conversation.Session.Message;
+import com.linkmind.conversation.Turn;
+import com.linkmind.conversation.Turn.Step;
+import com.linkmind.conversation.Turn.ToolProgress;
 import com.linkmind.model.ModelClient.Input;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
@@ -19,16 +20,16 @@ class RunFeedbackTest {
         var value = new ObjectMapper().createObjectNode();
         var window = value.putObject("revisionWindow").put("basis", "current").put("from", "a");
         var read = new ToolProgress(null, null, 1, "memory_search", "SUCCEEDED", null, value);
-        int first = ReadReceiptBatch.evidenceHash(read);
+        int first = read.evidenceHash();
         assertEquals("a", value.at("/revisionWindow/from").asString());
         window.put("from", "b");
-        assertEquals(first, ReadReceiptBatch.evidenceHash(read));
+        assertEquals(first, read.evidenceHash());
         value.putArray("revisions").add("new");
-        assertNotEquals(first, ReadReceiptBatch.evidenceHash(read));
+        assertNotEquals(first, read.evidenceHash());
         window.put("basis", "requested");
-        int requested = ReadReceiptBatch.evidenceHash(read);
+        int requested = read.evidenceHash();
         window.put("from", "c");
-        assertNotEquals(requested, ReadReceiptBatch.evidenceHash(read));
+        assertNotEquals(requested, read.evidenceHash());
     }
 
     private final UUID turn = UUID.randomUUID();
@@ -38,14 +39,14 @@ class RunFeedbackTest {
     private Step step(int n, UUID input, UUID... visible) {
         var message = new Message(input, turn, 1, "user", "question", null, null);
         var assistant = new Message(UUID.randomUUID(), turn, n + 1, "assistant", "", n, null);
-        return new Step(n, n, n, List.of(message), assistant, "[]", List.of(), 1, List.of(),
-                Set.of(visible), Set.of(), List.of(), Set.of(), null);
+        return new Step(n, n, n, List.of(message), assistant, Turn.Inputs.EMPTY, List.of(), 1, List.of(),
+                Set.of(visible), Set.of(), List.of(), null);
     }
 
     private void read(Step step, int count) {
         var result = new ToolProgress(UUID.randomUUID(), turn, step.number(), "sample", "SUCCEEDED", null,
                 new ObjectMapper().createObjectNode().put("count", count));
-        feedback.observe(step, new ToolDispatcher.Batch(List.of(result), null, ToolDispatcher.Completion.CONTINUE, true));
+        feedback.observe(step, new ToolDispatcher.Batch(List.of(result), null, AgentTool.Completion.CONTINUE, true));
     }
 
     private int signals(Step step, int remaining) {

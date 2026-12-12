@@ -1,6 +1,21 @@
 package com.linkmind.conversation;
 
-import com.linkmind.conversation.ConversationStore.*;
+import com.linkmind.conversation.ConversationHistory.MemoryCitation;
+import com.linkmind.conversation.Session.Delivery;
+import com.linkmind.conversation.Session.ForkReceipt;
+import com.linkmind.conversation.Session.ForkRequest;
+import com.linkmind.conversation.Session.History;
+import com.linkmind.conversation.Session.QueueAction;
+import com.linkmind.conversation.Session.QueueChange;
+import com.linkmind.conversation.Session.Receipt;
+import com.linkmind.conversation.Session.SearchPage;
+import com.linkmind.conversation.Session.Submission;
+import com.linkmind.conversation.Turn.Event;
+import com.linkmind.conversation.Turn.Snapshot;
+import com.linkmind.conversation.Turn.TurnView;
+import com.linkmind.conversation.WorkView.WorkCommand;
+import com.linkmind.conversation.WorkView.WorkEvent;
+import com.linkmind.conversation.WorkView.WorkReply;
 import com.linkmind.local.LocalAccess;
 import com.linkmind.model.ModelCatalog;
 import com.linkmind.model.ModelCatalog.Choice;
@@ -28,7 +43,10 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api")
 public class ConversationController {
-    private final ConversationStore store;
+    private final TurnJournal journal;
+    private final ConversationHistory history;
+    private final SessionService sessions;
+    private final TurnQueue queue;
     private final WorkService assignments;
     private final ConversationSchema schema;
     private final LocalAccess access;
@@ -38,11 +56,14 @@ public class ConversationController {
     private final ModelClient modelClient;
     private final String fixtureKey;
 
-    public ConversationController(ConversationStore store, WorkService assignments, ConversationSchema schema, LocalAccess access,
+    public ConversationController(TurnJournal journal, ConversationHistory history, SessionService sessions, TurnQueue queue, WorkService assignments, ConversationSchema schema, LocalAccess access,
                                   ModelCatalog models, ObjectMapper json, RuntimeSettings runtime, ModelClient modelClient,
                                   org.springframework.core.env.Environment environment,
                                   @org.springframework.beans.factory.annotation.Value("${linkmind.replay.tool-key}") String fixtureKey) {
-        this.store = store;
+        this.journal = journal;
+        this.history = history;
+        this.sessions = sessions;
+        this.queue = queue;
         this.assignments = assignments;
         this.schema = schema;
         this.access = access;
@@ -62,58 +83,58 @@ public class ConversationController {
 
     /** Lists the owner's conversations, including the main conversation, most recently updated first. */
     @GetMapping("/conversations")
-    List<Conversation> conversations(HttpServletRequest request) {
-        return store.list(owner(request));
+    List<Session> conversations(HttpServletRequest request) {
+        return sessions.list(owner(request));
     }
 
     /** Creates an empty regular chat for the owner and returns it with HTTP 201. */
     @PostMapping("/conversations")
     @ResponseStatus(HttpStatus.CREATED)
-    Conversation create(HttpServletRequest request) {
-        return store.create(owner(request));
+    Session create(HttpServletRequest request) {
+        return sessions.create(owner(request));
     }
 
     /** Returns the owner's main assistant conversation, creating it on first use. */
     @PostMapping("/conversations/main")
-    Conversation main(HttpServletRequest request) {
-        return store.main(owner(request));
+    Session main(HttpServletRequest request) {
+        return sessions.main(owner(request));
     }
 
     /** Returns a consistent snapshot of the conversation, its messages, and its turns with event cursors. */
     @GetMapping("/conversations/{id}/messages")
     History history(HttpServletRequest request, @PathVariable UUID id) {
-        return store.history(owner(request), id);
+        return history.history(owner(request), id);
     }
 
     @GetMapping("/turns/{turn}/memory-sources/{operation}")
     List<MemoryCitation> memorySources(HttpServletRequest request, @PathVariable UUID turn, @PathVariable UUID operation) {
-        return store.memorySources(owner(request),turn,operation);
+        return history.memorySources(owner(request),turn,operation);
     }
 
     @GetMapping("/turns/{turn}/memory-activity")
     List<MemoryActivity.Entry> memoryActivity(HttpServletRequest request, @PathVariable UUID turn) {
-        return store.memoryActivity(owner(request), turn);
+        return history.memoryActivity(owner(request), turn);
     }
 
     @GetMapping("/memory/overview")
     ResponseEntity<JsonNode> memoryOverview(HttpServletRequest request,@RequestParam(required=false) UUID after) {
         return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
-                .body(store.memoryOverview(owner(request),after));
+                .body(history.memoryOverview(owner(request),after));
     }
 
     @GetMapping("/memory/imports/{id}")
     JsonNode importReceipt(HttpServletRequest request, @PathVariable UUID id) {
-        return requireImport(store.importReceipt(owner(request),id));
+        return requireImport(history.importReceipt(owner(request),id));
     }
 
     @PostMapping("/memory/imports/{id}/stop")
     JsonNode stopImport(HttpServletRequest request, @PathVariable UUID id) {
-        return requireImport(store.stopImport(owner(request),id));
+        return requireImport(history.stopImport(owner(request),id));
     }
 
     @PostMapping("/memory/imports/{id}/resume")
     JsonNode resumeImport(HttpServletRequest request, @PathVariable UUID id) {
-        return requireImport(store.resumeImport(owner(request),id));
+        return requireImport(history.resumeImport(owner(request),id));
     }
 
     private JsonNode requireImport(JsonNode receipt) {
@@ -127,11 +148,11 @@ public class ConversationController {
     @ResponseStatus(HttpStatus.ACCEPTED)
     Receipt submit(HttpServletRequest request, @PathVariable UUID id, @RequestBody Submission input) {
         // 先提交数据库事务，再通知本进程中的模型连接。连接中断后仍能查到发送回执。
-        Receipt receipt = store.submit(owner(request), id, input);
+        Receipt receipt = sessions.submit(owner(request), id, input);
         if (input.delivery() == Delivery.INTERRUPT_AND_SEND) {
             modelClient.cancel(input.targetTurnId());
         } else if (input.delivery() == Delivery.STEER && receipt.turnId().equals(input.targetTurnId())) {
-            modelClient.steer(receipt.turnId(), store.steerThrough(receipt.turnId()));
+            modelClient.steer(receipt.turnId(), journal.steerThrough(receipt.turnId()));
         }
         return receipt;
     }
@@ -140,14 +161,14 @@ public class ConversationController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void changeQueue(HttpServletRequest request, @PathVariable UUID id, @PathVariable UUID messageId,
                      @RequestBody QueueChange change) {
-        UUID target = store.changeQueue(owner(request), id, messageId, change);
-        if (target != null) modelClient.steer(target, store.steerThrough(target));
+        UUID target = sessions.changeQueue(owner(request), id, messageId, change);
+        if (target != null) modelClient.steer(target, journal.steerThrough(target));
     }
 
     /** Returns the turn's current state and its saved assistant replies, including partial output. */
     @GetMapping("/turns/{id}")
     TurnView turn(HttpServletRequest request, @PathVariable UUID id) {
-        return store.view(owner(request), id);
+        return history.view(owner(request), id);
     }
 
     /**
@@ -157,7 +178,7 @@ public class ConversationController {
     @PostMapping("/turns/{id}/cancel")
     Snapshot cancel(HttpServletRequest request, @PathVariable UUID id,
                     @RequestBody(required = false) Stop input) {
-        Snapshot result = store.cancel(owner(request), id, input == null ? null : input.renderedThrough());
+        Snapshot result = queue.cancel(owner(request), id, input == null ? null : input.renderedThrough());
         if (result.state().equals("CANCELLED")) modelClient.cancel(id);
         return result;
     }
@@ -165,26 +186,26 @@ public class ConversationController {
     @PostMapping("/turns/{id}/resume")
     @ResponseStatus(HttpStatus.ACCEPTED)
     Map<String, UUID> resume(HttpServletRequest request, @PathVariable UUID id, @RequestBody Recovery input) {
-        return Map.of("turnId", store.recover(owner(request), id, input.operationId()));
+        return Map.of("turnId", queue.recover(owner(request), id, input.operationId()));
     }
 
     @PostMapping("/conversations/{id}/fork")
     @ResponseStatus(HttpStatus.CREATED)
     ForkReceipt fork(HttpServletRequest request, @PathVariable UUID id, @RequestBody ForkRequest input) {
-        return store.fork(owner(request), id, input);
+        return sessions.fork(owner(request), id, input);
     }
 
     @GetMapping("/conversations/search")
     SearchPage search(HttpServletRequest request, @RequestParam String q,
                       @RequestParam(required = false) java.time.OffsetDateTime before,
                       @RequestParam(required = false) UUID beforeId) {
-        return store.search(owner(request), q, before, beforeId);
+        return sessions.search(owner(request), q, before, beforeId);
     }
 
     @PostMapping("/conversations/{id}/organize")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void organize(HttpServletRequest request, @PathVariable UUID id, @RequestBody Organize input) {
-        store.changeHistory(owner(request), id, input.action());
+        sessions.changeHistory(owner(request), id, input.action());
     }
 
     record Organize(String action) {}
@@ -215,7 +236,7 @@ public class ConversationController {
                              @RequestBody QueueChange input) {
         WorkView result = assignments.changeWorkQueue(owner(request), id, messageId, input);
         if (input.action() == QueueAction.STEER && result.activeTurnId() != null) {
-            modelClient.steer(result.activeTurnId(), store.steerThrough(result.activeTurnId()));
+            modelClient.steer(result.activeTurnId(), journal.steerThrough(result.activeTurnId()));
         }
         return result;
     }
@@ -277,9 +298,9 @@ public class ConversationController {
                                                     @PathVariable UUID id, @RequestParam(defaultValue = "0") long after,
                                                     @RequestHeader(value = "Last-Event-ID", required = false) Long resumed) {
         String owner = owner(request);
-        Snapshot snapshot = store.ownedTurn(owner, id);
+        Snapshot snapshot = journal.ownedTurn(owner, id);
         long cursor = resumed == null ? after : resumed;
-        store.checkCursor(snapshot, cursor);
+        journal.checkCursor(snapshot, cursor);
         if (cursor == snapshot.cursor() && snapshot.terminal()) {
             return ResponseEntity.noContent().build();
         }
@@ -294,7 +315,7 @@ public class ConversationController {
                         long streamEnd = System.nanoTime() + Duration.ofSeconds(15).toNanos();
                         long heartbeat = System.nanoTime();
                         while (System.nanoTime() < streamEnd && owner.equals(access.owner(session))) {
-                            List<Event> batch = store.events(owner, id, lastSeen);
+                            List<Event> batch = history.events(owner, id, lastSeen);
                             for (Event event : batch) {
                                 send(output, response, "id: " + event.sequence() + "\ndata: " + json.writeValueAsString(event) + "\n\n");
                                 lastSeen = event.sequence();

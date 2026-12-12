@@ -1,0 +1,127 @@
+package com.linkmind.conversation;
+
+import com.linkmind.agent.AgentTool.Outcome;
+import com.linkmind.channel.ArchiveTools;
+import com.linkmind.channel.ChannelMapper;
+import com.linkmind.channel.ChannelTools;
+import com.linkmind.conversation.Turn.Step;
+import com.linkmind.conversation.Turn.ToolProgress;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+import java.util.Set;
+
+/** The adapter runs between these transactions. Both sides validate the same trusted scope. */
+@Service
+public class ChannelOperations {
+    private final TurnJournal journal;
+    private final InputGuard guard;
+    private final ChannelMapper channel;
+    private final ConversationMapper mapper;
+    private final WorkMapper works;
+    private final NoticeMapper notices;
+    private final ArchiveTools archives;
+    private final ChannelTools channelTools;
+    private final ObjectMapper json;
+
+    ChannelOperations(TurnJournal journal, InputGuard guard, ChannelMapper channel, ConversationMapper mapper, WorkMapper works,
+                      NoticeMapper notices, ArchiveTools archives, ChannelTools channelTools, ObjectMapper json) {
+        this.journal = journal;
+        this.guard = guard;
+        this.channel=channel;
+        this.mapper=mapper;
+        this.works=works;
+        this.notices=notices;
+        this.archives=archives;
+        this.channelTools=channelTools;
+        this.json=json;
+    }
+
+    public record ArchiveRequest(ArchiveTools.Grant grant,ToolProgress status) {}
+
+    @Transactional
+    public ArchiveRequest beginArchive(Turn work,Step step,String callId,JsonNode args,String stop) {
+        channel.lockConnection(work.owner());
+        guard.lockToolScope(work);
+        var row=mapper.findTool(work.turnId(),callId).orElseThrow();
+        if (!row.state().equals("PROPOSED")) return new ArchiveRequest(null,journal.progress(row));
+        String denied=guard.toolDenial(work,step,row,stop,false);
+        if (!ArchiveTools.NAME.equals(row.tool())) denied="TOOL_CALL_CONFLICT";
+        if (denied==null) {
+            try {
+                var grant=archives.resolve(work.owner(),work.conversationId(),works.entry(work.conversationId()),args);
+                mapper.dispatchTool(row.operationId());
+                return new ArchiveRequest(grant,null);
+            } catch (IllegalArgumentException | java.util.NoSuchElementException unavailable) {
+                denied="CHECK_HISTORY_SCOPE_AND_ARGUMENTS";
+            }
+        }
+        return new ArchiveRequest(null,journal.settle(row,new Outcome("SKIPPED",denied,null)));
+    }
+
+    @Transactional
+    public ToolProgress finishArchive(Turn work,Step step,String callId,JsonNode args,ArchiveTools.Grant grant,
+                                      JsonNode response,String stop) {
+        channel.lockConnection(work.owner());
+        guard.lockToolScope(work);
+        var row=mapper.findTool(work.turnId(),callId).orElseThrow();
+        if (!row.state().equals("DISPATCHED")) return journal.progress(row);
+        String denial=guard.toolDenial(work,step,row,stop,false);
+        if (denial==null) {
+            try {
+                var fresh=archives.resolve(work.owner(),work.conversationId(),works.entry(work.conversationId()),args);
+                if (!fresh.binding().equals(grant.binding()) || !java.util.Objects.equals(fresh.resource(),grant.resource()) || fresh.connection().version()!=grant.connection().version()
+                        || !java.util.Objects.equals(fresh.watch(),grant.watch()) || !fresh.query().equals(grant.query()))
+                    denial="TOOL_ACCESS_CHANGED";
+            } catch (IllegalArgumentException | java.util.NoSuchElementException revoked) {
+                denial="TOOL_ACCESS_CHANGED";
+            }
+        }
+        if (denial!=null) return journal.settle(row,new Outcome("SKIPPED",denial,null));
+        if (response==null) return journal.settle(row,new Outcome("FAILED","CHANNEL_DATA_UNAVAILABLE",null));
+        if (!archives.record(grant,row.operationId(),work.turnId(),response))
+            return journal.settle(row,new Outcome("SKIPPED","CHANNEL_SOURCE_CHANGED",null));
+        return journal.settle(row,new Outcome("SUCCEEDED",null,response));
+    }
+
+    @Transactional
+    public ToolProgress decideChannel(Turn work, Step step, String callId, JsonNode args, java.util.function.Supplier<String> stop) {
+        // Account lock serializes decisions with switch changes and the dispatch claim.
+        var connection = channel.lockConnection(work.owner());
+        guard.lockToolScope(work);
+        var row = mapper.findTool(work.turnId(), callId).orElseThrow();
+        if (!"PROPOSED".equals(row.state())) return journal.progress(row);
+        String reason = guard.toolDenial(work, step, row, stop.get(), false, () -> true);
+        boolean internal = notices.internal(work.turnId());
+        if (reason == null && (connection.isEmpty() || !guard.externalInputCurrent(work) || !guard.callInputsCurrent(work,step)))
+            reason = "EXTERNAL_ACCESS_CHANGED";
+        if (reason != null) return journal.settle(row, new Outcome("SKIPPED", reason, null));
+
+        String decision = args.path("decision").asString("");
+        String text = args.path("text").isString() ? args.path("text").asString() : null;
+        boolean valid = args.isObject() && args.size() == 2 && switch (decision) {
+            case "ASK" -> WorkTools.text(text, 2000);
+            case "QUOTE","MENTION","QUOTE_AND_MENTION" -> !internal && WorkTools.text(text,2000)
+                    && channelTools.nativeReply(connection.orElseThrow().application(),decision)
+                    && ("QUOTE".equals(decision) || channel.ownedThread(work.owner(),work.conversationId())
+                        .filter(t -> "group".equals(t.kind())).isPresent());
+            case "IGNORE" -> args.path("text").isNull();
+            default -> false;
+        };
+        if (!valid) return journal.settle(row, new Outcome("SKIPPED", "TOOL_ARGUMENTS", null));
+        boolean nativeReply=Set.of("QUOTE","MENTION","QUOTE_AND_MENTION").contains(decision);
+        var inbound=internal ? null : channel.turn(work.turnId()).orElseThrow();
+        int changed = internal ? notices.finish(work.turnId(),"ASK".equals(decision) ? "QUESTION" : "SKIPPED",text,null)
+                : channel.decide(inbound.id(), nativeReply ? "REPLY" : decision, text);
+        if (nativeReply && changed==1) channel.setStyle(inbound.id(),decision);
+        if (changed == 0) {
+            return journal.settle(row, new Outcome("SKIPPED", "EXTERNAL_ALREADY_DECIDED", null));
+        }
+        var receipt = journal.settle(row, new Outcome("SUCCEEDED", null, json.createObjectNode().put("decision", decision)));
+        journal.skipUnstarted(work.turnId(), "EXTERNAL_DECIDED");
+        journal.endTurn(work.turnId(), "COMPLETED", "EXTERNAL_DECIDED");
+        return receipt;
+    }
+}
