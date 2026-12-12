@@ -15,7 +15,8 @@ import java.util.Set;
 public class MemoryTools {
     private final List<Definition> tools;
     private final ObjectMapper json;
-    public static final Set<String> READS = Set.of("memory_search", "memory_get", "memory_list_grants", "memory_import_status");
+    public static final Set<String> EVIDENCE_READS = Set.of("memory_search", "memory_get", "memory_list");
+    public static final Set<String> READS = Set.of("memory_search", "memory_get", "memory_list", "memory_list_grants", "memory_import_status");
 
     public MemoryTools(ObjectMapper json) {
         this.json = json;
@@ -27,6 +28,10 @@ public class MemoryTools {
         list.add(tool("memory_get", "Read an item by itemId, or read a history passage by sourceId and quote. "
                 + "To resolve a reference in a passage, read the neighboring fragment of the same sourceId and sourceVersion by ordinal, with quote null. For more of a long passage use nextOffset.",
                 "itemId", "sourceId", "quote", "sourceVersion", "fragment", "offset", "targetPeriod"));
+        list.add(tool("memory_list", "List the owner's currently applicable saved memories when asked for an inventory. "
+                + "Each page has up to 12 memories across topics. Pass null for the first page. "
+                + "For a complete list, follow nextAfterItemId until absent. If you stop early, say that the list is partial and give the continuation cursor.",
+                "afterItemId"));
         list.add(tool("memory_import", "Start an asynchronous import when the user expressly asks you to save a supplied document, notes, or several facts for future use. Select the current user message containing the complete material. Call this tool by itself, without writing an acknowledgement first. Its committed receipt is delivered directly. Do not call individual save tools for the same material.", "sourceId"));
         list.add(tool("memory_import_status", "Read the actual progress and committed results of a memory import. Use a known importId or null to inspect recent imports. Call alone to display progress directly, or use the receipt in your answer when the user asks about specific entries.", "importId"));
         list.add(tool("memory_import_stop", "Stop a memory import on the user's request. Use the known importId, or null if only one import is active. Previously committed results remain. Call this tool by itself, without an acknowledgement first.", "importId"));
@@ -97,6 +102,9 @@ public class MemoryTools {
                 """);
         if (key.equals("fallbackQuery")) return json.readTree("""
                 {"type":["string","null"],"description":"An alternative search string for the same missing fact, in likely source wording. Use distinct synonyms and terms for what needs to be resolved. Used only if the first wording does not find supporting facts. Null when an alternative adds nothing."}
+                """);
+        if (key.equals("afterItemId")) return json.readTree("""
+                {"type":["string","null"],"description":"The nextAfterItemId returned by the previous memory_list call, or null to start."}
                 """);
         if (key.equals("targetPeriod")) return json.readTree("""
                 {"type":["object","null"],"properties":{"from":{"type":["string","null"]},"until":{"type":["string","null"]}},

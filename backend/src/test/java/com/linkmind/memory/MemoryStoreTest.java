@@ -90,6 +90,44 @@ class MemoryStoreTest {
         return UUID.fromString(result.path("itemId").asString());
     }
 
+    @Test void listsCurrentSupportedMemoriesAcrossPages() {
+        assertTrue(run("list",json.createObjectNode()).path("revisions").isEmpty());
+        var expected = new java.util.HashSet<String>();
+        for (int i = 0; i < 13; i++) {
+            String fact = "Inventory item "+i;
+            expected.add(saved(run("save",source(say(fact),fact).put("statement",fact))).toString());
+        }
+        String revoked = "Withdraw this source";
+        UUID revokedSource = say(revoked);
+        saved(run("save",source(revokedSource,revoked).put("statement",revoked)));
+        assertEquals("SUCCEEDED",run("revoke_source",source(revokedSource,revoked)).path("status").asString());
+        String forgotten = "Forget this item";
+        UUID forgottenSource = say(forgotten);
+        UUID forgottenItem = saved(run("save",source(forgottenSource,forgotten).put("statement",forgotten)));
+        assertEquals("SUCCEEDED",run("forget",item(forgottenItem)).path("status").asString());
+        String expired = "A past fact";
+        saved(run("save",source(say(expired),expired).put("statement",expired)
+                .put("validFrom","2000-01-01").put("validUntil","2001-01-01")));
+
+        var first = run("list",json.createObjectNode());
+        assertEquals(12,first.path("revisions").size());
+        String cursor = first.path("nextAfterItemId").asString();
+        assertEquals(first.path("revisions").get(11).path("itemId").asString(),cursor);
+        var second = run("list",json.createObjectNode().put("afterItemId",cursor));
+        assertEquals(1,second.path("revisions").size());
+        assertFalse(second.has("nextAfterItemId"));
+        for (var page : List.of(first,second)) {
+            for (var row : page.path("revisions")) {
+                assertTrue(expected.remove(row.path("itemId").asString()),row.toString());
+                assertTrue(row.hasNonNull("sourceId") && row.hasNonNull("quote"),row.toString());
+            }
+        }
+        assertTrue(expected.isEmpty());
+        assertEquals("INVALID",run("list",json.createObjectNode().put("afterItemId","bad cursor")).path("status").asString());
+        assertEquals("NOT_AVAILABLE",service.execute("other-owner",conversation,turn,UUID.randomUUID(),"memory_list",
+                json.createObjectNode()).path("status").asString());
+    }
+
     @Test void directPublicationKeepsOriginalRangeAcrossSearchSplits() {
         String instruction="请保留原始约束。";
         String full="Keep config.py and the build file unchanged.";

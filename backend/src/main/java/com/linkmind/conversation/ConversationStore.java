@@ -152,7 +152,7 @@ public class ConversationStore {
     public List<MemoryCitation> memorySources(String owner, UUID turnId, UUID operation) {
         Snapshot turn=ownedTurn(owner,turnId);
         var row=mapper.listTurnTools(turnId).stream().filter(t->t.operationId().equals(operation)
-                && Set.of("memory_get","memory_search").contains(t.tool()) && "SUCCEEDED".equals(t.state()))
+                && MemoryTools.EVIDENCE_READS.contains(t.tool()) && "SUCCEEDED".equals(t.state()))
                 .findFirst().orElseThrow(ConversationStore::notFound);
         if (!dependencies.currentOperations(turn.conversationId(),json.writeValueAsString(List.of(operation)))) {
             throw new ResponseStatusException(HttpStatus.GONE,"这次查询的出处已失效");

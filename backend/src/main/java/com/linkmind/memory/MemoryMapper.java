@@ -8,6 +8,8 @@ import org.apache.ibatis.annotations.*;
 /** Logical references are owner-checked by the calling transaction. */
 @Mapper
 interface MemoryMapper {
+    List<String> listRevisions(String owner, UUID after, OffsetDateTime asOf);
+
     @Select("""
         SELECT jsonb_build_object('itemId',i.id,'periods',p.periods)::text
         FROM jsonb_array_elements_text(CAST(#{items} AS jsonb)) hit

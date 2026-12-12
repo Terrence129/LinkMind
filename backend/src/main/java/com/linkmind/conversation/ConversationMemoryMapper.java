@@ -49,7 +49,7 @@ interface ConversationMemoryMapper {
                     CROSS JOIN LATERAL jsonb_array_elements(h->'laterApplicableRevisions') p
             ) part
             WHERE d.message_id IN (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{messages} AS jsonb)))
-              AND op.state='SUCCEEDED' AND op.tool IN ('memory_search','memory_get') AND part.text IS NOT NULL
+              AND op.state='SUCCEEDED' AND op.tool IN ('memory_search','memory_get','memory_list') AND part.text IS NOT NULL
             """)
     List<CitedText> citedText(@Param("messages") String messages);
 

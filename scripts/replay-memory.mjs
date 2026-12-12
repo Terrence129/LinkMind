@@ -35,6 +35,40 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
         if (live) record("turn completed", row.turn.state === "COMPLETED", row.turn.reason || "");
         return {receipt, tools: row.tools, answer: row.replies.map(m => m.text).join('')};
     }
+    if (!live && process.env.LINKMIND_REPLAY_CASE === 'memory-list') {
+        for (const model of models) {
+            const fact = `纸艺样品 ${tag} ${model.provider} 存在东柜。`;
+            await openChat(model);
+            const saved = await run(model,`请记住：${fact}`,[['memory_save',{
+                relationship:'independent',statement:fact,quote:fact,sourceId:null
+            }]],'已保存。');
+            const itemId = saved.tools.find(tool=>tool.tool==='memory_save')?.receipt?.itemId;
+            assert(itemId);
+
+            await openChat(model);
+            const start = (await allRequests()).length;
+            const listed = await run(model,'列出你记住的所有事情。',[['memory_list',{afterItemId:null}]],fact);
+            const tool = listed.tools.find(row=>row.tool==='memory_list');
+            assert.equal(tool?.state,'SUCCEEDED');
+            assert(tool.receipt.revisions.some(row=>row.itemId===itemId && row.statement===fact && row.quote===fact));
+            const requests = (await allRequests()).slice(start).filter(request=>request.model===model.model);
+            assert(requests.some(request=>request.tools?.some(entry=>(entry.name ?? entry.function?.name)==='memory_list')));
+            assert(requests.some(request=>messagesFor(request).some(message=>(message.role==='tool'
+                || message.type==='function_call_output') && JSON.stringify(message).includes(itemId))));
+            const citationsUrl = `${web}/api/turns/${listed.receipt.turnId}/memory-sources/${tool.operationId}`;
+            const sources = await page.request.get(citationsUrl);
+            assert.equal(sources.status(),200);
+            assert((await sources.json()).some(source=>source.quote===fact));
+
+            const removed = await run(model,`忘掉这条记忆：${fact}`,[['memory_forget',{itemId}]],'已忘记。');
+            assert.equal(removed.tools.find(row=>row.tool==='memory_forget')?.state,'SUCCEEDED');
+            assert.equal((await page.request.get(citationsUrl)).status(),410);
+            const after = await run(model,'再列一下现在的全部记忆。',[['memory_list',{afterItemId:null}]],'这条记忆已不在列表中。');
+            assert(!after.tools.find(row=>row.tool==='memory_list').receipt.revisions.some(row=>row.itemId===itemId));
+            console.log('PASS memory list declaration, cross-chat receipt, citations and forgetting',model.provider);
+        }
+        return;
+    }
     async function checkDraftAndHistory(model) {
         const project = '受众回放' + tag;
         const safe = '周四下午三点';

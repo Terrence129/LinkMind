@@ -148,6 +148,14 @@ public class MemoryService {
         if (owner == null || args == null || !args.isObject() || operationId == null) return status("INVALID");
         String entry = db.entry(owner, conversationId, turnId);
         if (entry == null) return status("NOT_AVAILABLE");
+        if ("memory_list".equals(tool)) {
+            if (!Set.of("MAIN","CHAT").contains(entry)) return status("NOT_AVAILABLE");
+            try {
+                return list(owner, args);
+            } catch (InvalidArgument invalid) {
+                return status("INVALID").put("instruction", invalid.getMessage());
+            }
+        }
         if ("memory_list_grants".equals(tool)) {
             if (!Set.of("MAIN","CHAT").contains(entry)) return status("NOT_AVAILABLE");
             try {
@@ -237,6 +245,15 @@ public class MemoryService {
         } catch (DateTimeException invalid) {
             return status("INVALID").put("instruction","Use ISO dates or timestamps. Use JSON null for unspecified dates.");
         }
+    }
+
+    private ObjectNode list(String owner, JsonNode args) {
+        UUID after = args.hasNonNull("afterItemId") ? uuid(args,"afterItemId") : null;
+        var rows = db.listRevisions(owner, after, OffsetDateTime.now(zone));
+        var result = status("SUCCEEDED");
+        add(result, "revisions", rows.stream().limit(12).toList());
+        if (rows.size()>12) result.put("nextAfterItemId", result.path("revisions").get(11).path("itemId").asString());
+        return result;
     }
 
     private Period period(JsonNode target) {

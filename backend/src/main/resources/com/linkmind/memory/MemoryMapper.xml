@@ -56,6 +56,29 @@
             AND c.confirmation AND NOT EXISTS (SELECT FROM memory_fragment f WHERE f.owner_id=r.owner_id
                 AND f.source_id=c.source_id AND f.source_version=c.source_version AND strpos(f.quote,c.quote)>0))
     </sql>
+    <sql id="revisionReceipt">
+        jsonb_strip_nulls(jsonb_build_object('itemId',r.item_id,'revision',r.revision,
+          'expectedRevision',r.current_revision,'baseRevision',r.base_revision,'statement',r.statement,
+          'fields',r.fields,'validFrom',r.starts,'validUntil',r.ends,
+          'state',r.state,'sourceId',r.source_id,'quote',r.quote,
+          'collaboration',memory_social_roles(r.item_id,r.revision)))::text
+    </sql>
+    <select id="listRevisions" resultType="string">
+        <bind name="subject" value="null"/>
+        <bind name="named" value="null"/>
+        WITH applicable AS NOT MATERIALIZED (
+            SELECT r.*,i.owner_id,i.current_revision,a.starts,a.ends
+            FROM memory_item i JOIN memory_revision r ON r.item_id=i.id
+            JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
+            WHERE i.owner_id=#{owner} AND NOT i.forgotten AND r.state='PUBLISHED'
+              AND a.starts&lt;=#{asOf} AND (a.ends IS NULL OR a.ends>#{asOf})
+            <if test="after != null">AND i.id>#{after}</if>
+        ), verified AS (
+            <include refid="supportedMatches"><property name="rankedInput" value="applicable"/></include>
+            ORDER BY r.item_id LIMIT 13
+        )
+        SELECT <include refid="revisionReceipt"/> FROM verified r ORDER BY r.item_id
+    </select>
     <select id="revisions" resultType="string">
         WITH matched AS MATERIALIZED (
             SELECT r.*,i.owner_id,i.current_revision,rank.score,a.starts,a.ends
@@ -88,11 +111,7 @@
             ( <include refid="supportedMatches"><property name="rankedInput" value="remaining"/></include>
               ORDER BY r.score DESC,r.created_at DESC,r.item_id,r.revision
               LIMIT (SELECT 12-count(*) FROM top_hits)) )
-        SELECT jsonb_strip_nulls(jsonb_build_object('itemId',r.item_id,'revision',r.revision,
-          'expectedRevision',r.current_revision,'baseRevision',r.base_revision,'statement',r.statement,
-          'fields',r.fields,'validFrom',r.starts,'validUntil',r.ends,
-          'state',r.state,'sourceId',r.source_id,'quote',r.quote,
-          'collaboration',memory_social_roles(r.item_id,r.revision)))::text
+        SELECT <include refid="revisionReceipt"/>
         FROM (
             SELECT * FROM direct
             <!-- Only an owner search may expand a hit. Each sibling must independently survive the evidence, time and revocation filters. -->

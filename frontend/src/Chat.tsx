@@ -43,7 +43,7 @@ const toolNames: Record<string, string> = {
     get_agent_profile: '读取助手资料',
     lookup_rooms: '会议室查询', reserve_room: '模拟预订', read_conversation_source: '读取原文', reply_with_source_passage: '直接回复原文',
     memory_import: '导入记忆', memory_import_stop: '停止导入', memory_import_status: '查看导入进度',
-    memory_search: '查找记忆', memory_get: '查看记忆', memory_save: '保存记忆',
+    memory_search: '查找记忆', memory_get: '查看记忆', memory_list: '列出记忆', memory_save: '保存记忆',
     memory_revise: '纠正记忆', memory_confirm: '确认记忆', memory_forget: '忘记记忆',
     memory_support: '补充记忆出处', memory_revoke_source: '停用记忆来源', memory_list_grants: '查看记忆授权',
     memory_grant: '授权使用记忆', memory_revoke: '撤回记忆授权', resolve_audience: '查找草稿受众', compose_draft: '起草',
@@ -765,7 +765,7 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                                     {tool.receipt?.importId && ['memory_import','memory_import_status','memory_import_stop','memory_save','memory_revise','memory_support'].includes(tool.tool)
                                         ? <ImportProgress key={tool.receipt.importId} id={tool.receipt.importId} refreshKey={messages.length}/>
                                         : <span role="status">{toolStatus(tool)}</span>}
-                                    {tool.state === 'SUCCEEDED' && ['memory_search','memory_get'].includes(tool.tool) && <MemorySources tool={tool}/>}
+                                    {tool.state === 'SUCCEEDED' && ['memory_search','memory_get','memory_list'].includes(tool.tool) && <MemorySources tool={tool}/>}
                                     {tool.tool === 'compose_draft' && tool.state === 'SUCCEEDED' && tool.receipt?.draft &&
                                         <details open><summary>给{tool.receipt.reader}的草稿</summary>
                                             <p className="message-text">{tool.receipt.draft}</p></details>}

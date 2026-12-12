@@ -1,10 +1,10 @@
 package com.linkmind.agent;
 
 import com.linkmind.conversation.ConversationStore.ToolProgress;
+import com.linkmind.conversation.MemoryTools;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ArrayNode;
@@ -20,7 +20,7 @@ final class ReadReceiptBatch {
         Map<Row,Position> seen=new HashMap<>();
         for (int i=0;i<tools.size();i++) {
             var tool=tools.get(i);
-            if (!"SUCCEEDED".equals(tool.state()) || !Set.of("memory_get","memory_search").contains(tool.tool())) continue;
+            if (!"SUCCEEDED".equals(tool.state()) || !MemoryTools.EVIDENCE_READS.contains(tool.tool())) continue;
             var receipt=envelopes.get(i).path("receipt");
             for (String section:List.of("revisions","history","pendingReview")) {
                 if (!(receipt.path(section) instanceof ArrayNode rows)) continue;

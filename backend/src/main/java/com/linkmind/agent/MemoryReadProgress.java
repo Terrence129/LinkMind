@@ -2,6 +2,7 @@ package com.linkmind.agent;
 
 import com.linkmind.conversation.ConversationStore.Step;
 import com.linkmind.conversation.ConversationStore.ToolProgress;
+import com.linkmind.conversation.MemoryTools;
 import tools.jackson.databind.JsonNode;
 
 import java.util.HashSet;
@@ -11,7 +12,6 @@ import java.util.UUID;
 
 /** Tracks novelty of already-returned evidence within one turn. No retained row goes into a later model request. */
 final class MemoryReadProgress {
-    private static final Set<String> READS = Set.of("memory_search", "memory_get");
     private final Set<JsonNode> seen = new HashSet<>();
     private UUID previousReply;
     private UUID userInput;
@@ -20,7 +20,7 @@ final class MemoryReadProgress {
     private boolean lastRoundAddedEvidence;
 
     void observe(UUID reply, UUID latestInput, List<ToolProgress> results) {
-        if (results.isEmpty() || results.stream().anyMatch(result -> !READS.contains(result.tool()))) {
+        if (results.isEmpty() || results.stream().anyMatch(result -> !isRead(result.tool()))) {
             onlyReads = false;
             return;
         }
@@ -47,5 +47,5 @@ final class MemoryReadProgress {
                 && latestInput.equals(userInput) && step.nativeReplies().contains(previousReply);
     }
 
-    static boolean isRead(String tool) { return READS.contains(tool); }
+    static boolean isRead(String tool) { return MemoryTools.EVIDENCE_READS.contains(tool); }
 }
