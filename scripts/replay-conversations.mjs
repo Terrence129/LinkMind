@@ -1,3 +1,4 @@
+import {selectChatModel} from './replay-workspace-controls.mjs';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdir} from 'node:fs/promises';
@@ -87,14 +88,15 @@ async function signIn(page, origin, username, password) {
     await page.goto(origin);
     await page.getByLabel('身份').fill(username);
     await page.getByLabel('密码').fill(password);
-    if (page.viewportSize().width <= 640) {
+    if (page.viewportSize().width <= 1000) {
         await page.getByRole('button', {name: '登录', exact: true}).click();
         await page.getByRole('button', {name: '会话列表'}).click();
     } else {
         await page.getByRole('button', {name: '登录', exact: true}).click();
     }
     await page.getByRole('button', {name: '私人助手', exact: true}).waitFor();
-    await page.getByText('连接正常', {exact: true}).waitFor();
+    assert.equal((await json(await page.request.get(`${origin}/api/health`))).status, 'up');
+    assert.equal(await page.getByText('连接正常', {exact: true}).count(), 0);
 }
 
 async function createChat(page) {
@@ -274,7 +276,7 @@ async function main() {
     const b1 = `回放 ${run} · B 聚餐通知`;
     const b2 = `回放 ${run} · B 补充地点`;
     await plan(beta, [{text: 'B 的通知。'}, ...success]);
-    await page.getByRole('combobox', {name: '模型'}).selectOption({label: 'fixture · replay-beta'});
+    await selectChatModel(page, 'fixture', 'replay-beta');
     await send(page, b1);
     await reply(page, 'B 的通知。').waitFor();
     assert.equal(await reply(page, 'A 修改中').count(), 0);
@@ -283,7 +285,7 @@ async function main() {
         'A should finish independently after switching to B');
     await page.getByRole('button', {name: a1, exact: true}).click();
     await reply(page, 'A 的跟进答复。').waitFor();
-    await page.locator('article.user').filter({hasText: a4}).getByText('模型已接收 · 第 2 步').waitFor();
+    await page.locator('article.user').filter({hasText: a4}).getByText('已进入模型请求 · 第 2 步').waitFor();
     assert.equal(await reply(page, 'B 的通知。').count(), 0);
     assert.equal((await callsFor(a4)).length, 1);
     checkContext((await callsFor(a4))[0].request, [a1, a2, a3, a4]);
@@ -311,9 +313,9 @@ async function main() {
     await plan(alpha, [{text: '队列 C 已完成。'}, ...success]);
     const first = await send(page, q1);
     await reply(page, '队首开始。').waitFor();
-    await page.getByRole('combobox', {name: '模型'}).selectOption({label: 'fixture · replay-beta'});
+    await selectChatModel(page, 'fixture', 'replay-beta');
     const queuedB = await send(page, q2);
-    await page.getByRole('combobox', {name: '模型'}).selectOption({label: 'fixture · replay-alpha'});
+    await selectChatModel(page, 'fixture', 'replay-alpha');
     const queuedC = await send(page, q3);
     assert.equal(new Set([first.turnId, queuedB.turnId, queuedC.turnId]).size, 3);
     const qHistory = await history(page.request, q);
@@ -332,7 +334,7 @@ async function main() {
     const failures = [
         ['EOF', [{text: '断流前仍可读'}, {eof: true}], 'STREAM_CLOSED', '连接提前关闭，已保留收到的内容', '断流前仍可读'],
         ['空回复', success, 'EMPTY_RESPONSE', '模型返回了空回复', null],
-        ['截断', [{text: '截断前仍可读'}, {finish: 'length'}, {done: true}], 'OUTPUT_TRUNCATED', '达到模型输出上限', '截断前仍可读'],
+        ['截断', [{text: '截断前仍可读'}, {finish: 'length'}, {done: true}], 'OUTPUT_TRUNCATED', '达到模型输出上限，可以降低思考强度后重试。', '截断前仍可读'],
         ['超时', [{text: '超时前仍可读'}, {gate: `${run}-timeout`}], 'STREAM_TIMEOUT', '等待模型回复超时', '超时前仍可读'],
     ];
     for (const [name, actions, reason, notice, preserved] of failures) {

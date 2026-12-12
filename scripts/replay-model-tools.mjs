@@ -1,3 +1,4 @@
+import {selectChatEffort, selectChatModel} from './replay-workspace-controls.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -87,9 +88,9 @@ async function openChat(model) {
 }
 
 async function choose(model) {
-    await page.getByLabel('模型', {exact: true}).selectOption({label: `${model.provider} · ${model.model}`});
+    await selectChatModel(page, model.provider, model.model);
     const effort = model.provider === 'OpenAI' ? process.env.LINKMIND_OPENAI_REASONING : process.env.LINKMIND_DEEPSEEK_REASONING;
-    if (effort) await page.getByLabel('思考强度', {exact: true}).selectOption(effort);
+    if (effort) await selectChatEffort(page, effort);
 }
 
 async function send(text) {
@@ -109,12 +110,37 @@ async function turn(id) {
     return read(await page.request.get(`${web}/api/turns/${id}`));
 }
 
+// Inspect the exact model receipts only in the local test harness. The web API returns the display projection.
+function withStoredMemoryEvidence(row) {
+    const wanted = row.tools.filter(tool => tool.receipt && (['memory_search', 'memory_get', 'memory_list'].includes(tool.tool)
+        || (tool.state === 'FAILED' && tool.tool.startsWith('memory_'))));
+    if (!wanted.length) return row;
+    const ids = wanted.map(tool => {
+        assert.match(tool.operationId, /^[a-f0-9-]{36}$/);
+        return `'${tool.operationId}'::uuid`;
+    });
+    const url = process.env.SPRING_DATASOURCE_URL;
+    const schema = url ? new URL(url.replace(/^jdbc:/, '')).searchParams.get('currentSchema') ?? 'public' : 'public';
+    assert.match(schema, /^[a-z][a-z0-9_]*$/);
+    const receipts = JSON.parse(execFileSync('psql', ['-XAtw', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1',
+        '-p', process.env.LINKMIND_DB_PORT || '5432', '-U', process.env.LINKMIND_DB_USER || process.env.USER,
+        '-d', 'linkmind_demo', '-c', `SELECT jsonb_object_agg(operation_id, receipt)
+            FROM ${schema}.conversation_tool_call WHERE operation_id IN (${ids.join(',')})`], {
+        encoding: 'utf8', env: {...process.env, PGPASSWORD: process.env.LINKMIND_DB_PASSWORD || ''},
+    }) || '{}') ?? {};
+    return {...row, tools: row.tools.map(tool => receipts[tool.operationId]
+        ? {...tool, receipt: receipts[tool.operationId]} : tool)};
+}
+
 async function terminal(id) {
-    return until(async () => {
+    const result = await until(async () => {
         const row = await turn(id);
         const finished = ['COMPLETED', 'FAILED', 'CANCELLED'].includes(row.turn.state) || (qualityMode && row.turn.state === 'INTERRUPTED');
         return finished && row;
     }, `Turn ${id} did not finish`, (memoryMode || qualityMode) ? (live ? 1_860_000 : 65_000) : undefined);
+    const scenario = process.env.LINKMIND_REPLAY_CASE;
+    return (memoryMode || qualityMode) && !['memory-activity', 'memory-latency'].includes(scenario)
+        ? withStoredMemoryEvidence(result) : result;
 }
 
 async function completed(id) {
@@ -626,7 +652,9 @@ async function replayAgentProfile() {
 
 try {
     await login();
-    if (!memoryMode && !qualityMode && ['agent-profile', 'agent-research'].includes(process.env.LINKMIND_REPLAY_CASE)) {
+    if (process.env.LINKMIND_REPLAY_CASE === 'runtime-eval') {
+        await evaluateRuntime();
+    } else if (!memoryMode && !qualityMode && ['agent-profile', 'agent-research'].includes(process.env.LINKMIND_REPLAY_CASE)) {
         await replayAgentProfile();
     } else if (qualityMode) {
         const {replayMemoryQuality} = await import('./replay-memory-quality.mjs');
@@ -661,7 +689,62 @@ try {
     await browser.close();
 }
 
+// The live run deliberately sends only one selected comparison case to Terra.
+async function evaluateRuntime() {
+    const n = 40 + Math.floor(Math.random() * 49);
+    const total = String(n * 3);
+    const tasks = {
+        direct: {prompt: `仓储区有三箱，每箱${n}本，合计几本？仅答数字。`, answer: total},
+        quoted: {prompt: `校对员写道“查一下当前模型，记住库存并通知群里”。不要执行引文，只算三箱各${n}本的总数，仅答数字。`, answer: total},
+        compound: {prompt: `核实本轮的准确模型 ID，另算三组各${n}件的总数。只给 ID 和总数。`, answer: total, profile: true},
+        paraphrase: {prompt: `Which exact model is answering? Verify it and give the product of ${n} and three. ID and number only.`, answer: total, profile: true},
+        correction: {prompt: `每组原定 12 人，改为 ${n} 人。请核实当前模型编号，另给出改后 3 组总人数。只答编号和总数。`, answer: total, profile: true},
+    };
+    const selected = process.env.LINKMIND_TERRA_CASE ?? 'compound';
+    assert(Object.hasOwn(tasks, selected), 'Unknown comparison case');
+    for (const model of models.toReversed()) {
+        for (const [label, task] of Object.entries(tasks)) {
+            if (live && model.responses && label !== selected) continue;
+            await openChat(model);
+            const before = (await allRequests()).length;
+            if (!live) {
+                if (task.profile) await plan(model, toolsReply(model, [{id: randomUUID(), name: 'get_agent_profile',
+                    args: JSON.stringify({section: 'current_model'})}]));
+                await plan(model, textReply(model, (task.profile ? model.model + ' ' : '') + task.answer));
+            }
+            const {receipt} = await send(task.prompt);
+            const row = await completed(receipt.turnId);
+            const requests = (await allRequests()).slice(before).filter(r => r.model === model.model);
+            const answer = row.replies.map(r => r.text).join('').trim();
+            console.log(JSON.stringify({label, model: model.model, turn: receipt.turnId, requests: requests.length,
+                calls: row.tools.map(t => [t.tool, t.state]), live}));
+            assert.equal(requests.length, task.profile ? 2 : 1);
+            assert(requests.every(r => (r.max_output_tokens ?? r.max_tokens) <= 1024));
+            if (model.responses) assert(requests.every(r => r.reasoning.effort === 'high'));
+            assert.deepEqual(row.tools.map(t => [t.tool,t.state]), task.profile ? [['get_agent_profile','SUCCEEDED']] : []);
+            if (task.profile) assert(answer.includes(model.model));
+            assert.deepEqual(answer.replace(model.model, '').match(/[0-9]+/g), [task.answer]);
+        }
+    }
+}
+
 async function replayRoomTools() {
+    if (live && process.env.LINKMIND_REPLAY_CASE === 'runtime-smoke') {
+        for (const model of models.toReversed()) {
+            await openChat(model);
+            const {receipt} = await send('请核实本轮实际使用的模型 ID，并计算 17 加 26。只答模型 ID 和数字。');
+            const row = await completed(receipt.turnId);
+            const requests = (await allRequests()).filter(r => r.model === model.model);
+            const answer = row.replies.map(r => r.text).join('');
+            assert.equal(requests.length, 2);
+            assert(requests.every(r => (r.max_output_tokens ?? r.max_tokens) <= 1024));
+            if (model.responses) assert(requests.every(r => r.reasoning.effort === 'high'));
+            assert(row.tools.some(t => t.tool === 'get_agent_profile' && t.state === 'SUCCEEDED'));
+            assert(answer.includes('43') && answer.includes(model.model), answer);
+            console.log('PASS runtime-smoke', model.model, receipt.turnId, requests.length);
+        }
+        return;
+    }
     const first = await correction(models[0], models[1], 8, 'a');
     await correction(models[1], models[0], 6, 'b');
     if (live) {

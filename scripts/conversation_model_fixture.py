@@ -228,7 +228,7 @@ class Handler(BaseHTTPRequestHandler):
                                   ("Update the owner's useful cross-conversation memories", "Organize these memory records")):
                 # Background calls cannot consume a foreground fixture plan.
                 system = str(messages[0].get("content", ""))
-                value = '{"itemId":null}' if "Organize these memory records" in system else '{"proposals":[]}'
+                value = '{"itemId":null,"topic":"Notes","cues":"","prominence":0}' if "Organize these memory records" in system else '{"proposals":[]}'
                 if self.path == "/v1/responses":
                     actions = self.responses_default({"input": [{"role": "user", "content": value}]})
                 else:

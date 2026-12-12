@@ -1,3 +1,4 @@
+import {modelControl, selectChatModel} from './replay-workspace-controls.mjs';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 
@@ -20,8 +21,7 @@ try {
     const page = await browser.newPage({viewport: {width: 390, height: 844}});
     await page.goto(web);
     await page.getByRole('button', {name: '以 local 进入'}).click();
-    const modelSelect = page.getByLabel('模型', {exact: true});
-    await modelSelect.waitFor();
+    await modelControl(page).waitFor();
     const response = await page.request.get(web + '/api/models');
     assert.equal(response.status(), 200);
     const models = await response.json();
@@ -30,7 +30,7 @@ try {
     assert.deepEqual(models.filter(model => model.provider === 'DeepSeek').map(model => model.model).sort(),
         ['deepseek-flash', 'deepseek-v4-pro']);
     for (const {provider, model} of models) {
-        await modelSelect.selectOption({label: `${provider} · ${model}`});
+        await selectChatModel(page, provider, model);
         await page.locator('#model-disclosure').waitFor();
     }
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));

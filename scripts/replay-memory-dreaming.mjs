@@ -107,6 +107,8 @@ const model = createServer(async (req, res) => {
         const rows=JSON.parse(last);
         content=JSON.stringify({checks:rows.map(row=>({id:row.id,supported:true,
             parts:[{detail:row.statement,quote:row.quotes[0]}]}))});
+    } else if (request.messages[0]?.content?.startsWith('Organize these memory records')) {
+        content=JSON.stringify({itemId:null,sameTopic:[],topic:'Notes',cues:'',prominence:0});
     } else if (last.startsWith('{') && JSON.parse(last).sources) {
         const input = JSON.parse(last);
         reviews.push(input);

@@ -1,3 +1,4 @@
+import {openModelControl, selectChatEffort, selectChatModel} from './replay-workspace-controls.mjs';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
@@ -80,11 +81,11 @@ async function open(model, useMain = false, width = 1200) {
     await page.getByLabel('身份').fill(live ? 'model-check-a' : 'replay-a');
     await page.getByLabel('密码').fill(process.env.LINKMIND_REPLAY_PASSWORD_A);
     await page.getByRole('button', {name: '登录', exact: true}).click();
-    if (width <= 640) await page.getByRole('button', {name: '会话列表'}).click();
+    if (width <= 1000) await page.getByRole('button', {name: '会话列表'}).click();
     await page.getByRole('button', {name: '私人助手', exact: true}).waitFor();
     await page.getByRole('button', {name: useMain ? '私人助手' : /新建对话/, exact: useMain}).click();
     await page.waitForURL(url => url.searchParams.has('chat'));
-    await page.getByLabel('模型', {exact: true}).selectOption({label: `${model.provider} · ${model.model}`});
+    await selectChatModel(page, model.provider, model.model);
     return page;
 }
 
@@ -296,10 +297,13 @@ async function thinkingDelivery(model) {
     const page = await open(model, false, 390);
     const initial = tag(), corrected = tag(), moved = tag(), stop = tag(), next = tag();
     const visible = '思考-预览-' + initial;
-    const picker = page.getByLabel('思考强度', {exact: true});
     try {
-        if (model.provider === 'DeepSeek') assert.equal(await picker.locator('option[value="medium"]').count(), 0);
-        await picker.selectOption('high');
+        if (model.provider === 'DeepSeek') {
+            const popup = await openModelControl(page);
+            assert.equal(await popup.locator('[data-effort="medium"]').count(), 0);
+            await page.keyboard.press('Escape');
+        }
+        await selectChatEffort(page, 'high');
         await rules(model, initial, [thinking(model, visible), {gate: initial}, ...answer(model, '旧正文')], [moved, corrected]);
         await rules(model, moved, [thinking(model, '改向后的思考'), {gate: moved}, ...answer(model, '已改向')], [corrected]);
         await rules(model, corrected, answer(model, '已采用最新要求'));
@@ -317,7 +321,7 @@ async function thinkingDelivery(model) {
         assert.equal(snapshot.reasoning.length, 1);
         await thought.getByText(visible, {exact: true}).waitFor();
 
-        await picker.selectOption('low');
+        await selectChatEffort(page, 'low');
         const queued = await send(page, moved, '排队发送');
         assert.equal((await view(page, queued.receipt.turnId)).turn.reasoningEffort, 'low');
         assert.equal(only(moved, await requests(model)).length, 0);
@@ -335,10 +339,10 @@ async function thinkingDelivery(model) {
         assert(calls.every(row => effortOf(row) === 'high'));
         assert.equal((await history(page)).messages.filter(message => message.id === queued.receipt.messageId).length, 1);
 
-        await picker.selectOption('high');
+        await selectChatEffort(page, 'high');
         const old = await send(page, stop);
         await page.locator(`[data-reasoning-call^="${old.receipt.turnId}:"]`).getByText('正在思考').waitFor();
-        await picker.selectOption(model.provider === 'DeepSeek' ? 'none' : 'low');
+        await selectChatEffort(page, model.provider === 'DeepSeek' ? 'none' : 'low');
         const successor = await send(page, next, '打断后发送');
         assert.notEqual(successor.receipt.turnId, old.receipt.turnId);
         assert.equal((await state(page, old.receipt.turnId, 'CANCELLED')).replies.every(message => !message.text), true);
@@ -360,7 +364,7 @@ async function thinkingDelivery(model) {
             : [{event: {type: 'response.incomplete', response: {status: 'incomplete',
                 incomplete_details: {reason: 'max_output_tokens'}}}}];
         await rules(model, limited, [thinking(model, '只有思考时达到限制'), ...exhausted]);
-        await picker.selectOption('high');
+        await selectChatEffort(page, 'high');
         const limitedTurn = await send(page, limited);
         assert.equal((await state(page, limitedTurn.receipt.turnId, 'FAILED')).turn.reason, 'OUTPUT_TRUNCATED');
         await page.getByRole('button', {name: '调整强度并重试', exact: true}).click();
@@ -397,7 +401,7 @@ async function nativeThinking(model) {
                 await page.getByText('送达待核对', {exact: true}).waitFor();
                 const next = '另发一轮-' + tag();
                 const deepSeek = models[1];
-                await page.getByLabel('模型', {exact: true}).selectOption({label: `DeepSeek · ${deepSeek.model}`});
+                await selectChatModel(page, deepSeek.provider, deepSeek.model);
                 await rules(deepSeek, next, answer(deepSeek, '新轮正常结束'));
                 const followUp = await send(page, next);
                 await state(page, followUp.receipt.turnId, 'COMPLETED');
@@ -442,7 +446,7 @@ async function nativeMemoryRevocation(model) {
             const saved=await tool(source,secret,'memory_save',{statement:secret,quote:secret,sourceId:null},'已记住。');
             const itemId=saved.tools[0].receipt.itemId;
             await tool(page,'找回原先的名字。','memory_get',{itemId},secret);
-            await page.getByLabel('模型',{exact:true}).selectOption({label:model.provider+' · '+model.model});
+            await selectChatModel(page, model.provider, model.model);
             const first=await send(page,mode);
             await waitFor(async()=>(await records()).some(r=>r.kind==='socket_create' &&
                 r.request.input.at(-1)?.content===mode && JSON.stringify(r.request).includes(secret)), 'initial socket contains authorized material');
@@ -471,10 +475,9 @@ async function nativeMemoryRevocation(model) {
 
 async function liveEfforts(model) {
     const page = await open(model, true, 390);
-    const picker = page.getByLabel('思考强度', {exact: true});
     try {
         for (const choice of ['', 'none', 'max']) {
-            await picker.selectOption(choice);
+            await selectChatEffort(page, choice);
             const marker = tag();
             const {receipt} = await send(page, `请只回复校验编号 ${marker}，不用工具。`);
             const result = await state(page, receipt.turnId, 'COMPLETED');
@@ -494,13 +497,12 @@ async function liveEfforts(model) {
 
 async function thinkingLive(model) {
     const page = await open(model, false, 390);
-    const effort = page.getByLabel('思考强度', {exact: true});
     const puzzle = mark => `计算一个组合计数题。一个 18×18 棋盘，每行和每列都恰好有两个被选中的格子。
 在第 r 行第 c 列，若 (11*r + 7*c + r*c) mod 17 属于 {0,3,5,9,12} 则该格禁止选。
 再限制被选中的格子不形成任何四个角全部选中的轴对齐矩形。求准确结果，认真推导并复核，不调用工具。
 验收编号 ${mark}。`;
     const probe = async () => {
-        await effort.selectOption('high');
+        await selectChatEffort(page, 'high');
         const {receipt} = await send(page, puzzle(tag()));
         const scope = page.locator(`[data-reasoning-call^="${receipt.turnId}:"]`);
         await waitFor(async () => {
@@ -514,7 +516,7 @@ async function thinkingLive(model) {
     };
     try {
         const original = await probe();
-        await effort.selectOption('low');
+        await selectChatEffort(page, 'low');
         const queue = await send(page, '跳过前一题，只回复这个新任务的编号 ' + tag(), '排队发送');
         assert.equal((await view(page, queue.receipt.turnId)).turn.state, 'QUEUED');
         const correction = tag();
@@ -526,7 +528,7 @@ async function thinkingLive(model) {
         assert.equal((await state(page, queue.receipt.turnId, 'COMPLETED')).turn.reasoningEffort, 'low');
 
         const old = await probe();
-        await effort.selectOption(model.provider === 'DeepSeek' ? 'none' : 'low');
+        await selectChatEffort(page, model.provider === 'DeepSeek' ? 'none' : 'low');
         const next = tag();
         const replacement = await send(page, `请只回复 ${next}`, '打断后发送');
         const stopped = await state(page, old.turnId, 'CANCELLED');

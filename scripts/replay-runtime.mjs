@@ -1,3 +1,4 @@
+import {conversationActions, modelControl, selectChatModel} from './replay-workspace-controls.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -68,7 +69,7 @@ const terminal = id => until(async () => {
 }, `turn ${id} did not reach a terminal state`);
 
 function takeChoice(model) {
-    return page.getByLabel('模型', {exact: true}).selectOption({label: `${model.provider} · ${model.model}`});
+    return selectChatModel(page, model.provider, model.model);
 }
 
 async function openChat() {
@@ -108,7 +109,7 @@ async function login() {
         ? process.env.LINKMIND_REPLAY_PASSWORD_B : process.env.LINKMIND_REPLAY_PASSWORD_A);
     await page.getByRole('button', {name: '登录', exact: true}).click();
     await page.getByRole('button', {name: '私人助手', exact: true}).waitFor();
-    await page.getByLabel('模型', {exact: true}).waitFor();
+    await modelControl(page).waitFor();
 }
 
 async function stopAcrossPages() {
@@ -548,8 +549,8 @@ async function crashRecovery() {
 async function budgetAndSettings() {
     await openChat();
     await page.setViewportSize({width: 390, height: 844});
-    const names = page.getByRole('dialog', {name: '执行设置'});
-    await page.getByRole('button', {name: '执行设置'}).click();
+    const names = page.getByRole('dialog', {name: '设置', exact: true});
+    await (await conversationActions(page)).getByRole('menuitem', {name: '执行设置'}).click();
     await names.getByLabel('最多决策步数').fill('2');
     assert(await names.evaluate(node => node.scrollWidth <= node.clientWidth));
     await names.getByRole('button', {name: '保存设置'}).click();
@@ -571,7 +572,11 @@ async function budgetAndSettings() {
     const partial = '配置快照回放';
     await plan(models[0], [chunk(partial), {gate: 'settings-change', ...stop(partial)}]);
     const active = await send('开始执行配置快照回放');
-    await reply(partial).waitFor();
+    await until(async () => {
+        const snapshot = await turn(active.turnId);
+        assert.ok(['QUEUED', 'RUNNING'].includes(snapshot.turn.state), JSON.stringify(snapshot.turn));
+        return reply(partial).isVisible();
+    }, 'Show the first part of the reply while the settings snapshot is active');
     await settings(models[0], {budget: {...base, maxSteps: 1}});
     const follow = await send('继续处理这条跟进');
     assert.equal(follow.turnId, active.turnId);

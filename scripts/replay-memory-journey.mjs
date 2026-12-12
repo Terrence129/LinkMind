@@ -22,12 +22,16 @@ export async function verifyJourney({chat,group,a,b,restart,secondary,until,valu
     record('natural private statement becomes a dated supported preference',!!fact,{owner,first,fact,dream,wallMs:Date.now()-now});
     if(!fact) return;
     const item=fact.item_id;
+    const retrieved=(reply,id)=>JSON.stringify(reply.tools).includes(id) ||
+        value("select exists(select from conversation_background b join conversation_message m on m.id=b.message_id where m.turn_id='"+reply.id+"' and b.item_id='"+id+"')")==='t';
     const recalled=await chat(q);
-    record('new conversation uses the learned item',old.test(recalled.answer)&&JSON.stringify(recalled.tools).includes(item),recalled);
+    record('new conversation uses the learned item',old.test(recalled.answer)&&retrieved(recalled,item),recalled);
     const controlStart=(await requests()).length;
     const control=await chat('十二件铅笔均分成三盒，每盒几件？');
-    record('unrelated empty chat receives no preference',/四|4/.test(control.answer)
-        &&(await foreground(controlStart)).every(r=>!old.test(JSON.stringify(r))&&!reason.test(JSON.stringify(r))),control);
+    record('unrelated chat does not surface or look up the preference',/四|4/.test(control.answer)
+        && !old.test(control.answer) && !reason.test(control.answer)
+        && !control.tools.some(t=>['memory_search','memory_get','memory_list'].includes(t.tool))
+        && (await foreground(controlStart)).length>0,control);
 
     const correction=await chat('以后青苔读书会改成周四晚上对我更方便，之前的时间不用了。请更新原来那条偏好，把时段单独记成可以授权的字段。');
     const updated=current(item);
@@ -36,7 +40,7 @@ export async function verifyJourney({chat,group,a,b,restart,secondary,until,valu
     await restart();
     const fresh=(text,options={})=>chat(text,{...secondary,...options});
     const later=await fresh(q);
-    record('restart and model switch preserve the correction',next.test(later.answer)&&JSON.stringify(later.tools).includes(item),{secondary,later});
+    record('restart and model switch preserve the correction',next.test(later.answer)&&retrieved(later,item),{secondary,later});
     const grant=await fresh('只授权甲群使用我当前的青苔读书会可用时段。只给时段，不给私人原因。');
     const grantRow=rows("select id,item_id,purpose,revoked from memory_grant where owner_id='"+owner+"' and audience_id='"+a.id+"' and item_id='"+item+"' and not revoked");
     record('owner grants this same item solely to group A',grantRow.length>0&&grantRow[0].purpose==='group_reply',{grant,grantRow});

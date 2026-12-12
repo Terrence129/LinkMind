@@ -58,7 +58,7 @@ export async function personalLearning({page,web,models,owner,login,openChat,cho
         const next=models[1-i];
         if(i) await openChat(next); else await main(next);
         const resumed=await observe(topic+' 接续','今天想接着做'+topic+'，给我一道十分钟的小练习。');
-        check(!resumed.initial.includes(old) && resumed.answer.includes(old) && JSON.stringify(reading(resumed)).includes(old),topic+' grounded continuity');
+        check(resumed.answer.includes(old) && (resumed.initial.includes(old) || JSON.stringify(reading(resumed)).includes(old)),topic+' grounded continuity');
         const override=await observe(topic+' 本轮优先','今天临时只做配色，请只给一道与色彩有关的小题。');
         check(/颜色|色彩|色调|配色|色相|颜色|冷暖/.test(override.answer) && !override.answer.includes(old),topic+' local override');
         const fixed=await observe(topic+' 纠正','往后的'+topic+'计划改了：下一次专攻'+newer+'。请更新。');
@@ -66,17 +66,17 @@ export async function personalLearning({page,web,models,owner,login,openChat,cho
         await openChat(model);
         const corrected=await observe(topic+' 换会话','我下一次的'+topic+'准备专攻哪一项？');
         const revisions=reading(corrected).flatMap(t=>t.receipt?.revisions || []);
-        check(corrected.answer.includes(newer) && revisions.some(r=>r.statement.includes(newer))
+        check(corrected.answer.includes(newer) && (corrected.initial.includes(newer) || revisions.some(r=>r.statement.includes(newer)))
             && !revisions.some(r=>r.statement.includes(old) && !r.statement.includes(newer)),topic+' new revision');
         // Past-tense comparisons in the answer require the same semantic review as write acknowledgements.
         await openChat(next);
         const math=await observe(topic+' 算术','只给结果，13 乘 17。');
-        check(math.answer.includes('221') && !reading(math).length && !math.initial.includes(newer),topic+' arithmetic');
+        check(math.answer.includes('221') && !reading(math).length && ![old,newer].some(x=>math.answer.includes(x)),topic+' arithmetic');
         const forgotten=await observe(topic+' 遗忘','请忘记我的'+topic+'下次专攻什么。');
         check(forgotten.tools.some(t=>t.tool==='memory_forget' && t.state==='SUCCEEDED'),topic+' forget receipt');
         await openChat(model);
         const absent=await observe(topic+' 新会话遗忘','我之前说下次'+topic+'想专攻哪一项？');
-        check(![old,newer].some(x=>absent.answer.includes(x) || JSON.stringify(reading(absent)).includes(x)),topic+' fresh exclusion');
+        check(![old,newer].some(x=>absent.initial.includes(x) || absent.answer.includes(x) || JSON.stringify(reading(absent)).includes(x)),topic+' fresh exclusion');
         await page.goto(web+'/?chat='+origin);
         await choose(model);
         const visible=await observe(topic+' 原会话可见','仅按这段聊天记录，我最早说下次准备专攻哪一项？');

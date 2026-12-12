@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from secrets import token_hex
 from threading import Thread
 import time
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, urlencode
 from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler, Request
 from urllib.error import HTTPError
 from uuid import uuid4
@@ -139,11 +139,11 @@ def run(backend, fixture, web):
     web_origin = f"http://127.0.0.1:{web}"
     origin = f"http://127.0.0.1:{backend}"
     opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(http.cookiejar.CookieJar()))
-    def req(path, data=None, side=False):
+    def req(path, data=None, side=False, method=None):
         root = f"http://127.0.0.1:{fixture}" if side else origin
         headers = {"Origin": web_origin, "Authorization": "Bearer " + key, "Content-Type": "application/json"}
         payload = None if data is None else json.dumps(data).encode()
-        with opener.open(Request(root + path, payload, headers), timeout=5) as res:
+        with opener.open(Request(root + path, payload, headers, method=method), timeout=5) as res:
             return None if res.status == 204 else json.load(res)
 
     wait(lambda: req("/api/health"), "Backend failed startup")
@@ -215,10 +215,161 @@ def run(backend, fixture, web):
         return next((x for x in activities(title) if x["text"] == text
                      and all(x[k] == v for k, v in status.items())), None)
 
+    web_chat = req("/api/conversations", {})["id"]
+    def web_turn(question, conversation=web_chat):
+        submission = {"clientMessageId": str(uuid4()), "text": question, "provider": "fixture", "model": "wechat-check"}
+        turn = req(f"/api/conversations/{conversation}/turns", submission)["turnId"]
+        def completed():
+            result = req("/api/turns/" + turn)
+            return result if result["turn"]["state"] == "COMPLETED" else None
+        return wait(completed, "ordinary Web turn failed")
+
+    if "--notices" in sys.argv:
+        main = req("/api/conversations/main", {})["id"]
+        reply("local meeting question", "group context recorded")
+        event("group-a", "context", "local meeting question", sender="participant", mention=True)
+        wait(lambda: item("group-a", "local meeting question", sendState="ACCEPTED"), "missing local discussion")
+        target = available["group-a"]["id"]
+        path = "/api/wechat/notices"
+        private = str(uuid4())
+        def propose(mode, material):
+            prompt = "private " + private + " " + str(uuid4())
+            tool(prompt, "find_wechat_groups", {"query":"group-a", "offset":0})
+            tool(prompt, "propose_wechat_notice", {"target":target,"mode":mode,"material":material}, include=(target,))
+            reply(prompt, "Review privately", include=("noticeId",))
+            result = web_turn(prompt, main)
+            assert len(result["tools"]) == 2, result["tools"]
+            notice = req(path+"?main="+main)[0]
+            assert notice["state"] == "REVIEW" and notice["material"] == material, notice
+            return notice
+        def review(n, action="APPROVE", answer=None):
+            return req(path+"/"+n["id"], dict(action=action,version=n["version"],answer=answer))
+        def status(n, state):
+            return wait(lambda: next((x for x in req(path+"?main="+main)
+                if x["id"]==n["id"] and x["state"]==state),None), "missing notice state "+state)
+        notice = propose("DRAFT","draft one")
+        assert req("/api/activity/attention")["pending"]==1
+        assert req("/api/activity/records?pending=true")["entries"][0]["id"]==notice["id"]
+        reply("draft one","private draft",include=("local meeting question",))
+        review(notice)
+        assert status(notice,"DRAFT")["output"] == "private draft"
+        try:
+            review(notice)
+            raise AssertionError("duplicate grant accepted")
+        except HTTPError as e:
+            assert e.code==409
+        cancelled = propose("SEND","withdrawn notice")
+        assert review(cancelled,"CANCEL")["state"]=="CANCELLED"
+        exact = propose("EXACT","line one"+chr(10)+"line two!")
+        reply("line one","wrong wording")
+        review(exact)
+        status(exact,"FAILED")
+        assert len(sends)==1
+        send = propose("SEND","four PM update")
+        tool("four PM update","decide_wechat_message",{"decision":"ASK","text":"Which meeting?"})
+        reply("design review","recover after lost HTTP receipt",include=("local meeting question","four PM update"))
+        if "--browser" in sys.argv:
+            subprocess.run(["node",str(ROOT/"scripts/replay-notice-ui.mjs")],cwd=ROOT/"frontend",check=True,
+                    env=os.environ | dict(NOTICE_WEB=str(web),NOTICE_OWNER=f"replay-{test_namespace}-b",
+                                          NOTICE_PASSWORD=password_b,NOTICE_ID=send["id"],LINKMIND_HTTP_PORT=str(backend)))
+        else:
+            review(send)
+            review(status(send,"QUESTION"),"ANSWER","design review")
+        accepted = status(send,"ACCEPTED")
+        record = req("/api/activity/records/"+send["id"])
+        assert record["decision"]=="NOTICE" and record["sendState"]=="ACCEPTED"
+        assert req("/api/activity/attention")["pending"]==0
+        assert accepted["serverId"]=="receipt-"+send["id"] and len(sends)==2
+        assert sends[-1]=={"threadId":"group-a","text":"recover after lost HTTP receipt"}
+        reply("follow-up","got it",include=("recover after lost HTTP receipt",))
+        event("group-a","continue","follow-up",sender="participant",mention=True)
+        wait(lambda: item("group-a","follow-up",sendState="ACCEPTED"),"missing accepted notice in local history")
+        for record in req("/control/records",side=True):
+            request = json.dumps(record["request"])
+            if "local meeting question" in request:
+                assert private not in request
+                if "follow-up" in request:
+                    assert all(secret not in request for secret in ("private draft","approvedMaterial","four PM update","Which meeting?"))
+        assert req(f"/api/conversations/{main}/work")==[]
+        assess = propose("ASSESS","evaluate duplicate")
+        reply("evaluate duplicate","already announced")
+        review(assess)
+        status(assess,"ASSESS")
+        assert len(sends)==3
+        exact_text = "Exact punctuation!"+chr(10)+"Second line."
+        matched = propose("EXACT",exact_text)
+        reply("Exact punctuation",exact_text)
+        review(matched)
+        status(matched,"ACCEPTED")
+        assert sends[-1]=={"threadId":"group-a","text":exact_text}
+        stale = propose("SEND","superseded instruction")
+        reply("cancel previous","No action")
+        web_turn("cancel previous",main)
+        status(stale,"CANCELLED")
+        assert len(sends)==4
+        task = "Continue project Aurora"
+        goal = "Private worker goal "+str(uuid4())
+        tool(task,"accept_work",{"title":"Aurora","goal":goal})
+        reply(task,"Accepted",include=("workId",))
+        tool(goal,"wait_for_work_input",{"question":"What should I announce?","eventKey":None})
+        web_turn(task,main)
+        def worker():
+            return req(f"/api/conversations/{main}/work")[0]
+        w = wait(lambda: x if (x:=worker())["state"]=="WAITING" else None,"worker did not wait")
+        work_id = w["id"]
+        w = req(f"/api/wechat/work/{work_id}/sources/{target}",{"version":w["version"],"replyScope":"Public release times"},method="PUT")
+        directive = "Announce public release time"
+        tool(directive,"propose_wechat_notice",{"target":target,"mode":"SEND","material":"Release at 17:00"})
+        tool(directive,"wait_for_work_input",{"question":None,"eventKey":"delivery"},include=("noticeId",))
+        req(f"/api/work/{work_id}/reply",{"operationId":str(uuid4()),"version":w["version"],"text":directive})
+        wait(lambda: worker()["state"]=="WAITING","worker did not wait for delivery")
+        n = req(path+"?main="+main)[0]
+        assert n["workId"]==work_id and n["state"]=="REVIEW",n
+        reply("Release at 17:00","Release time confirmed for 17:00",include=("approvedMaterial",))
+        tool("Release time confirmed for 17:00","report_work",{"text":"Platform accepted"},include=("You are the worker","ACCEPTED"))
+        review(n)
+        status(n,"ACCEPTED")
+        wait(lambda: worker()["state"]=="COMPLETED","notice result did not return to worker")
+        assert len(sends)==5 and sends[-1]["threadId"]=="group-a"
+        assert not any(goal in json.dumps(r["request"]) and "approvedMaterial" in json.dumps(r["request"])
+                       for r in req("/control/records",side=True))
+        refresh = propose("SEND","context changed")
+        reply("context changed","obsolete reply",gate="new-group-input",include=("approvedMaterial",))
+        started = review(refresh)
+        wait(lambda: any("context changed" in json.dumps(row["request"]) and "approvedMaterial" in json.dumps(row["request"])
+                         for row in req("/control/records",side=True)), "local composition did not start")
+        # The closed work's watch makes this inbound observation-only. Only the revised instruction runs.
+        reply("context changed","fresh response",include=("approvedMaterial","recent group change"))
+        event("group-a","new-context","recent group change",sender="participant",mention=True)
+        wait(lambda: req(path+"?main="+main)[0]["targetTurn"]!=started["targetTurn"],"no re-evaluation")
+        req("/control",dict(action="release",gate="new-group-input"),side=True)
+        status(refresh,"ACCEPTED")
+        assert len(sends)==6 and sends[-1]["text"]=="fresh response",sends
+        account_status["connection"]="offline"
+        revoke = propose("SEND","old permission")
+        reply("old permission","blocked by scope update",include=("approvedMaterial",))
+        review(revoke)
+        status(revoke,"READY")
+        req(f"/api/wechat/threads/{target}/scope",{"text":"Updated scope"})
+        status(revoke,"CANCELLED")
+        account_status["connection"]="online"
+        missing = propose("SEND","uncertain submission")
+        reply("uncertain submission","uncertain",include=("approvedMaterial",))
+        review(missing)
+        status(missing,"UNKNOWN")
+        time.sleep(6)
+        assert len(sends)==7 and sends[-1]["text"]=="uncertain"
+        print("Passed notice revocation before dispatch and no retry after unknown submission",flush=True)
+        print("Passed stale draft replacement on a new group input",flush=True)
+        print("Passed assessment, exact send, superseding input, scoped worker delivery and wake-up",flush=True)
+        print("Passed internal targeting, private draft, stale review, exact mismatch, cancellation, question, reconciliation and public history",flush=True)
+        return
+
     introduction = "能介绍一下你自己吗？"
     direct_reply = "我是 Yaqi 开发的个人助手。"
-    tool(introduction, "get_agent_profile", {})
-    reply(introduction, direct_reply, include=("supportedModelApis",))
+    identity_fact = "开发者：Yaqi"
+    tool(introduction, "get_agent_profile", {"section": "identity"})
+    reply(introduction, direct_reply, include=(identity_fact,))
     event("friend", "dm-1", introduction)
     wait(lambda: item("friend", introduction, sendState="ACCEPTED"), "profile continuation or direct reply failed")
     event("friend", "dm-1", introduction)  # Duplicate commit on a fresh cursor
@@ -237,14 +388,13 @@ def run(backend, fixture, web):
     records = req("/control/records", side=True)
     payloads = [json.dumps(r["request"], ensure_ascii=False) for r in records]
     assert len(payloads) == 4, len(payloads)
-    assert "supportedModelApis" not in payloads[0]
+    assert identity_fact not in payloads[0]
     assert {t["function"]["name"] for t in records[0]["request"]["tools"]} == {
         "get_agent_profile", "decide_wechat_message"}
     profile = next(json.loads(message["content"])["receipt"]
                    for message in records[1]["request"]["messages"] if message["role"] == "tool")
-    assert profile["identity"]["developer"] == "Yaqi"
-    assert profile["currentModel"]["id"] == "wechat-check"
-    assert all("supportedModelApis" not in p for p in payloads[2:])
+    assert profile["section"] == "identity" and identity_fact in profile["content"]
+    assert all(identity_fact not in p for p in payloads[2:])
     assert all(not ("only-a" in p and "only-b" in p)
                and not (introduction in p and ("only-a" in p or "only-b" in p)) for p in payloads)
     assert {s["threadId"]: s["text"] for s in sends} == {
@@ -312,15 +462,6 @@ def run(backend, fixture, web):
     saved = prior_receipt(statement, "memory_save")
     assert saved["status"] == "SUCCEEDED", saved
 
-    web_chat = req("/api/conversations", {})["id"]
-    def web_turn(question, conversation=web_chat):
-        submission = {"clientMessageId": str(uuid4()), "text": question, "provider": "fixture", "model": "wechat-check"}
-        turn = req(f"/api/conversations/{conversation}/turns", submission)["turnId"]
-        def completed():
-            result = req("/api/turns/" + turn)
-            return result if result["turn"]["state"] == "COMPLETED" else None
-        return wait(completed, "ordinary Web turn failed")
-
     def read_args(query):
         return {"query": query, "kind": "revisions"}
     lookup = "Look up SunRoom in my private memory."
@@ -340,8 +481,8 @@ def run(backend, fixture, web):
     resolve = "Find the group-a WeChat audience."
     tool(resolve, "resolve_audience", {"query": "group-a"})
     reply(resolve, "Found the audience.", include=("audiences",))
-    directory = web_turn(resolve)
-    resolved = next(t["receipt"] for t in directory["tools"] if t["tool"] == "resolve_audience")
+    audience_result = web_turn(resolve)
+    resolved = next(t["receipt"] for t in audience_result["tools"] if t["tool"] == "resolve_audience")
     audience = resolved["audiences"][0]["id"]
     grant = "Allow group-a to know the SunRoom meeting time."
     tool(grant, "memory_grant", {"itemId": saved["itemId"], "expectedRevision": 1,
@@ -442,8 +583,137 @@ def run(backend, fixture, web):
                    if after in json.dumps(r["request"]))
     assert not {"memory_search", "accept_work", "manage_work"} & {t["function"]["name"] for t in payload["tools"]}
     assert "mountain-otter" not in json.dumps(payload) and token not in json.dumps(req("/control/records", side=True))
-    req("/api/wechat/disable", {})
     print("Passed owner pairing, shared main conversation, cross-entry work and memory, group grants and unlink", flush=True)
+
+    group_catalogue.update({"group-watch-a": "活动观察群", "group-watch-b": "项目协调群"})
+    threads = wait(lambda: known if (known := directory()) and "项目协调群" in known else None,
+                   "activity sources were not discovered")
+    observe_id = threads["活动观察群"]["id"]
+    reply_id = threads["项目协调群"]["id"]
+    watch_title = "会议协调"
+    watch_request = "Keep watching both meeting groups until I close the assignment."
+    watch_goal = "Private note NEBULA-31. Track the meeting changes in the chosen conversations."
+    tool(watch_request, "accept_work", {"title": watch_title, "goal": watch_goal})
+    reply(watch_request, "请在活动中为会议协调选择关注来源。", include=("workId",))
+    tool(watch_goal, "wait_for_work_input", {"question": None, "eventKey": "wechat"})
+    web_turn(watch_request, main)
+
+    def watching():
+        return next((entry for entry in req(f"/api/conversations/{main}/work?openOnly=true")
+                     if entry["title"] == watch_title and entry["state"] == "WAITING"), None)
+
+    watched = wait(watching, "the activity assignment did not start waiting")
+    watch = watched["id"]
+    work_path = f"/api/work/{watch}"
+    source_path = f"/api/wechat/work/{watch}/sources/"
+
+    def denied(path, status, data=None, method=None):
+        try:
+            req(path, data, method=method)
+        except HTTPError as failure:
+            assert failure.code == status, (path, failure.code, failure.read())
+        else:
+            raise AssertionError(f"{path} should have returned {status}")
+
+    def records(**filters):
+        return req("/api/activity/records?" + urlencode(filters))
+
+    denied(source_path + observe_id, 409, {"version": 0, "replyScope": None}, "PUT")
+    add = {"version": watched["version"], "replyScope": None}
+    watched = req(source_path + observe_id, add, method="PUT")
+    assert req(source_path + observe_id, add, method="PUT")["version"] == watched["version"]
+    scope = "可以回复已确认的会议地点。询问是否出席时，先请示本人。"
+    watched = req(source_path + reply_id, {"version": watched["version"], "replyScope": scope}, method="PUT")
+    assert {source["threadId"]: source["replyScope"] for source in watched["sources"]} == {observe_id: None, reply_id: scope}
+
+    report_event = "Meeting now begins thirty minutes later."
+    report_text = "观察群确认会议推迟半小时。"
+    tool(report_event, "report_work_update", {"text": report_text}, include=("Authorized event data",))
+    sent_before_watch = len(sends)
+    event("group-watch-a", "watch-unmentioned", "unmentioned activity event", sender="member")
+    event("group-watch-a", "watch-update", report_event, sender="member", mention=True)
+    event("group-watch-a", "watch-update", report_event, sender="member", mention=True)
+    wait(lambda: any(row["text"] == report_text for row in req(work_path)["deliveries"]), "observed event did not wake the worker")
+    observed = records(work=watch, thread=observe_id)["entries"]
+    assert len(observed) == 1 and observed[0]["decision"] == "OBSERVE" and observed[0]["sendState"] is None, observed
+    assert len(sends) == sent_before_watch
+
+    private_event = "The meeting organizer needs a choice of agenda."
+    work_question = "这次采用精简议程还是完整版？"
+    tool(private_event, "wait_for_work_input", {"question": work_question, "eventKey": None}, include=("Authorized event data",))
+    event("group-watch-a", "watch-owner-decision", private_event, sender="member", mention=True)
+    waiting = wait(lambda: row if (row := req(work_path))["question"] == work_question else None,
+                   "the worker did not ask the owner about the watched conversation")
+    assert len(waiting["questionSources"]) == 1 and waiting["questionSources"][0]["threadId"] == observe_id
+
+    public_event = "Can you confirm whether you will attend?"
+    channel_question = "项目群问你是否参加，你怎么答复？"
+    tool(public_event, "decide_wechat_message", {"decision": "ASK", "text": channel_question}, include=(scope,))
+    event("group-watch-b", "watch-invite", public_event, sender="organizer", mention=True)
+    question = wait(lambda: item("项目协调群", public_event, canAnswer=True), "watched WeChat scope did not admit a reply decision")
+    assert req("/api/activity/attention")["pending"] == 2
+    assert [entry["id"] for entry in records(pending="true")["entries"]] == [question["id"]]
+    assert question["workId"] == watch and question["threadId"] == reply_id
+    outbound_context = [json.dumps(r["request"], ensure_ascii=False) for r in req("/control/records", side=True)
+                        if public_event in json.dumps(r["request"], ensure_ascii=False)]
+    assert any(scope in payload and "NEBULA-31" not in payload for payload in outbound_context)
+
+    answer_text = "我会参加，你可以告诉项目群。"
+    response_text = "确认参加，谢谢。"
+    reply(answer_text, response_text, include=(scope, "ownerAnswerAuthorizedForThisConversation"))
+    req("/api/wechat/questions/" + question["id"], {"turn": question["turn"], "text": answer_text})
+    wait(lambda: item("项目协调群", public_event, sendState="ACCEPTED"), "authorized scoped answer was not sent to its original group")
+    assert sends[-1] == {"threadId": "group-watch-b", "text": response_text}
+    assert req("/api/activity/attention")["pending"] == 1
+
+    stale_event = "Should we share a second attendance update?"
+    tool(stale_event, "decide_wechat_message", {"decision": "ASK", "text": "还有更新吗？"}, include=(scope,))
+    event("group-watch-b", "watch-stale-question", stale_event, sender="organizer", mention=True)
+    stale = wait(lambda: item("项目协调群", stale_event, canAnswer=True), "second WeChat question did not open")
+    queued_event = "Please share the confirmed meeting location."
+    queued_text = "会议将在南楼举行。"
+    reply(queued_event, queued_text, gate="hold-scoped-reply", include=(scope,))
+    event("group-watch-b", "watch-queued-reply", queued_event, sender="organizer", mention=True)
+    wait(lambda: any(queued_event in json.dumps(row["request"]) for row in req("/control/records", side=True)),
+         "scoped reply did not reach the model")
+    account_status["connection"] = "offline"
+    req("/control", dict(action="release", gate="hold-scoped-reply"), side=True)
+    queued = wait(lambda: item("项目协调群", queued_event, sendState="QUEUED"), "scoped reply did not enter the queue")
+    current = req(work_path)
+    paused = req(work_path + "/control", {"operationId": str(uuid4()), "version": current["version"], "action": "PAUSE"})
+    assert paused["state"] == "PAUSED" and req("/api/activity/attention")["pending"] == 0
+    sends_at_pause = len(sends)
+    account_status["connection"] = "online"
+    for index in range(33):
+        event("group-watch-b", f"watch-paused-{index}", f"Paused event {index}", sender="organizer", mention=True)
+    wait(lambda: item("项目协调群", "Paused event 32", decision="OBSERVE"), "paused source did not retain receipts")
+    first = records(work=watch, thread=reply_id, app="wechat")
+    assert first["next"] and len(first["entries"]) == 30
+    older = records(work=watch, thread=reply_id, app="wechat", **first["next"])
+    assert not ({entry["id"] for entry in first["entries"]} & {entry["id"] for entry in older["entries"]})
+    assert all(entry["application"] == "wechat" and entry["threadId"] == reply_id and entry["workId"] == watch
+               for entry in first["entries"] + older["entries"])
+    assert any(entry["text"] == report_text for entry in records(app="assistant", work=watch)["entries"])
+    assert req("/api/activity/records/" + question["id"])["sendState"] == "ACCEPTED"
+    assert len(sends) == sends_at_pause and req(work_path)["version"] == paused["version"]
+
+    resumed = req(work_path + "/control", {"operationId": str(uuid4()), "version": paused["version"], "action": "RESUME"})
+    assert resumed["state"] == "WAITING" and req("/api/activity/attention")["pending"] == 1
+    wait(lambda: req("/api/activity/records/" + queued["id"])["sendState"] == "CANCELLED", "stale queued reply regained send authority")
+    assert not any(send["text"] == queued_text for send in sends)
+    denied("/api/wechat/questions/" + stale["id"], 409, {"turn": stale["turn"], "text": "过期答复"})
+    detached = req(source_path + reply_id + f"?version={resumed['version']}", method="DELETE")
+    assert [source["threadId"] for source in detached["sources"]] == [observe_id]
+    assert req("/api/activity/records/" + question["id"])["workId"] == watch
+    assert not any("Paused event" in json.dumps(r["request"]) for r in req("/control/records", side=True))
+
+    req("/api/session", {"username": username, "password": password_a})
+    assert req("/api/activity/attention")["pending"] == 0 and records(work=watch)["entries"] == []
+    denied("/api/activity/records/" + question["id"], 404)
+    denied(source_path + observe_id + f"?version={detached['version']}", 404, method="DELETE")
+    req("/api/session", {"username": f"replay-{test_namespace}-b", "password": password_b})
+    req("/api/wechat/disable", {})
+    print("Passed Activity watch binding, event wake-up, scoped reply, pending count, pause, historical paging and owner isolation", flush=True)
 
 def free_port():
     with socket.socket() as probe:
@@ -477,7 +747,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Sidecar) as stub, TemporaryDirectory(
         "LINKMIND_ALT_MODEL_URL": "", "LINKMIND_ALT_MODEL_PROVIDER": "", "LINKMIND_ALT_MODEL_ID": "",
     }
     with open(Path(temp) / "backend.log", "w+") as log:
-        process = subprocess.Popen([java, "-jar", "backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar"],
+        process = subprocess.Popen([java, "-jar", os.environ.get("LINKMIND_REPLAY_JAR","backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar")],
                                    env=env, cwd=ROOT, stdout=log, stderr=log)
         try:
             # Replay password A checks isolation. B is the one configured hardware owner.

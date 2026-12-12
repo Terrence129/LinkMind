@@ -1,3 +1,4 @@
+import {conversationActions, selectChatModel} from './replay-workspace-controls.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -85,7 +86,7 @@ async function freshPage(account = owner) {
 }
 
 async function choose(page, model) {
-    await page.getByLabel('模型', {exact: true}).selectOption({label: `${model.provider} · ${model.model}`});
+    await selectChatModel(page, model.provider, model.model);
 }
 
 async function main(page, model) {
@@ -213,6 +214,84 @@ async function delegate(page, model, {title, goal, response, args}) {
     await match(model, ['You are the user', title, 'workId'], text(model, '已接收委托'));
     const sent = await sendComplete(page, `请接单并作为持续委托独立跟进。事项标题请原样使用「${title}」。目标：${goal} 主助手只确认收单；事项里的追问和交付交给独立执行者。`);
     return sent.reply.turnId;
+}
+
+async function runtimeImport(page, model, tag) {
+    assert(!live);
+    await createChat(page, model);
+    const marker = '交付记录-' + tag;
+    const receipt = model.provider === 'OpenAI' ? 'function_call_output' : '"role": "tool"';
+    await match(model, [marker], tool(model, 'memory_import', {sourceId: null}),
+        [receipt, 'Update the owner', 'Independently check']);
+    const analysis = '导入正在处理。尚需确定负责人。';
+    await match(model, [marker, receipt, 'PROCESSING'], text(model, analysis));
+    const {view} = await sendComplete(page, '请记住以下记录，并分析还有哪些待决项。' + marker + '：周五交付，负责人待定。');
+    assert.equal(view.tools.length, 1);
+    const [started] = view.tools;
+    assert.equal(started.tool, 'memory_import');
+    assert.equal(started.receipt?.status, 'PROCESSING');
+    assert(started.receipt.importId);
+    assert(view.replies.some(r => r.text === analysis));
+    console.log('PASS import receipt followed by analysis', model.provider, started.receipt.importId);
+}
+
+async function runtimeContracts(page, model, tag) {
+    assert(!live);
+    const id = await main(page, model);
+    const title = '待核对-' + tag;
+    const privateNote = '私人背景-' + randomUUID();
+    const receiptMarker = model.provider === 'OpenAI' ? 'function_call_output' : '"role": "tool"';
+    await match(model, [title], tool(model, 'accept_work', {title, goal: title}), ['You are the worker', receiptMarker]);
+    await match(model, ['You are the worker', title], text(model, '未正式提交的材料'));
+    await match(model, [title, receiptMarker], text(model, '已接单'));
+    await sendComplete(page, '持续跟进' + title + '。仅留在本对话的备注：' + privateNote);
+    const item = await waitFor(async () => (await works(page, id)).find(w => w.title === title
+        && w.reason === 'WORK_REPORT_MISSING'), 'Missing report was not surfaced');
+    assert.equal(item.turnState, 'INTERRUPTED');
+    assert.equal(item.deliveries.length, 0);
+    const card = page.locator('[data-work-id="' + item.id + '"]');
+    await card.getByText('执行已结束，尚未提交结果', {exact: true}).waitFor({timeout});
+    for (let i = 0; i < 7; i++) {
+        await match(model, ['You are the worker', title], tool(model, 'memory_search', {query: tag}));
+    }
+    await match(model, ['You are the worker', title], tool(model, 'report_work', {text: '最终结果-' + tag}));
+    await card.getByRole('button', {name: '继续事项', exact: true}).click();
+    const finished = await waitFor(async () => (await works(page, id)).find(w => w.id === item.id
+        && w.state === 'COMPLETED'), 'Final-step report not committed');
+    assert.equal(finished.deliveries.filter(d => d.kind === 'RESULT').length, 1);
+    const query = '查找旧委托-' + tag;
+    await match(model, [query], tool(model, 'search_work', {query: tag, offset: 0}));
+    await match(model, [query, receiptMarker], text(model, '找到已完成事项'));
+    const {view} = await sendComplete(page, query);
+    assert(view.tools.some(t => t.tool === 'search_work' && t.state === 'SUCCEEDED'));
+    const records = await fetch(fixture + '/control/records', {headers: {authorization: 'Bearer ' + key}}).then(r => r.json());
+    const lookup = records.filter(r => r.kind === 'model' && JSON.stringify(r.request).includes(query));
+    const workerRequests = records.filter(r => r.kind === 'model' && JSON.stringify(r.request).includes(title)
+        && JSON.stringify(r.request).includes('You are the worker')).map(r => JSON.stringify(r.request));
+    assert.equal(workerRequests.length, 9);
+    assert(workerRequests.every(r => !r.includes(privateNote) && !r.includes('search_work')));
+    assert(workerRequests.some(r => r.includes('Recent read results appear unchanged')));
+    assert(workerRequests.at(-1).includes('final decision'));
+    assert.equal(lookup.length, 2);
+    assert(!JSON.stringify(lookup[0].request).includes(item.id));
+    assert(JSON.stringify(lookup[1].request).includes(item.id));
+    console.log('PASS missing report, recovery, final-step delivery, scoped search', model.provider, item.id);
+    const alarm = '定时复核-' + tag;
+    const at = new Date(Date.now() + 6000).toISOString();
+    await match(model, [alarm], tool(model, 'accept_work', {title: alarm, goal: alarm}), ['You are the worker', receiptMarker]);
+    await match(model, [alarm, receiptMarker], text(model, '已接单'), ['You are the worker']);
+    await match(model, ['You are the worker', alarm], tool(model, 'schedule_work', {at, reason: alarm}), ['scheduledFor']);
+    await match(model, ['You are the worker', alarm, 'scheduledFor'], tool(model, 'report_work', {text: '复核完成'}));
+    await sendComplete(page, '请到约定时间复核' + alarm);
+    const waiting = await waitFor(async () => (await works(page,id)).find(w => w.title === alarm
+        && w.state === 'WAITING'), 'The timer did not release the worker');
+    assert.equal(waiting.activeTurnId, null);
+    assert.equal(Date.parse(waiting.wakeAt), Date.parse(at));
+    const awake = await waitFor(async () => (await works(page,id)).find(w => w.id === waiting.id
+        && w.state === 'COMPLETED'), 'The timer did not wake its original worker');
+    assert(Date.now() >= Date.parse(at));
+    assert.equal(awake.deliveries.filter(d => d.kind === 'RESULT').length,1);
+    console.log('PASS durable work wake-up',model.provider,waiting.id);
 }
 
 async function workerMemory(page, model, tag) {
@@ -496,16 +575,16 @@ async function historyFlow(page, model, tag) {
     const {view: answer} = await sendComplete(page, '只逐字输出我选择的原文，不加任何其他文字。');
     assert(answer.replies.some(message => message.text.includes(selected) && !message.text.includes('选这处')));
 
-    await page.getByLabel('搜索聊天').fill(revised);
     await page.getByRole('button', {name: '搜索', exact: true}).click();
-    await page.getByRole('button', {name: new RegExp(revised)}).first().click();
+    await page.getByLabel('搜索聊天').fill(revised);
+    await page.getByRole('option', {name: new RegExp(revised)}).first().click();
     await page.waitForURL(url => url.searchParams.get('chat') === child && url.searchParams.has('message'));
-    await page.getByRole('button', {name: '归档', exact: true}).click();
-    await page.getByRole('button', {name: '取消归档', exact: true}).waitFor({timeout});
+    await (await conversationActions(page)).getByRole('menuitem', {name: '归档', exact: true}).click();
+    await page.getByRole('heading', {name: /已归档/}).waitFor({timeout});
     const found = await body(await page.request.get(`${web}/api/conversations/search?q=${encodeURIComponent(revised)}`));
     assert(found.hits.some(hit => hit.conversationId === child && hit.archived));
     page.once('dialog', dialog => void dialog.accept());
-    await page.getByRole('button', {name: '删除对话'}).click();
+    await (await conversationActions(page)).getByRole('menuitem', {name: '删除对话'}).click();
     await page.waitForURL(url => url.searchParams.get('chat') !== child);
     const gone = await body(await page.request.get(`${web}/api/conversations/search?q=${encodeURIComponent(revised)}`));
     assert(!gone.hits.some(hit => hit.conversationId === child));
@@ -931,6 +1010,16 @@ try {
         console.log(`Running delivery replay for ${model.provider} ${model.model}`);
         const tag = randomUUID().slice(0, 8);
         let page = await freshPage();
+        if (process.env.LINKMIND_REPLAY_PART === 'runtime-import') {
+            await runtimeImport(page, model, tag);
+            await page.context().close();
+            continue;
+        }
+        if (process.env.LINKMIND_REPLAY_PART === 'runtime-contracts') {
+            await runtimeContracts(page, model, tag);
+            await page.context().close();
+            continue;
+        }
         if (process.env.LINKMIND_REPLAY_PART === 'worker-memory') {
             await workerMemory(page,model,tag);
             console.log(JSON.stringify(report.filter(r=>r.model===model.model)));

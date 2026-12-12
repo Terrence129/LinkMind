@@ -115,6 +115,14 @@ export LINKMIND_STREAM_IDLE_SECONDS=18
 export LINKMIND_TOOL_FIXTURE_ORIGIN=''
 profile=replay
 export LINKMIND_DREAMING_ENABLED=${LINKMIND_DREAMING_ENABLED:-false}
+if [ "$mode" = --delivery ]; then
+    case "${LINKMIND_REPLAY_PART:-}" in
+        runtime-import|runtime-contracts)
+            export LINKMIND_REPLAY_NAMESPACE=$(node -e 'console.log(crypto.randomUUID())')
+            if [ "$LINKMIND_REPLAY_PART" = runtime-import ]; then export LINKMIND_DREAMING_ENABLED=true; fi
+            ;;
+    esac
+fi
 if [ "$mode" = --memory ] || [ "$mode" = --memory-live ] || [ "$mode" = --memory-quality-live ] || [ "${LINKMIND_REPLAY_PART:-}" = worker-memory ]; then
     export LINKMIND_REPLAY_NAMESPACE=$(node -e 'console.log(crypto.randomUUID())')
 fi
@@ -162,12 +170,30 @@ if [ "${LINKMIND_REPLAY_CASE:-}" = memory-latency ]; then
     export LINKMIND_DREAMING_ENABLED=${LINKMIND_LATENCY_DREAMING:-false}
     if [ -n "${LINKMIND_LATENCY_BASELINE_JAR:-}" ]; then unset LINKMIND_REPLAY_NAMESPACE; fi
 fi
+if [ "${LINKMIND_REPLAY_CASE:-}" = runtime-eval ]; then
+    case "$mode" in
+        --live|--tools) ;;
+        *) echo 'runtime-eval requires --tools or --live' >&2; exit 2 ;;
+    esac
+    export LINKMIND_REPLAY_NAMESPACE=$(node -e 'console.log(crypto.randomUUID())')
+    export LINKMIND_MAX_STEPS=2 LINKMIND_OUTPUT_TOKENS=1024 LINKMIND_TURN_TIMEOUT_SECONDS=90
+    export LINKMIND_OPENAI_REASONING=high LINKMIND_DREAMING_ENABLED=false
+    if [ "$mode" = --live ] && { [ "$LINKMIND_MODEL_ID" != gpt-6.1-terra ] || [ "$LINKMIND_ALT_MODEL_ID" != deepseek-flash ]; }; then
+        echo 'runtime-eval expects gpt-6.1-terra and deepseek-flash' >&2; exit 2
+    fi
+fi
+if [ "$mode" = --live ] && [ "${LINKMIND_REPLAY_CASE:-}" = runtime-smoke ]; then
+    export LINKMIND_MAX_STEPS=2 LINKMIND_OUTPUT_TOKENS=1024 LINKMIND_TURN_TIMEOUT_SECONDS=90
+    export LINKMIND_OPENAI_REASONING=high LINKMIND_DREAMING_ENABLED=false
+fi
 if [ "$mode" = --delivery-live ]; then
     export LINKMIND_REPLAY_EOF_MARKER="接续-$(openssl rand -hex 10)"
 fi
 
 if [ "$mode" = --runtime ]; then
     export LINKMIND_TURN_TIMEOUT_SECONDS=60 LINKMIND_WORKER_LEASE_SECONDS=4
+    # Reserve enough of the fixture's compact window for the declared tools and system input.
+    export LINKMIND_OUTPUT_TOKENS=${LINKMIND_OUTPUT_TOKENS:-1024}
     export LINKMIND_EVENT_CLEANUP=true LINKMIND_EVENT_CLEANUP_INTERVAL_MS=200 LINKMIND_EVENT_REPLAY_SECONDS=2
     export LINKMIND_EVENT_CLEANUP_SCOPE=$(node -e 'console.log(crypto.randomUUID())')
     export LINKMIND_MODEL_CAPABILITIES='[{"provider":"OpenAI","model":"replay-alpha","capacity":{"window":11000,"maxOutput":4096,"inputPerMillion":100,"outputPerMillion":100}},{"provider":"DeepSeek","model":"replay-beta","capacity":{"window":11000,"maxOutput":4096,"inputPerMillion":100,"outputPerMillion":100}}]'

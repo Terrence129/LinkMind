@@ -1,6 +1,48 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
+import {mkdir} from 'node:fs/promises';
+import {conversationActions} from './replay-workspace-controls.mjs';
+
+async function checkMobileActivity(page, web, turn, chat, replyId, entries) {
+    const context = await page.context().browser().newContext({viewport: {width: 390, height: 844},
+        isMobile: true, hasTouch: true, storageState: await page.context().storageState()});
+    try {
+        const mobile = await context.newPage();
+        const path = `**/api/turns/${turn}/memory-activity`;
+        const capsule = mobile.locator(`[data-message-id="${replyId}"] .memory-capsule`);
+        const panel = mobile.getByRole('dialog', {name: '本轮记忆'});
+        const compact = mobile.getByRole('button', {name: '会话列表'});
+        await mobile.goto(`${web}/?chat=${chat}`);
+        await mobile.route(path, route => route.fulfill({json: Array.from({length: 18}, (_, index) => ({
+            ...entries[index % entries.length], id: `scroll-check-${index}`}))}));
+        await capsule.tap();
+        await panel.getByRole('listitem').first().waitFor();
+        const box = await panel.boundingBox();
+        assert(box.x >= 0 && box.x + box.width <= 390);
+        assert(await panel.getByRole('list').evaluate(node => node.scrollHeight > node.clientHeight));
+        await mobile.touchscreen.tap(360, 10);
+        await panel.waitFor({state: 'hidden'});
+        await mobile.unroute(path);
+
+        const held = Promise.withResolvers();
+        await mobile.route(path, async route => {
+            await held.promise;
+            await route.fulfill({json: entries}).catch(() => {});
+        });
+        try {
+            await Promise.all([mobile.waitForRequest(`**/turns/${turn}/memory-activity`), capsule.tap()]);
+            await compact.tap();
+            await mobile.getByRole('button', {name: '私人助手', exact: true}).tap();
+            await mobile.waitForURL(url => url.searchParams.get('chat') !== chat);
+        } finally { held.resolve(); }
+        await mobile.unrouteAll({behavior: 'wait'});
+        await panel.waitFor({state: 'hidden'});
+        assert.equal(await capsule.count(), 0);
+    } finally {
+        await context.close();
+    }
+}
 
 function scalar(sql) {
     return execFileSync('psql', ['-X', '-w', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1', '-p',
@@ -33,7 +75,157 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
         lastTurn = receipt.turnId;
         const row = live ? await terminal(receipt.turnId) : await completed(receipt.turnId);
         if (live) record("turn completed", row.turn.state === "COMPLETED", row.turn.reason || "");
-        return {receipt, tools: row.tools, answer: row.replies.map(m => m.text).join('')};
+        return {receipt, tools: row.tools, replies: row.replies, answer: row.replies.map(m => m.text).join('')};
+    }
+    if (!live && process.env.LINKMIND_REPLAY_CASE === 'memory-background') {
+        for (const [index, author] of models.entries()) {
+            const reader = models[1-index];
+            const fact = '我正在编写航海手册' + tag + index;
+            await openChat(author);
+            const saved = await run(author, '记住' + fact, [['memory_save', {
+                statement: fact, quote: fact, relationship: 'independent'
+            }]], '已保存。');
+            const item = saved.tools[0].receipt.itemId;
+            assert.match(item, /^[a-f0-9-]{36}$/);
+            // The fixture replaces only asynchronous topic selection. Inspect the actual HTTP payload.
+            scalar(`INSERT INTO memory_topic_member
+                SELECT owner_id,id,current_revision,'航海','',1,now() FROM memory_item WHERE id='${item}'`);
+            const overview = async () => (await page.request.get(web + '/api/memory/overview')).json();
+            assert((await overview()).background.some(row => row.itemId === item));
+            async function checkRequest(text, present) {
+                await openChat(reader);
+                const reply = await run(reader, text, [], '221');
+                assert.equal(reply.tools.length, 0);
+                const request = (await allRequests()).find(r => r.model === reader.model &&
+                    messagesFor(r).some(m => m.role === 'user' && m.content === text));
+                assert(request);
+                assert.equal(messagesFor(request).some(m => m.role === 'system' &&
+                    String(m.content).includes(fact)), present);
+                assert(!reply.answer.includes(fact));
+                const activity = await page.request.get(web + '/api/turns/' + reply.receipt.turnId + '/memory-activity');
+                assert.deepEqual(await activity.json(), []);
+                return reply.replies.at(-1).id;
+            }
+            const proven = await checkRequest('13 × 17', true);
+            const forgotten = await run(reader, '忘记手册', [['memory_forget', {itemId:item}]], '已忘记。');
+            assert.equal(forgotten.tools[0].state, 'SUCCEEDED');
+            assert(!(await overview()).background.some(row => row.itemId === item));
+            assert.equal(scalar(`SELECT independent AND memory_background_current(message_id)
+                FROM conversation_background WHERE message_id='${proven}' AND item_id='${item}'`),'t');
+            await checkRequest('17乘13，题号' + tag + index, false);
+            console.log('PASS background, no tool activity and post-forget exclusion', reader.provider);
+        }
+        return;
+    }
+    if (!live && process.env.LINKMIND_REPLAY_CASE === 'memory-activity') {
+        const get = path => page.request.get(`${web}/api${path}`);
+        async function activity(turn) {
+            const response = await get(`/turns/${turn}/memory-activity`);
+            assert.equal(response.status(), 200, await response.text());
+            assert.equal(response.headers()['cache-control'], 'no-store');
+            return response.json();
+        }
+        for (const model of models) {
+            const first = `漆纸样品 ${tag} ${model.provider} 放在东柜。`;
+            const second = `胶版样品 ${tag} ${model.provider} 放在西柜。`;
+            const write = fact => ['memory_save', {statement: fact, quote: fact, relationship: 'independent'}];
+            await openChat(model);
+            const seed = await run(model, `请记住：${first}`, [write(first)], '已保存。');
+            assert.deepEqual(seed.tools[0].memoryActivity, {kind: 'ADD', count: 1});
+            const itemId = seed.tools[0].receipt.itemId;
+
+            const chat = await openChat(model);
+            const mixed = await run(model, `查看漆纸样品，再记住：${second}`,
+                [['memory_get', {itemId, kind: 'revisions'}], write(second)], '读写完成。');
+            const turn = mixed.receipt.turnId;
+            const summary = tools => tools.filter(tool => tool.memoryActivity).map(tool => [tool.operationId, tool.memoryActivity]);
+            assert.deepEqual(summary(mixed.tools).map(([, item]) => item), [{kind: 'READ', count: 1}, {kind: 'ADD', count: 1}]);
+            assert.deepEqual(mixed.tools[0].receipt, {status: 'SUCCEEDED'});
+            const eventCursor = `/turns/${turn}/events?after=0`;
+            const stream = await get(eventCursor);
+            assert.equal(stream.status(), 200);
+            const events = (await stream.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+            const streamedTools = events.filter(event => event.kind === 'tool').map(event => event.payload);
+            assert.deepEqual(summary(streamedTools), summary(mixed.tools));
+            assert.deepEqual(streamedTools[0].receipt, {status: 'SUCCEEDED'});
+            const savedTools = (await (await get(`/conversations/${chat}/messages`)).json()).tools;
+            assert.deepEqual(summary(savedTools), summary(mixed.tools));
+            const entries = await activity(turn);
+            assert.deepEqual(entries.map(entry => [entry.kind, entry.text]), [['READ', first], ['ADD', second]]);
+            assert.deepEqual(entries.map(entry => entry.sources[0].quote), [first, second]);
+            assert.equal(new Set(entries.map(entry => entry.id)).size, 2);
+            assert.deepEqual(await activity(turn), entries);
+            const badge = page.locator(`[data-message-id="${mixed.replies.at(-1).id}"]`)
+                .getByRole('button', {name: '已读取并更新记忆', exact: true});
+            const details = page.getByRole('dialog', {name: '本轮记忆'});
+            await badge.hover();
+            await details.hover();
+            const rows = details.getByRole('listitem');
+            await rows.first().locator('.memory-entry-text > p').getByText(first, {exact: true}).waitFor();
+            assert.deepEqual(await rows.locator('[data-kind]').allTextContents(), ['读取', '新增']);
+            const readStatus = page.locator(`[data-operation-id="${mixed.tools[0].operationId}"]`);
+            assert.equal(await readStatus.count(), 0);
+            if (process.env.LINKMIND_REPLAY_ARTIFACTS) {
+                const directory = process.env.LINKMIND_REPLAY_ARTIFACTS;
+                await mkdir(directory, {recursive: true});
+                await page.screenshot({path: `${directory}/memory-${model.provider}-combined.png`});
+            }
+            await page.keyboard.press('Escape');
+            await details.waitFor({state: 'hidden'});
+            await page.reload();
+            await badge.focus();
+            await page.keyboard.press('Enter');
+            await details.getByText(second, {exact: true}).first().waitFor();
+            assert.equal(await readStatus.count(), 0);
+            await page.keyboard.press('Escape');
+            await details.waitFor({state: 'hidden'});
+            if (model === models[0]) await checkMobileActivity(page, web, turn, chat, mixed.replies.at(-1).id, entries);
+
+            const foreign = await page.context().browser().newContext();
+            try {
+                const url = `${web}/api/turns/${turn}/memory-activity`;
+                assert.equal((await foreign.request.get(url)).status(), 401);
+                const session = await foreign.request.post(`${web}/api/session`, {headers: {origin: web},
+                    data: {username: owner.slice(0, -1) + 'b', password: process.env.LINKMIND_REPLAY_PASSWORD_B}});
+                assert.equal(session.status(), 200, await session.text());
+                assert.equal((await foreign.request.get(url)).status(), 404);
+            } finally { await foreign.close(); }
+
+            const empty = await run(model, '看看这条不存在的记录。', [['memory_get', {itemId: randomUUID()}]], '没有。');
+            assert.equal(empty.tools[0].state, 'SUCCEEDED');
+            assert.equal(empty.tools[0].memoryActivity, undefined);
+            assert.deepEqual(await activity(empty.receipt.turnId), []);
+            assert.equal(await page.locator(`[data-message-id="${empty.replies.at(-1).id}"] .memory-capsule`).count(), 0);
+            assert.equal(await page.locator(`[data-operation-id="${empty.tools[0].operationId}"]`).count(), 0);
+            const failed = await run(model, `更新旧版本：${first}`, [['memory_revise',
+                {itemId, expectedRevision: 49, statement: first, quote: first}]], '版本已变化。');
+            assert.equal(failed.tools[0].state, 'FAILED');
+            assert.equal(failed.tools[0].memoryActivity, undefined);
+            await page.locator(`[data-operation-id="${failed.tools[0].operationId}"]`).getByRole('status')
+                .getByText('纠正记忆失败 · 版本已变化', {exact: true}).waitFor();
+
+            await openChat(model);
+            const anotherQuote = `确认仍把漆纸样品 ${tag} ${model.provider} 放在东柜。`;
+            const support = ['memory_support', {itemId, expectedRevision: 1, quote: anotherQuote}];
+            const duplicate = await run(model, anotherQuote, [support, support], '出处已核对。');
+            assert.deepEqual(duplicate.tools.map(tool => [tool.receipt?.evidenceAdded, tool.memoryActivity]),
+                [[true, {kind: 'UPDATE', count: 1}], [false, undefined]], JSON.stringify(duplicate.tools));
+            assert.equal((await activity(duplicate.receipt.turnId)).length, 1);
+
+            const forgotten = await run(model, '请忘记漆纸样品。', [['memory_forget', {itemId}]], '已忘记。');
+            const deletion = await activity(forgotten.receipt.turnId);
+            assert.deepEqual(deletion.map(entry => [entry.kind, entry.sources]), [['FORGET', []]]);
+            assert(!JSON.stringify(deletion).includes(first));
+            assert.deepEqual((await activity(turn)).map(entry => entry.text), [second]);
+            assert.deepEqual(await activity(seed.receipt.turnId), []);
+
+            await run(model, '撤掉上次保存胶版数据的来源。', [['memory_revoke_source', {sourceId: mixed.receipt.messageId}]], '已停用。');
+            assert.deepEqual(await activity(turn), []);
+            const freshHistory = (await (await get(`/conversations/${chat}/messages`)).json()).tools;
+            assert.deepEqual(summary(freshHistory.filter(tool => tool.turnId === turn)), []);
+            console.log('PASS memory activity projection, SSE/history, wrong reader, empty, conflict, duplicate evidence, forget and revoke', model.provider, turn);
+        }
+        return;
     }
     if (!live && process.env.LINKMIND_REPLAY_CASE === 'memory-list') {
         for (const model of models) {
@@ -75,8 +267,8 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
         const privateNote = '私人原因' + tag;
         const statement = `本次可用时间为${safe}，原因是${privateNote}`;
         await openChat(model);
-        await page.getByRole('button', {name: '执行设置'}).click();
-        await page.getByText('草稿受众', {exact:true}).click();
+        await (await conversationActions(page)).getByRole('menuitem', {name: '执行设置'}).click();
+        await page.getByRole('button', {name: '草稿受众', exact: true}).click();
         await page.getByLabel('本地受众名称').fill(project);
         const registration = page.waitForResponse(r => r.url().endsWith('/memory/draft-audiences'));
         await page.getByRole('button',{name:'登记受众'}).click();
@@ -152,15 +344,26 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
         const search = {query:forgotten,kind:'history',targetPeriod:null};
         const history = await run(model,'上次的检修码是什么？',[['memory_search',search]],forgotten);
         assert(JSON.stringify(history.tools).includes(forgotten));
-        const historyCard = page.locator(`[data-operation-id="${history.tools[0].operationId}"]`);
-        await historyCard.getByRole('button',{name:'查看查询出处'}).click();
-        await historyCard.getByText(forgotten+'。',{exact:true}).waitFor();
-        await historyCard.getByRole('button',{name:'收起出处'}).click();
+        const historyBadge = page.locator(`[data-message-id="${history.replies.at(-1).id}"]`)
+            .getByRole('button', {name: '已读取记忆'});
+        const memoryDetails = page.getByRole('dialog', {name: '本轮记忆'});
+        // Keep the mouse clear of hover previews during keyboard navigation and chat auto-scroll.
+        await page.mouse.move(1, 1);
+        await historyBadge.focus();
+        await historyBadge.press('Enter');
+        await memoryDetails.getByText(forgotten+'。', {exact: true}).first().waitFor();
+        await page.keyboard.press('Escape');
+        await memoryDetails.waitFor({state:'hidden'});
         const suppressed = await run(model,'以后忘掉这个检修码。',[['memory_forget',{itemId:null,
             sourceId:source.receipt.messageId,quote:forgotten}]],'已停用。');
         assert.equal(suppressed.tools[0].state,'SUCCEEDED');
-        await historyCard.getByRole('button',{name:'查看查询出处'}).click();
-        await historyCard.getByText('这次查询的出处已失效',{exact:true}).waitFor();
+        await page.locator(`.message-block:not(.message-arriving) [data-message-id="${suppressed.replies.at(-1).id}"]`).waitFor();
+        // Fresh history removes the badge when the last readable passage disappears.
+        const refreshed = await page.request.get(web + '/api/turns/' + history.receipt.turnId + '/memory-activity');
+        assert.equal(refreshed.status(), 200);
+        assert.deepEqual(await refreshed.json(), []);
+        await historyBadge.waitFor({state:'detached'});
+        assert.equal(await memoryDetails.count(), 0);
         await openChat(model);
         const remaining = await run(model,'同一份记录里还知道什么？',[['memory_search',{
             ...search,query:kept}]],kept);
