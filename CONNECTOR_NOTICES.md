@@ -113,7 +113,7 @@ See [Microsoft’s MIT license](frontend/LICENSE.FreeHand).
 
 `frontend/src/connector-icons.json` contains four icons from FreeHand’s
 `src/freehand/model-icons.json` (OpenAI, Vercel, Cloudflare and Microsoft) and
-thirteen monochrome SVGs from [Simple Icons 13.21.0](https://github.com/simple-icons/simple-icons/tree/13.21.0/icons)
+fourteen monochrome SVGs from [Simple Icons 13.21.0](https://github.com/simple-icons/simple-icons/tree/13.21.0/icons)
 ([CC0](https://github.com/simple-icons/simple-icons/blob/13.21.0/LICENSE.md)).
 The marks identify the corresponding services. They belong to their respective owners.
 

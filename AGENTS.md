@@ -26,3 +26,8 @@ Organize code by capability. Keep related behavior, persistence and internal typ
 
 - Keep the frontend and Spring Boot backend independently buildable in one repository.
 - [Product decisions](docs/product-decisions.md) govern scope, behavior and demo acceptance. [Backend architecture](docs/backend-architecture.md) governs implementation boundaries. Record only confirmed decisions or requested edits in the relevant document.
+
+## Version releases
+
+- For each release, follow [the release checklist](docs/releases.md). Reconcile the release range, active parallel changes, untracked files and verification evidence before finalizing both the public notes and creator-only engineering chapters.
+- Keep the product version in the published catalog. Never expose private chapters through public assets, user memory or inherited tool receipts.

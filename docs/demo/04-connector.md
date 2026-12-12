@@ -8,7 +8,7 @@
 
 **已定目标。** LinkMind 提供可直接选用的大规模应用目录，允许用户自行添加标准连接器，并保留 Agent 学习接入陌生系统的能力。助手可以根据任务主动寻找和推荐尚未连接的服务，在对话里引导本人完成连接与授权，再继续原任务。本人决定是否新增连接以及授予什么权限。
 
-**实现状态。** Web 与 Java 后端已接入目录推荐、自定义远程 MCP、按获准资料拟定 OpenAPI 描述、本人授权、原任务续办和定期查询。预置 17 个入口，并提供公共目录批量同步及联网搜索。当前证据来自本机受控回放。未用真实模型或厂商账号验收，目录条目数不能用来推断已验证的应用数量。第 1 至 7 节保留产品目标与验收条件，当前实现及限制见[本机使用和验收](#8-本机使用和验收)。
+**实现状态。** Web 与 Java 后端已接入目录推荐、自定义远程 MCP、按获准资料拟定 OpenAPI 描述、本人授权、原任务续办和定期查询。预置 18 个入口，并提供公共目录批量同步及联网搜索。当前证据来自本机受控回放。未用真实模型或厂商账号验收，目录条目数不能用来推断已验证的应用数量。第 1 至 7 节保留产品目标与验收条件，当前实现及限制见[本机使用和验收](#8-本机使用和验收)。
 
 [1 主动发现](#1-怎样找到能办事的应用) · [2 三种接入](#2-怎样接入一个新服务) · [3 授权续办](#3-怎样在连接后继续原任务) · [4 使用与管理](#4-怎样选对账号资源和工具) · [5 数据边界](#5-连上以后可以使用哪些数据) · [6 规模与复用](#6-怎样支持大量应用) · [源码复用路线](#源码复用路线) · [7 验收](#7-怎样验收) · [8 本机使用](#8-本机使用和验收)
 
@@ -83,6 +83,12 @@
 **连接成功和任务继续分别判断。** 本人等待期间说“先别建了，只给我清单”，即使原授权随后成功，也只能按最新指令交付清单。本人取消任务后迟到的成功回调不能恢复旧任务，已生效的连接在设置中如实展示。拒绝或过期时保留已完成部分，不循环弹窗或换账号绕过。用户后来选择重试，先重查目标与现状。
 
 **连接授权和本次业务授权分别核验。** 如果平台返回了宽泛写权限，而用户只让助手评估，最终仍只给本人建议。已明确要求创建且有效授权足够时，无需机械地再确认一次。部分提交超时按原操作回查，查不清就保留“结果待核对”。详见[结果证据](04-external-interactions.md#结果能证明到哪一步)。
+
+### 收件偏好和应用回执
+
+「设置 → 应用连接 → 默认收件邮箱」保存本人指定的收件地址，留空保存会清除。它只表示偏好，未验证邮箱归属，不选择发件账号，也不授予发送权。只有私人主助手可按需调用 `get_delivery_preference`，群会话和其他成员不能调用。涉及同名、多账号或收件范围歧义时私下确认。更改偏好使基于旧版本的待处理交付失效。
+
+发信前在私人界面核对工具、账号、收件地址和正文。写入和 Worker 的调用按现有规则逐次审核。应用返回后，按操作所属会话和轮次定位，Worker 使用事项收件队列继续。核查原始写入结果时可以申请另一次查询。发件记录证明服务记录了发送，收件端实收仍需独立证据。关联授权失效、用户停止或结果不明确时不自动重发。
 
 ## 4 怎样选对账号资源和工具
 
@@ -190,6 +196,10 @@
 
 按[仓库启动说明](../../README.md#本机启动)分别运行前后端。选择支持工具调用的模型（`openai-responses` 或 `deepseek-chat`）。`compatible-text` 只发文本。首次登录访问会话时，后端按顺序应用 Flyway 迁移，包括 [V60.1 授权](../../backend/src/main/resources/db/migration/V60_1__connector_oauth.sql)和 [V60.2 连接与操作](../../backend/src/main/resources/db/migration/V60_2__app_connectors.sql)。
 
+[本人在获准群的真实点名](04-channel.md#我在群里交代私事时会怎样)与本人私聊使用同一套应用发现、调用和核验能力。已获自动读取授权时直接查询，结果按本人的问题回复原群，邮件正文无需第二次发布审核。群友不能继承调用权、工具回执或个人上下文。连接授权和需核对的写操作仍由本人在 Web 办理，后续答复沿用来源群。
+
+同一决策因模型故障重试时复用已有回执。手动恢复只复用授权和版本仍有效的读取。沿恢复链检查已返回的等价操作，已提交且结果不明的写入先核对。
+
 1. **发现和推荐。** 从 Web 私人助手或普通对话提出真实需求，例如“帮我查团队里谁在跟进导出失败，先别创建任务”。查看推荐原因、服务地址和目标账号。如果已有合适连接，可以直接选择。也可在「设置 → 应用连接 → 添加应用」选目录或自定义服务。
 2. **核对账号。** 登录或提供 Bearer 令牌。公开服务可选「无需凭据」。OAuth 在新标签页打开，授权后回到原窗口。备注只用于区分连接，请在服务方核对真实身份和工作区。遇到管理员限制或未注册客户端，应先解决授权问题。
 3. **核对能力。** 查看工具说明与参数。对陌生服务，让 Agent 根据获准的接口文档拟定最小 OpenAPI 描述。检查基础地址和路径，先用已知记录做一次只读验证，再对照无访问权限、错误标识等结果。验证只执行本次 GET，结果留在当前界面。不要把令牌放进聊天、文档、地址或参数。
@@ -201,7 +211,7 @@
 
 | 路径 | 已有实现 | 使用条件与限制 |
 | --- | --- | --- |
-| 目录 | [17 个预置入口及出处](../../backend/src/main/resources/connectors/applications.json)、[本地扩展目录和公共 MCP Registry](../../backend/src/main/java/com/linkmind/connector/catalog/AppCatalog.java) | 默认搜索本地。手动联网搜索会把输入的词发给公共目录。远端结果为候选，不能证明发布者、登录或业务能力已验证 |
+| 目录 | [18 个预置入口及出处](../../backend/src/main/resources/connectors/applications.json)、[本地扩展目录和公共 MCP Registry](../../backend/src/main/java/com/linkmind/connector/catalog/AppCatalog.java) | 默认搜索本地。手动联网搜索会把输入的词发给公共目录。远端结果为候选，不能证明发布者、登录或业务能力已验证 |
 | 自定义连接 | [远程 MCP](../../backend/src/main/java/com/linkmind/connector/protocol/McpSession.java) 支持 Streamable HTTP、JSON 和事件流响应，重新发现并比对工具定义 | 需要公开 HTTPS 域名。默认拒绝本地和私网目标、重定向、带凭据的 URL。不启动本地进程，不支持旧版独立 SSE 端点 |
 | 学习接入 | [OpenAPI 3.0 和 3.1 JSON](../../backend/src/main/java/com/linkmind/connector/protocol/OpenApiOperations.java)，支持标量路径和查询参数、JSON 请求体以及 GET、POST、PUT、PATCH、DELETE | 每个操作需有唯一 `operationId`，以本人核对的基础地址为准。支持部分文档内引用，不加载远端引用，不执行生成代码。接口变更可重新提出描述并复核。没有通用的厂商身份推断或业务校验器 |
 | 授权和回执 | [连接管理](../../backend/src/main/java/com/linkmind/connector/Connections.java)绑定本人、连接、版本和工具。[提案与派发](../../backend/src/main/java/com/linkmind/connector/execution/ConnectorActions.java)检查原指令、事项和版本 | 默认逐次确认。可对已核实的只读工具明确开启自动读取，覆盖该工具的可用参数范围。资源权限由服务方和本次授权共同约束。写操作、效果未知的工具及 Worker 调用仍逐次确认。待确认请求一天过期 |
@@ -221,6 +231,61 @@ export LINKMIND_CONNECTOR_CATALOG=/existing-directory/public-mcp.json
 - **OAuth。** 支持服务发现、PKCE S256、动态注册及刷新。未开放动态注册的服务，可用 `LINKMIND_CONNECTOR_OAUTH_CLIENTS` 指向本机受保护的 JSON 数组文件。每项填写 `endpoint`、`issuer`、`clientId`，按需提供 `clientSecret`、`scope` 和 `method`（`none`、`client_secret_basic`、`client_secret_post`）。默认回调为 `http://127.0.0.1:5173/api/connectors/oauth/callback`，前缀与 `LINKMIND_WEB_ORIGIN` 一致。服务仍需提供兼容的授权元数据。回调只使用一次，有效期十分钟。范围以显式配置或本次授权挑战为准。
 - **密钥。** Bearer 和 OAuth 凭据经 AES-GCM 加密后存储。默认首次用到时生成仅本人可读写的 `~/Library/Application Support/LinkMind/connectors.key`。可用 `LINKMIND_CONNECTOR_KEY_FILE` 指定位置，或用 `LINKMIND_CONNECTOR_KEY` 提供 32 字节随机密钥的 Base64 编码。密钥丢失后需要重新认证。客户端密钥文件和本机加密密钥均应留在版本库之外。
 
+### OAuth 自动续期与重连
+
+后端在使用前按需续期，同一账号的同一次授权并发刷新时共用结果。服务未返回新的刷新令牌时保留原令牌。临时故障保留授权，下次请求重新尝试。授权过期且没有续期凭据，或刷新时收到 `invalid_grant`，请在「设置 → 应用连接」重新认证。不会自动重放已经提交的业务操作。
+
+`linkmind.connectors.authorization-options` 按核验后的完整 issuer 匹配，仅允许附加 `access_type` 和 `prompt`，不改变授权范围或 PKCE。默认配置为 Google 请求[离线访问](https://developers.google.com/identity/protocols/oauth2/web-server)并在手动认证时显示同意页。旧连接若没有刷新令牌，需要重新认证一次并重新选择工具。若服务仍未发放刷新令牌，连接详情会显示提醒。
+
+### 连接 Gmail
+
+1. 按 [Google 的 Gmail MCP 配置指南](https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server)创建供 AI Agent 使用的 Web OAuth 客户端。本人单账号可用个人模式。回调地址与上文相同。
+2. 在受保护的客户端文件中为 `https://gmailmcp.googleapis.com/mcp/v1` 配置 `issuer` 为 `https://accounts.google.com`，`discovery` 为 `oidc`，`method` 为 `client_secret_post`。仅本机配置能为精确地址指定 [OIDC 发现](https://developers.google.com/identity/openid-connect/openid-connect)，后端仍核对签发方与 PKCE。完整工具集所需的 `scope` 为以下四项，用空格分隔。
+
+```text
+https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic
+```
+
+3. 重启后端，选择「设置 → 应用连接 → 添加应用 → Gmail」。在 Google 同意后，回到 LinkMind 逐项选择工具。原有只读令牌需要重新认证。重新认证会清除原有工具授权，终止相应关注和待确认操作。
+4. 服务要求[额外确认](https://developers.google.com/workspace/guides/mcp-elicitation)时，核对服务提供的预览、收件人和参数，再选择「仅允许本次」或「不允许」。取消会丢弃本地续办信息。仅支持单项一次性审批，遇到无法识别的表单会停止。后台关注不会代替本人批准。先用查询和私人草稿验收，不要从工具清单推断真实发信结果。
+
+Gmail 的精确地址通过 `linkmind.connectors.stateless-mcp` 选用 2026-07-28 无状态协议。其他服务沿用原先的会话协商。已用本机合成服务回放，未在 Google 账号上验收。
+
+### 工具调用与性能验收
+
+**用户目标。** 助手尽早开始有用的查询。多项相互独立的读取可以同时进行。即使其中一项没有可靠结果，助手也能说清已覆盖的范围、失败项和待核对项。模型根据实际需要决定检索、读取、过滤和汇总的方式。业务名称、自然语言措辞、需要读取的数量和固定执行顺序都不进入 Runtime。
+
+**一轮怎样运行。** [连接器提供方](../../backend/src/main/java/com/linkmind/connector/execution/ConnectorCapabilities.java)使用当前账号的授权版本装配工具。已获准的操作总数不超过 3 时，尝试直接加载。更大目录通过 `connector_search` 从授权索引找候选，每页最多十项。下一次模型请求按最近命中装入原生函数，后续步骤可以继续使用。声明与账号、连接版本和工具序号绑定。相同操作名可以来自不同账号。搜索范围止于当轮，旧链接、旧函数名和模型自报的工具 ID 都不能恢复失效的权限。
+
+动态声明的 `arguments` 是对象，`reason` 用于说明目的。保留远端可选参数，后端按原始定义校验。每轮的连接器函数总数上限为 16，动态描述与参数的默认预算为 24,000 字符。无法安全展开、超出预算或模型无法直接使用的工具仍可经 `connector_describe` 和 `connector_call` 尝试，执行限制不变。兼容文本协议不加载工具。第三方描述、结果和引用材料均按不可信数据处理。
+
+| 控制项 | 默认行为 |
+| --- | --- |
+| `linkmind.connectors.eager-tools`、`linkmind.connectors.schema-characters` | 控制直接加载阈值和动态声明的字符预算。固定工具在前，匹配工具按稳定顺序追加。工具定义变更可能影响模型缓存 |
+| `LINKMIND_PARALLEL_READ_ENDPOINTS` | 精确地址列表，逗号分隔。默认仅预置 Gmail MCP 地址。自定义服务须明确配置，空列表关闭外部读取并行。服务声明只读、本人允许自动读取和私人执行入口须同时满足 |
+| `LINKMIND_TOOL_PARALLELISM` | 当轮执行宽度，默认 10。写入、待审批、Worker 和安全性不明的外部操作分开派发 |
+| `linkmind.connectors.max-reads`、`max-service-reads`、`max-account-reads`（同一前缀） | 进程内自动读取上限分别为 16、每主机 6、每连接 4。排队最多 24 秒，HTTP 429 触发对应连接冷却。派发前再查当前授权和最新指令 |
+| `linkmind.connectors.stateless-mcp` | 同一地址、连接版本和凭据指纹的并发自动读取可合并在途目录请求。服务描述与各页均声明有效缓存期才复用，采用最短值并以 5 分钟封顶。缺失、零值或无效提示均不跨请求缓存。手动复查、审批续办与有状态会话独立发现 |
+
+读取和写入都走原有操作记录。只有无状态目录读取遇到 502、503、504 且没有 `Retry-After` 时，允许在剩余预算内重试一次。`tools/call` 和需要本人确认的操作不自动重试。外层 `SUCCEEDED` 表示收到了操作回执，核对业务效果时还要看内层状态和服务端证据。批内相同大结果只在送给模型时引用前项，原有落库大小限制仍然生效。
+
+**怎样测量。** 运行[回放脚本](../../scripts/replay-connectors.py)核对跨账号、撤权、部分失败、并行上限、缺少回执、重启和工具声明规模。真实环境按相同模型、思考强度和授权范围分别记录冷启动与重复请求。先在会话记录中定位轮次，再通过 [SQL 报表](../../scripts/connector-timings.sql) 读取耗时与用量。
+
+```sh
+psql -X -v turn_id="$TURN_ID" -d linkmind_demo -f scripts/connector-timings.sql
+```
+
+启用 `com.linkmind.conversation.connector`、`com.linkmind.connector` 和 `com.linkmind.agent` 的 DEBUG 日志可核对批次准入、执行、结算、排队、HTTP 和模型决策耗时。各层存在嵌套，按时间跨度计算批次，不能累加并发调用的耗时。禁止在日志中输出令牌、业务参数、邮件正文和模型思考内容。
+
+| 验收任务 | 目标与边界 |
+| --- | --- |
+| 十项无依赖读取，其中一项失败 | 同一模型批次派发，逐项保留状态、证据和原顺序。模拟服务中验证真实重叠与授权隔离 |
+| 在大目录发现陌生服务 | 普通对话不装入全部参数，命中后可直接调用，换绑后拒绝旧声明 |
+| 总结最新十封邮件 | 建议目标为 2～4 次模型请求、首次业务调用 10 秒以内、总耗时 15～35 秒。核对消息和线程的区别、是否需要正文以及实际覆盖数量。真实邮箱由本人验收 |
+| 长历史校验 | 同一历史样本的可见性统计目标小于 50 毫秒，逐项比对新旧有效性、撤权和日期边界。禁止用跳过校验换取延迟收益 |
+
+**参考与边界。** [OpenAI 工具发现](https://developers.openai.com/api/docs/guides/tools-tool-search)和 [Claude Code 延迟加载](https://code.claude.com/docs/en/mcp)提供按需声明思路。[Hermes 的分段执行](https://github.com/NousResearch/hermes-agent/blob/de69cdd79603bfeebed126d87c546e09e6011066/run_agent.py#L1365-L1389)和 [DeepSeek Harness 的工具同步](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/mcp/mcp-client/src/tools.ts#L163-L258)分别用于比对调度和目录生命周期。当前由模型提出结构化的一批操作，后端执行并汇总。任意程序的沙箱执行属于后续研究，不开放脚本执行权限。
+
 ### 受控回放
 
 在仓库根目录运行下列命令。使用 Java 21、现有前端依赖、Playwright Chromium 和本机 PostgreSQL。后端回放只使用 `linkmind_demo` 的一次性 schema，运行本地合成模型、授权服务、MCP 和工单 API，结束后清理。浏览器回放拦截 API。目录脚本测试使用内存分页样本。
@@ -237,7 +302,11 @@ node scripts/replay-connectors.mjs
 
 **受控规模记录。** 目录加载测试使用 1,000 个条目，分页同步测试使用 1,002 个条目。后端另用 50 个模拟账号、每个 30 个同名工具做对照。普通对话的工具定义保持一致，针对单个账号搜索只返回有界结果，未向无关服务发出请求。这些测试没有测量真实模型选用准确率、首字延时和成本。
 
+**本轮性能记录。** 2026-12-12 在本机隔离 schema 运行十项模拟读取，包含九个动态函数调用和一个通用调用，峰值并发 4。目录首次执行时模拟一次 503 并恢复，业务读取另有一项返回 503，未自动重发，另外九项按原序交付。该轮约 1.2 秒，使用合成模型和回环服务。另用临时视图对原历史样本执行五次可见消息统计，每次 28 条，约 61～84 毫秒。新旧历史操作有效性差异为零。尚未达到 50 毫秒目标，真实邮箱耗时和模型缓存命中率待验收。
+
 ## 变更记录
+
+- 2026-12-12　补充按需动态函数、自动读取并发、目录缓存、部分失败与性能验收。
 
 - 2026-12-12　补充当前代码入口、目录同步、授权配置、受控回放与实测边界。
 

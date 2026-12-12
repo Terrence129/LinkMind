@@ -91,11 +91,21 @@ LinkMind/
 
 - 本机快捷入口由 `GET /api/session/options` 告知页面，点击后通过 `POST /api/session/local` 建立固定 `local` 身份的会话。默认仅在回环配置且未设密码时开启。后端校验写请求来源、回环监听和代理转发的连接来源。回放身份继续分别用密码登录。
 
+## 连接器执行与历史校验
+
+[运行时调度](demo/02-agent-runtime.md#按当轮输入调度工具)只接收提供方绑定的工具、执行约束和批处理器。服务端按连接版本构建有界索引和动态声明，连接器负责账号级限流及派发时的再次校验。静态协议配置、服务授权和单次动作确认分别管理。[工具调用与性能验收](demo/04-connector.md#工具调用与性能验收)列出配置、回放方法和观测口径。
+
+[V63](../backend/src/main/resources/db/migration/V63__point_check_connector_context.sql)保留原有证据、适用时间和撤销规则。在同一条 SQL 的快照内按引用收集需要验证的修订和来源，复用相同证据的核验结果。包含共享授权、时效或特殊材料的操作继续使用原判定函数。跨语句不缓存可见性结论。更新记忆证据规则时，需要同步核对批量路径和单项路径，尤其要覆盖更正来源撤销、日期选项、过期及 Worker 受众。
+
 # 两家模型并行接入与切换
 
 **并行接入，不是并行执行。** 每轮明确只选一家模型，记下提供方、模型 ID、用量和耗时。切换默认从下一轮生效；新模型读取同一份产品维护的对话与记忆，不拿另一家的 response ID 或内部推理字段接续。一次工具往返期间固定提供方；首版不自动跨厂商接管失败轮次，尤其不能在群回复状态不明时重跑。
 
 OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-calling)，DeepSeek 走 [DeepSeek Chat](https://api-docs.deepseek.com/guides/tool_calls/)。两家适配器保留 HTTP/SSE 路径。受支持的 OpenAI 官方路由默认使用 Responses WebSocket 进行原生改向，连接未建立即回到 HTTP/SSE。启用单轮费用限额时沿用 HTTP/SSE，确保收到本次用量再开始下一次调用。适配器解析原生工具和推理格式，由 Java 轮次执行器控制回填和派发。Spring AI 仍可按字段保真与版本兼容性独立评估。常规对话页提供账号官方目录返回的全部 GPT‑6 及以后型号，以及 DeepSeek Pro 和 Flash。页面注明允许使用的对话内容会发往所选云模型。
+
+模型按需调用 `search_activity`，对照历史请求、当时回复、工具和连接器状态、渠道交付及后续恢复记录。一次正常结束的对话也可能只是说明无法办理。后端不根据措辞标记成败。群内查询限当前群和同一发起人。入口或授权版本变化后，只有当前允许读群历史时才可查回本人先前在群里公开的问答，不带回私聊答复、旧工具回执或旧授权。检索结果限本轮使用，来源随撤回或授权变更失效。
+
+本人明确要求继续多项中断任务时，模型可在查询后逐条调用 `resume_turn`。同一会话锁下用 `resumed_from` 和已有恢复请求表记录来源，复用仍有效的回执，共享读取预算。续接关联只证明接手处理，外部效果和回复交付各看相应回执。[渠道回放](demo/04-channel.md)使用合成消息和可控模型。
 
 普通聊天、私人助手和微信会话通过只读工具 `get_agent_profile` 按主题获取 [Agent 资料](../backend/src/main/resources/agent-profile.md)。固定资料和 PPT 原句由同一份 Markdown 维护。当前章节均标记为公开，Runtime 会同时在工具声明和回执中过滤不可见章节。保留 `owner` 可见范围供后续启用，目前仅授权登录的 Web 本人会话具备该范围。本轮模型及本人微信自动回复开关取自运行时记录。模型按问题转述署名观点或引用原句，默认以 Yaqi 开发的个人 Agent 自我介绍。原始工具回执限本轮使用。
 
@@ -104,6 +114,12 @@ OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-ca
 会话事务裁定停止与完成的先后，按触发页面的已渲染游标截取正文并提交终态。后端通过数据库租约识别执行者失联，排队轮次仍可领取，运行中的失联轮次保留已保存进展。用户主动恢复使用原轮关联和唯一约束。已派发但缺回执的操作继续受原记录约束。短期 SSE 事件和权威正文分别保存，游标落在清理水位前时重读快照。默认通过 50 毫秒或 256 UTF‑8 字节合并后续分片，定期删除处于关闭状态。
 
 每次模型请求在当前授权、目标模型容量及当轮预算内组装。早期已闭合的对话可以生成有来源的会话摘要，近期原文和在途工具往返保持完整。摘要无工具权限，单独记录调用和费用，发布和派发时复核来源。原文回查工具只在用了摘要的请求中声明，访问范围限于本轮摘要的有效原文。正文与可用回执继续由对话表和操作表提供。上下文按提供方路由载荷估算 token，提供方实际超窗另走有界重组。详见[上下文组装与压缩](demo/02-agent-runtime.md#长历史和模型切换)。
+
+### 一次性读取和跨应用续办
+
+[V64](../backend/src/main/resources/db/migration/V64__history_work.sql) 在已有委托上附加一个授权窗口。范围位于 `channel_history_work`，批次、游标、工具操作引用和累计笔记位于 `channel_history_batch`。只允许一个未提交批次。失效检查沿原始本人入口、连接版本、来源变更和默认地址版本回查，审批和实际派发共用检查。读取和保存分别见 [ArchiveTools](../backend/src/main/java/com/linkmind/channel/archive/ArchiveTools.java) 与 [WorkService](../backend/src/main/java/com/linkmind/conversation/work/WorkService.java)。
+
+[ConnectorInbox](../backend/src/main/java/com/linkmind/conversation/connector/ConnectorInbox.java) 在原操作的所有权、会话和授权检查后，按会话与轮次读取源执行。公开 Web 查询仍只允许 MAIN 和 CHAT。Worker 的回执进入原事项，重复审批不重复派发。详见[跨应用用例](demo/04-external-interactions.md#一次性跨应用委托)。
 
 ## 持续助手与事项 Worker
 
@@ -183,7 +199,15 @@ V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analy
 
 **普通微信群仍是独立验证门槛。** 腾讯的[公开个人微信插件](https://github.com/Tencent/openclaw-weixin/blob/main/src/channel.ts)声明的是私聊；[普通群支持请求](https://github.com/Tencent/openclaw-weixin/issues/42)不等于可用能力。需要依次证明：独立身份能进既有普通群、能读取允许范围内的群消息、能根据用户授权原群回复、连接可从本机运行。不把企微或模拟群算作通过。LinkMind 已加入本机 Agent WeChat 的接收与发送适配。单聊与受控回放用于接入验证，真实普通群单独验收。
 
-微信按本机用户绑定已核验的 Agent 微信账号，以平台会话 ID 对应独立的 `EXTERNAL` 会话，复用 Runtime 和 token 窗口。会话列表按 Agent WeChat 的好友关系与群目录同步，保存稳定的本地会话 ID，目录同步不投递历史消息。入站去重、入队和游标更新同事务提交。微信使用常规对话的文本回复和工具往返。轮次完整结束后，最终文本进入原会话的发送队列。模型可通过 `decide_reply` 选择私下请示、略过或原生引用和提醒发件人。后端从可信事件确定目的地并在发送前复核当前开关、原消息和好友或群内点名资格。一般微信好友和群会话不进入普通聊天列表。通过本机登录与微信私聊一次性配对后，本人的微信消息进入 Web 使用的同一个 `MAIN` 会话，沿用原有模型工具、记忆、事项和 Worker。每个轮次保留来源，普通回答只回发起该轮的入口。事项的请示和结果复用既有交付记录，以独立幂等键投递给已验证微信。群内真实点名登记为该群的协作来源，可由现有 Dreaming 处理。回复时复用记忆查找工具，实际账号和微信群确定受众，返回已授权给该群的字段。发送前复核使用过的记忆授权。
+**入口的默认推理强度。** 对配置槽位的模型，`LINKMIND_MODEL_DEFAULT_EFFORT` 与 `LINKMIND_ALT_MODEL_DEFAULT_EFFORT` 可为未显式选择强度的轮次提供经校验的默认值，留空保持原行为。回放按槽位设置强度，验收时核对实际轮次配置。
+
+**群内本人指令。** [V62](../backend/src/main/resources/db/migration/V62__channel_owner_identity.sql) 分开连接内主体与私聊地址。[V66](../backend/src/main/resources/db/migration/V66__owner_reply_origin.sql) 用 `channel_owner_origin` 关联执行轮次和不可替换的入站事件。[ChannelInbox](../backend/src/main/java/com/linkmind/channel/ChannelInbox.java) 核对配对、作者、真实点名、本群开关与接待资格后，在同一事务内记录观察事件和 MAIN 执行。普通参与者沿用 EXTERNAL。旧 PRIVATE 记录维持原投递地址。
+
+[ChannelContext](../backend/src/main/java/com/linkmind/conversation/channel/ChannelContext.java) 提供本轮受众和格式。会话历史按群与授权版本过滤。主答复写回原事件，连接器后续答复和 Worker 通知复用 `channel_work_notice`。发送前复查来源、原话、作者、目标和授权，原群失效时停止。适配器通过 [ChannelText](../backend/src/main/java/com/linkmind/channel/ChannelText.java) 声明显示能力。纯文本渠道交付生成稿时展开 Markdown，逐字发送不经排版。见[原群回复与撤销](demo/04-channel.md#我在群里交代私事时会怎样)。
+
+[V65](../backend/src/main/resources/db/migration/V65__model_recovery.sql) 将一次决策与每次请求的计量分开。`conversation_model_call` 保存决策序号、前一次请求、等待时间及受限故障元数据。模型错误原文不入库。[恢复策略](../backend/src/main/java/com/linkmind/agent/RecoveryPolicy.java) 与时间、费用和工具效果共同约束重试。等待期间不持有数据库事务，停止或改向可中断。续办沿用既有唯一后继和有效证据检查。详见[模型中断](demo/02-agent-runtime.md#模型调用中断时怎样继续)。
+
+微信按本机用户绑定已核验的 Agent 微信账号，以平台会话 ID 对应独立的 `EXTERNAL` 会话，复用 Runtime 和 token 窗口。会话列表按 Agent WeChat 的好友关系与群目录同步，保存稳定的本地会话 ID，目录同步不投递历史消息。入站去重、入队和游标更新同事务提交。微信使用常规对话的文本回复和工具往返。普通回复轮次完整结束后，最终文本进入原会话的发送队列。模型可通过 `decide_reply` 选择私下请示、略过或原生引用和提醒发件人。后端从可信事件确定目的地并在发送前复核当前开关、原消息和好友或群内点名资格。一般微信好友和群会话不进入普通聊天列表。通过本机登录与微信私聊一次性配对后，本人的微信私聊消息进入 Web 使用的同一个 `MAIN` 会话，沿用原有模型工具、记忆、事项和 Worker。每个轮次保留来源，普通回答只回发起该轮的入口。事项的请示和结果复用既有交付记录，以独立幂等键投递给已验证微信。群内真实点名登记为该群的协作来源，可由现有 Dreaming 处理。回复时复用记忆查找工具，实际账号和微信群确定受众，返回已授权给该群的字段。发送前复核使用过的记忆授权。
 
 发送先将待发动作标为已派发，使用入站记录的 UUID 作为 Agent WeChat 幂等键。关闭开关或修改回复范围会撤回尚未派发的回复。派发后按原幂等键查回执，不因超时重复发起。未知结果保留为未知。续读游标过期时关闭自动回复，由用户重新开启后继续接收新消息。[操作和验收](demo/04-channel.md#本机启动和回复)
 
