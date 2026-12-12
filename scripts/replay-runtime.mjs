@@ -238,6 +238,10 @@ async function stopBetweenTools() {
 
 async function streamCleanup() {
     const chat = process.env.LINKMIND_EVENT_CLEANUP_SCOPE;
+    // Migrations are lazy. A healthy HTTP server alone does not imply a ready database.
+    await read(await page.request.get(web + '/api/conversations'));
+    assert.match(chat, /^[a-f0-9-]{36}$/);
+    query(`INSERT INTO conversation (id, owner_id, entry, title) VALUES ('${chat}', 'replay-a', 'CHAT', '流式清理验收')`);
     await page.goto(`${web}/?chat=${chat}`);
     await page.getByRole('heading', {name: '流式清理验收'}).waitFor();
     const first = '可见首段';
@@ -315,7 +319,9 @@ async function compact() {
     await setupRuntime(models[0], true);
     if (!live) {
         const summary = `${decision}\nSource: S1`;
-        await plan(models[0], [chunk(summary), stop(summary)]);
+        // Reading the source can itself cross the compaction threshold on the continuation.
+        for (let n=0; n<2; n++) await fixtureControl({action:'match',model:models[0].model,
+            include:['Summarize the supplied earlier conversation',quote],actions:[chunk(summary),stop(summary)]});
         const output = [{type: 'function_call', call_id: 'quote-source', name: 'read_conversation_source',
             arguments: JSON.stringify({messageId: 'S1'}), status: 'completed'}];
         await plan(models[0], [{event: {type: 'response.completed', response: {status: 'completed', output,
@@ -429,12 +435,15 @@ async function failureScenarios() {
         await plan(models[0], [chunk('收到'), stop('收到')]);
         assert.equal((await terminal((await send(fillers[n])).turnId)).turn.state, 'COMPLETED');
     }
-    await setupRuntime(models[0], true);
+    // Keep at least one full turn available to summarize when tool declarations grow.
+    await setupRuntime(models[0], true, {retainPercent: 5});
     const budget = (await settings(models[0])).budget;
     await settings(models[0], {budget: {...budget, costUsd: 0.01}});
     await plan(models[0], [chunk('预算总结'), stop('预算总结', {input_tokens: 150, output_tokens: 15})]);
     const accounted = await send(`预算回放 ${tag} ${fillers[3]}`);
-    assert.equal((await terminal(accounted.turnId)).turn.reason, 'TURN_COST_LIMIT');
+    const accountedTurn=(await terminal(accounted.turnId)).turn;
+    assert.equal(accountedTurn.reason, 'TURN_COST_LIMIT', JSON.stringify({model:accountedTurn.model,
+        calls:query("SELECT purpose,estimated_input_tokens,estimated_cost FROM conversation_model_call WHERE turn_id='"+accounted.turnId+"'")}));
     assert.deepEqual(savedCalls(accounted.turnId), ['SUMMARY']);
     assert(Number(query(`SELECT estimated_cost FROM conversation_model_call WHERE turn_id='${accounted.turnId}'`)) > 0.01);
     await settings(models[0], {resetBudget: true});
@@ -600,6 +609,9 @@ try {
         await compact();
     } else if (!live && process.env.LINKMIND_REPLAY_CASE === 'recovery') {
         await crashRecovery();
+    } else if (process.env.LINKMIND_REPLAY_CASE === 'compact') {
+        await compact();
+        await failureScenarios();
     } else if (measuring) {
         await streamCleanup();
     } else {

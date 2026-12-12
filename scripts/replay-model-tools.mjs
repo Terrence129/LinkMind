@@ -135,7 +135,7 @@ function withStoredMemoryEvidence(row) {
 async function terminal(id) {
     const result = await until(async () => {
         const row = await turn(id);
-        const finished = ['COMPLETED', 'FAILED', 'CANCELLED'].includes(row.turn.state) || (qualityMode && row.turn.state === 'INTERRUPTED');
+        const finished = ['COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED'].includes(row.turn.state);
         return finished && row;
     }, `Turn ${id} did not finish`, (memoryMode || qualityMode) ? (live ? 1_860_000 : 65_000) : undefined);
     const scenario = process.env.LINKMIND_REPLAY_CASE;
@@ -380,10 +380,11 @@ async function errorsAndDedup() {
         assert.deepEqual(outputFor(denied).map(output => payload(output).status), ['SKIPPED', 'SKIPPED']);
 
         const limited = `[${tag}-rate-${model.provider}] 模型限流回放。`;
-        await plan(model, [{http_status: 429}]);
+        for (let attempt = 0; attempt < 3; attempt++) await plan(model, [{http_status: 429}]);
         row = await terminal((await send(limited)).receipt.turnId);
         assert.equal(row.turn.reason, 'MODEL_RATE_LIMIT');
-        assert.deepEqual((await allRequests()).filter(request => hasText(request, limited)).map(request => request.model), [model.model]);
+        assert.equal(row.turn.state, 'INTERRUPTED');
+        assert.deepEqual((await allRequests()).filter(request => hasText(request, limited)).map(request => request.model), Array(3).fill(model.model));
     }
     console.log('PASS both protocol parsers rejected truncated batches and conflicts, paired batches and deduplicated equal calls');
 }

@@ -340,12 +340,13 @@ async function main() {
     for (const [name, actions, reason, notice, preserved] of failures) {
         await createChat(page);
         const input = `回放 ${run} · ${name}`;
-        await plan(alpha, actions);
+        const attempts = reason === 'EMPTY_RESPONSE' ? 3 : 1;
+        for (let i = 0; i < attempts; i++) await plan(alpha, actions);
         const receipt = await send(page, input);
         await page.getByText(notice, {exact: true}).waitFor({timeout: 28_000});
         if (preserved) await reply(page, preserved).waitFor();
         assert.equal((await turn(page.request, receipt.turnId)).turn.reason, reason);
-        assert.equal((await callsFor(input)).length, 1);
+        assert.equal((await callsFor(input)).length, attempts);
     }
     await release(`${run}-timeout`);
     const authenticated = await json(await page.request.get(web + '/api/session'));

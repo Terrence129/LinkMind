@@ -18,7 +18,35 @@ try {
         await page.getByLabel('密码').fill(NOTICE_PASSWORD);
         await page.getByRole('button', {name: '登录', exact: true}).click();
         await page.getByLabel('消息', {exact:true}).waitFor();
-        if (NOTICE_ID === 'settings') {
+        if (NOTICE_ID === 'delivery') {
+            await page.getByRole('button',{name:'会话列表',exact:true}).click();
+            await page.getByRole('button',{name:'设置',exact:true}).first().click();
+            await page.getByRole('combobox',{name:'设置栏目'}).selectOption('connections');
+            await page.getByText('默认收件邮箱',{exact:true}).click();
+            await page.getByLabel('收件邮箱',{exact:true}).fill('owner@example.invalid');
+            await page.getByRole('button',{name:'保存收件偏好'}).click();
+            await page.getByText('已保存收件偏好。',{exact:true}).waitFor();
+            await page.getByText('默认收件邮箱 · 已设置',{exact:true}).waitFor();
+            assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+            console.log('Passed owner delivery preference on narrow screen');
+        } else if (NOTICE_ID === 'owner') {
+            await page.getByRole('button',{name:'会话列表',exact:true}).click();
+            await page.getByRole('button', {name:'设置', exact:true}).first().click();
+            await page.getByRole('combobox',{name:'设置栏目'}).selectOption('connections');
+            await page.getByText('已验证本人 · friend', {exact:true}).waitFor();
+            const select = page.getByLabel('微信会话', {exact:true});
+            const name = '本人 @ 助手时直接在本群回复';
+            await select.selectOption({label:'群聊 · group-a'});
+            const grant = page.getByRole('switch', {name, exact:true});
+            assert.equal(await grant.getAttribute('aria-checked'), 'false');
+            await grant.click();
+            await page.getByRole('switch',{name,checked:true}).waitFor();
+            assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+            await page.setViewportSize({width:1280,height:860});
+            await select.selectOption({label:'群聊 · group-b'});
+            assert.equal(await grant.getAttribute('aria-checked'), 'false');
+            console.log('Passed verified owner display and per-group control on narrow and desktop screens');
+        } else if (NOTICE_ID === 'settings') {
             await page.setViewportSize({width: 1280, height: 860});
             await page.getByRole('button', {name:'设置', exact:true}).first().click();
             await page.getByRole('button', {name:'应用连接', exact:true}).click();

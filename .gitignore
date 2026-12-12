@@ -12,3 +12,5 @@ dist/
 target/
 
 .memory-models/
+
+__pycache__/

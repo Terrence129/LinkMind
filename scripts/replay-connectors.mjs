@@ -81,6 +81,11 @@ async function review(viewport, colorScheme) {
                 state.history[0].status = 'CHECKED';
                 return ok({});
             }
+            if (path === '/api/connectors/requests/r2/approve' && !fields.confirmationId) {
+                const confirmation = {id:'prompt-id',question:'仅本次允许？',message:'核对收件人 <img src="invalid"> ' + 'a'.repeat(180)};
+                state.requests[0].confirmation = confirmation;
+                return ok({confirmation});
+            }
             if (path === '/api/connectors/requests/r2/approve' || path === '/api/connectors/requests/r3/use') {
                 state.requests = [];
                 return ok({});
@@ -146,6 +151,13 @@ async function review(viewport, colorScheme) {
     await page.getByText(/单据长/).waitFor();
     await noOverflow();
     await button('确认本次操作').click();
+    await button('仅允许本次').waitFor();
+    assert.equal(await page.locator('.cx-confirmation img').count(),0);
+    assert(await page.locator('.cx-confirmation h3').evaluate(el=>el===document.activeElement));
+    assert.equal(posts.length,3);
+    await noOverflow();
+    await button('仅允许本次').click();
+    assert.deepEqual(posts[3],{path:'/api/connectors/requests/r2/approve',fields:{confirmationId:'prompt-id'}});
     await page.getByRole('dialog').waitFor({state:'hidden'});
     assert.equal(posts[2].path, '/api/connectors/requests/r2/approve');
     if (await button('会话列表').isVisible()) await button('会话列表').click();
@@ -200,10 +212,10 @@ async function review(viewport, colorScheme) {
     await button('取消').click();
     await manage.click();
     await button('断开连接').click();
-    assert.equal(posts.length,4);
+    assert.equal(posts.length,5);
     await button('确认断开').click();
     await page.getByText('已断开连接。').waitFor();
-    assert.equal(posts.length,5);
+    assert.equal(posts.length,6);
     await button('添加应用').click();
     await button('连接 项目工具').click();
     await page.getByLabel('账号或工作区备注').fill('另一个账号');
@@ -216,7 +228,7 @@ async function review(viewport, colorScheme) {
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await page.getByText('待核对权限', {exact:true}).waitFor();
     assert.equal(await launch.count(),0);
-    assert.equal(posts.length,6);
+    assert.equal(posts.length,7);
     const probe = page.getByText('验证只读接口', {exact:true});
     assert.equal(await probe.count(),0);
     Object.assign(state.connections[0], {kind:'OPENAPI',version:4,auth:'TOKEN'});
@@ -227,7 +239,7 @@ async function review(viewport, colorScheme) {
     await params.fill('[12]');
     await button('仅验证一次').click();
     await page.getByText(/参数须为 JSON 对象/).waitFor();
-    assert.equal(posts.length,6);
+    assert.equal(posts.length,7);
     await params.fill('{"key":0}');
     await button('仅验证一次').click();
     await page.getByRole('alert').filter({hasText:/服务拒绝访问/}).waitFor();
@@ -235,8 +247,8 @@ async function review(viewport, colorScheme) {
     await button('仅验证一次').click();
     await page.getByText(/受控样例/).waitFor();
     await noOverflow();
-    assert.equal(posts.length,8);
-    assert.deepEqual(posts[7], {path:'/api/connectors/oauth/probe',fields:{version:4,tool:'lookup',arguments:{key:12}}});
+    assert.equal(posts.length,9);
+    assert.deepEqual(posts[8], {path:'/api/connectors/oauth/probe',fields:{version:4,tool:'lookup',arguments:{key:12}}});
     assert.equal(await page.getByRole('checkbox',{name:/lookup/}).isChecked(),false);
     await params.fill('{"key":404}');
     await button('仅验证一次').click();
@@ -257,17 +269,17 @@ async function review(viewport, colorScheme) {
     await button('我已核对外部记录').click();
     await page.getByText(/不证明原操作成功，也不会重发/).waitFor();
     await button('取消').click();
-    assert.equal(posts.length,9);
+    assert.equal(posts.length,10);
     await button('我已核对外部记录').click();
     await button('确认已核对').click();
     await page.getByText(/本人已核对/).waitFor();
-    assert.deepEqual(posts[9], {path:'/api/connectors/requests/unknown1/acknowledge',fields:{}});
+    assert.deepEqual(posts[10], {path:'/api/connectors/requests/unknown1/acknowledge',fields:{}});
     assert.equal(await button('我已核对外部记录').count(),0);
     await manage.click();
     await page.getByRole('dialog').getByRole('button',{name:'查看请求'}).click();
     await button('使用此连接继续').click();
     await page.getByText('已处理应用请求。').waitFor();
-    assert.deepEqual(posts[10], {path:'/api/connectors/requests/r3/use',fields:{connectionId:'oauth',version:6}});
+    assert.deepEqual(posts[11], {path:'/api/connectors/requests/r3/use',fields:{connectionId:'oauth',version:6}});
     // A long account label may be abbreviated in the list, but must be readable before changing access.
     const longAccount = 'team'.repeat(40);
     state.connections[0].account = longAccount;
@@ -276,7 +288,7 @@ async function review(viewport, colorScheme) {
     await account.click();
     assert(await account.locator('.svc-detail').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     await noOverflow();
-    assert.equal(posts.length,11);
+    assert.equal(posts.length,12);
     assert.deepEqual(errors,[]);
     await page.close();
     console.log('Passed connector UI on ' + viewport.width + 'px in ' + colorScheme);

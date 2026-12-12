@@ -20,12 +20,75 @@ worker_steps=[]
 turns=[]
 received=[]
 sent=[]
+approvals=[]
+executed=[]
+metrics={'list':0,'discover':0,'active':0,'peak':0,'calls':[]}
+lock=threading.Lock()
+def stateless(handler, rpc):
+    assert handler.headers['MCP-Protocol-Version']=='2026-07-28'
+    assert handler.headers['MCP-Session-Id'] is None
+    method,params=rpc['method'],rpc['params']
+    def respond(result):
+        handler.reply(payload(dict(jsonrpc='2.0',id=rpc['id'],result=result)))
+    assert handler.headers['Mcp-Method']==method
+    assert handler.headers['Mcp-Name']==(params['name'] if method=='tools/call' else None)
+    meta=params['_meta']
+    assert meta['io.modelcontextprotocol/protocolVersion']=='2026-07-28'
+    assert meta['io.modelcontextprotocol/clientCapabilities']['elicitation']=={'form':{}}
+    if handler.path=='/many':
+        if method=='server/discover':
+            metrics['discover']+=1
+            if metrics['discover']==2: return handler.send_error(503)
+            time.sleep(.12)
+            return respond(dict(ttlMs=30000,cacheScope='private'))
+        if method=='tools/list':
+            metrics['list']+=1
+            return respond(dict(ttlMs=30000,cacheScope='private',tools=[
+                dict(name='item_'+str(i),description='Look up item',annotations=dict(readOnlyHint=True),
+                     inputSchema=dict(type='object',properties={'item':{'type':'integer'}},required=['item']))
+                for i in range(6)]))
+        assert method=='tools/call' and params['name']=='item_2'
+        item=params['arguments']['item']
+        with lock:
+            metrics['active']+=1
+            metrics['peak']=max(metrics['peak'],metrics['active'])
+            metrics['calls'].append(item)
+        try:
+            time.sleep(.15 if item%2 else .08)
+            if item==3: return handler.send_error(503)
+            return respond(dict(content=[dict(type='text',text='result-'+str(item))]))
+        finally:
+            with lock: metrics['active']-=1
+    if method=='server/discover':
+        return respond({'_meta':{}})
+    if method=='tools/list':
+        return respond(dict(tools=[dict(name='submit',description='Create a local fixture',
+            inputSchema=dict(type='object',properties={'case':{'type':'integer'}},required=['case']))]))
+    assert method=='tools/call' and params['name']=='submit'
+    if 'inputResponses' in params:
+        assert params['inputResponses']=={'approval_choice':{'action':'accept','content':{'approval_choice':'ALLOW_ONCE'}}}
+        assert (params['requestState'],params['arguments'])==approvals[-1]
+        if len(approvals)>3:
+            executed.append(params['arguments'])
+            return respond(dict(resultType='complete',content=[dict(type='text',text='approved-123')]))
+    state='opaque-binding:'+uid()
+    approvals.append((state,params['arguments']))
+    schema={'type':'object','required':['approval_choice'],'properties':{'approval_choice':{
+        'type':'string','title':'Allow fixture?', 'enum':['ALLOW_ONCE','ALLOW_TOOL_ALWAYS','DENY_ONCE']}}}
+    return respond(dict(resultType='input_required',requestState=state,inputRequests={
+        'approval_choice':dict(method='elicitation/create',params=dict(mode='form',message='Private confirmation preview',requestedSchema=schema))}))
+
 def model(request):
     received.append(request)
     worker=any(t['function']['name']=='connector_watch' for t in request.get('tools',[]))
     sequence=worker_steps if worker else turns
     step=sequence.pop(0) if sequence else '完成'
-    if isinstance(step,tuple):
+    if callable(step): step=step(request)
+    if isinstance(step,list):
+        delta={'tool_calls':[{'index':i,'type':'function','id':uid(),'function':{'name':name,'arguments':json.dumps(args)}}
+                             for i,(name,args) in enumerate(step)]}
+        why='tool_calls'
+    elif isinstance(step,tuple):
         name,args=step
         delta={'tool_calls':[{'index':0,'type':'function','id':uid(),'function':{'name':name,'arguments':json.dumps(args)}}]}
         why='tool_calls'
@@ -54,6 +117,7 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         if helper.handle(self): return
         data=json.loads(self.rfile.read(int(self.headers['Content-Length'])) or '{}')
+        if self.path in ('/stateless','/many'): return stateless(self,data)
         if self.path=='/model':
             return self.reply(model(data),'text/event-stream')
         if self.path=='/lost':
@@ -86,6 +150,7 @@ def test():
     helper.check(api,fixture,url)
     path='connectors'
     assert api(path+'/catalog?query=linear')['apps']
+    assert api(path+'/catalog?query=Gmail')['apps'][0]['endpoint']=='https://gmailmcp.googleapis.com/mcp/v1'
     conversation=api('conversations/main',{})['id']
     history='conversations/'+conversation
     def submit(text,*steps):
@@ -111,6 +176,45 @@ def test():
         except AssertionError as e:
             assert e.args[0][1] in (400,403,404,409)
         else: raise AssertionError('Stale/foreign action accepted')
+    mailbox=api(path+'/connect',dict(name='审批测试',account='fixture',endpoint=fixture+'/stateless',auth='NONE'))['connection']
+    base=path+'/'+mailbox['id']+'/'
+    mailbox=api(base+'activate',dict(version=mailbox['version'],allowed=['submit'],automatic=[]))['connection']
+    for n in [1,2,3]:
+        args=dict(id=mailbox['id']+':'+str(mailbox['version'])+':0',reason='测试逐次审批',arguments=json.dumps({'case':n}))
+        submit('逐次确认 '+str(n),('connector_call',args),'待确认')
+        rid=pending('CALL')
+        decision=path+'/requests/'+rid
+        prompt=api(decision+'/approve',{})['confirmation']
+        assert prompt['question']=='Allow fixture?' and prompt['message']=='Private confirmation preview'
+        assert pending('CALL')==rid and not executed and len(approvals)==n
+        assert approvals[-1][0] not in json.dumps([api(path),api(path+'/requests'),api(path+'/activity')])
+        response={'confirmationId':prompt['id']}
+        blocked(decision+'/approve',{})
+        blocked(decision+'/approve',{'confirmationId':uid()})
+        blocked(decision+'/approve',response,1)
+        if n==1:
+            api(decision+'/cancel',{})
+            blocked(decision+'/approve',response)
+        elif n==2:
+            submit('不做了','已停止')
+            blocked(decision+'/approve',response)
+        else:
+            restart()
+            sign_in()
+            assert api(path+'/requests')[0]['confirmation']==prompt
+            followup=api(decision+'/approve',response)['confirmation']
+            assert followup['id']!=prompt['id'] and not executed
+            blocked(decision+'/approve',response)
+            response={'confirmationId':followup['id']}
+            turns.extend([('connector_describe',dict(id=rid)),'已收到'])
+            api(decision+'/approve',response)
+            api(decision+'/approve',response)
+            resumed(rid)
+            assert executed==[{'case':3}] and 'approved-123' in json.dumps(received[-1])
+    assert 'Private confirmation preview' not in json.dumps(received)
+    assert 'opaque-binding:' not in json.dumps(received)
+    api(base+'disconnect',dict(version=mailbox['version']))
+    print('PASS: stateless MCP, separate owner confirmation, cancellation, changed instructions, restart, duplicate decisions, redaction')
     spec=json.dumps({'openapi':'3.1.0','paths':{'/lost':{'post':{'operationId':'submitOnce'}},'/items':{'get':{'operationId':'lookup','parameters':[dict(name='case',schema=dict(type='string'),**{'in':'query'})]},'post':{'operationId':'create'}}}})
     proposal=dict(name='工单',endpoint=fixture,spec=spec,appId='',reason='查重后建单')
     submit('查重后建单',('connector_request',proposal),'等待授权')
@@ -148,7 +252,10 @@ def test():
         return ('connector_call',dict(id=key(name),arguments='{}',reason='核对团队工单'))
     submit('查工单',('connector_search',dict(query='lookup',offset=0)),('connector_describe',dict(id=key('lookup'))),call('lookup'),'查到一个')
     assert sent==['GET'] and 'existing-1' in json.dumps(received[-1]),(sent,api(path+'/activity'),api(history+'/messages')['tools'])
-    submit('提交',call('create'),call('create'),'等待确认')
+    def propose_native_write(request):
+        native=next(t['function']['name'] for t in request['tools'] if t['function']['name'].startswith('connector_op_create_'))
+        return native,dict(arguments={},reason='确认创建')
+    submit('提交',propose_native_write,call('create'),'等待确认')
     op=pending('CALL')
     assert sent==['GET']
     approve=path+'/requests/'+op+'/approve'
@@ -239,6 +346,31 @@ def test():
     assert sent==['GET','POST','GET','DROPPED','GET']
     assert 'marker-77' not in json.dumps(received[-1])
     assert not api(path,which=1)['connections']
+    # A large-enough catalog starts deferred. The model selects the loaded function,
+    # alongside an older client using the generic wrapper. A failed read must not lose siblings.
+    row=api(path+'/connect',dict(name='Batch',account='team',endpoint=fixture+'/many',auth='NONE'))['connection']
+    group=path+'/'+row['id']+'/'
+    allowed=['item_'+str(i) for i in range(6)]
+    row=api(group+'activate',dict(version=row['version'],allowed=allowed,automatic=allowed))['connection']
+    selected=[]
+    def reads(request):
+        names=[t['function']['name'] for t in request['tools']]
+        native=next(n for n in names if n.startswith('connector_op_item_2_'))
+        selected.append(native)
+        result=[(native,dict(reason='fixture',arguments={'item':i})) for i in range(9)]
+        result.append(('connector_call',dict(id=row['id']+':'+str(row['version'])+':2',reason='fixture',arguments='{"item":9}')))
+        return result
+    start=time.monotonic()
+    submit('并发检查',('connector_search',dict(query='item_2',offset=0)),reads,'已汇总')
+    assert sorted(metrics['calls'])==list(range(10)) and 1<metrics['peak']<=4,metrics
+    assert metrics['list']==2 and metrics['discover']==3,metrics
+    reply=json.dumps(received[-1]['messages'])
+    assert 'FAILED' in reply and all('result-'+str(i) in reply for i in range(10) if i!=3)
+    assert reply.index('result-1')<reply.index('result-2')
+    print('PASS: native and generic reads, single discovery retry, ordered partial success',metrics,'seconds',round(time.monotonic()-start,2))
+    api(group+'pause',dict(version=row['version']))
+    submit('已撤销绑定',(selected[0],dict(reason='fixture',arguments={'item':99})),'无权限')
+    assert 99 not in metrics['calls'] and selected[0] not in json.dumps(received[-1]['tools'])
     # 50 accounts with identically named operations. Only local descriptions are involved.
     before=list(sent)
     submit('小目录普通对话','收到')
@@ -287,7 +419,7 @@ if __name__=='__main__':
         try:
             env['LINKMIND_CONNECTOR_KEY_FILE']=temp+'/test.key'
             def start():
-                return subprocess.Popen(['java','-jar',str(jar),'--linkmind.connectors.replay-origin='+fixture],cwd=temp,env=env,stdout=log,stderr=log)
+                return subprocess.Popen(['java','-jar',str(jar),'--linkmind.connectors.replay-origin='+fixture, '--linkmind.connectors.stateless-mcp='+fixture+'/stateless,'+fixture+'/many','--linkmind.connectors.parallel-read-endpoints='+fixture+'/many'],cwd=temp,env=env,stdout=log,stderr=log)
             def restart():
                 global child
                 child.terminate()

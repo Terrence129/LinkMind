@@ -258,11 +258,6 @@ for pid in $pids; do
         exit 1
     fi
 done
-if [ "$mode" = --runtime ]; then
-    PGPASSWORD="${LINKMIND_DB_PASSWORD:-}" psql -X -w -h 127.0.0.1 -p "${LINKMIND_DB_PORT:-5432}" \
-        -U "${LINKMIND_DB_USER:-$(id -un)}" -d linkmind_demo -v ON_ERROR_STOP=1 \
-        -c "INSERT INTO conversation (id, owner_id, entry, title) VALUES ('$LINKMIND_EVENT_CLEANUP_SCOPE', 'replay-a', 'CHAT', '流式清理验收')" > "$logs/cleanup-scope.log" 2>&1
-fi
 case "$mode" in
     --runtime|--compact-live) node scripts/replay-runtime.mjs "$mode" ;;
     --inflight|--inflight-live) node scripts/replay-inflight.mjs "$mode" ;;
