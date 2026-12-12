@@ -79,7 +79,7 @@ personal-agent/
 
 OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-calling)，DeepSeek 走 [DeepSeek Chat](https://api-docs.deepseek.com/guides/tool_calls/)。两家适配器保留 HTTP/SSE 路径。受支持的 OpenAI 官方路由默认使用 Responses WebSocket 进行原生改向，连接未建立即回到 HTTP/SSE。启用单轮费用限额时沿用 HTTP/SSE，确保收到本次用量再开始下一次调用。适配器解析原生工具和推理格式，由 Java 轮次执行器控制回填和派发。Spring AI 仍可按字段保真与版本兼容性独立评估。常规对话页提供账号官方目录返回的全部 GPT‑6 及以后型号，以及 DeepSeek Pro 和 Flash。页面注明允许使用的对话内容会发往所选云模型。
 
-普通聊天、私人助手和微信会话可按需调用同一个只读工具 `get_agent_profile`。Runtime 返回身份、技术与能力事实，以及本轮选定的供应商和模型。工具还单独返回署名 Yaqi 的设计观点和行业假设。用户问及设计初衷时，模型可按需转述。回答当前能力时依据能力事实。模型按用户问题组织表述，默认以 Yaqi 开发的个人 Agent 自我介绍。原始工具回执只用于本轮，后续可以沿用对话中已介绍的信息。[产品愿景](product-decisions.md#产品愿景与范围) · [记忆实现](demo/01-memory-implementation.md#同一用户下的多段召回与无解题) · [微信验收](demo/04-external-interactions.md#单聊与本地回放验收)
+普通聊天、私人助手和微信会话通过只读工具 `get_agent_profile` 按主题获取 [Agent 资料](../backend/src/main/resources/agent-profile.md)。固定资料和 PPT 原句由同一份 Markdown 维护。当前章节均标记为公开，Runtime 会同时在工具声明和回执中过滤不可见章节。保留 `owner` 可见范围供后续启用，目前仅授权登录的 Web 本人会话具备该范围。本轮模型及本人微信自动回复开关取自运行时记录。模型按问题转述署名观点或引用原句，默认以 Yaqi 开发的个人 Agent 自我介绍。原始工具回执限本轮使用。
 
 ## 停止、恢复和长历史
 
@@ -137,6 +137,8 @@ V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analy
 评审中仍待确认：PostgreSQL 具体版本、MyBatis 变体与前端框架。双模型继续按下一轮切换、无自动跨供应商重跑来设计。记忆同时用手写样例和自然对话回放验收，导入格式按实际来源确定。普通微信群的接入仍需独立验证。
 
 # 变更记录
+
+**2026-12-11** 将固定 Agent 资料迁到单份 Markdown，沿用自述工具按主题返回公开资料，并预留后端受众筛选。
 
 **2026-12-11** 自述工具新增署名 Yaqi 的设计观点和行业假设，并同步微信单聊适配层实测与 Agent 端到端验收状态。
 

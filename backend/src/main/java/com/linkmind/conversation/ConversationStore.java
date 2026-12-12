@@ -43,7 +43,7 @@ public class ConversationStore {
     public static final String SOURCE_TOOL = "read_conversation_source";
     public static final String VERBATIM_TOOL = "reply_with_source_passage";
     private final Definition verbatim;
-    private final Definition agentProfile;
+    private final AgentProfile agentProfile = new AgentProfile();
     private final Tool source;
     private final ConversationMapper mapper;
     private final ObjectMapper json;
@@ -86,7 +86,6 @@ public class ConversationStore {
         this.wechatTools = wechatTools;
         this.mapper = mapper;
         this.json = json;
-        this.agentProfile = AgentProfile.definition(json);
         this.source = new Tool(new Definition(SOURCE_TOOL,
                 "Read one authorized original message referenced by the historical summary. "
                 + "Use the exact short reference shown in the summary, such as S12. Use for exact wording and citations.",
@@ -536,7 +535,7 @@ public class ConversationStore {
                 declared.add(verbatim);
             }
             if (external || entry.equals("CHAT") || entry.equals("MAIN")) {
-                declared.add(agentProfile);
+                declared.add(agentProfile.definition(json, !external && !ownerWechat));
             }
             definitions = List.copyOf(declared);
         }
@@ -1315,8 +1314,17 @@ public class ConversationStore {
         String denial = internalToolDenial(work, step, row, budgetStop.get(), () -> callInputsCurrent(work, step));
         if (!"PROPOSED".equals(row.state())) return denial == null ? progress(row) : redacted(row, denial);
         if (denial != null) return settle(row, new Outcome("SKIPPED", denial, null));
-        if (!args.isObject() || !args.isEmpty()) return settle(row, new Outcome("SKIPPED", "TOOL_ARGUMENTS", null));
-        return settle(row, new Outcome("SUCCEEDED", null, AgentProfile.facts(json, work.choice())));
+        String entry = works.entry(work.conversationId());
+        boolean owner = ("CHAT".equals(entry) || "MAIN".equals(entry)) && !wechat.ownerIngress(work.turnId());
+        var result = agentProfile.read(json, args, owner, work.choice());
+        if (result.isEmpty()) return settle(row, new Outcome("SKIPPED", "TOOL_ARGUMENTS", null));
+        var receipt = result.get();
+        if ("external_collaboration".equals(receipt.path("section").asString(""))) {
+            var channel = receipt.putObject("channelState").put("entry", entry);
+            if (owner) channel.put("wechatAutoReplyEnabled", wechat.connection(work.owner())
+                    .map(WechatMapper.Connection::enabled).orElse(false));
+        }
+        return settle(row, new Outcome("SUCCEEDED", null, receipt));
     }
 
     @Transactional

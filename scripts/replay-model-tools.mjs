@@ -516,8 +516,12 @@ async function replayAgentProfile() {
     async function ask(model, label, question, fixtureAnswer, usesProfile = true) {
         const prompt = `[${tag}-${label}] ${question}`;
         const id = `${tag}-${label}`;
+        const section = label.startsWith('identity-') ? 'identity'
+            : label.startsWith('current-') ? 'current_model'
+            : label === 'research-outlook' ? 'industry_scenarios'
+            : label.startsWith('research-') ? 'historical_analogy' : 'agent_vision';
         if (!live) {
-            if (usesProfile) await plan(model, toolsReply(model, [{id, name, args: '{}'}]));
+            if (usesProfile) await plan(model, toolsReply(model, [{id, name, args: JSON.stringify({section})}]));
             await plan(model, textReply(model, fixtureAnswer));
         }
         const {receipt} = await send(prompt);
@@ -526,25 +530,27 @@ async function replayAgentProfile() {
         const initial = requests[0];
         assert(initial, 'Expected a model request for this turn');
         const definition = initial.tools.find(tool => (tool.name ?? tool.function?.name) === name);
-        assert.deepEqual((definition.function ?? definition).parameters.properties, {});
-        assert(!messagesFor(initial).some(input => /"(?:supportedModelApis|developerPerspective)"/u.test(input.output ?? textFor(input))),
+        assert((definition.function ?? definition).parameters.properties.section.enum.includes(section));
+        assert(!messagesFor(initial).some(input => /核心假设：Agent 可能将人类的意图直接连接到可授权、可验证的行动。/u.test(input.output ?? textFor(input))),
             'Raw profile should only appear after a fresh call');
         if (usesProfile) {
             const profileCalls = result.tools.filter(tool => tool.tool === name);
-            assert.deepEqual(profileCalls.map(tool => tool.state), ['SUCCEEDED']);
+            assert(profileCalls.length > 0 && profileCalls.every(tool => tool.state === 'SUCCEEDED'));
             assert(result.tools.every(tool => tool.tool === name ||
                 (researchMode && ['memory_search', 'memory_get'].includes(tool.tool))));
-            const facts = profileCalls[0].receipt;
-            assert.equal(facts.currentModel.provider, model.provider);
-            assert.equal(facts.currentModel.id, model.model);
-            assert.equal(facts.identity.developer, 'Yaqi');
-            assert.deepEqual(facts.supportedModelApis, ['DeepSeek Flash API', 'OpenAI API']);
-            assert.equal(facts.developerPerspective.attributedTo, 'Yaqi');
-            assert(facts.developerPerspective.industryResearch.historicalAnalogy.includes(researchHypothesis));
-            assert(requests.slice(1).flatMap(outputFor).some(output =>
-                payload(output).receipt?.currentModel?.id === model.model &&
-                payload(output).receipt?.developerPerspective?.industryResearch?.historicalAnalogy?.includes(researchHypothesis)),
-            'Profile and attributed research did not reach the model');
+            const facts = profileCalls.map(tool => tool.receipt);
+            if (!live || section !== 'agent_vision') {
+                const requested = facts.find(receipt => receipt.section === section);
+                assert(requested, 'Expected the requested topic in the profile receipts');
+                if (section === 'current_model') {
+                    assert.deepEqual(requested.currentModel, {provider: model.provider, id: model.model});
+                } else if (section === 'historical_analogy') {
+                    assert(requested.content.includes(researchHypothesis));
+                }
+            }
+            const returned = requests.slice(1).flatMap(outputFor).map(output => payload(output).receipt);
+            assert(facts.some(fact => returned.some(receipt => receipt?.section === fact.section && fact.section)),
+                'The requested profile section did not reach the model');
         } else {
             assert.deepEqual(result.tools, []);
         }
