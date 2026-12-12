@@ -64,7 +64,7 @@ npm --prefix frontend ci
 frontend/node_modules/.bin/playwright-core install chromium
 ```
 
-之后运行 `./scripts/run-conversation-replay.sh --text`。脚本会在启动服务前检查 Playwright 和 Chromium。已有其他安装时，可以通过 `LINKMIND_PLAYWRIGHT` 或 `LINKMIND_CHROMIUM` 分别指定包目录或浏览器可执行文件。脚本生成两套合成身份凭据，启动可控模型端、同库竞争领取的两个回放后端以及常规配置的文本后端。全部服务只监听回环地址。浏览器依次验证流式首段、重复提交、丢回执后的重试、刷新与订阅间隙、A/B 会话、跟进顺序、排队取消、跨身份拒绝及异常流。临时目录保存执行日志和截图，`EVIDENCE` 行列出可在 `linkmind_demo` 核查的会话和轮次 ID。脚本退出时停止自己启动的进程，保留本轮合成记录。 [实施与验收](docs/demo/02-conversation-implementation.md)
+之后运行 `./scripts/run-conversation-replay.sh --text`。脚本会在启动服务前检查 Playwright 和 Chromium。已有其他安装时，可以通过 `LINKMIND_PLAYWRIGHT` 或 `LINKMIND_CHROMIUM` 分别指定包目录或浏览器可执行文件。脚本生成两套合成身份凭据，启动可控模型端、同库竞争领取的两个回放后端以及常规配置的文本后端。全部服务只监听回环地址。浏览器依次验证流式首段、重复提交、丢回执后的重试、刷新与订阅间隙、A/B 会话、跟进顺序、排队取消、跨身份拒绝及异常流。临时目录保存执行日志和截图，`EVIDENCE` 行列出可在 `linkmind_demo` 核查的会话和轮次 ID。脚本退出时停止自己启动的进程，保留本轮合成记录。 [Agent Runtime 设计与验收](docs/demo/02-agent-runtime.md)
 
 ## 回放双模型、工具与在途纠正（第 4 步）
 
@@ -95,13 +95,15 @@ set +a
 生成过程中可以选择「当轮改向」「排队发送」和「打断后发送」。待发队列支持编辑、重排和撤回。
 
 - `./scripts/run-conversation-replay.sh --inflight` 回放两种模型协议的暂停、队列和丢确认时序。
-- 配置两家凭据后，运行 `LINKMIND_OPENAI_MODEL=gpt-6.2-astra LINKMIND_DEEPSEEK_MODEL=deepseek-v4-pro ./scripts/run-conversation-replay.sh --inflight-live`，从普通聊天页验证两家真实模型。 [验收记录](docs/demo/02-conversation-implementation.md#在途消息发送验收)
+- 配置两家凭据后，运行 `LINKMIND_OPENAI_MODEL=gpt-6.2-astra LINKMIND_DEEPSEEK_MODEL=deepseek-v4-pro ./scripts/run-conversation-replay.sh --inflight-live`，从普通聊天页验证两家真实模型。 [在途消息设计](docs/demo/02-agent-runtime.md#在途消息怎样送达)
 
-私人助手的事项卡片也可以直接补充要求、排队、暂停或继续指定事项。用 `LINKMIND_REPLAY_PART=work-controls ./scripts/run-conversation-replay.sh --delivery` 回放两个独立事项。在配置了两家模型凭据时，`--delivery-live` 可检查真实模型理解主聊天里的定向要求。 [事项控制回放](docs/demo/02-conversation-implementation.md#事项控制回放)
+私人助手的事项卡片也可以直接补充要求、排队、暂停或继续指定事项。用 `LINKMIND_REPLAY_PART=work-controls ./scripts/run-conversation-replay.sh --delivery` 回放两个独立事项。在配置了两家模型凭据时，`--delivery-live` 可检查真实模型理解主聊天里的定向要求。 [事项控制设计](docs/demo/02-agent-runtime.md#事项控制和恢复)
 
 ## 回放记忆
 
 从普通对话或私人助手说出偏好，再开一个对话做相关任务。可在对话中询问依据、纠正或要求忘记。后台整理默认开启，日期按主机时区解释，可用 `LINKMIND_MEMORY_TIME_ZONE` 指定时区。给特定读者拟稿时，可在「执行设置」登记受众，也可以在消息输入框选中允许用于本次草稿的原文。
+
+本机语义检索可选。在 Apple Silicon 上从仓库根运行 [`./scripts/setup-memory-models.sh`](scripts/setup-memory-models.sh)，需要 uv 和 Python 3.12。脚本校验并安装 [E5](https://huggingface.co/Xenova/multilingual-e5-small) 与 [mMARCO](https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1) 的量化权重到 Git 忽略的 `.memory-models`。后端默认从工作目录读取，`LINKMIND_MEMORY_MODELS` 可指定受信任的绝对目录，设为空只用词项。运行时只在本地做向量计算和重排，正常对话与 Dreaming 仍用所选模型。
 
 - `./scripts/run-conversation-replay.sh --memory` 使用 Chromium、两种受控模型协议和现有 PostgreSQL，覆盖跨会话取用、更正、遗忘、历史依赖及草稿授权。
 - 配好两家模型凭据和型号后运行 `./scripts/run-conversation-replay.sh --memory-live` 验证真实模型生命周期，运行 `./scripts/run-conversation-replay.sh --memory-quality-live` 检查相反偏好、无偏好和无关任务。脚本打印本次合成账号的证据目录。
@@ -126,7 +128,7 @@ done
 test "$failed" -eq 0
 ```
 
-完整判据和已知行为差距见[记忆实施与验收](docs/demo/01-memory-implementation.md#本地实施与验收结果)。
+验收判据见[记忆设计与验收](docs/demo/01-memory.md#9-怎样验收整个模块已经成型)。
 
 ## 构建和检查
 
@@ -137,7 +139,7 @@ test "$failed" -eq 0
 (cd frontend && npm ci && npm run build)
 ```
 
-两端启动后，运行 `curl -i http://127.0.0.1:5173/api/health` 检查代理响应。收到 `200` 时，页面显示「连接正常」。收到 `503` 时，用第 1 步的 `psql` 命令检查数据库连接。结束后在前后端终端按 Ctrl-C，本机 PostgreSQL 可继续运行。
+两端启动后，运行 `curl -i http://127.0.0.1:5173/api/health` 检查代理响应。登录页会显示检查结果，工作区侧栏会提示连接故障并提供重试。收到 `503` 时，用第 1 步的 `psql` 命令检查数据库连接。结束后在前后端终端按 Ctrl-C，本机 PostgreSQL 可继续运行。
 
 ## 已验证版本
 
