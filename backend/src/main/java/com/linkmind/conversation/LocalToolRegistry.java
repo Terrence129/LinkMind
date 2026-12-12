@@ -5,15 +5,14 @@ import org.springframework.stereotype.Component;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 @Component
-public final class LocalReadRegistry {
-    private final Map<String, LocalReadTool> tools;
+public final class LocalToolRegistry {
+    private final Map<String, LocalTool> tools;
 
-    LocalReadRegistry(List<LocalReadTool> available) {
+    LocalToolRegistry(List<LocalTool> available) {
         tools = available.stream().collect(Collectors.toUnmodifiableMap(t -> t.definition().name(), Function.identity()));
     }
 
@@ -21,8 +20,8 @@ public final class LocalReadRegistry {
         return tools.containsKey(name);
     }
 
-    void declare(LocalReadTool.Scope scope, List<Definition> definitions) {
-        tools.values().stream().filter(t -> t.available(scope)).map(LocalReadTool::definition)
+    void declare(LocalTool.Scope scope, List<Definition> definitions) {
+        tools.values().stream().filter(t -> t.available(scope)).map(t -> t.definition(scope))
                 .sorted(java.util.Comparator.comparing(Definition::name)).forEach(d -> {
                     if (definitions.stream().anyMatch(existing -> existing.name().equals(d.name()))) {
                         throw new IllegalStateException("Duplicate tool definition: " + d.name());
@@ -31,8 +30,11 @@ public final class LocalReadRegistry {
                 });
     }
 
-    Optional<LocalReadTool> resolve(LocalReadTool.Scope scope, Definition declared) {
-        return Optional.ofNullable(tools.get(declared.name()))
-                .filter(t -> t.available(scope) && t.definition().equals(declared));
+    public LocalTool get(String name) {
+        return java.util.Objects.requireNonNull(tools.get(name), "Unregistered local tool");
+    }
+
+    boolean admits(LocalTool.Scope scope, LocalTool tool, List<Definition> declared) {
+        return tools.get(tool.definition().name()) == tool && tool.available(scope) && declared.contains(tool.definition(scope));
     }
 }

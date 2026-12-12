@@ -1,7 +1,7 @@
 package com.linkmind.agent;
 
 import com.linkmind.conversation.ConversationStore;
-import com.linkmind.memory.draft.AudienceDraft;
+import com.linkmind.conversation.MemoryOperations;
 import com.linkmind.conversation.ConversationStore.Message;
 import com.linkmind.conversation.ConversationStore.Step;
 import com.linkmind.conversation.ConversationStore.ToolProgress;
@@ -19,7 +19,7 @@ import java.util.Map;
 import java.util.UUID;
 
 @Component
-record RequestContext(ConversationStore store, ObjectMapper json, AudienceDraft drafts) {
+record RequestContext(ConversationStore store, ObjectMapper json, MemoryOperations memory) {
     record Materials(List<Input> base, List<Entry> entries) {}
 
     Materials assemble(Work work, Step step, Map<UUID, Input> exchanges, String purpose) {
@@ -51,22 +51,9 @@ record RequestContext(ConversationStore store, ObjectMapper json, AudienceDraft 
             }
             base.add(new Input("system", instructions));
         }
-        if (step.definitions().stream().anyMatch(d -> d.name().equals("memory_save"))) {
-            base.add(new Input("system", """
-                    You are the user's ongoing personal assistant. If the conversation already has what the task needs, answer directly.
-                    Use memory to fill a relevant gap. Use write tools during the chat only when the current user requests a memory change.
-                    Reply naturally to ordinary observations. Background learning can keep them without asking the user to save them.
-                    Write saved and revised statements in the original speaker’s language. Keep facts attached to the right person, time, and scope. Preserve qualifications and unresolved disagreements.
-                    Ask when missing information matters to the requested outcome. Report a requested memory change from its actual receipt.
-                    """));
-            String selectedReader = drafts.selectedReader(work, step);
-            if (!selectedReader.isEmpty()) base.add(new Input("system", selectedReader));
-            var sources = step.context().stream().filter(m -> m.turnId().equals(work.turnId()) && m.role().equals("user"))
-                    .map(Message::id).toList();
-            base.add(new Input("system", store.sourceClock(work,sources)));
-        }
+        memory.contribute(work, step, base);
         var steeredReplies = store.steeredReplies(work);
-        var citations = store.citedText(step);
+        var citations = memory.citedText(step);
         var entries = new ArrayList<Entry>();
         for (var message : step.context()) {
             if (step.nativeReplies().contains(message.id())) {
@@ -92,9 +79,7 @@ record RequestContext(ConversationStore store, ObjectMapper json, AudienceDraft 
     ModelClient.SteerBatch steeringInputs(Work work, Step call, long through, List<Message> messages) {
         var ids = messages.stream().map(Message::id).toList();
         var inputs = new ArrayList<Map<String,String>>();
-        if (call.definitions().stream().anyMatch(def -> def.name().equals("memory_save"))) {
-            inputs.add(Map.of("role","system","content",store.sourceClock(work,ids)));
-        }
+        memory.sourceClock(work, call, ids).ifPresent(clock -> inputs.add(Map.of("role", "system", "content", clock)));
         for (Message message : messages) inputs.add(Map.of("role","user","content",store.withQuote(message)));
         return new ModelClient.SteerBatch(through, ids, inputs);
     }

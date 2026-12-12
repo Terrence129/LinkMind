@@ -44,7 +44,18 @@ public final class NoticeTools implements LocalReadTool {
     }
 
     public Definition definition() { return directory; }
-    Definition proposal() { return propose; }
+
+    @org.springframework.context.annotation.Bean
+    LocalTool noticeProposal() {
+        return new LocalTool() {
+            public Definition definition() { return propose; }
+            public boolean available(Scope scope) { return NoticeTools.this.available(scope); }
+            public void lockResource(String owner) { wechat.lockConnection(owner); }
+            public Outcome execute(Scope scope, Work work, int step, UUID id, JsonNode args) {
+                return propose(work, step, id, args);
+            }
+        };
+    }
 
     public boolean available(Scope scope) {
         return ("MAIN".equals(scope.entry()) || "WORKER".equals(scope.entry()))

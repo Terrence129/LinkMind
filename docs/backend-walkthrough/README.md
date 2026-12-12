@@ -48,9 +48,9 @@ HTTP 202 表示后端接受了提交。用 messageId 定位那段文字，用 tu
 
 ### 3. 后台领到工作，模型才第一次看见这句话
 
-`ConversationExecutor.poll → ConversationStore.claim` 领取一轮，写执行者和租约。租约好比一份有到期时间的占用记录，进程退出后不会永远占着会话。事务提交后才开始后面的网络工作；模型慢慢生成时，页面可以继续提交请求。
+`ConversationScheduler.poll → ConversationStore.claim` 领取一轮，写执行者和租约。租约好比一份有到期时间的占用记录，进程退出后不会永远占着会话。事务提交后才开始后面的网络工作；模型慢慢生成时，页面可以继续提交请求。
 
-`run → prepare → decision → ContextWindow.plan → startRequest → ModelClient.generate` 是首次模型调用的主线。prepare 取有权读取的历史和本次允许用的工具；plan 决定要不要压缩较早的完整轮次；startRequest 留下实际发送材料的记录；generate 才发起网络调用。该次请求获得接收确认后，后端标出哪些用户消息已经被模型接收。[执行器](04-execution.md#conversationexecutor) · [上下文规划器](04-execution.md#contextwindow) · [模型客户端](05-model.md#modelclient)
+`run → ModelStep.decide → prepare → decision → ContextWindow.plan → startRequest → ModelClient.generate` 是首次模型调用的主线。prepare 取有权读取的历史和本次允许用的工具；plan 决定要不要压缩较早的完整轮次；startRequest 留下实际发送材料的记录；generate 才发起网络调用。该次请求获得接收确认后，后端标出哪些用户消息已经被模型接收。[执行器](04-execution.md#conversationexecutor) · [上下文规划器](04-execution.md#contextwindow) · [模型客户端](05-model.md#modelclient)
 
 ### 4. 文字一段段到，浏览器关页也能接着读
 

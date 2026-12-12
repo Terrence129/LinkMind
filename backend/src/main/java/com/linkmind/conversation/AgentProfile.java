@@ -1,5 +1,7 @@
 package com.linkmind.conversation;
 
+import com.linkmind.channel.WechatMapper;
+import org.springframework.stereotype.Component;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelClient.Definition;
 import org.springframework.core.io.ClassPathResource;
@@ -80,6 +82,39 @@ public final class AgentProfile {
             result.put("content", section.markdown());
         }
         return Optional.of(result);
+    }
+
+    @Component
+    static final class Lookup implements LocalReadTool {
+        private final AgentProfile profile = new AgentProfile();
+        private final ObjectMapper json;
+        private final WechatMapper wechat;
+
+        Lookup(ObjectMapper json, WechatMapper wechat) {
+            this.json = json;
+            this.wechat = wechat;
+        }
+
+        public Definition definition() { return profile.definition(json, false); }
+        public Definition definition(Scope scope) { return profile.definition(json, scope.webOwner()); }
+
+        public boolean available(Scope scope) {
+            return switch (scope.entry()) {
+                case "MAIN", "CHAT", "WECHAT" -> true;
+                default -> false;
+            };
+        }
+
+        public Optional<JsonNode> read(Scope scope, JsonNode args) {
+            return profile.read(json, args, scope.webOwner(), scope.choice()).map(receipt -> {
+                if ("external_collaboration".equals(receipt.path("section").asString(""))) {
+                    var channel = receipt.putObject("channelState").put("entry", scope.entry());
+                    if (scope.webOwner()) channel.put("wechatAutoReplyEnabled", wechat.connection(scope.owner())
+                            .map(WechatMapper.Connection::enabled).orElse(false));
+                }
+                return receipt;
+            });
+        }
     }
 
     private static String loadMarkdown() {

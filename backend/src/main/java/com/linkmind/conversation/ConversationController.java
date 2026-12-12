@@ -29,6 +29,7 @@ import java.util.UUID;
 @RequestMapping("/api")
 public class ConversationController {
     private final ConversationStore store;
+    private final WorkService assignments;
     private final ConversationSchema schema;
     private final LocalAccess access;
     private final ModelCatalog models;
@@ -37,11 +38,12 @@ public class ConversationController {
     private final ModelClient modelClient;
     private final String fixtureKey;
 
-    public ConversationController(ConversationStore store, ConversationSchema schema, LocalAccess access,
+    public ConversationController(ConversationStore store, WorkService assignments, ConversationSchema schema, LocalAccess access,
                                   ModelCatalog models, ObjectMapper json, RuntimeSettings runtime, ModelClient modelClient,
                                   org.springframework.core.env.Environment environment,
                                   @org.springframework.beans.factory.annotation.Value("${linkmind.replay.tool-key}") String fixtureKey) {
         this.store = store;
+        this.assignments = assignments;
         this.schema = schema;
         this.access = access;
         this.models = models;
@@ -190,28 +192,28 @@ public class ConversationController {
     @GetMapping("/conversations/{id}/work")
     List<WorkView> work(HttpServletRequest request, @PathVariable UUID id,
                         @RequestParam(defaultValue = "false") boolean openOnly) {
-        return store.workItems(owner(request), id, openOnly);
+        return assignments.workItems(owner(request), id, openOnly);
     }
 
     @GetMapping("/work/{id}")
     WorkView workItem(HttpServletRequest request, @PathVariable UUID id) {
-        return store.viewWork(owner(request), id);
+        return assignments.viewWork(owner(request), id);
     }
 
     @PostMapping("/work/{id}/reply")
     WorkView reply(HttpServletRequest request, @PathVariable UUID id, @RequestBody WorkReply input) {
-        return store.replyWork(owner(request), id, input);
+        return assignments.replyWork(owner(request), id, input);
     }
 
     @PostMapping("/work/{id}/control")
     WorkView controlWork(HttpServletRequest request, @PathVariable UUID id, @RequestBody WorkCommand input) {
-        return store.controlWork(owner(request), id, input);
+        return assignments.controlWork(owner(request), id, input);
     }
 
     @PostMapping("/work/{id}/queue/{messageId}")
     WorkView changeWorkQueue(HttpServletRequest request, @PathVariable UUID id, @PathVariable UUID messageId,
                              @RequestBody QueueChange input) {
-        WorkView result = store.changeWorkQueue(owner(request), id, messageId, input);
+        WorkView result = assignments.changeWorkQueue(owner(request), id, messageId, input);
         if (input.action() == QueueAction.STEER && result.activeTurnId() != null) {
             modelClient.steer(result.activeTurnId(), store.steerThrough(result.activeTurnId()));
         }
@@ -220,19 +222,19 @@ public class ConversationController {
 
     @PostMapping("/work/{id}/reasoning")
     WorkView workReasoning(HttpServletRequest request, @PathVariable UUID id, @RequestBody WorkReasoning input) {
-        return store.setWorkReasoning(owner(request), id, input.version(), input.reasoningEffort());
+        return assignments.setWorkReasoning(owner(request), id, input.version(), input.reasoningEffort());
     }
 
     record WorkReasoning(long version, String reasoningEffort) {}
 
     @PostMapping("/work/{id}/withdraw")
     WorkView withdraw(HttpServletRequest request, @PathVariable UUID id, @RequestBody WorkVersion input) {
-        return store.withdrawWork(owner(request), id, input.version());
+        return assignments.withdrawWork(owner(request), id, input.version());
     }
 
     @PostMapping("/work/{id}/resume")
     WorkView continueWork(HttpServletRequest request, @PathVariable UUID id, @RequestBody WorkVersion input) {
-        return store.resumeWork(owner(request), id, input.version());
+        return assignments.resumeWork(owner(request), id, input.version());
     }
 
     @PostMapping("/replay/work/{id}/event")
@@ -242,7 +244,7 @@ public class ConversationController {
                 key.getBytes(StandardCharsets.UTF_8))) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND);
         }
-        return store.workEvent(owner(request), id, input);
+        return assignments.workEvent(owner(request), id, input);
     }
 
     record WorkVersion(long version) {}

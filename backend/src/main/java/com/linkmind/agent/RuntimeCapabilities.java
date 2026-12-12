@@ -2,52 +2,42 @@ package com.linkmind.agent;
 
 import com.linkmind.agent.ToolDispatcher.Policy;
 import com.linkmind.channel.WechatTools;
-import com.linkmind.conversation.AgentProfile;
-import com.linkmind.conversation.LocalReadRegistry;
+import com.linkmind.conversation.LocalToolRegistry;
+import com.linkmind.conversation.LocalReadTool;
+import com.linkmind.conversation.WorkService;
+import com.linkmind.conversation.MemoryOperations;
 import com.linkmind.conversation.ConversationStore;
 import com.linkmind.conversation.ConversationStore.ToolProgress;
 import com.linkmind.conversation.MemoryTools;
 import com.linkmind.conversation.WorkTools;
 import com.linkmind.memory.draft.AudienceDraft;
-import com.linkmind.conversation.NoticeTools;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import tools.jackson.databind.JsonNode;
 
 @Configuration(proxyBeanMethods = false)
 class RuntimeCapabilities {
-    @Bean ToolCapability localQueries(ConversationStore store, LocalReadRegistry reads) {
-        return new ToolCapability(reads::contains, Policy.READ, (work,step,call,budget,stop) ->
-                store.executeRead(work,step,call.proposal().id(),call.raw(),() -> stop == null ? budget.stopped() : stop));
+    @Bean ToolCapability localTools(ConversationStore store, LocalToolRegistry tools) {
+        return new ToolCapability(tools::contains,
+                name -> tools.get(name) instanceof LocalReadTool ? Policy.READ : Policy.ALONE,
+                (work, step, call, budget, stop) -> store.executeLocal(work, step, call.proposal(), call.raw(),
+                        () -> stop == null ? budget.stopped() : stop), null);
     }
 
-    @Bean ToolCapability profile(ConversationStore store) {
-        return new ToolCapability(AgentProfile.TOOL_NAME::equals, Policy.READ, (work,step,call,budget,stop) ->
-                store.readAgentProfile(work,step,call.proposal().id(),call.raw(),() -> stop == null ? budget.stopped() : stop));
-    }
-
-    @Bean ToolCapability passage(ConversationStore store) {
-        return new ToolCapability(ConversationStore.VERBATIM_TOOL::equals, Policy.DIRECT, (work,step,call,budget,stop) ->
-                store.deliverPassage(work,step,call.proposal().id(),call.raw(),() -> stop == null ? budget.stopped() : stop));
-    }
-
-    @Bean ToolCapability notices(ConversationStore store) {
-        return new ToolCapability(NoticeTools.PROPOSE::equals, Policy.ALONE, (work,step,call,budget,stop) ->
-                store.proposeNotice(work,step,call.proposal().id(),call.raw(),() -> stop == null ? budget.stopped() : stop));
+    @Bean ToolCapability passage(MemoryOperations operations) {
+        return ToolCapability.local(ConversationStore.VERBATIM_TOOL::equals, name -> Policy.DIRECT, operations::deliverPassage);
     }
 
     @Bean ToolCapability decisions(ConversationStore store) {
-        return new ToolCapability(WechatTools.DECIDE::equals, Policy.CLOSE, (work,step,call,budget,stop) ->
-                store.decideWechat(work,step,call.proposal().id(),call.raw(),stop == null ? budget.stopped() : stop));
+        return ToolCapability.local(WechatTools.DECIDE::equals, name -> Policy.CLOSE, store::decideWechat);
     }
 
-    @Bean ToolCapability assignments(ConversationStore store, WorkTools tasks) {
-        return new ToolCapability(tasks::contains, name -> tasks.closesTurn(name) ? Policy.CLOSE
-                : tasks.readOnly(name) ? Policy.READ : Policy.WRITE, (work,step,call,budget,stop) ->
-                store.executeWorkTool(work,step,call.proposal().id(),call.raw(),stop == null ? budget.stopped() : stop), null);
+    @Bean ToolCapability assignments(WorkService service, WorkTools tasks) {
+        return ToolCapability.local(tasks::contains, name -> tasks.closesTurn(name) ? Policy.CLOSE
+                : tasks.readOnly(name) ? Policy.READ : Policy.WRITE, service::executeWorkTool);
     }
 
-    @Bean ToolCapability draftCommands(ConversationStore store, AudienceDraft drafts) {
+    @Bean ToolCapability draftCommands(MemoryOperations store, AudienceDraft drafts) {
         return new ToolCapability(drafts::handles, Policy.WRITE, (work,step,call,budget,stop) -> {
             String id = call.proposal().id();
             ToolProgress progress = store.beginDraft(work,step,id,stop == null ? budget.stopped() : stop);
@@ -57,13 +47,13 @@ class RuntimeCapabilities {
         });
     }
 
-    @Bean ToolCapability forgetCommands(ConversationStore store) {
+    @Bean ToolCapability forgetCommands(MemoryOperations store) {
         return new ToolCapability("memory_forget"::equals, name -> Policy.WRITE, this.memoryHandler(store),
                 (work,step,calls,budget) -> store.executeForgetBatch(work,step,calls.stream()
-                        .map(c -> new ConversationStore.ForgetCall(c.proposal().id(),c.raw())).toList(),budget::stopped));
+                        .map(c -> new MemoryOperations.ForgetCall(c.proposal().id(),c.raw())).toList(),budget::stopped));
     }
 
-    @Bean ToolCapability memoryCommands(ConversationStore store, MemoryTools memory) {
+    @Bean ToolCapability memoryCommands(MemoryOperations store, MemoryTools memory) {
         return new ToolCapability(name -> memory.handles(name) && !"memory_forget".equals(name),
                 name -> MemoryTools.READS.contains(name) ? Policy.READ : switch (name) {
                     case "memory_import", "memory_import_stop" -> Policy.ALONE;
@@ -71,7 +61,7 @@ class RuntimeCapabilities {
                 }, memoryHandler(store), null);
     }
 
-    private ToolCapability.Handler memoryHandler(ConversationStore store) {
+    private ToolCapability.Handler memoryHandler(MemoryOperations store) {
         return (work,step,call,budget,stop) -> {
             try {
                 return store.executeMemory(work,step,call.proposal().id(),call.raw(),() -> stop == null ? budget.stopped() : stop);

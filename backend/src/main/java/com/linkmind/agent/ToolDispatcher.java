@@ -30,51 +30,52 @@ record ToolDispatcher(ToolBindings tools) {
     }
 
     boolean canFinish(Definition definition) {
-        return tools.policy(definition.name()).completion() != Completion.CONTINUE;
+        return tools.registered(definition.name()).filter(t -> t.policy().completion() != Completion.CONTINUE).isPresent();
     }
 
     boolean committed(Work work, ToolProgress result) {
-        return "SUCCEEDED".equals(result.state()) && tools.isWrite(work, result.tool());
+        return "SUCCEEDED".equals(result.state()) && !tools.resolve(work, result.tool()).policy().read();
     }
 
     Batch dispatch(Work work, Step step, List<ParsedCall> calls, ExecutionBudget budget, Executor workers) {
-        var policies = calls.stream().map(c -> tools.policy(work, c.proposal().name())).toList();
+        var bindings = calls.stream().map(c -> tools.resolve(work, c.proposal().name())).toList();
         String stop = budget.stopped();
         if (stop == null && step.decision() >= work.settings().maxSteps()
-                && (calls.size() != 1 || policies.getFirst().completion() == Completion.CONTINUE)) {
+                && (calls.size() != 1 || bindings.getFirst().policy().completion() == Completion.CONTINUE)) {
             stop = "TURN_STEP_LIMIT";
         }
         var results = new ArrayList<ToolProgress>();
         int width = work.settings().toolParallelism();
         for (int i = 0; i < calls.size();) {
-            Policy policy = policies.get(i);
+            Policy policy = bindings.get(i).policy();
             ParsedCall call = calls.get(i);
             String reason = stop;
             if (reason == null && policy.exclusive() && calls.size() > 1) reason = "REQUIRES_SOLE_CALL";
             if (reason == null && policy.parallel() && width > 1) {
                 var group = new ArrayList<CompletableFuture<ToolProgress>>();
                 do {
+                    var handler = bindings.get(i).handler();
                     ParsedCall next = calls.get(i++);
-                    group.add(CompletableFuture.supplyAsync(() -> tools.execute(work, step, next, budget, null), workers));
-                } while (i < calls.size() && group.size() < width && policies.get(i).parallel());
+                    group.add(CompletableFuture.supplyAsync(() -> handler.execute(work, step, next, budget, null), workers));
+                } while (i < calls.size() && group.size() < width && bindings.get(i).policy().parallel());
                 CompletableFuture.allOf(group.toArray(CompletableFuture[]::new)).join();
                 group.forEach(f -> results.add(f.join()));
                 continue;
             }
-            if (reason == null && tools.batchable(call)) {
+            if (reason == null && bindings.get(i).group() != null) {
                 int end = i + 1;
                 while (end < calls.size() && call.proposal().name().equals(calls.get(end).proposal().name())) end++;
                 if (end > i + 1) {
-                    results.addAll(tools.executeTogether(work, step, calls.subList(i, end), budget));
+                    results.addAll(bindings.get(i).group().execute(work, step, calls.subList(i, end), budget));
                     i = end;
                     continue;
                 }
             }
-            results.add(tools.execute(work, step, call, budget, reason));
+            results.add(bindings.get(i).handler().execute(work, step, call, budget, reason));
             i++;
         }
         Completion completion = results.size() == 1 && "SUCCEEDED".equals(results.getFirst().state())
-                ? policies.getFirst().completion() : Completion.CONTINUE;
-        return new Batch(List.copyOf(results), stop, completion, policies.stream().allMatch(Policy::read));
+                ? bindings.getFirst().policy().completion() : Completion.CONTINUE;
+        return new Batch(List.copyOf(results), stop, completion, bindings.stream().allMatch(t -> t.policy().read()));
     }
 }

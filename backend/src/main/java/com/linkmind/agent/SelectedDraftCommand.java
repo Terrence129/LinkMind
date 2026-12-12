@@ -1,19 +1,19 @@
 package com.linkmind.agent;
 
-import com.linkmind.conversation.ConversationStore;
-import com.linkmind.memory.draft.AudienceDraft;
 import com.linkmind.conversation.ConversationStore.Step;
 import com.linkmind.conversation.ConversationStore.Work;
+import com.linkmind.conversation.MemoryOperations;
+import com.linkmind.memory.draft.AudienceDraft;
 import com.linkmind.model.ModelFailure;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
-
 /** Only a trusted UI selection can request this command. Model output alone cannot select a reader. */
 @Component
-record SelectedDraftCommand(ConversationStore store, AudienceDraft drafts, ObjectMapper json) {
-    String finishRequestedDraft(Work work, Step step, ExecutionBudget budget) {
+record SelectedDraftCommand(MemoryOperations store, AudienceDraft drafts, ObjectMapper json) implements ConversationExecutor.ReplyCommand {
+    @Override
+    public String finish(Work work, Step step, ExecutionBudget budget) {
         if (step.definitions().stream().noneMatch(d -> d.name().equals("compose_draft"))) return "STOP";
         var selected = drafts.selection(work, step);
         if (selected.isEmpty()) return "STOP";
