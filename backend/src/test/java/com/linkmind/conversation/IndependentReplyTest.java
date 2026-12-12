@@ -8,6 +8,9 @@ class IndependentReplyTest {
         assertTrue(IndependentReply.reproducible("13 × 17？","221"));
         assertTrue(IndependentReply.reproducible("7.2/3","2.4"));
         assertTrue(IndependentReply.reproducible("visible text","visible text"));
+        assertTrue(IndependentReply.reproducible("one two three","one\ntwo three"));
+        assertFalse(IndependentReply.reproducible("one two three","one three"));
+        assertFalse(IndependentReply.reproducible("one two","two one"));
         assertFalse(IndependentReply.reproducible("13 × 17","221 at the private venue"));
         assertFalse(IndependentReply.reproducible("13 × 17","222"));
         assertFalse(IndependentReply.reproducible("my invoice 13 × 17","221"));

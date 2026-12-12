@@ -14,7 +14,7 @@ final class MemoryRanking {
         this.inference=inference;
     }
 
-    private record Candidate(String raw,String body,String topic,boolean lexical) {}
+    private record Candidate(String raw,String body,String topic,String title,boolean lexical) {}
 
     List<String> select(String query,List<String> lexical,List<MemoryMapper.Neighbor> semantic,int limit) {
         if (lexical.isEmpty() && semantic.isEmpty()) return List.of();
@@ -27,9 +27,10 @@ final class MemoryRanking {
                 .limit(16).map(raw->{
                     JsonNode value=json.readTree(raw);
                     return new Candidate(raw,value.path("statement").asString(value.path("quote").asString("")),
-                            value.path("topicId").asString(value.path("sourceId").asString("")),lexical.contains(raw));
+                            value.path("topicId").asString(value.path("sourceId").asString("")),value.path("topic").asString(""),lexical.contains(raw));
                 }).toList();
-        var scores=inference.rank(query,pool.stream().map(Candidate::body).toList());
+        var scores=inference.rank(query,pool.stream().map(c->
+                c.title().isBlank() ? c.body() : c.title()+" — "+c.body()).toList());
         var accepted=new LinkedHashMap<Candidate,Double>();
         var topics=new HashSet<String>();
         for (int i=0;i<pool.size();i++) {

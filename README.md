@@ -8,7 +8,9 @@ LinkMind 本机工作区支持固定的私人助手会话和独立的普通对�
 
 以下命令在 macOS 上从仓库根目录执行。前后端分别在两个终端运行。
 
-**1. 连接本机 PostgreSQL。** 已在现有 PostgreSQL 服务上创建 LinkMind 专用库 `linkmind_demo`。连接地址为 `127.0.0.1:5432`，本机账号为 `chenyaqi`，密码留空。现有服务允许回环连接使用 trust 认证。首次访问已登录的对话接口时，Flyway 在该库应用版本化迁移。
+**1. 连接本机 PostgreSQL。** V56 起需要服务端安装 [pgvector](https://github.com/pgvector/pgvector)。本机使用 PostgreSQL 18，首次迁移由有权限的账号在 `public` 创建 `vector` 扩展，或请管理员预先创建。关闭本地语义模型仍需要扩展。
+
+已在现有 PostgreSQL 服务上创建 LinkMind 专用库 `linkmind_demo`。连接地址为 `127.0.0.1:5432`，本机账号为 `chenyaqi`，密码留空。现有服务允许回环连接使用 trust 认证。首次访问已登录的对话接口时，Flyway 在该库应用版本化迁移。
 
 ```sh
 psql -X -w -h 127.0.0.1 -p 5432 -U "$(id -un)" -d linkmind_demo -c 'SELECT 1;'
@@ -147,7 +149,7 @@ test "$failed" -eq 0
 | --- | --- |
 | 前端 | Node 22.20.0、npm 10.9.3、React / React DOM 19.3.1、TypeScript 6.0.3、Vite 8.3.5 |
 | 后端 | Corretto 21.0.4、Maven Wrapper 3.3.4、Maven 3.9.16、Spring Boot 4.1.2、MyBatis 3.5.19、MyBatis-Spring 4.1.0 |
-| 数据库 | Homebrew PostgreSQL 15.19、PostgreSQL JDBC 42.7.14 |
+| 数据库 | Homebrew PostgreSQL 18.7、pgvector 1.0.0、PostgreSQL JDBC 42.7.14 |
 
 终端无法解析 Maven Central 和 npm registry，本次使用已有 Maven Wrapper 发行包、Maven 依赖和 npm 缓存完成构建。由于本机缺少 Spring Boot 4.2 和适用于 Boot 4 的 MyBatis Starter 构建缓存，阶段 00 采用 Spring Boot 4.1.2 和显式 `SqlSessionFactory` 配置。MyBatis 官方文档列出的 Spring 7、Java 17+ 兼容基线支持这条集成路径。未来引入 Spring AI 时需重新验证版本组合。Spring AI 2.1 基于 Spring Boot 4.2。 [Spring Boot 4.1 要求](https://docs.spring.io/spring-boot/4.1/system-requirements.html) · [MyBatis-Spring 要求](https://mybatis.org/spring/) · [MyBatis Starter 兼容表](https://mybatis.org/spring-boot-starter/mybatis-spring-boot-autoconfigure/) · [Spring AI 2.1 发布说明](https://spring.io/blog/2026/11/20/spring-ai-2-1-0-GA-available-now/) · [Vite 的 Node 要求](https://vite.dev/guide/)
 

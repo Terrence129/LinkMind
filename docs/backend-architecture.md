@@ -6,7 +6,7 @@
 
 **已定：** 前后端分离；持续助手和普通多会话两个入口共用一套 Java Runtime；Spring Boot 后端；PostgreSQL 数据库；MyBatis 系列持久层；主配置使用 application.properties；DeepSeek 和 OpenAI 首版都接、可切换；本机运行；记忆模块优先，导入格式与来源后定；普通微信群真实代回复是 Demo 必选；外部交互共用应用连接、事件、委托订阅和动作边界，微信是首个接入场景。
 
-**建议：** Java 21、Spring Boot 4.2.x、Maven Wrapper；Spring MVC + SSE；本机 PostgreSQL 18、MyBatis、Flyway 版本化 SQL。PostgreSQL 已定，具体主版本和 MyBatis 变体仍待确认。模型适配先试 Spring AI 2.1.x 的底层 ChatModel，不让它持有记忆或执行写工具。Spring 官方确认 [Spring AI 2.1 与 Spring Boot 4.2 的配对](https://spring.io/blog/2026/11/20/spring-ai-2-1-0-GA-available-now/)。开工后在目标 Mac 上验证数据库连接、依赖组合和模型流式工具行为，再锁版本。前端框架未定。
+**建议：** Java 21、Spring Boot 4.2.x、Maven Wrapper；Spring MVC + SSE；本机 PostgreSQL 18、MyBatis、Flyway 版本化 SQL。本机已升级到 PostgreSQL 18，MyBatis 变体仍待确认。模型适配先试 Spring AI 2.1.x 的底层 ChatModel，不让它持有记忆或执行写工具。Spring 官方确认 [Spring AI 2.1 与 Spring Boot 4.2 的配对](https://spring.io/blog/2026/11/20/spring-ai-2-1-0-GA-available-now/)。开工后在目标 Mac 上验证数据库连接、依赖组合和模型流式工具行为，再锁版本。前端框架未定。
 
 PostgreSQL 是 Demo 唯一目标库。记忆的来源、修订、可见范围和证据关系使用常规关系表；只有形状会变的平台附加字段考虑 [JSONB](https://www.postgresql.org/docs/18/datatype-json.html)。对话、记忆读写、导入回执、后台任务和协作来源统一通过各业务包里的 MyBatis Mapper 访问数据库。应用层管理事务与锁的顺序。数据源、Flyway 和 MyBatis 类型映射使用底层 JDBC。Maven 验证编译后的业务类只通过 Mapper 执行数据库访问，数据库集成测试可用独立 SQL 校验结果。本地开发、联调和集成测试共用现有的 PostgreSQL 数据库 `linkmind_demo`。数据库事务保持简短，模型和外部应用网络调用不放进事务。首版不引入 JPA、消息队列、Redis、向量库或微服务。
 
@@ -102,7 +102,11 @@ OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-ca
 
 [V52](../backend/src/main/resources/db/migration/V52__personal_context.sql) 增加 `memory_topic_member` 和 `conversation_background`。前者按修订记录主题和背景级别，后者记录每条回复实际收到的背景及继承的依赖。背景失效默认停止回放依赖答复，原聊天仍可见。[V53](../backend/src/main/resources/db/migration/V53__topic_backfill.sql) 复用整理队列，存量索引由管理员按授权分批触发。
 
-[V55](../backend/src/main/resources/db/migration/V55__topic_identity.sql) 增加稳定主题 ID、成员移动记录和可独立验证的背景标志。向量使用 PostgreSQL 原生 `real[384]`，在账号和时间范围内精确扫描，最多取 48 条再核验证据。当前不依赖 pgvector。Dreaming 空闲时每批最多为 8 条已整理且仍有效的修订补向量，不额外调用云模型。未整理的旧资料仍按 V53 显式排队。
+[V55](../backend/src/main/resources/db/migration/V55__topic_identity.sql) 增加稳定主题 ID、成员移动记录和可独立验证的背景标志。
+
+[V56](../backend/src/main/resources/db/migration/V56__memory_vectors.sql) 把向量迁到独立的 `memory_embedding`。本机 PostgreSQL 18 的 `public` 安装 pgvector，业务表仍按 schema 隔离。Dreaming 空闲时每批最多为 8 条当前有依据的修订补算 E5 向量，无需主题或云端调用。本人检索在账号和有效期内按余弦距离选 48 条，复核来源和对象后最多返回 12 条。默认精确扫描。大库可先对照召回，再在目标 schema 单独运行 [HNSW 脚本](../scripts/enable-memory-hnsw.sql)，查询使用严格顺序迭代扫描和 `ef_search=400`。
+
+[V57](../backend/src/main/resources/db/migration/V57__topic_review.sql) 支持主动登记历史复查计划，默认无计划。任务调度、模型限制和预算见[记忆整理](demo/01-memory.md#8-数据增长后怎样迁移和整理)。
 
 [本机推理](../backend/src/main/java/com/linkmind/memory/LocalInference.java) 用标准输入输出与本地 ONNX 子进程通信，不继承后端环境变量。每次交换最多等待 2.5 秒。缺少模型、忙碌或异常时回退词项路径，异常后等待 30 秒再尝试。模型目录应由本机管理员控制，安装见 [README](../README.md)。
 
@@ -182,11 +186,13 @@ V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analy
 
 5. **实群验收。** 在允许使用的普通微信群，验证从前端指示到群内真实回复，加一条“不得回复”的反例。无可用官方或获授权路径，就把微信标为阻塞，而不是换平台算完成。
 
-评审中仍待确认：PostgreSQL 具体版本、MyBatis 变体与前端框架。双模型继续按下一轮切换、无自动跨供应商重跑来设计。记忆同时用手写样例和自然对话回放验收，导入格式按实际来源确定。普通微信群的接入仍需独立验证。
+评审中仍待确认：MyBatis 变体与前端框架。双模型继续按下一轮切换、无自动跨供应商重跑来设计。记忆同时用手写样例和自然对话回放验收，导入格式按实际来源确定。普通微信群的接入仍需独立验证。
 
 # 变更记录
 
 - 2026-12-12　记录 V54 主动指令、投递尝试和事项定时唤醒的持久化边界。
+
+**2026-12-12** 本机升级 PostgreSQL 18，V56–V57 接入 pgvector 与有额度的主题复查。
 
 **2026-12-12** V55 接入主题成员历史、本地向量与重排、可独立复算的答复。
 

@@ -17,6 +17,9 @@ final class IndependentReply {
     static boolean reproducible(String input,String reply) {
         if (input==null || reply==null || reply.isBlank() || input.length()>512) return false;
         if (input.equals(reply)) return true;
+        // A reflow may change line breaks, but never omit, select or reorder words.
+        if (reply.length()<=1024 && input.strip().replaceAll("\\s+"," ")
+                .equals(reply.strip().replaceAll("\\s+"," "))) return true;
         String expression=input.strip();
         if (expression.endsWith("?") || expression.endsWith("？") || expression.endsWith("="))
             expression=expression.substring(0,expression.length()-1).strip();

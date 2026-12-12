@@ -86,13 +86,11 @@
     <select id="semantic" resultType="com.linkmind.memory.MemoryMapper$Neighbor">
         WITH nearest AS MATERIALIZED (
             SELECT r.*,i.owner_id,i.current_revision,a.starts,a.ends,
-                memory_similarity(t.e5_small_v1,ARRAY(SELECT value::real FROM jsonb_array_elements_text(CAST(#{vector} AS jsonb)))) AS similarity
-            FROM memory_topic_member t JOIN memory_item i ON i.owner_id=t.owner_id AND i.id=t.item_id
+                t.similarity
+            FROM memory_nearest(#{owner},CAST(#{vector} AS public.vector),#{from},#{until}) t
+            JOIN memory_item i ON i.owner_id=#{owner} AND i.id=t.item_id
             JOIN memory_revision r ON r.item_id=t.item_id AND r.revision=t.revision
             JOIN memory_applicability a ON a.item_id=t.item_id AND a.revision=t.revision
-            WHERE t.owner_id=#{owner} AND t.e5_small_v1 IS NOT NULL AND NOT i.forgotten AND r.state='PUBLISHED'
-              AND a.starts&lt;#{until} AND (a.ends IS NULL OR a.ends>#{from})
-            ORDER BY similarity DESC,t.item_id LIMIT 48
         ), verified AS (
             <include refid="supportedMatches"><property name="rankedInput" value="nearest"/></include>
         )

@@ -134,6 +134,26 @@ class MemoryStoreTest {
         assertTrue(jdbc.queryForObject("select topic_only from memory_job where item_id=?",Boolean.class,id));
     }
 
+    @Test void reviewRespectsOwnerModelAgeAndBudget() {
+        String text="Workshop equipment";
+        UUID id=saved(run("save",source(say(text),text).put("statement",text)));
+        jdbc.update("update memory_job set completed_at=now() where item_id=?",id);
+        jdbc.update("insert into memory_topic_member values (?,?,1,'Workshop','',0,now())",owner,id);
+        String poll="select memory_schedule_reviews(array[?]::text[])";
+        assertEquals(0,jdbc.queryForObject(poll,Integer.class,owner));
+        jdbc.update("insert into memory_topic_review values (?,?,'fixture','other',2,1,now())",owner,turn);
+        assertEquals(0,jdbc.queryForObject(poll,Integer.class,owner));
+        jdbc.update("update memory_topic_review set model='memory-test' where owner_id=?",owner);
+        assertEquals(0,jdbc.queryForObject(poll,Integer.class,owner));
+        jdbc.update("update memory_topic_member set organized_at=now()-interval '31 days' where item_id=?",id);
+        jdbc.update("update memory_topic_review set next_batch=now() where owner_id=?",owner);
+        assertEquals(0,jdbc.queryForObject(poll,Integer.class,owner+"-other"));
+        assertEquals(1,jdbc.queryForObject(poll,Integer.class,owner));
+        assertEquals(0,jdbc.queryForObject(poll,Integer.class,owner));
+        assertEquals(0,jdbc.queryForObject("select remaining from memory_topic_review where owner_id=?",Integer.class,owner));
+        assertTrue(jdbc.queryForObject("select topic_only from memory_job where item_id=?",Boolean.class,id));
+    }
+
     @Test void aWeakOverlapAloneCannotEstablishAnAnswer() {
         String text="灯具包装入库";
         saved(run("save",source(say(text),text).put("statement",text)));
@@ -153,8 +173,8 @@ class MemoryStoreTest {
             String vector=local.embedStatement(text);
             assertNotNull(vector);
             jdbc.update("""
-                insert into memory_topic_member(owner_id,item_id,revision,topic,cues,prominence,e5_small_v1)
-                values(?,?,1,'电源','',0,ARRAY(SELECT value::real FROM jsonb_array_elements_text(?::jsonb)))
+                insert into memory_embedding(owner_id,item_id,revision,e5_small_v1)
+                values(?,?,1,?::public.vector)
                 """,owner,id,vector);
             var query=json.createObjectNode().put("query","What powers the weather station in a blackout?").put("kind","revisions");
             var hit=transaction.execute(tx->local.execute(owner,conversation,turn,UUID.randomUUID(),"memory_search",query));
@@ -599,7 +619,7 @@ class MemoryStoreTest {
             var before=legacy.queryForList("SELECT source_id,ordinal,quote FROM memory_search_fragment WHERE owner_id=? ORDER BY source_id,ordinal",owner);
 
             Flyway.configure().dataSource(scoped).defaultSchema(schema).load().migrate();
-            assertEquals(22,legacy.queryForObject("""
+            assertEquals(24,legacy.queryForObject("""
                 SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND left(tablename,7)='memory_'
                 """,Integer.class));
             assertEquals(before,legacy.queryForList("SELECT source_id,ordinal,quote FROM memory_search_fragment WHERE owner_id=? ORDER BY source_id,ordinal",owner));
@@ -1037,17 +1057,26 @@ class MemoryStoreTest {
 
     @Test @EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_MODELS",matches=".+")
     void reportHybridRankingOnFrozenChineseQuestions() throws Exception {
+        hybridRanking("/memory-chinese-ranking.json");
+    }
+
+    @Test @EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_MODELS",matches=".+")
+    void reportIndependentChineseSample() throws Exception {
+        hybridRanking("/memory-chinese-holdout.json");
+    }
+
+    private void hybridRanking(String resource) throws Exception {
         var local=new MemoryService(context.getBean(MemoryMapper.class),json,"Asia/Singapore");
         local.configureModels(System.getenv("LINKMIND_MEMORY_MODELS"));
         int top=0,found=0;
-        try (var input=getClass().getResourceAsStream("/memory-chinese-ranking.json")) {
+        try (var input=getClass().getResourceAsStream(resource)) {
             var cases=json.readTree(input);
             for (var row:cases) for (String key:List.of("fact","distractor")) {
                 String text=row.path(key).asString();
                 UUID id=saved(run("save",source(say(text),text).put("statement",text)));
                 jdbc.update("""
-                    insert into memory_topic_member(owner_id,item_id,revision,topic,cues,prominence,e5_small_v1)
-                    values(?,?,1,'Notes','',0,ARRAY(SELECT value::real FROM jsonb_array_elements_text(?::jsonb)))
+                    insert into memory_embedding(owner_id,item_id,revision,e5_small_v1)
+                    values(?,?,1,?::public.vector)
                     """,owner,id,local.embedStatement(text));
             }
             for (var row:cases) {
@@ -1058,7 +1087,12 @@ class MemoryStoreTest {
                 if (target.equals(hits.path(0).path("statement").asString())) top++;
                 for (var hit:hits) if (target.equals(hit.path("statement").asString())) {found++; break;}
             }
-            System.out.printf("MEMORY_HYBRID top=%d found=%d total=%d%n",top,found,cases.size());
+            System.out.printf("MEMORY_HYBRID top=%d found=%d total=%d resource=%s%n",top,found,cases.size(),resource);
+            for (String absent:List.of("染料瓶是谁供货","上次的牙医叫什么名字")) {
+                var query=json.createObjectNode().put("query",absent).put("kind","revisions");
+                var answer=transaction.execute(tx->local.execute(owner,conversation,turn,UUID.randomUUID(),"memory_search",query));
+                assertTrue(answer.path("revisions").isEmpty(),answer.toString());
+            }
             assertTrue(found>=cases.size()/2);
         } finally { local.closeInference(); }
     }

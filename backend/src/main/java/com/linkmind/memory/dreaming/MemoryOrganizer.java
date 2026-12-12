@@ -34,8 +34,9 @@ class MemoryOrganizer {
     }
 
     private long nextIndexCheck;
+    private long nextReviewCheck;
 
-    // Fill missing embeddings only for already organized and still supported facts.
+    // Fill missing embeddings only for currently supported facts.
     // A cold upgrade or a busy local worker never requires another paid review.
     private void indexMissing(Set<String> owners) {
         if (System.currentTimeMillis()<nextIndexCheck || !memory.localModelsInstalled()) return;
@@ -56,6 +57,10 @@ class MemoryOrganizer {
         if (owners.isEmpty()) return false;
         var claimed = mapper.claim(owners, UUID.randomUUID());
         if (claimed.isEmpty()) {
+            if (System.currentTimeMillis()>=nextReviewCheck) {
+                nextReviewCheck=System.currentTimeMillis()+60000;
+                if (mapper.scheduleReviews(owners)>0) return true;
+            }
             indexMissing(owners);
             return false;
         }
@@ -177,7 +182,9 @@ class MemoryOrganizer {
             mapper.bumpOwnerVersion(job.owner());
         } else if (decision.topic()!=null &&
                 mapper.sourceStatement(job.owner(),job.item(),job.revision()).isPresent()) {
-            mapper.organize(job.owner(),job.item(),job.revision(),decision.topic(),decision.cues(),decision.prominence(),decision.group(),vector);
+            mapper.organize(job.owner(),job.item(),job.revision(),decision.topic(),decision.cues(),decision.prominence(),decision.group());
+            if (vector!=null) mapper.index(new MemoryOrganizerMapper.Unindexed(
+                    job.owner(),job.item(),job.revision(),candidates.statement()),vector);
             for (var member:decision.linked()) {
                 if (mapper.move(job.owner(),member,decision.group())!=1)
                     throw new IllegalStateException("Topic membership changed");
