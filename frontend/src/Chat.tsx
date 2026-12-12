@@ -3,7 +3,9 @@ import type {FormEvent, KeyboardEvent, ReactNode} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
 import {effortLabel, ReasoningDetails} from './Reasoning';
 import {WorkItems} from './WorkItems';
+import {usePolling} from './usePolling';
 import {Notices} from './Notices';
+import {ConnectorRequests, useConnectorReceipts} from './Connectors';
 import {ModelControl} from './ModelControl';
 import {MemoryIndicator} from './MemoryIndicator';
 import {ActionMenu, Icon} from './WorkspaceControls';
@@ -43,7 +45,11 @@ const reasons: Record<string, string> = {
 };
 
 const toolNames: Record<string, string> = {
+    connector_search: '查找应用工具', connector_describe: '查看工具说明', connector_request: '请求连接应用',
+    connector_call: '提交应用操作', connector_watch: '申请持续关注',
     get_agent_profile: '读取助手资料',
+    find_conversations: '查找会话', read_channel: '查阅外部记录', propose_message: '提交消息请求',
+    propose_channel_action: '提交应用操作', decide_reply: '处理来信',
     lookup_rooms: '会议室查询', reserve_room: '模拟预订', read_conversation_source: '读取原文', reply_with_source_passage: '直接回复原文',
     memory_import: '导入记忆', memory_import_stop: '停止导入', memory_import_status: '查看导入进度',
     memory_search: '查找记忆', memory_get: '查看记忆', memory_list: '列出记忆', memory_save: '保存记忆',
@@ -55,9 +61,11 @@ const memoryReadTools = new Set(['memory_search', 'memory_get', 'memory_list']);
 
 function toolStatus(tool: ToolProgress) {
     const name = toolNames[tool.tool] ?? '工具调用';
+    if (tool.tool === 'read_channel' && tool.reason === 'MATERIAL_UNAVAILABLE') return '记录已撤回或读取权限已变化';
     switch (tool.state) {
         case 'DISPATCHED': return tool.tool === 'lookup_rooms' ? '正在查询会议室' : `${name}已派发，等待回执`;
         case 'SUCCEEDED':
+            if (tool.tool === 'connector_call') return '已收到操作回复，请核对执行状态';
             if (tool.reason === 'MATERIAL_UNAVAILABLE') return '本次查询的记忆已不可用';
             if (tool.receipt?.status === 'PENDING') return '已记为候选，等待核实';
             if (tool.receipt?.revision && ['memory_save','memory_revise','memory_confirm','memory_support'].includes(tool.tool)) {
@@ -78,6 +86,33 @@ function toolStatus(tool: ToolProgress) {
             return `${name}未执行${explanation ? ` · ${explanation}` : ''}`;
         }
     }
+}
+
+type SavedSource = {id: string; senderId?: string; createdAt?: string; threadId?: string; displayName?: string;
+    body?: string; mentionName?: string; fragment?: string; truncated?: boolean; unavailable?: boolean; article?: string;
+    assets?: {id: string; filename: string; state: string; text?: string}[]};
+type SourcePage = SavedSource & {items?: SavedSource[]; partial?: boolean; more?: boolean; nextOffset?: number};
+
+function ChannelSources({id}: {id: string}) {
+    const [open, setOpen] = useState(false);
+    const snapshot = usePolling<SourcePage>('/channel/sources/' + id, open, 5000);
+    return <div>
+        <button type="button" aria-expanded={open} onClick={() => {
+            if (!open) { snapshot.setData(undefined); snapshot.refresh(); }
+            setOpen(!open);
+        }}>{open ? '收起记录' : '查看查询出处'}</button>
+        {open && (snapshot.error ? <p role="status">{snapshot.error}</p> : !snapshot.data ? <p>正在核对权限…</p> : <>
+            {snapshot.data.partial && <p>此页可能有缺失。</p>}
+            {snapshot.data.items?.length === 0 && <p>这一页没有符合条件的记录。</p>}
+            {(snapshot.data.items ?? [snapshot.data]).map(row => <blockquote key={[row.threadId, row.id].join('/')}>
+                <small>{[row.threadId, row.senderId, row.createdAt && new Date(row.createdAt).toLocaleString(), row.id].filter(Boolean).join(' · ')}</small>
+                <p className="message-text">{row.unavailable ? '原文不可用' :
+                    row.article || row.fragment || row.body || row.mentionName || row.displayName}{row.truncated && '…'}</p>
+                {row.assets?.map(asset => <p className="message-text" key={asset.id}>{asset.filename} · {asset.state} {asset.text}</p>)}
+            </blockquote>)}
+            {(snapshot.data.more || snapshot.data.nextOffset !== undefined) && <small>这次读取只覆盖其中一部分。</small>}
+        </>)}
+    </div>;
 }
 
 function MemorySources({tool}: {tool: ToolProgress}) {
@@ -447,6 +482,7 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
     const composer = useRef<HTMLFormElement>(null);
     const followTail = useRef(true);
     const [showLatest, setShowLatest] = useState(false);
+    const receipts = useConnectorReceipts(conversationId, reload);
     const latestTurn = history?.turns.at(-1);
     const previousChoice = models.findIndex(model => latestTurn?.model === model.model && latestTurn?.provider === model.provider);
     const preferredChoice = models.findIndex(model => selectedModel?.model === model.model && selectedModel.provider === model.provider);
@@ -781,6 +817,7 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                         <p className="empty">发条消息，开始对话。</p>}
                     {messages.map(message => {
                         const turn = history?.turns.find(item => item.id === message.turnId);
+                        const receipt = message.role === 'user' && message.clientMessageId && receipts.has(message.clientMessageId);
                         const closesTurn = finalMessages.get(message.turnId) === message.id;
                         const lastReply = finalAssistant.get(message.turnId);
                         const settled = turn && !['RUNNING', 'QUEUED'].includes(turn.state);
@@ -792,7 +829,9 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                                 .sort((a, b) => a.call - b.call) : [];
                         return <div key={message.id} className={`message-block${settled ? '' : ' message-arriving'}`}>
                             {message.role === 'assistant' && <ReasoningDetails parts={thinking}/>}
-                            <article className={`message ${message.role}`} data-message-id={message.id} tabIndex={-1}>
+                            {receipt ? <details className="cx-receipt" data-message-id={message.id} tabIndex={-1}>
+                                <summary>应用连接回执</summary><div className="message-text">{message.text}</div>
+                            </details> : <article className={`message ${message.role}`} data-message-id={message.id} tabIndex={-1}>
                                 <div className="sr-only">{message.role === 'user' ? '你' : 'LinkMind'}</div>
                                 {lastReply === message.id && <MemoryIndicator turnId={message.turnId} tools={tools}/>}
                                 <div className="message-text">{message.text}</div>
@@ -821,12 +860,14 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                                     <button onClick={chooseQuote}>引用所选文字</button>
                                     <button onClick={() => setSelecting(null)}>取消引用</button>
                                 </div>}
-                            </article>
+                            </article>}
                             {message.role === 'user' && <ReasoningDetails parts={thinking}/>}
                             {statusTools.map(tool => <div key={tool.operationId} className="tool-status" data-operation-id={tool.operationId}>
                                     {tool.receipt?.importId && ['memory_import','memory_import_status','memory_import_stop','memory_save','memory_revise','memory_support'].includes(tool.tool)
                                         ? <ImportProgress key={tool.receipt.importId} id={tool.receipt.importId} refreshKey={messages.length}/>
                                         : <span role="status">{toolStatus(tool)}</span>}
+                                    {tool.state === 'SUCCEEDED' && tool.tool === 'read_channel' &&
+                                        tool.reason !== 'MATERIAL_UNAVAILABLE' && <ChannelSources id={tool.operationId}/>}
                                     {tool.state === 'SUCCEEDED' && !tool.memoryActivity && memoryReadTools.has(tool.tool) && <MemorySources tool={tool}/>}
                                     {tool.tool === 'compose_draft' && tool.state === 'SUCCEEDED' && tool.receipt?.draft &&
                                         <details open><summary>给{tool.receipt.reader}的草稿</summary>
@@ -866,6 +907,7 @@ export function Chat({conversationId, owner, models, onActivity, navigate, focus
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
                     {mainEntry && <WorkItems conversationId={conversationId} models={models} openActivity={openWorkActivity}/>}
                     {mainEntry && <Notices main={conversationId}/>}
+                    {(mainEntry || ordinaryChat) && <ConnectorRequests conversationId={conversationId} changed={changed}/>}
                 </section>
             </div>
             <div className="chat-dock">

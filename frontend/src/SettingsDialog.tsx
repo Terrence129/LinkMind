@@ -3,11 +3,12 @@ import type {PointerEvent} from 'react';
 import type {AvailableModel, Choice} from './api';
 import {DraftAudienceForm, RuntimeSettings} from './RuntimeSettings';
 import {WechatSettings} from './Wechat';
+import {Connectors} from './Connectors';
 import {MemorySettings} from './MemorySettings';
 import './settings.css';
 
 export type Theme = 'system' | 'light' | 'dark';
-export type SettingsSection = 'general' | 'appearance' | 'models' | 'context' | 'wechat' | 'memory' | 'audiences';
+export type SettingsSection = 'general' | 'appearance' | 'models' | 'context' | 'connections' | 'memory' | 'audiences';
 
 type SettingsPage = {id: SettingsSection; title: string; description: string; group?: string};
 const pages: SettingsPage[] = [
@@ -15,7 +16,7 @@ const pages: SettingsPage[] = [
     {id: 'appearance', title: '外观', description: '选择 LinkMind 在此浏览器使用的主题。'},
     {id: 'models', title: '模型', description: '查看可用模型，并选择当前对话下一轮使用的模型。'},
     {id: 'context', title: '上下文', description: '设置当前模型的输出上限，以及长对话如何压缩较早的历史。'},
-    {id: 'wechat', title: '应用连接', group: '连接', description: '管理应用的账号配对、接收范围和回复权限。'},
+    {id: 'connections', title: '应用连接', group: '连接', description: '连接应用，管理账号、工具权限和持续关注的范围。'},
     {id: 'memory', title: '记忆', group: '数据', description: '查看私人助手对你的基本认识和当前有效的长期记忆。'},
     {id: 'audiences', title: '草稿受众', description: '登记名称后，可在私聊中指定允许写进草稿的内容。'},
 ];
@@ -190,7 +191,9 @@ export function SettingsDialog({section, models, choice, onSelectModel, theme, o
                     <RuntimeSettings active={section !== null} section={current} choice={choice ?? models[0]}/>
                     {current === 'appearance' && <Appearance theme={theme} onThemeChange={onThemeChange}/>}
                     {current === 'models' && <Models models={models} choice={choice} onSelectModel={onSelectModel}/>}
-                    {current === 'wechat' && <WechatSettings active={section !== null} choice={choice ?? models[0]}/>}
+                    {current === 'connections' && section !== null && <Connectors>
+                        <WechatSettings active choice={choice ?? models[0]}/>
+                    </Connectors>}
                     {section !== null && current === 'memory' && <MemorySettings/>}
                     {current === 'audiences' && <DraftAudienceForm/>}
                 </div>

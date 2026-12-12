@@ -2,17 +2,18 @@ import {useLayoutEffect, useRef, useState} from 'react';
 import type {ReactNode} from 'react';
 import {api, errorMessage} from './api';
 import type {AvailableModel, WorkItem, WorkSource} from './api';
-import {DirectoryStatus, WechatQuestion, wechatRecordStatus} from './Wechat';
-import type {WechatRecord, WechatStatus} from './Wechat';
+import {DirectoryStatus, ChannelQuestion, channelRecordStatus} from './Channel';
+import type {ChannelRecord, ChannelStatus} from './Channel';
 import {WorkCard, workStateLabel} from './WorkItems';
 import {NoticeDetail, noticeState} from './Notices';
+import {ConnectorActivity, ConnectorRequests} from './Connectors';
 import {Icon} from './WorkspaceControls';
 import {usePolling} from './usePolling';
 
 const tabs = {pending: '待我处理', watching: '正在关注', log: '记录'} as const;
 type Tab = keyof typeof tabs;
 type Open = (destination: ActivityLocation) => void;
-type Application = 'wechat' | 'assistant';
+type Application = string;
 export type ActivityLocation = {tab: Tab; work?: string; entry?: string; app?: Application; thread?: string};
 
 export function activityLocation(): ActivityLocation | null {
@@ -21,17 +22,18 @@ export function activityLocation(): ActivityLocation | null {
     if (tab !== 'pending' && tab !== 'watching' && tab !== 'log') return null;
     const app = query.get('app');
     return {tab, work: query.get('work') ?? undefined, entry: query.get('entry') ?? undefined,
-        thread: query.get('thread') ?? undefined, app: app === 'wechat' || app === 'assistant' ? app : undefined};
+        thread: query.get('thread') ?? undefined, app: app || undefined};
 }
 
-type WorkRecord = Omit<WechatRecord, 'application' | 'turn' | 'turnState' | 'threadId' | 'threadKind' | 'canAnswer'> & {
+type WorkRecord = Omit<ChannelRecord, 'application' | 'turn' | 'turnState' | 'threadId' | 'threadKind' | 'canAnswer'> & {
     application: 'assistant'; turn: null; turnState: null; threadId: null; threadKind: null; canAnswer: false;
 };
-type ActivityRecord = WechatRecord | WorkRecord;
+type ActivityRecord = ChannelRecord | WorkRecord;
 type Cursor = {before: string; beforeId: string};
 type Page = {entries: ActivityRecord[]; next: Cursor | null};
 type Filters = {
-    threads: {id: string; title: string; kind: WechatRecord['threadKind']}[];
+    applications: {application: string; label: string}[];
+    threads: {id: string; title: string; kind: ChannelRecord['threadKind']}[];
     work: {id: string; title: string}[];
 };
 
@@ -59,6 +61,7 @@ export function Activity({selection, open, onAssistant, onSettings, onChanged, s
     selection: ActivityLocation; open: Open; onAssistant: () => void; onSettings: () => void;
     onChanged: () => void; sidebarButton: ReactNode; models: AvailableModel[]; mainId?: string;
 }) {
+    const [connectorCount, setConnectorCount] = useState(0);
     const listsWork = selection.tab === 'pending' || (selection.tab === 'watching' && !selection.work);
     const work = usePolling<WorkItem[]>(`/conversations/${mainId}/work?openOnly=true`, !!mainId && listsWork, 2500);
     const waiting = work.data?.filter(item => item.state === 'WAITING' && item.question) ?? [];
@@ -82,18 +85,21 @@ export function Activity({selection, open, onAssistant, onSettings, onChanged, s
                         aria-current={selection.tab === tab ? 'page' : undefined} onClick={() => open({tab})}>{tabs[tab]}</button>)}
                 </nav>
                 {listsWork && <Wait data={work.data} error={work.error} retry={work.refresh}/>}
+                {selection.tab !== 'pending' && !selection.entry && !selection.work && !selection.app && !selection.thread &&
+                    <ConnectorActivity key={selection.tab} tab={selection.tab} settings={onSettings}/>}
                 {selection.tab === 'pending' && <>
+                    <ConnectorRequests changed={onChanged} onCount={setConnectorCount}/>
                     {waiting.map(item => <details className="activity-question" key={item.id}>
                         <summary><strong>{item.title}</strong><span>{item.question}</span></summary>
                         <div className="activity-links">
                             {!item.questionSources?.length && <span className="muted">私人助手</span>}
                             {(item.questionSources ?? []).map(source => <button key={source.id} type="button"
-                                onClick={() => open({tab: 'log', work: item.id, entry: source.id})}>微信 · {source.threadTitle}<Icon name="chevron"/></button>)}
+                                onClick={() => open({tab: 'log', work: item.id, entry: source.id})}>{source.threadTitle}<Icon name="chevron"/></button>)}
                             <button type="button" onClick={() => open({tab: 'watching', work: item.id})}>查看委托<Icon name="chevron"/></button>
                         </div>
                         <WorkCard item={item} model={modelFor(item, models)} update={update}/>
                     </details>)}
-                    <Entries path="/activity/records?pending=true" open={open} onChanged={onChanged} empty={!waiting.length && !!work.data
+                    <Entries path="/activity/records?pending=true" open={open} onChanged={onChanged} empty={!connectorCount && !waiting.length && !!work.data
                         ? '当前没有需要你处理的请示。' : undefined} pending/>
                 </>}
                 {selection.tab === 'watching' && (selection.work
@@ -134,7 +140,7 @@ function WatchDetail({id, models, open, onSettings, onChanged}: {
                 </header>
                 <ul className="activity-list">
                     {(item.sources ?? []).map(source => <li key={source.threadId} className="activity-source">
-                        <div><strong>{source.title}</strong><small className="muted">微信 · {source.kind === 'group' ? '群聊点名' : '好友私聊'}</small></div>
+                        <div><strong>{source.title}</strong><small className="muted">{source.label} · {source.kind === 'group' ? source.observeAll ? '群聊全部新消息' : '群聊点名' : '好友私聊'}</small></div>
                         <span className="muted">{!isOpen(item) ? '事项已结束' : item.state === 'PAUSED' ? '已暂停' : !source.available
                             ? '来源暂不可用' : source.replyScope ? '按事项范围回复' : '仅关注'}</span>
                         <button type="button" onClick={() => setEditor(source)} aria-label={`管理 ${source.title}`}>管理</button>
@@ -154,7 +160,7 @@ function SourceEditor({item, source, onSaved, onClose, onSettings, onFailure}: {
     item: WorkItem; source?: WorkSource; onSaved: (item: WorkItem) => void; onClose: () => void;
     onSettings: () => void; onFailure: () => void;
 }) {
-    const status = usePolling<WechatStatus>('/wechat', isOpen(item), 4000);
+    const status = usePolling<ChannelStatus>('/channel', isOpen(item), 4000);
     const [selected, setSelected] = useState(source?.threadId ?? '');
     const [canReply, setCanReply] = useState(Boolean(source?.replyScope));
     const [scope, setScope] = useState(source?.replyScope ?? '');
@@ -173,7 +179,7 @@ function SourceEditor({item, source, onSaved, onClose, onSettings, onFailure}: {
         mutation.current = true;
         setSaving(true);
         setError('');
-        const path = `/wechat/work/${item.id}/sources/${encodeURIComponent(selected)}`;
+        const path = `/channel/work/${item.id}/sources/${encodeURIComponent(selected)}`;
         try {
             const result = await api<WorkItem>(remove ? `${path}?version=${item.version}` : path, remove ? {method: 'DELETE'} : {
                 method: 'PUT', headers: {'Content-Type': 'application/json'},
@@ -191,8 +197,8 @@ function SourceEditor({item, source, onSaved, onClose, onSettings, onFailure}: {
 
     return <form className="activity-source-editor" onSubmit={event => {event.preventDefault(); void save(removing);}}>
         <Wait data={isOpen(item) ? status.data : null} error={status.error} retry={status.refresh}/>
-        {isOpen(item) && status.data && !status.data.enabled && <p>请先在应用连接开启微信收发。 <button type="button" onClick={onSettings}>打开应用连接</button></p>}
-        <label>微信会话<select value={selected} disabled={!!source || !editable || saving} required onChange={event => setSelected(event.target.value)}>
+        {isOpen(item) && status.data && !status.data.enabled && <p>请先在应用连接开启连接。 <button type="button" onClick={onSettings}>打开应用连接</button></p>}
+        <label>外部会话<select value={selected} disabled={!!source || !editable || saving} required onChange={event => setSelected(event.target.value)}>
             <option value="">选择好友或群聊</option>
             {source && !thread && <option value={source.threadId}>{source.title}</option>}
             {threads.map(candidate => <option key={candidate.id} value={candidate.id}>
@@ -200,7 +206,8 @@ function SourceEditor({item, source, onSaved, onClose, onSettings, onFailure}: {
             </option>)}
         </select></label>
         {status.data && !source && <DirectoryStatus status={status.data} thread={threads[0]}/>}
-        {thread?.kind === 'group' && <p className="muted">群聊仅关注点名 Agent 的新消息。</p>}
+        {thread?.kind === 'group' && <p className="muted">{status.data?.overrides.some(o => o.id === selected && o.observeAll)
+            ? '接收普通群消息，仅在被点名时可回复。' : '仅关注点名 Agent 的新消息。'}</p>}
         {editable && !removing && <>
             <label>处理方式<select value={canReply ? 'reply' : 'watch'} disabled={saving} onChange={event => setCanReply(event.target.value === 'reply')}>
                 <option value="watch">仅关注</option><option value="reply">按事项范围回复</option>
@@ -237,7 +244,8 @@ function Records({selection, open, onChanged}: {selection: ActivityLocation; ope
     return <>
         <div className="activity-filters">
             <label>应用<select aria-label="应用" value={app ?? ''} onChange={event => open({...selection, app: event.target.value as Application || undefined, thread: undefined})}>
-                <option value="">全部应用</option><option value="wechat">微信</option><option value="assistant">私人助手</option>
+                <option value="">全部应用</option>{filters.data?.applications.map(item =>
+                    <option key={item.application} value={item.application}>{item.label}</option>)}<option value="assistant">私人助手</option>
             </select></label>
             <label>会话<select aria-label="会话" value={thread ?? ''} disabled={app === 'assistant'} onChange={event => open({...selection, thread: event.target.value || undefined})}>
                 <option value="">全部会话</option>
@@ -257,12 +265,12 @@ function Records({selection, open, onChanged}: {selection: ActivityLocation; ope
 
 function recordState(record: ActivityRecord) {
     if (record.decision === 'NOTICE') return '主动通知 · ' + noticeState(record.sendState);
-    return record.application === 'wechat' ? wechatRecordStatus(record) : workRecordLabels[record.decision ?? ''] ?? '事项记录';
+    return record.threadId !== null ? channelRecordStatus(record) : workRecordLabels[record.decision ?? ''] ?? '事项记录';
 }
 
 function RecordMeta({record}: {record: ActivityRecord}) {
     return <span className="activity-meta">
-        <span>{record.application === 'wechat' ? `微信 · ${record.threadKind === 'group' ? '群聊' : '好友'} · ${record.threadTitle}` : '私人助手'}</span>
+        <span>{record.threadId !== null ? `${record.label} · ${record.threadKind === 'group' ? '群聊' : '好友'} · ${record.threadTitle}` : '私人助手'}</span>
         {record.workTitle && <span>{record.workTitle}</span>}
         <time dateTime={record.receivedAt}>{timeFormat.format(new Date(record.receivedAt))}</time>
     </span>;
@@ -277,7 +285,7 @@ function Entries({path, open, pending, empty, onChanged}: {
     const {data, error, refresh, setData} = usePolling<Page>(path + suffix, true, 2600);
     const next = data?.next;
     const [noticed, setNoticed] = useState(false);
-    const heading = pending ? '微信请示' : '活动记录';
+    const heading = pending ? '外部请示' : '活动记录';
     return <>
         <Wait data={data} error={error} retry={refresh}/>
         {pending && noticed && <p role="status" className="muted">已提交答复，可在记录中查看处理进度。</p>}
@@ -285,12 +293,12 @@ function Entries({path, open, pending, empty, onChanged}: {
             {data.entries.map(record => <li key={record.id}>
                 {pending && record.decision === 'NOTICE' ?
                     <NoticeDetail id={record.id} onChanged={() => {refresh(); onChanged();}}/>
-                : pending && record.application === 'wechat' ? <article className="activity-question activity-record">
+                : pending && record.threadId !== null ? <article className="activity-question activity-record">
                     <RecordMeta record={record}/>
                     <h2>{record.decisionText}</h2>
                     <blockquote className="activity-snippet">{record.text}</blockquote>
                     <div className="activity-links"><button type="button" onClick={() => open({tab: 'log', entry: record.id})}>查看原文<Icon name="chevron"/></button></div>
-                    <WechatQuestion item={record} key={record.turn} onAnswered={() => {
+                    <ChannelQuestion item={record} key={record.turn} onAnswered={() => {
                         setData(previous => previous && {...previous, entries: previous.entries.filter(item => item.id !== record.id)});
                         setNoticed(true);
                         refresh();
@@ -315,18 +323,18 @@ function RecordDetail({id, close, open, onChanged}: {id: string; close: () => vo
         <div className="activity-links activity-detail-nav">
             <button type="button" onClick={close}>返回记录</button>
             {item?.workId && <button type="button" onClick={() => open({tab: 'watching', work: item.workId!})}>查看委托<Icon name="chevron"/></button>}
-            {item?.threadId && <button type="button" onClick={() => open({tab: 'log', app: 'wechat', thread: item.threadId})}>查看同一会话<Icon name="chevron"/></button>}
+            {item?.threadId && <button type="button" onClick={() => open({tab: 'log', app: item.application, thread: item.threadId})}>查看同一会话<Icon name="chevron"/></button>}
         </div>
         <Wait data={item} error={error} retry={refresh}/>
         {item?.decision === 'NOTICE' ? <NoticeDetail id={item.id} onChanged={() => {refresh(); onChanged();}}/>
         : item && <article className="activity-question activity-record">
             <RecordMeta record={item}/>
-            <h2>{item.application === 'wechat' ? '收到的消息' : recordState(item)}</h2>
+            <h2>{item.threadId !== null ? '收到的消息' : recordState(item)}</h2>
             <p className="activity-body">{item.text}</p>
-            {item.application === 'wechat' && <>
+            {item.threadId !== null && <>
                 <h2>{recordState(item)}</h2>
                 {item.decisionText && <p className="activity-body">{item.decisionText}</p>}
-                {item.canAnswer && <WechatQuestion item={item} key={item.turn} onAnswered={() => {
+                {item.canAnswer && <ChannelQuestion item={item} key={item.turn} onAnswered={() => {
                     setData({...item, decision: null, decisionText: null, turnState: 'QUEUED', canAnswer: false});
                     refresh();
                     onChanged();

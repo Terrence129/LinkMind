@@ -1,13 +1,8 @@
 import {useEffect, useRef, useState} from 'react';
-import {errorMessage, post, type Choice} from './api';
+import {api, errorMessage, post, type Choice} from './api';
 import {usePolling} from './usePolling';
 
-export type WechatThread = {id: string; title: string; kind: 'direct' | 'group'; guidance: string; ownerLinked: boolean};
-export type WechatStatus = {status: string; enabled: boolean; directoryStatus: 'LOADING' | 'READY' | 'PARTIAL' | 'UNAVAILABLE' | 'UNCONFIGURED';
-    threads: WechatThread[]};
-export type WechatRecord = {id: string; turn: string; text: string; decision: string | null; decisionText: string | null;
-    sendState: string | null; turnState: string; canAnswer: boolean; receivedAt: string; application: 'wechat';
-    threadId: string; threadTitle: string; threadKind: WechatThread['kind']; workId: string | null; workTitle: string | null};
+import {DirectoryStatus, type Grants, type ResourceAccess, type ChannelThread, type ChannelStatus} from './Channel';
 
 const statuses: Record<string, string> = {
     OFF: '已关闭', CONNECTING: '正在连接', LISTENING: '正在接收新消息', DISCONNECTED: '连接中断，正在重连',
@@ -15,23 +10,17 @@ const statuses: Record<string, string> = {
     MODEL_UNAVAILABLE: '自动回复所选模型不可用，关闭后可换模型重新开启',
     UNCONFIGURED: '未配置 Agent WeChat CLI 密钥',
 };
-const receipts: Record<string, string> = {
-    QUEUED: '待发送', DISPATCHED: '已提交，等待回执', ACCEPTED: '微信已接受',
-    FAILED: '微信发送失败', UNKNOWN: '发送结果未知', CANCELLED: '已取消',
-};
-
-export function wechatRecordStatus(item: WechatRecord) {
-    if (item.decision === 'ASK') return item.canAnswer ? '等待你的答复' : '请示已失效';
-    if (item.sendState) return receipts[item.sendState] ?? '等待核对';
-    if (item.decision === 'OBSERVE') return '仅记录来件';
-    if (item.decision === 'IGNORE') return '已略过';
-    if (item.turnState === 'QUEUED' || item.turnState === 'RUNNING') return '正在处理';
-    if (item.turnState === 'CANCELLED') return '已取消';
-    if (item.turnState === 'FAILED' || item.turnState === 'INTERRUPTED') return '处理未完成';
-    return '未生成发送动作';
+function Permission({name, hint, checked, disabled, onChange}: {
+    name: string; hint: string; checked: boolean; disabled: boolean; onChange: () => void;
+}) {
+    return <div className="settings-row">
+        <span className="settings-label"><strong>{name}</strong><small>{hint}</small></span>
+        <button type="button" className="settings-switch" role="switch" aria-label={name}
+            aria-checked={checked} disabled={disabled} onClick={onChange}/>
+    </div>;
 }
 
-function ThreadSelect({status, thread, onSelect}: {status: WechatStatus; thread: WechatThread; onSelect: (id: string) => void}) {
+function ThreadSelect({status, thread, onSelect}: {status: ChannelStatus; thread: ChannelThread; onSelect: (id: string) => void}) {
     return <select aria-label="微信会话" value={thread.id} onChange={event => onSelect(event.target.value)}>
         {status.threads.map(item => <option key={item.id} value={item.id}>
             {item.kind === 'group' ? '群聊' : '好友'} · {item.title}
@@ -39,37 +28,42 @@ function ThreadSelect({status, thread, onSelect}: {status: WechatStatus; thread:
     </select>;
 }
 
-export function DirectoryStatus({status, thread}: {status: WechatStatus; thread?: WechatThread}) {
-    if (status.directoryStatus === 'LOADING') return <p role="status">正在同步微信会话…</p>;
-    if (status.directoryStatus === 'PARTIAL') return <p role="status">微信目录同步不完整，保留已知会话。</p>;
-    if (status.directoryStatus === 'UNAVAILABLE') return <p role="status">{thread
-        ? '微信目录暂时无法同步，正在显示上次记录。'
-        : '微信目录暂时无法同步，请确认 Agent WeChat 已登录。'}</p>;
-    if (status.directoryStatus === 'READY' && !thread) return <p>当前账号没有可用的好友私聊或群聊。</p>;
-    return null;
-}
-
 export function WechatSettings({active, choice}: {active: boolean; choice?: Choice}) {
     const [working, setWorking] = useState(false);
     const [error, setError] = useState('');
     const [selection, setSelection] = useState('');
     const mutation = useRef(false);
-    const {data: status, setData, error: loadError, refresh} = usePolling<WechatStatus>('/wechat', active && !working, 4000);
+    const {data: status, setData, error: loadError, refresh} = usePolling<ChannelStatus>('/channel', active && !working, 4000);
     const thread = status?.threads.find(item => item.id === selection) ?? status?.threads[0];
 
-    async function toggle() {
-        if (!status || mutation.current || (!status.enabled && !choice)) return;
+    const grants = status?.permissions;
+    const access = thread && (status?.overrides.find(value => value.id === thread.id)
+        ?? {id: thread.id, history: false, observeAll: false});
+
+    async function change(path: string, body?: unknown) {
+        if (!status || mutation.current) return;
         mutation.current = true;
         setWorking(true);
         setError('');
         try {
-            setData(status.enabled ? await post<WechatStatus>('/wechat/disable') : await post<WechatStatus>('/wechat/enable', choice));
+            setData(await post<ChannelStatus>('/channel/' + path, body));
         } catch (failure) {
             setError(errorMessage(failure));
+            refresh();
         } finally {
             mutation.current = false;
             setWorking(false);
         }
+    }
+
+    function grant(key: Exclude<keyof Grants, 'connection' | 'version'>, name: string, hint: string) {
+        if (!grants) return null;
+        return <Permission name={name} hint={hint} checked={grants[key]} disabled={working}
+            onChange={() => change('permissions', {...grants, [key]: !grants[key],
+                ...(key === 'canInitiate' && grants.canInitiate && {directSend: false})})}/>;
+    }
+    function updateAccess(changes: Partial<ResourceAccess>) {
+        return change('resource-access', {permissions: grants, access: {...access, ...changes}});
     }
 
     return <>
@@ -77,17 +71,26 @@ export function WechatSettings({active, choice}: {active: boolean; choice?: Choi
         <div className="settings-card">
             <div className="settings-row">
                 <div className="settings-label">
-                    <strong>接收消息与回复</strong>
-                    <small>开启后可关注好友私聊和点名 Agent 的群消息。</small>
+                    <strong>连接微信账号</strong>
+                    <small>{status?.account ? "Agent 账号 · " + status.account : "使用 Agent WeChat 当前登录的账号。"}</small>
                     <small role="status">{working ? '正在保存…' : status ? statuses[status.status] : loadError ? '暂时无法读取状态' : '正在读取微信状态…'}</small>
                     {status?.status !== 'UNCONFIGURED' && status && !status.enabled && !choice &&
-                        <small>选择可用模型后即可开启自动回复。</small>}
+                        <small>选择可用模型后即可开启连接。</small>}
                 </div>
                 {status && (status.enabled || status.status !== 'UNCONFIGURED') &&
                     <button type="button" className="settings-switch" role="switch" aria-label="微信收发"
-                        aria-checked={status.enabled} disabled={working || (!status.enabled && !choice)} onClick={() => void toggle()}/>}
+                        aria-checked={status.enabled} disabled={working || (!status.enabled && !choice)} onClick={() => void change(status.enabled ? 'disable' : 'enable', status.enabled ? undefined : choice)}/>}
             </div>
         </div>
+        {grants && <div className="settings-card">
+            {grant('archiveRead', '读取账号全部聊天记录', '私人助手可按需查找此账号已保存的记录，包括接入前的消息。关闭后仍可逐个授权会话。')}
+            {grant('mediaRead', '读取媒体和文章', '限已授权的历史。允许读取附件信息、已缓存的文本和文章正文。')}
+            {grant('receiveReplies', '接待新消息', '回复好友和群内真实点名。本人配对和事项另按各自范围生效。')}
+            {grant('canInitiate', '主动联系好友和群', '允许助手提出对外操作，默认每次由你核对。')}
+            {grants.canInitiate && grant('directSend', '按本人指示直接发文字', '允许私人助手向该账号的好友和群发送文字、引用和点名，无需逐条审核。全体提醒、转发与附件仍需审核。')}
+            {grant('recordMemory', '允许从群聊提炼记忆', '仅限符合记忆规则的群来信。单独查询历史不会触发提炼。')}
+        </div>}
+        {status?.enabled && grants?.canInitiate && <Upload key={grants.connection} connection={grants.connection}/>}
         {loadError && <div className="settings-actions">
             <p className="settings-error" role="alert">{loadError}</p>
             <button type="button" className="settings-button" onClick={refresh}>重新加载</button>
@@ -102,14 +105,61 @@ export function WechatSettings({active, choice}: {active: boolean; choice?: Choi
                         <ThreadSelect status={status} thread={thread} onSelect={setSelection}/>
                     </div>
                 </div>
-                <WechatThreadSettings key={thread.id} thread={thread} enabled={status.enabled} onChanged={refresh}/>
+                {grants && access && !thread.ownerLinked && <div className="settings-card">
+                    <Permission name="授权此会话读取历史" checked={access.history} disabled={working}
+                        hint="允许私人助手及本会话按需回看此处记录。关闭后仍保留账号级授权。"
+                        onChange={() => updateAccess({history: !access.history})}/>
+                    {thread.kind === 'group' && <Permission name="让关注事项接收普通群消息" checked={access.observeAll} disabled={working}
+                        hint="仅对已关注本群的事项生效。未被点名时只观察。"
+                        onChange={() => updateAccess({observeAll: !access.observeAll})}/>}
+                </div>}
+                <ChannelThreadSettings key={thread.id} thread={thread} enabled={status.enabled} onChanged={refresh}/>
             </>}
             <DirectoryStatus status={status} thread={thread}/>
         </section>}
     </>;
 }
 
-function WechatThreadSettings({thread, enabled, onChanged}: {thread: WechatThread; enabled: boolean; onChanged: () => void}) {
+function Upload({connection}: {connection: string}) {
+    const [result, setResult] = useState<{id: string; filename: string}>();
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    async function stage(file: File) {
+        setBusy(true);
+        setError('');
+        setResult(undefined);
+        const data = new FormData();
+        data.append('connection', connection);
+        data.append('file', file);
+        try {
+            setResult(await api<{id: string; filename: string}>('/wechat/uploads', {
+                method: 'POST', body: data, signal: AbortSignal.timeout(45000),
+            }));
+        } catch (reason) { setError(errorMessage(reason)); }
+        finally { setBusy(false); }
+    }
+    return <details className="settings-disclosure">
+        <summary>准备发送附件</summary>
+        <label className="settings-row">
+            <span className="settings-label"><strong>上传至当前微信账号</strong>
+                <small>不超过 100 MB。上传不会发送，把附件编号交给私人助手并指定收件人。</small>
+                <input type="file" disabled={busy} onChange={e => {
+                    const file = e.target.files?.[0];
+                    if (file) void stage(file);
+                    e.target.value = '';
+                }}/>
+            </span>
+        </label>
+        {busy && <small role="status">正在上传并核对文件…</small>}
+        {result && <label className="settings-row"><span className="settings-label">
+            <strong>附件编号 · {result.filename}</strong>
+            <input readOnly value={result.id} onFocus={e => e.currentTarget.select()}/>
+        </span></label>}
+        {error && <p className="settings-error" role="alert">{error}</p>}
+    </details>;
+}
+
+function ChannelThreadSettings({thread, enabled, onChanged}: {thread: ChannelThread; enabled: boolean; onChanged: () => void}) {
     const [draft, setDraft] = useState<string>();
     const [saving, setSaving] = useState(false);
     const [message, setMessage] = useState('');
@@ -128,7 +178,7 @@ function WechatThreadSettings({thread, enabled, onChanged}: {thread: WechatThrea
         setError('');
         setMessage('');
         try {
-            await post(`/wechat/threads/${encodeURIComponent(thread.id)}/scope`, {text: guidance});
+            await post(`/channel/threads/${encodeURIComponent(thread.id)}/scope`, {text: guidance});
             setDraft(guidance.trim());
             setMessage('已保存回复范围。');
             onChanged();
@@ -165,7 +215,7 @@ function WechatThreadSettings({thread, enabled, onChanged}: {thread: WechatThrea
     </>;
 }
 
-function WechatOwnerLink({thread, enabled, onChanged}: {thread: WechatThread; enabled: boolean; onChanged: () => void}) {
+function WechatOwnerLink({thread, enabled, onChanged}: {thread: ChannelThread; enabled: boolean; onChanged: () => void}) {
     const [challenge, setChallenge] = useState<{code: string; expiresAt: string}>();
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState('');
@@ -176,7 +226,7 @@ function WechatOwnerLink({thread, enabled, onChanged}: {thread: WechatThread; en
         mutation.current = true;
         setSaving(true);
         setError('');
-        const path = '/wechat/threads/' + encodeURIComponent(thread.id);
+        const path = '/channel/threads/' + encodeURIComponent(thread.id);
         try {
             if (thread.ownerLinked) {
                 await post(path + '/owner-unlink');
@@ -205,7 +255,7 @@ function WechatOwnerLink({thread, enabled, onChanged}: {thread: WechatThread; en
                 disabled={saving} onClick={() => void changeLink()}>
                 {saving ? '正在处理…' : thread.ownerLinked ? '解除本人关联' : challenge ? '重新生成配对码' : '生成配对码'}
             </button>}
-            {!enabled && !thread.ownerLinked && <small>开启自动回复即可配对。</small>}
+            {!enabled && !thread.ownerLinked && <small>开启连接即可配对。</small>}
         </div>
         {challenge && !thread.ownerLinked && <label className="settings-row">
             <span className="settings-label"><strong>配对码</strong>
@@ -215,35 +265,4 @@ function WechatOwnerLink({thread, enabled, onChanged}: {thread: WechatThread; en
         </label>}
         {error && <p className="settings-error" role="alert">{error}</p>}
     </details>;
-}
-
-export function WechatQuestion({item, onAnswered}: {item: WechatRecord; onAnswered: () => void}) {
-    const [answer, setAnswer] = useState('');
-    const [sending, setSending] = useState(false);
-    const [error, setError] = useState('');
-    const mutation = useRef(false);
-
-    async function respond() {
-        if (mutation.current || !answer.trim()) return;
-        mutation.current = true;
-        setSending(true);
-        setError('');
-        try {
-            await post('/wechat/questions/' + encodeURIComponent(item.id), {turn: item.turn, text: answer});
-            onAnswered();
-        } catch (failure) {
-            setError(errorMessage(failure));
-        } finally {
-            mutation.current = false;
-            setSending(false);
-        }
-    }
-
-    return <form onSubmit={event => { event.preventDefault(); void respond(); }}>
-        <label>答复助手，可用于本次微信回复
-            <textarea rows={2} maxLength={2000} value={answer} onChange={event => setAnswer(event.target.value)}/>
-        </label>
-        <button type="submit" disabled={!answer.trim() || sending}>{sending ? '正在提交…' : '提交答复'}</button>
-        {error && <p role="alert">{error}</p>}
-    </form>;
 }

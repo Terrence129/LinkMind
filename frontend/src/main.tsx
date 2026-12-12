@@ -438,7 +438,7 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
                     openWorkActivity={work => openActivity({tab: 'watching', work})} sidebarButton={!activity ? sidebarButton : null}/>
             </div>}
             {activity && <Activity selection={activity} open={openActivity} models={models} mainId={main?.id} sidebarButton={sidebarButton}
-                onChanged={attention.refresh} onSettings={() => setSettingsSection('wechat')}
+                onChanged={attention.refresh} onSettings={() => setSettingsSection('connections')}
                 onAssistant={() => {if (main) navigate(main.id);}}/>}
         </main>
         <HistorySearch shown={showSearch} open={navigate} close={() => setShowSearch(false)}

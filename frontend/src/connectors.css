@@ -1,0 +1,176 @@
+/* FreeHand Web settings, MIT (a60d2bf, see ../LICENSE.FreeHand).
+   Keep its service picker, account rows and logos scoped to connectors. */
+.cx {
+    --muted: light-dark(#71717a, #9b9ba4);
+    --red: light-dark(#dc2626, #f87171);
+    --amber: light-dark(#a16207, #eab308);
+    container-type: inline-size;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.settings-content > .cx { margin-bottom: 40px; }
+.settings-dialog.cx-dialog { width: min(680px, calc(100vw - 16px)); height: fit-content; max-height: calc(100dvh - 16px); }
+.cx-dialog .settings-page { padding: 52px clamp(16px, 5vw, 36px) 0; }
+.cx-dialog .settings-content { margin: 0 auto; }
+.cx-dialog.settings-dialog button.settings-close { width: 44px; height: 44px; top: 5px; right: 8px; }
+.cx fieldset { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
+.cx-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.cx-stack > button { justify-self: start; }
+.cx-stack > :is(.settings-actions, .settings-disclosure) { margin-top: 0; }
+.cx .cx-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.cx .cx-row > :is(div, h3, p, .cx-search) { flex: 1 1 160px; min-width: 0; }
+.cx .cx-row > h3 { margin: 0; }
+.cx .cx-row > button, .cx .settings-row > button { flex: none; }
+.cx :is(p, small) { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.55; }
+.cx .settings-empty { font-size: 13.5px; }
+.cx [role="alert"] { color: var(--red); }
+.cx > p, .cx-directory-note { margin: 12px 4px; }
+.cx .cx-busy { position: sticky; top: 0; padding: 8px 12px; background: var(--side); color: var(--ink); border-radius: 8px; z-index: 1; }
+.cx a { color: var(--ink); text-underline-offset: 3px; }
+.cx .section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 14px; }
+.settings-dialog .cx .section-head h3 { margin: 0; }
+.settings-dialog .cx .section-tools { display: flex; flex: none; gap: 6px; margin: 0; }
+.settings-dialog .cx button.settings-button { gap: 8px; padding-block: 0; }
+.settings-dialog .cx .section-tools .settings-button .workspace-icon { width: 14px; height: 14px; margin-right: 4px; vertical-align: -2px; }
+.settings-dialog .cx .settings-button.quiet-btn { background: none; color: var(--muted); }
+.settings-dialog .cx button.settings-button.quiet-btn:hover:not(:disabled) { background: var(--fill); color: var(--ink); }
+.settings-dialog .cx .back-link { margin: 0 0 14px -10px; color: var(--muted); }
+.settings-dialog .cx .back-link + .section-head { margin-top: 4px; }
+.cx .back-link .workspace-icon { width: 15px; height: 15px; margin-right: 4px; transform: rotate(180deg); }
+
+/* Service picker */
+.settings-dialog .cx .service-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 10px;
+  margin-top: 14px; }
+.settings-dialog .cx .service-tile { display: flex; align-items: center; gap: 12px; padding: 14px; min-width: 0; text-align: left;
+  border: 1px solid var(--settings-border); border-radius: 14px; background: var(--settings-card); color: var(--ink);
+  transition: border-color .12s ease, background-color .12s ease, transform .12s ease; }
+.settings-dialog .cx .service-tile:hover { border-color: color-mix(in srgb, var(--ink) 22%, transparent);
+  background: color-mix(in srgb, var(--ink) 3%, var(--settings-card)); }
+.settings-dialog .cx .service-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.settings-dialog .cx .service-tile .words { min-width: 0; }
+.cx .service-tile .words > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cx .service-tile b { font-size: 13.5px; font-weight: 500; }
+.cx .service-tile .words span { margin-top: 2px; font-size: 12px; color: var(--muted); }
+.cx .svc-mark { flex: none; display: inline-grid; place-items: center; width: 28px;
+  height: 28px; font-size: 15px; font-weight: 600; line-height: 1; color: var(--ink); }
+.cx .svc-mark .initial { display: grid; place-items: center; width: 24px; height: 24px;
+  border-radius: 50%; background: var(--fill); font-size: 12.5px; color: var(--muted); }
+.cx .model-logo { display: inline-block; width: 24px; height: 24px; background: var(--logo) center / contain no-repeat; }
+.cx .model-logo.mono { background: currentColor; -webkit-mask: var(--logo) center / contain no-repeat;
+                   mask: var(--logo) center / contain no-repeat; }
+
+/* The header is a native button. Its details stay inside the same rounded group. */
+.cx-connections { overflow: hidden; }
+.settings-dialog .cx .model-conn { width: 100%; transition: background-color .12s ease; }
+.settings-dialog .cx-connections > * + * { border-top: 1px solid var(--settings-border); }
+.settings-dialog .cx .svc.model-conn { gap: 14px; min-height: 60px; }
+.settings-dialog .cx .model-conn:hover { background: color-mix(in srgb, var(--ink) 3%, var(--settings-card)); }
+.settings-dialog .cx .model-conn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.settings-dialog .cx .model-conn .workspace-icon { flex: none; width: 15px; height: 15px; color: var(--faint);
+  transition: transform .15s ease; }
+.settings-dialog .cx .model-conn.open .workspace-icon { transform: rotate(180deg); }
+.settings-dialog .cx .model-conn .what .svc-line .state.ok { color: var(--ok); }
+.settings-dialog .cx .model-conn .what { flex: 1; min-width: 0; }
+.settings-dialog .cx .model-conn .what b { display: block; font-weight: 500; font-size: 14px; line-height: 1.4;
+  color: var(--ink); }
+.settings-dialog .cx .model-conn .what span { display: block; margin-top: 3px; font-size: 13px; line-height: 1.5;
+  color: var(--muted); overflow-wrap: anywhere; }
+.settings-dialog .cx .model-conn .what .svc-line { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 2px; }
+.settings-dialog .cx .model-conn .what .svc-line > span { margin: 0; min-width: 0; }
+.settings-dialog .cx .model-conn .what .svc-detail { color: var(--muted); overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; display: block; }
+.settings-dialog .cx .model-conn.open .what .svc-detail { white-space: normal; }
+.settings-dialog .cx .model-conn .what .svc-line .state { display: inline-flex; flex: none; color: var(--soft); font-size: 12px; }
+.settings-dialog .cx .model-conn .what .svc-line .state::before { content: "·"; margin-right: 8px; color: var(--faint); }
+.settings-dialog .cx .model-conn .what .svc-line .state.warn { color: var(--amber); }
+.settings-dialog .cx .conn-sub { padding: 16px 20px 16px 70px; background: color-mix(in srgb, var(--ink) 2%, var(--settings-card)); }
+.cx .conn-links { gap: 4px; margin-left: -8px; }
+.settings-dialog .cx .conn-links .settings-button { padding-inline: 12px; }
+.cx .cx-address { font: 12px/1.5 var(--mono); color: var(--soft); }
+.cx .settings-row > .cx-address { max-width: 65%; text-align: right; }
+
+/* MCP fields and the protocol selector use the same controls as the rest of Settings. */
+.settings-dialog .cx :is(input[type="search"], input[type="password"], input[type="url"]) {
+  width: 280px; max-width: 100%; height: var(--settings-control-height); margin: 0; padding: 0 12px; flex: none;
+  border: 1px solid transparent; border-radius: 10px; background: var(--fill); color: var(--ink); font-size: 13.5px;
+  transition: border-color .12s ease, box-shadow .12s ease, background-color .12s ease; }
+.cx .settings-segments .settings-segment { width: auto; padding: 0 14px; font-size: 13.5px; }
+.cx .settings-segment[aria-pressed="true"] { font-weight: 500; }
+@media (prefers-reduced-motion: no-preference) {
+    .cx .settings-segment:active:not(:disabled) { transform: scale(.96); }
+}
+.cx .cx-search { position: relative; display: flex; align-items: center; }
+.cx-search .workspace-icon { position: absolute; left: 12px; color: var(--muted); pointer-events: none; }
+.settings-dialog .cx .cx-search input { width: 100%; padding-left: 36px; }
+.cx .cx-field { display: grid; gap: 8px; }
+.cx .cx-check { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; padding: 4px; font-size: 13px; line-height: 1.55; color: var(--soft); }
+.cx .cx-check input { margin: 2px 0; width: 16px; height: 16px; flex: none; accent-color: var(--ink); }
+.settings-dialog .cx input.settings-switch[type="checkbox"] {
+    appearance: none;
+    position: relative;
+    flex: none;
+    width: 40px;
+    height: 24px;
+    margin: 0;
+    border-radius: 999px;
+    background: var(--fill-strong);
+    transition: background-color 180ms ease;
+    cursor: pointer;
+}
+.settings-dialog .cx input.settings-switch[type="checkbox"]:checked { background: var(--accent); }
+.cx input.settings-switch:checked::after { transform: translateX(16px); }
+.cx label:has(input[type="checkbox"]) { cursor: pointer; }
+.cx :is(input[type="checkbox"], a):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cx .cx-tool + .cx-tool { border-top: 1px solid var(--settings-border); }
+.cx .cx-tool .settings-row { padding-bottom: 8px; }
+.cx .cx-tool details { margin: 0 20px; font-size: 13px; }
+.cx .cx-tool summary { padding: 6px 0; cursor: pointer; color: var(--muted); }
+.cx .cx-tool details:last-child, .cx .cx-tool details[open] { padding-bottom: 10px; }
+.cx .cx-tool summary:hover { color: var(--ink); }
+.cx .cx-log { padding: 14px 20px; }
+.cx .cx-log > * + * { margin-top: 8px; }
+.cx pre { white-space: pre-wrap; font: 12.5px/1.6 var(--mono); margin: 8px 0 0; padding: 12px; border-radius: 10px; background: var(--fill); }
+
+/* The same rows also appear in chat and activity, outside the preferences window. */
+.cx-activity, .work-items.cx { --settings-card: color-mix(in srgb, var(--ink) 1.6%, var(--bg)); --settings-border: var(--hair); }
+.cx .cx-button {
+    min-height: var(--settings-control-height, 34px);
+    padding: 4px 16px;
+    border-radius: 999px;
+    border: 0;
+    color: var(--ink);
+    background: var(--fill);
+    font-size: 13.5px;
+    font-weight: 500;
+}
+.cx .cx-button:hover { background: var(--fill-strong); }
+.cx-activity > .cx-row { gap: 12px; margin-bottom: 14px; }
+.cx-activity h3 { font-size: 15px; }
+.cx-activity select { max-width: 100%; }
+.cx-receipt { color: var(--soft); line-height: 1.6; font-size: 13px; }
+.cx-receipt summary { cursor: pointer; padding-block: 12px; }
+
+@container (max-width: 540px) {
+    .settings-dialog .cx .conn-sub { padding: 14px; }
+    .cx .settings-row { gap: 12px; padding: 12px 14px; }
+    .cx .settings-row:has(> :is(input:not([type="checkbox"]), select, .settings-segments, .cx-address)) {
+        align-items: stretch; flex-direction: column; gap: 8px;
+    }
+    .settings-dialog .cx .settings-row > :is(input:not([type="checkbox"]), select) { width: 100%; min-width: 0; max-width: 100%; }
+    .cx .settings-segments { align-self: start; }
+    .cx .settings-row > .cx-address { text-align: left; max-width: 100%; }
+    .cx .cx-tool details { margin-inline: 14px; }
+    .cx .cx-row > :is(div, p) { flex-basis: 100%; }
+}
+@container (max-width: 370px) {
+    .cx .settings-row:has(> button, > .cx-row) { flex-wrap: wrap; }
+    .cx .settings-row:has(> button, > .cx-row) .settings-label { flex-basis: 130px; }
+    .settings-dialog .cx .cx-row select { width: 100%; max-width: 100%; min-width: 0; }
+    .cx .settings-segments .settings-segment { padding-inline: 10px; }
+}
+@media (max-width: 760px), (pointer: coarse) {
+    .cx { --settings-control-height: 44px; }
+    .cx .cx-tool summary, .cx .cx-check, .cx-activity select { min-height: 44px; }
+    .cx .cx-tool summary { padding-block: 12px; }
+    .settings-dialog .cx :is(input:not([type="checkbox"]), textarea, select) { font-size: 16px; }
+}

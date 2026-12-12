@@ -4,8 +4,8 @@ export class ApiError extends Error {
     }
 }
 
-export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const timeout = AbortSignal.timeout(8000);
+export async function api<T>(path: string, init: RequestInit = {}, timeoutMs?: number): Promise<T> {
+    const timeout = AbortSignal.timeout(timeoutMs ?? (init.body instanceof FormData ? 45000 : 8000));
     const response = await fetch('/api' + path, {
         ...init,
         cache: 'no-store',
@@ -83,7 +83,7 @@ export type Quote = {messageId: string; revision: string; start: number; end: nu
 
 export type WorkAction = 'STEER' | 'QUEUE' | 'INTERRUPT_AND_SEND' | 'PAUSE' | 'RESUME';
 export type WorkCommand = {operationId: string; version: number; action: WorkAction; text?: string; targetTurnId?: string};
-export type WorkSource = {application: 'wechat'; threadId: string; title: string; kind: 'direct' | 'group';
+export type WorkSource = {application: string; label: string; observeAll: boolean; threadId: string; title: string; kind: 'direct' | 'group';
     available: boolean; replyScope: string | null};
 export type WorkItem = {
     wakeAt?: string | null;

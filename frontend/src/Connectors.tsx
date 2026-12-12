@@ -1,0 +1,386 @@
+import {useEffect, useLayoutEffect, useRef, useState} from 'react';
+import type {ReactNode, Ref} from 'react';
+import {api, errorMessage} from './api';
+import {usePolling} from './usePolling';
+import type {App, Change, Connection, Request, Snapshot} from './connector';
+import {dateTime, frequency, logStatus, requestTitle, status} from './connector';
+import {Icon} from './WorkspaceControls';
+import {Directory, Manage, ServiceMark, Setup} from './ConnectorSetup';
+import './connectors.css';
+
+const path = '/connectors';
+type View = {page: 'list' | 'catalog'} | {page: 'review'; requestId: string} |
+    {page: 'add'; app?: App; requestId?: string} |
+    {page: 'detail'; id: string; requestId?: string; authorizationUrl?: string};
+
+// A receipt can be enqueued shortly after approval. Refresh history when it arrives.
+// Ownership comes from the server, never a prefix in a user-authored message.
+export function useConnectorReceipts(conversation: string, reload: () => void) {
+    const {data} = usePolling<string[]>(path + '/receipts?conversationId=' + encodeURIComponent(conversation), true, 6000);
+    const previous = useRef<Set<string>>(new Set());
+    useEffect(() => {
+        if (data && data.some(id => !previous.current.has(id))) {
+            previous.current = new Set(data);
+            reload();
+        }
+    }, [data, reload]);
+    return new Set(data ?? []);
+}
+
+type Feed = Pick<Snapshot, 'watches' | 'history'> & {
+    connections: Pick<Connection, 'id' | 'account' | 'name'>[];
+};
+
+export function ConnectorActivity({tab, settings}: {tab: 'watching' | 'log'; settings: () => void}) {
+    const {data, error, refresh} = usePolling<Feed>(path + '/activity', true, 12000);
+    const [filter, setFilter] = useState('');
+    if (error) return <p role="alert">{error} <button onClick={refresh}>重试读取应用操作</button></p>;
+    if (!data || !(tab === 'log' ? data.history.length : data.watches.length)) return null;
+    const items = tab === 'log' ? data.history : data.watches;
+    const accounts = data.connections.filter(account => items.some(item => item.connectionId === account.id));
+    const selected = accounts.find(account => account.id === filter)?.id;
+    const feed = {...data, history: tab === 'log' ? data.history : [], watches: tab === 'watching' ? data.watches : []};
+    return <section aria-label="应用连接记录" className="cx cx-activity">
+        <div className="cx-row">
+            <h3>{tab === 'log' ? '应用操作' : '应用关注'}</h3>
+            {accounts.length > 1 && <select aria-label="筛选应用账号" value={selected ?? ''} onChange={e => setFilter(e.target.value)}>
+                <option value="">全部账号</option>
+                {accounts.map(item => <option key={item.id} value={item.id}>{item.name} · {item.account}</option>)}
+            </select>}
+            <button className="cx-button" onClick={settings}>管理应用连接</button>
+        </div>
+        <Activity data={feed} connectionId={selected}/>
+    </section>;
+}
+
+export function ConnectorRequests({conversationId, changed, onCount}: {
+    conversationId?: string; changed: () => void; onCount?: (count: number) => void;
+}) {
+    const query = conversationId ? '?conversationId=' + encodeURIComponent(conversationId) : '';
+    const {data, refresh, error} = usePolling<Request[]>(path + '/requests' + query, true, 4000);
+    useEffect(() => { if (data) onCount?.(data.length); }, [data, onCount]);
+    const [selected, setSelected] = useState<string>();
+    const previous = useRef<Request[]>([]);
+    const modal = useRef<HTMLDialogElement>(null);
+    useEffect(() => {
+        if (!data) return;
+        // Another window (or settings) may resolve a request and wake the conversation.
+        if (previous.current.some(item => !data.some(next => next.id === item.id))) changed();
+        previous.current = data;
+    }, [data, changed]);
+    useLayoutEffect(() => {
+        if (selected) modal.current?.showModal();
+    }, [selected]);
+    if (!selected && !data?.length && !error) return null;
+    return <section className="work-items cx" aria-label="应用请求">
+        {error && <p role="alert">暂时无法读取应用请求。 <button onClick={refresh}>重试</button></p>}
+        {data?.map(item => <RequestCard key={item.id} item={item} review={() => setSelected(item.id)}/>)}
+        {selected && <dialog className="settings-dialog cx-dialog" aria-label="核对应用请求" ref={modal}
+            onClose={() => {setSelected(undefined); refresh();}}>
+            <div className="settings-page">
+                <div className="settings-content">
+                    <Connectors initialRequest={selected} finish={() => modal.current?.close()}/>
+                </div>
+            </div>
+            <button type="button" className="settings-close" aria-label="关闭" onClick={() => modal.current?.close()}>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+            </button>
+        </dialog>}
+    </section>;
+}
+
+function RequestCard({item, review}: {item: Request; review: () => void}) {
+    return <article className="settings-card settings-row cx-request">
+        <div className="settings-label">
+            <strong>{requestTitle[item.kind]} · {item.name}</strong>
+            <small>{item.reason}</small>
+        </div>
+        <button className="cx-button" onClick={review}>查看请求</button>
+    </article>;
+}
+
+function Review({request, data, act, open}: {
+    request: Request; data: Snapshot; act: (action: string, connection?: Connection) => void; open: (view: View) => void;
+}) {
+    const connect = request.kind === 'CONNECT';
+    const account = data.connections.find(item => item.id === request.connectionId);
+    const matches = data.connections.filter(item => request.compatibleIds?.includes(item.id) && item.status !== 'INVALID');
+    return <>
+        <div className="settings-card">
+            <div className="settings-row">
+                <ServiceMark name={request.name} endpoint={account?.endpoint ?? request.endpoint}/>
+                <div className="settings-label">
+                    <strong>{request.name}</strong>
+                    <small>{request.reason}</small>
+                    <small>{dateTime(request.createdAt)}</small>
+                </div>
+            </div>
+            {connect && request.endpoint && <div className="settings-row">
+                <span className="settings-label"><strong>目标地址</strong></span>
+                <bdi className="cx-address">{request.endpoint}</bdi>
+            </div>}
+            {connect && matches.map(entry => <div className="settings-row" key={entry.id}>
+                <div className="settings-label">
+                    <strong>{entry.account}</strong><small>{status[entry.status]}</small>
+                </div>
+                {entry.status === 'READY'
+                    ? <button className="settings-button ink" onClick={() => act('use', entry)}>使用此连接继续</button>
+                    : <button className="settings-button" onClick={() =>
+                        open({page: 'detail', id: entry.id, requestId: request.id})}>核对此连接</button>}
+            </div>)}
+            {!connect && account && <>
+                <div className="settings-row">
+                    <div className="settings-label">
+                        <strong>{account.name} · {account.account} · {status[account.status]}</strong>
+                        <small><bdi className="cx-address">{account.endpoint}</bdi></small>
+                    </div>
+                </div>
+                <div className="settings-row">
+                    <div className="settings-label">
+                        <strong>工具 · <bdi>{request.tool}</bdi></strong>
+                        {request.kind === 'WATCH' && request.intervalSeconds && <small>检查频率 · {frequency(request.intervalSeconds)}</small>}
+                        <pre>{JSON.stringify(request.arguments ?? {}, null, 2)}</pre>
+                    </div>
+                </div>
+            </>}
+        </div>
+        {connect ? <>
+            {request.spec && <details className="settings-disclosure">
+                <summary>查看助手提出的 OpenAPI 描述</summary><pre>{request.spec}</pre>
+            </details>}
+            <div className="settings-actions">
+                <button className="settings-button quiet-btn" onClick={() => act('cancel')}>取消请求</button>
+                <button className="settings-button" onClick={() => act('draft')}>先看草稿</button>
+                <button className={'settings-button' + (matches.length ? '' : ' ink')} onClick={() =>
+                    open({page: 'add', requestId: request.id})}>{matches.length ? '连接另一账号' : '检查并连接'}</button>
+            </div>
+        </> : <>
+            {!account ? <p role="alert">该账号已断开，不能继续操作。</p> :
+                <p>{request.kind === 'WATCH' ? '确认后，助手会按上面的参数定期查询。可在应用连接中停止关注。' :
+                    '确认后将向此账号的服务提交上述参数一次。如果超时，请先核对实际结果，避免重复提交。'}</p>}
+            <div className="settings-actions">
+                <button className="settings-button quiet-btn" onClick={() => act('cancel')}>取消请求</button>
+                <button disabled={account?.status !== 'READY'} className="settings-button ink"
+                    onClick={() => act('approve')}>{request.kind === 'WATCH' ? '确认持续关注' : '确认本次操作'}</button>
+            </div>
+        </>}
+    </>;
+}
+
+function Activity({data, connectionId, stop, acknowledge}: {
+    data: Feed; connectionId?: string; stop?: (id: string) => void; acknowledge?: (id: string) => void;
+}) {
+    const watches = data.watches.filter(item => !connectionId || item.connectionId === connectionId);
+    const history = data.history.filter(item => !connectionId || item.connectionId === connectionId);
+    const [confirm, setConfirm] = useState<string>();
+    const identity = (id: string | null) => {
+        if (!id) return '连接请求';
+        const entry = data.connections.find(item => item.id === id);
+        return entry ? entry.name + ' · ' + entry.account : '原连接 · ' + id;
+    };
+    return <>
+        {!!watches.length && <section>
+            {stop && <h3>正在关注</h3>}
+            <div className="settings-card">{watches.map(item => <div key={item.id} className="settings-row">
+                <div className="settings-label">
+                    <strong>{identity(item.connectionId)} · {item.tool}</strong>
+                    <small>{logStatus[item.status] ?? item.status} · {frequency(item.intervalSeconds)} {item.detail}</small>
+                </div>
+                {stop && (confirm === item.id ? <div className="cx-row">
+                    <button className="settings-button danger" onClick={() => stop(item.id)}>确认停止</button>
+                    <button className="settings-button" onClick={() => setConfirm(undefined)}>取消</button>
+                </div> : <button className="settings-button" onClick={() => setConfirm(item.id)}>停止关注</button>)}
+            </div>)}</div>
+        </section>}
+        {!!history.length && <details className="settings-disclosure">
+            <summary>最近操作 · {history.length}</summary>
+            {history.map(item => <div key={item.id} className="cx-log">
+                <strong>{identity(item.connectionId)} · {item.tool}</strong>
+                <p>{dateTime(item.createdAt)} · {logStatus[item.status] ?? item.status}</p>
+                {item.detail && <pre>{item.detail}</pre>}
+                {acknowledge && item.status === 'UNKNOWN' && <>
+                    <p>记录号 · {item.id}</p>
+                    {confirm === item.id ? <>
+                        <p>确认后只解除相同参数的新请求限制，不证明原操作成功，也不会重发。请先核对外部服务中的实际结果。</p>
+                        <div className="cx-row">
+                            <button className="settings-button" onClick={() => setConfirm(undefined)}>取消</button>
+                            <button className="settings-button ink" onClick={() => acknowledge(item.id)}>确认已核对</button>
+                        </div>
+                    </> : <button className="settings-button" onClick={() => setConfirm(item.id)}>我已核对外部记录</button>}
+                </>}
+            </div>)}
+        </details>}
+    </>;
+}
+
+// FreeHand's model-conn disclosure, using a native button for keyboard and pointer input.
+function AccountRow({item, active, toggle, ref, children}: {
+    item: Connection; active: boolean; toggle: () => void; ref?: Ref<HTMLButtonElement>; children?: ReactNode;
+}) {
+    const state = item.status === 'READY' ? 'ok' : item.status === 'PAUSED' ? '' : 'warn';
+    return <>
+        <button type="button" ref={ref} className={'settings-row svc model-conn' + (active ? ' open' : '')}
+            aria-label={'管理 ' + item.name + ' ' + item.account} aria-expanded={active}
+            aria-description={status[item.status]} onClick={toggle}>
+            <ServiceMark name={item.name} endpoint={item.endpoint}/>
+            <span className="what">
+                <b>{item.name}</b>
+                <span className="svc-line">
+                    <span className="svc-detail" title={item.account}>{item.account}</span>
+                    <span className={'state ' + state}>{status[item.status]}</span>
+                </span>
+            </span>
+            <Icon name="down"/>
+        </button>
+        {active && <div className="conn-sub cx-stack">{children}</div>}
+    </>;
+}
+
+export function Connectors({children, initialRequest, finish}: {
+    children?: ReactNode; initialRequest?: string; finish?: () => void;
+}) {
+    const [view, setView] = useState<View>(initialRequest ? {page: 'review', requestId: initialRequest} : {page: 'list'});
+    const [busy, setBusy] = useState(false);
+    const [problem, setProblem] = useState('');
+    const [notice, setNotice] = useState('');
+    const title = useRef<HTMLHeadingElement>(null);
+    const expanded = useRef<HTMLButtonElement>(null);
+    const alert = useRef<HTMLParagraphElement>(null);
+    const inFlight = useRef(false);
+    const {data, error, refresh, setData} = usePolling<Snapshot>(path, !busy, view.page === 'detail' ? 4000 : 15000);
+    const requestId = 'requestId' in view ? view.requestId : undefined;
+    const request = data?.requests.find(value => value.id === requestId);
+    const detail = view.page === 'detail' ? data?.connections.find(value => value.id === view.id) : undefined;
+    const home = view.page === 'list';
+    const listing = home || (view.page === 'detail' && !requestId);
+    const accounts = listing ? data?.connections ?? [] : detail ? [detail] : [];
+    const adding = view.page === 'catalog' || view.page === 'add';
+    const heading = listing ? '你的连接' : view.page === 'catalog' ? '添加应用' :
+        view.page === 'add' ? '连接 ' + (view.app?.name || request?.name || '自定义服务') :
+        view.page === 'review' ? (request ? requestTitle[request.kind] : '应用请求') : '核对连接';
+
+    useEffect(() => {
+        window.addEventListener('focus', refresh);
+        return () => window.removeEventListener('focus', refresh);
+    }, [refresh]);
+    useLayoutEffect(() => {
+        if (expanded.current) expanded.current.focus();
+        else if (!home || notice) title.current?.focus();
+    }, [view, home, notice]);
+    useLayoutEffect(() => {
+        if (problem) alert.current?.focus();
+    }, [problem]);
+
+    function open(next: View, success = '') {
+        setView(next); setProblem(''); setNotice(success);
+    }
+    function exit(message = '') {
+        if (finish) finish(); else open({page: 'list'}, message);
+    }
+    function back() {
+        if (requestId && view.page !== 'review' && request) open({page: 'review', requestId});
+        else if (view.page === 'add' && !requestId) open({page: 'catalog'});
+        else exit();
+    }
+
+    async function submit(route: string, fields: object, done: (result: Change) => void) {
+        if (inFlight.current) return;
+        inFlight.current = true;
+        setBusy(true); setProblem(''); setNotice('');
+        try {
+            const result = await api<Change>(path + route, {method: 'POST', headers: {'Content-Type':'application/json'},
+                body: JSON.stringify(fields)}, 60000);
+            done(result);
+        } catch (failure) {
+            setProblem(failure instanceof DOMException && failure.name === 'TimeoutError'
+                ? '操作超时，正在重新核对。请先检查最近操作和外部结果。' : errorMessage(failure));
+        } finally {
+            inFlight.current = false;
+            setBusy(false); refresh();
+        }
+    }
+    function show(result: Change) {
+        const {connection, authorizationUrl} = result;
+        setData(previous => previous && {...previous, connections: [
+            connection, ...previous.connections.filter(item => item.id !== connection.id),
+        ]});
+        open({page: 'detail', id: connection.id, requestId, authorizationUrl});
+    }
+    function update(action: string, fields?: object) {
+        if (!detail) return;
+        void submit('/' + detail.id + '/' + action, {version: detail.version, requestId, ...fields}, result => {
+            if (action === 'disconnect') exit('已断开连接。');
+            else if (action === 'activate') exit(requestId ? '已提交授权，原任务将重新核对条件。' : '已保存工具权限。');
+            else show(result);
+        });
+    }
+    function act(action: string, connection?: Connection) {
+        if (!request) return;
+        const fields = connection ? {connectionId: connection.id, version: connection.version} : {};
+        void submit('/requests/' + request.id + '/' + action, fields, () => {
+            setData(previous => previous && {...previous, requests: previous.requests.filter(item => item.id !== request.id)});
+            exit('已处理应用请求。');
+        });
+    }
+    function acknowledge(id: string) {
+        void submit('/requests/' + id + '/acknowledge', {}, () => {
+            setNotice('已记录核对。原操作不会重发。');
+        });
+    }
+    function stop(id: string) {
+        void submit('/watches/' + id + '/stop', {}, () => {
+            setData(previous => previous && {...previous, watches: previous.watches.filter(item => item.id !== id)});
+            setNotice('已停止关注。');
+        });
+    }
+
+    return <>
+        <div className="cx">
+            {view.page === 'add' && <button className="settings-button quiet-btn back-link" type="button"
+                onClick={back} disabled={busy}><Icon name="chevron"/>{requestId ? '返回' : '选择其他服务'}</button>}
+            <div className="section-head">
+                <h3 ref={title} tabIndex={-1}>{heading}</h3>
+                <div className="section-tools">
+                    {listing && <button className="settings-button quiet-btn" disabled={busy} onClick={() => open({page: 'catalog'})}>
+                        <Icon name="plus"/>添加应用
+                    </button>}
+                    {adding && !requestId &&
+                        <button className="settings-button quiet-btn" disabled={busy} onClick={() => exit()}>取消</button>}
+                    {!listing && !adding &&
+                        <button className="settings-button quiet-btn" disabled={busy} onClick={back}>
+                            {finish && view.page === 'review' ? '稍后处理' : '返回'}
+                        </button>}
+                </div>
+            </div>
+            {notice && <p role="status">{notice}</p>}
+            {problem && <p ref={alert} role="alert" tabIndex={-1}>{problem}</p>}
+            {error && <p role="alert">{error} <button className="settings-button" onClick={refresh}>刷新</button></p>}
+            {!data && !error && <p role="status">正在读取连接…</p>}
+            {busy && <p role="status" className="cx-busy">正在处理，请稍候…</p>}
+            {data && <fieldset className="cx-stack" aria-busy={busy} disabled={busy || !!error}>
+                {listing && data.requests.map(item => <RequestCard key={item.id} item={item}
+                    review={() => open({page: 'review', requestId: item.id})}/>)}
+                {view.page === 'catalog' && <Directory add={app => open({page: 'add', app})}/>}
+                {requestId && !request ? <p role="status">该请求已失效或已处理。请查看原对话中的最新进展。</p> : <>
+                    {view.page === 'add' && <Setup connect={body => void submit('/connect', body, show)} app={view.app} request={request}/>}
+                    {view.page === 'review' && request && <Review request={request} data={data} act={act} open={open}/>}
+                    {view.page === 'detail' && !detail && <p role="status">此连接已断开或不可用。</p>}
+                    {home && !data.connections.length && <p className="settings-card settings-empty">
+                        还没有连接。选择「添加应用」，从目录选择服务或接入自定义服务。
+                    </p>}
+                    {!!accounts.length && <div className="settings-card cx-connections">
+                        {accounts.map(item => <AccountRow key={item.id} item={item} active={item === detail}
+                            ref={item === detail ? expanded : null}
+                            toggle={() => item === detail ? back() : open({page: 'detail', id: item.id})}>
+                            <Manage key={item.version} connection={item} change={update} forRequest={!!request}
+                                authorizationUrl={view.page === 'detail' ? view.authorizationUrl : undefined}/>
+                            <Activity data={data} connectionId={item.id} stop={stop} acknowledge={acknowledge}/>
+                        </AccountRow>)}
+                    </div>}
+                    {listing && !detail && <Activity data={data} stop={stop} acknowledge={acknowledge}/>}
+                </>}
+            </fieldset>}
+        </div>
+        {listing && children}
+    </>;
+}
