@@ -16,7 +16,7 @@ export function EffortPicker({options, value, change, disabled, label = '思考�
     label?: string;
 }) {
     if (!options.length) return null;
-    return <label className="model-picker effort-picker">{label}
+    return <label className="model-picker">{label}
         <select aria-label={label} value={value ?? ''} disabled={disabled} onChange={event => change(event.target.value)}>
             <option value="">默认</option>
             {options.map(effort => <option key={effort} value={effort}>{effortLabel(effort)}</option>)}
@@ -38,22 +38,34 @@ const outcomes: Record<string, string> = {
     TURN_TIMEOUT: '思考 · 达到时间上限',
 };
 
-export function ReasoningDetails({parts}: {parts: ReasoningPart[]}) {
+export function reasoningTitle(parts: ReasoningPart[]) {
+    const state = parts.some(part => part.outcome === null) ? null : parts.at(-1)?.outcome;
+    return state ? outcomes[state] ?? '思考过程' : '正在思考';
+}
+
+export function ReasoningText({parts}: {parts: ReasoningPart[]}) {
+    return <>{parts.map(part => <div className="message-text" key={part.block}>{part.text}</div>)}</>;
+}
+
+// A reasoning start event carries no text. Keep it in the stream, never create an empty disclosure.
+export function visibleReasoning(parts: ReasoningPart[]) {
     const byCall = new Map<string, ReasoningPart[]>();
     for (const part of parts) {
+        if (!part.text?.trim()) continue;
         const key = part.turnId + ':' + part.call;
         const group = byCall.get(key);
         if (group) group.push(part);
         else byCall.set(key, [part]);
     }
-    return <>{[...byCall.entries()].map(([key, group]) => {
-        const state = group.some(part => part.outcome === null) ? null : group.at(-1)?.outcome;
-        const title = state ? outcomes[state] ?? '思考过程' : '正在思考';
+    return [...byCall.values()].sort((a, b) => a[0].call - b[0].call);
+}
+
+export function ReasoningDetails({groups}: {groups: ReasoningPart[][]}) {
+    return <>{groups.map(group => {
+        const key = group[0].turnId + ':' + group[0].call;
         return <details className="reasoning-details" data-reasoning-call={key} key={key}>
-            <summary>{title}</summary>
-            {group.some(part => part.text)
-                ? group.filter(part => part.text).map(part => <div className="message-text" key={part.block}>{part.text}</div>)
-                : <p className="muted">此步骤没有可显示的思考内容。</p>}
+            <summary>{reasoningTitle(group)}</summary>
+            <ReasoningText parts={group}/>
         </details>;
     })}</>;
 }

@@ -1,12 +1,17 @@
-import {useEffect, useLayoutEffect, useRef, useState} from 'react';
+import {lazy, Suspense, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {ReactNode, Ref} from 'react';
 import {api, errorMessage} from './api';
 import {usePolling} from './usePolling';
 import type {App, Change, Confirmation, Connection, Request, Snapshot} from './connector';
 import {dateTime, frequency, logStatus, requestTitle, status} from './connector';
 import {Icon} from './WorkspaceControls';
-import {Directory, Manage, ServiceMark, Setup} from './ConnectorSetup';
 import './connectors.css';
+
+const loadSetup = () => import('./ConnectorSetup');
+const Directory = lazy(() => loadSetup().then(m => ({default: m.Directory})));
+const Manage = lazy(() => loadSetup().then(m => ({default: m.Manage})));
+const ServiceMark = lazy(() => loadSetup().then(m => ({default: m.ServiceMark})));
+const Setup = lazy(() => loadSetup().then(m => ({default: m.Setup})));
 
 const path = '/connectors';
 type View = {page: 'list' | 'catalog'} | {page: 'review'; requestId: string} |
@@ -90,7 +95,7 @@ export function ConnectorRequests({conversationId, changed, onCount}: {
 }
 
 function RequestCard({item, review}: {item: Request; review: () => void}) {
-    return <article className="settings-card settings-row cx-request">
+    return <article className="settings-card settings-row">
         <div className="settings-label">
             <strong>{item.confirmation ? '服务请求确认' : requestTitle[item.kind]} · {item.name}</strong>
             <small>{item.reason}</small>
@@ -319,9 +324,38 @@ export function Connectors({children, initialRequest, finish}: {
         ]});
         open({page: 'detail', id: connection.id, requestId, authorizationUrl});
     }
+    async function startLogin(route: string, fields: object) {
+        if (inFlight.current) return;
+        // Reserve the tab during the click, before the OAuth request loses user activation.
+        const tab = window.open('about:blank', '_blank');
+        let redirected = false;
+        try {
+            if (tab) {
+                tab.opener = null;
+                tab.document.title = '正在打开授权页';
+                tab.document.body.textContent = '正在连接登录服务…';
+            }
+            await submit(route, fields, result => {
+                show(result);
+                const url = result.authorizationUrl;
+                if (tab && !tab.closed && url && /^https:\/\//i.test(url)) {
+                    const link = tab.document.createElement("a");
+                    link.href = url;
+                    link.rel = "noreferrer";
+                    link.click();
+                    redirected = true;
+                }
+            });
+        } finally {
+            if (tab && !redirected) tab.close();
+        }
+    }
     function update(action: string, fields?: object) {
         if (!detail) return;
-        void submit('/' + detail.id + '/' + action, {version: detail.version, requestId, ...fields}, result => {
+        const route = '/' + detail.id + '/' + action;
+        const body = {version: detail.version, requestId, ...fields};
+        if (action === 'authorize' && detail.auth === 'OAUTH') return void startLogin(route, body);
+        void submit(route, body, result => {
             if (action === 'disconnect') exit('已断开连接。');
             else if (action === 'activate') exit(requestId ? '已提交授权，原任务将重新核对条件。' : '已保存工具权限。');
             else show(result);
@@ -376,12 +410,14 @@ export function Connectors({children, initialRequest, finish}: {
             {error && <p role="alert">{error} <button className="settings-button" onClick={refresh}>刷新</button></p>}
             {!data && !error && <p role="status">正在读取连接…</p>}
             {busy && <p role="status" className="cx-busy">正在处理，请稍候…</p>}
-            {data && <fieldset className="cx-stack" aria-busy={busy} disabled={busy || !!error}>
+            {data && <Suspense fallback={<p role="status">正在打开连接设置…</p>}><fieldset
+                className="cx-stack" aria-busy={busy} disabled={busy || !!error}>
                 {listing && data.requests.map(item => <RequestCard key={item.id} item={item}
                     review={() => open({page: 'review', requestId: item.id})}/>)}
                 {view.page === 'catalog' && <Directory add={app => open({page: 'add', app})}/>}
                 {requestId && !request ? <p role="status">该请求已失效或已处理。请查看原对话中的最新进展。</p> : <>
-                    {view.page === 'add' && <Setup connect={body => void submit('/connect', body, show)} app={view.app} request={request}/>}
+                    {view.page === 'add' && <Setup connect={body => body.auth === 'OAUTH'
+                        ? void startLogin('/connect', body) : void submit('/connect', body, show)} app={view.app} request={request}/>}
                     {view.page === 'review' && request && <Review request={request} data={data} act={act} open={open}/>}
                     {view.page === 'detail' && !detail && <p role="status">此连接已断开或不可用。</p>}
                     {home && data.delivery && <details className="settings-card settings-disclosure">
@@ -413,7 +449,7 @@ export function Connectors({children, initialRequest, finish}: {
                     </div>}
                     {listing && !detail && <Activity data={data} stop={stop} acknowledge={acknowledge}/>}
                 </>}
-            </fieldset>}
+            </fieldset></Suspense>}
         </div>
         {listing && children}
     </>;

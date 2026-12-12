@@ -1,5 +1,6 @@
-import {useEffect, useId, useLayoutEffect, useRef, useState} from 'react';
-import type {FormEvent, ReactNode} from 'react';
+import {useId, useLayoutEffect, useRef, useState} from 'react';
+import {usePolling} from './usePolling';
+import type {FormEvent} from 'react';
 import {api, errorMessage, post} from './api';
 import type {Choice} from './api';
 import type {SettingsSection} from './SettingsDialog';
@@ -86,36 +87,19 @@ function SettingsActions({busy, message, error, onReset, resetLabel}: {
 type Feedback = {scope: Scope; path: string; message: string; error: string};
 
 export function RuntimeSettings({choice, section, active}: {choice?: Choice; section: SettingsSection; active: boolean}) {
-    const [result, setResult] = useState<{path: string; view?: View; error?: string}>();
     const [budgetDraft, setBudgetDraft] = useState<NumberDraft<keyof Budget>>({});
     const [contextDrafts, setContextDrafts] = useState<Record<string, ContextDraft>>({});
     const [busy, setBusy] = useState(false);
     const [feedback, setFeedback] = useState<Feedback>();
-    const [retry, reload] = useState(0);
     const mutation = useRef(false);
-    const reading = useRef<AbortController | null>(null);
     const path = choice ? `/conversation-settings?${new URLSearchParams({provider: choice.provider, model: choice.model})}` : '';
     const latestPath = useRef(path);
-    const displayed = result?.path === path ? result : undefined;
     const currentFeedback = feedback?.scope === section && (section === 'general' || feedback.path === path) ? feedback : undefined;
-    const view = displayed?.view;
     const contextDraft = contextDrafts[path];
+    const shown = active && (section === 'general' || section === 'context');
 
     useLayoutEffect(() => { latestPath.current = path; }, [path]);
-    useEffect(() => {
-        if (!active || !path) return;
-        const controller = new AbortController();
-        reading.current = controller;
-        setResult({path});
-        api<View>(path, {signal: controller.signal}).then(
-            data => { if (!controller.signal.aborted) setResult({path, view: data}); },
-            failure => { if (!controller.signal.aborted) setResult({path, error: errorMessage(failure)}); },
-        );
-        return () => {
-            controller.abort();
-            if (reading.current === controller) reading.current = null;
-        };
-    }, [active, path, retry]);
+    const {data: view, setData, refresh, error} = usePolling<View>(path, shown && !!path);
 
     async function change(scope: Scope, body: object, success: string) {
         if (mutation.current) return;
@@ -126,10 +110,8 @@ export function RuntimeSettings({choice, section, active}: {choice?: Choice; sec
             const updated = await api<View>(path, {
                 method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
             });
-            if (latestPath.current === path) {
-                reading.current?.abort();
-                setResult({path, view: updated});
-            } else if (scope === 'general') reload(value => value + 1);
+            if (latestPath.current === path) setData(updated);
+            else if (scope === 'general') refresh();
             if (scope === 'general') setBudgetDraft({});
             else setContextDrafts(previous => ({...previous, [path]: {}}));
             setFeedback({scope, path, message: success, error: ''});
@@ -146,11 +128,11 @@ export function RuntimeSettings({choice, section, active}: {choice?: Choice; sec
         setContextDrafts(previous => ({...previous, [path]: {...previous[path], ...draft}}));
     }
 
-    if (section !== 'general' && section !== 'context') return null;
+    if (!shown) return null;
     if (!choice) return <p className="settings-note">请在后端配置至少一个文本模型。</p>;
-    if (!view) return displayed?.error ? <div>
-        <p className="settings-error" role="alert">{displayed.error}</p>
-        <button className="settings-button" type="button" onClick={() => reload(value => value + 1)}>重新加载</button>
+    if (!view) return error ? <div>
+        <p className="settings-error" role="alert">{error}</p>
+        <button className="settings-button" type="button" onClick={refresh}>重新加载</button>
     </div> : <p className="settings-note" role="status">正在加载设置…</p>;
 
     const priced = view.capacity?.inputPerMillion != null && view.capacity.outputPerMillion != null;

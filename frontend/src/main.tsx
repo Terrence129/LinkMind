@@ -1,98 +1,30 @@
+import {Brand, Splash} from './Brand';
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
-import type {CSSProperties, FormEvent, KeyboardEvent, PointerEvent} from 'react';
+import type {CSSProperties, KeyboardEvent, PointerEvent} from 'react';
 import {createRoot} from 'react-dom/client';
-import {api, ApiError, errorMessage, post} from './api';
+import {api, ApiError, bindOwner, errorMessage, post} from './api';
 import type {AvailableModel, Choice, Conversation} from './api';
 import {Chat, type ChatModelContext} from './Chat';
 import {HistorySearch} from './HistorySearch';
-import {SettingsDialog} from './SettingsDialog';
-import type {SettingsSection, Theme} from './SettingsDialog';
+import {AssistantAvatar, useAssistantProfile} from './AssistantSettings';
+import {SettingsDialog, fontSizes, type Appearance, type SettingsSection} from './SettingsDialog';
 import {ActionMenu, Icon} from './WorkspaceControls';
 import {Activity, activityLocation, type ActivityLocation} from './Activity';
-import {usePolling} from './usePolling';
+import {ChannelView, channelLocation, lastChannel, type ChannelLocation} from './ChannelView';
+import {PollingEnabled, usePolling} from './usePolling';
 import './styles.css';
 import {useReleases} from './Releases';
 import './activity.css';
 
-type Session = {owner: string};
+import {SignIn, type Session} from './Account';
 
-function ConnectionStatus({failuresOnly = false}: {failuresOnly?: boolean}) {
-    const [state, setState] = useState('正在检查连接');
-    const [attempt, setAttempt] = useState(0);
-    useEffect(() => {
-        const controller = new AbortController();
-        api<{status: string}>('/health', {signal: controller.signal})
-            .then(result => setState(result.status === 'up' ? '连接正常' : '连接不可用'))
-            .catch(() => { if (!controller.signal.aborted) setState('连接不可用'); });
-        return () => controller.abort();
-    }, [attempt]);
-    if (failuresOnly && state !== '连接不可用') return null;
+function ConnectionStatus() {
+    const {data, error, refresh} = usePolling<{status: string}>('/health');
+    if (!error && (!data || data.status === 'up')) return null;
     return <div className="connection">
-        <span role="status" data-state={state}>{state}</span>
-        {state === '连接不可用' && <button onClick={() => {
-            setState('正在检查连接');
-            setAttempt(value => value + 1);
-        }}>重新检查连接</button>}
+        <span role="status">连接不可用</span>
+        <button onClick={refresh}>重新检查连接</button>
     </div>;
-}
-
-type LoginOptions = {quickLogin: boolean; passwordLogin: boolean};
-
-function SignIn({onSignIn, initialError}: {onSignIn: (session: Session) => void; initialError: string}) {
-    const [options, setOptions] = useState<LoginOptions>();
-    const [optionsError, setOptionsError] = useState('');
-    const [attempt, setAttempt] = useState(0);
-    const [error, setError] = useState(initialError);
-    const [busy, setBusy] = useState(false);
-
-    useEffect(() => {
-        const controller = new AbortController();
-        setOptionsError('');
-        api<LoginOptions>('/session/options', {signal: controller.signal})
-            .then(setOptions)
-            .catch(failure => { if (!controller.signal.aborted) setOptionsError(errorMessage(failure)); });
-        return () => controller.abort();
-    }, [attempt]);
-
-    async function signIn(path: string, credentials?: Record<string, FormDataEntryValue>) {
-        setBusy(true);
-        setError('');
-        try {
-            onSignIn(await post<Session>(path, credentials));
-        } catch (failure) {
-            setError(errorMessage(failure));
-        } finally {
-            setBusy(false);
-        }
-    }
-
-    function submitPassword(event: FormEvent<HTMLFormElement>) {
-        event.preventDefault();
-        void signIn('/session', Object.fromEntries(new FormData(event.currentTarget)));
-    }
-
-    return <main className="sign-in">
-        <div className="brand">LinkMind</div>
-        <h1>登录本机工作区</h1>
-        {options?.quickLogin && <button className="primary quick-sign-in" type="button" disabled={busy}
-            onClick={() => void signIn('/session/local')}>以 local 进入</button>}
-        {options?.passwordLogin && <form onSubmit={submitPassword}>
-            <label>身份<input name="username" required autoComplete="username"/></label>
-            <label>密码<input name="password" type="password" required autoComplete="current-password"/></label>
-            <button className={options.quickLogin ? undefined : 'primary'} disabled={busy}>
-                {busy ? '正在登录…' : '登录'}
-            </button>
-        </form>}
-        {options && !options.quickLogin && !options.passwordLogin &&
-            <p className="form-error" role="alert">此环境需要配置本机登录密码。</p>}
-        {optionsError && <>
-            <p className="form-error" role="alert">{optionsError}</p>
-            <button type="button" onClick={() => setAttempt(value => value + 1)}>重新加载登录方式</button>
-        </>}
-        {!options && !optionsError && <p className="muted" role="status">正在加载登录方式…</p>}
-        {error && <p className="form-error" role="alert">{error}</p>}
-        <ConnectionStatus/>
-    </main>;
 }
 
 function locationChat() {
@@ -105,6 +37,10 @@ const minSidebarWidth = 210;
 const maxSidebarWidth = 420;
 const mac = /Mac|iPhone|iPad/.test(navigator.platform);
 const modifier = mac ? '⌘' : 'Ctrl+';
+
+function clampSidebar(width: number) {
+    return Math.round(Math.max(minSidebarWidth, Math.min(maxSidebarWidth, width)));
+}
 
 function preference(key: string) {
     try { return localStorage.getItem(`linkmind.workspace.${key}`); } catch { return null; }
@@ -122,14 +58,19 @@ function relativeTime(iso: string) {
     return hours < 24 ? `${hours} 小时前` : `${Math.floor(hours / 24)} 天前`;
 }
 
-function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
+function Workspace({session, onSignOut}: {session: Session; onSignOut: () => void}) {
+    const {owner, username = owner} = session;
     const [main, setMain] = useState<Conversation | null>(null);
     const [conversations, setConversations] = useState<Conversation[]>([]);
-    const [models, setModels] = useState<AvailableModel[]>([]);
+    const [conversationError, setConversationError] = useState('');
+    const {data: models = [], error: modelError, refresh: reloadModels} = usePolling<AvailableModel[]>('/models');
+    const assistant = useAssistantProfile();
     const releases = useReleases();
     const [releasePrompt, setReleasePrompt] = useState<string>();
     const [selected, setSelected] = useState(locationChat);
     const [activity, setActivity] = useState(activityLocation);
+    const [channel, setChannel] = useState(channelLocation);
+    const chatting = !activity && !channel;
     const attention = usePolling<{pending: number}>('/activity/attention', true, 5000);
     const [focusMessage, setFocusMessage] = useState(() => new URLSearchParams(location.search).get('message'));
     const [focusRevision, setFocusRevision] = useState(0);
@@ -137,15 +78,20 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
     const [error, setError] = useState('');
     const [creating, setCreating] = useState(false);
     const [dockedHidden, setDockedHidden] = useState(() => preference('sidebar-hidden') === 'true');
-    const [sidebarWidth, setSidebarWidth] = useState(() => Number(preference('sidebar-width')) || defaultSidebarWidth);
+    const [sidebarWidth, setSidebarWidth] = useState(() => clampSidebar(Number(preference('sidebar-width')) || defaultSidebarWidth));
     const [isNarrow, setIsNarrow] = useState(() => matchMedia(overlayWidth).matches);
     const [overlayOpen, setOverlayOpen] = useState(false);
-    const [showConversations, setShowConversations] = useState(true);
+    const [showConversations, setShowConversations] = useState(() => preference('conversations-folded') !== 'true');
     const [showSearch, setShowSearch] = useState(false);
     const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
-    const [theme, setTheme] = useState<Theme>(() => {
-        const value = preference('theme');
-        return value === 'dark' || value === 'light' ? value : 'system';
+    const [appearance, setAppearance] = useState<Appearance>(() => {
+        const theme = preference('theme'), font = preference('font'), size = Number(preference('size'));
+        return {
+            theme: theme === 'dark' || theme === 'light' ? theme : 'system',
+            font: font === 'serif' || font === 'mono' ? font : 'system',
+            size: fontSizes.includes(size) ? size : 14,
+            density: preference('density') === 'compact' ? 'compact' : 'comfortable',
+        };
     });
     const [chatModel, setChatModel] = useState<ChatModelContext>();
     const [choices, setChoices] = useState<Record<string, Choice>>({});
@@ -162,11 +108,19 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
     const activeModel = chatModel && chatModel.conversationId === current ? chatModel : undefined;
 
     useLayoutEffect(() => {
-        if (theme === 'system') delete document.documentElement.dataset.theme;
-        else document.documentElement.dataset.theme = theme;
-        remember('theme', theme);
-        return () => {delete document.documentElement.dataset.theme;};
-    }, [theme]);
+        if (sidebarVisible && chatting && showConversations)
+            workspace.current?.querySelector('.session-link[aria-current="page"]')?.scrollIntoView({block: 'nearest'});
+    }, [current, sidebarVisible, chatting, showConversations, conversations.length]);
+
+    useLayoutEffect(() => {
+        const root = document.documentElement;
+        if (appearance.theme === 'system') delete root.dataset.theme;
+        else root.dataset.theme = appearance.theme;
+        root.dataset.font = appearance.font;
+        root.dataset.density = appearance.density;
+        root.style.setProperty('--user-font-size', appearance.size + 'px');
+        for (const [key, value] of Object.entries(appearance)) remember(key, String(value));
+    }, [appearance]);
 
     useEffect(() => {
         const media = matchMedia(overlayWidth);
@@ -189,44 +143,40 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
     }, []);
 
     useEffect(() => {
-        const controller = new AbortController();
-        const {signal} = controller;
-        Promise.all([post<Conversation>('/conversations/main', undefined, signal), api<AvailableModel[]>('/models', {signal})])
-            .then(([assistant, choices]) => {
-                setMain(assistant);
-                setModels(choices);
-            }).catch(failure => { if (!signal.aborted) setError(errorMessage(failure)); });
         const pop = () => {
             setSelected(locationChat());
             setActivity(activityLocation());
+            setChannel(channelLocation());
             setFocusMessage(new URLSearchParams(location.search).get('message'));
             setFocusRevision(value => value + 1);
             setOverlayOpen(false);
         };
         window.addEventListener('popstate', pop);
-        return () => {
-            window.removeEventListener('popstate', pop);
-            controller.abort();
-        };
+        return () => window.removeEventListener('popstate', pop);
     }, []);
 
     useEffect(() => {
         const controller = new AbortController();
-        api<Conversation[]>('/conversations', {signal: controller.signal})
-            .then(items => setConversations(items.filter(item => item.entry === 'CHAT')))
-            .catch(failure => { if (!controller.signal.aborted) setError(errorMessage(failure)); });
+        const {signal} = controller;
+        setConversationError('');
+        const failed = (failure: unknown) => { if (!signal.aborted) setConversationError(errorMessage(failure)); };
+        if (!main) post<Conversation>('/conversations/main', undefined, signal)
+            .then(item => { if (!signal.aborted) setMain(item); }).catch(failed);
+        api<Conversation[]>('/conversations', {signal})
+            .then(items => { if (!signal.aborted) setConversations(items.filter(item => item.entry === 'CHAT')); }).catch(failed);
         return () => controller.abort();
     }, [revision]);
 
     function navigate(id: string, message?: string | null, writing = false) {
         const url = new URL(location.href);
-        for (const key of ['activity', 'work', 'entry', 'thread', 'app']) url.searchParams.delete(key);
+        for (const key of ['activity', 'channel', 'kind', 'work', 'entry', 'thread', 'app']) url.searchParams.delete(key);
         url.searchParams.set('chat', id);
         if (message) url.searchParams.set('message', message);
         else url.searchParams.delete('message');
         if (url.href !== location.href) history.pushState(null, '', url);
         setSelected(id);
         setActivity(null);
+        setChannel(null);
         setFocusMessage(message ?? null);
         setFocusRevision(value => value + 1);
         setOverlayOpen(false);
@@ -238,6 +188,8 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
 
     function openActivity(destination: ActivityLocation) {
         const url = new URL(location.href);
+        url.searchParams.delete('channel');
+        url.searchParams.delete('kind');
         url.searchParams.set('activity', destination.tab);
         for (const key of ['work', 'entry', 'thread', 'app'] as const) {
             const value = destination[key];
@@ -246,9 +198,34 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
         }
         if (url.href !== location.href) history.pushState(null, '', url);
         setActivity(destination);
+        setChannel(null);
         setOverlayOpen(false);
         if (!activity || destination.entry !== activity.entry || (destination.tab === 'watching' && destination.work !== activity.work)) {
             requestAnimationFrame(() => document.getElementById('activity-title')?.focus({preventScroll: true}));
+        }
+    }
+
+    function openChannel(destination: ChannelLocation, replace = false) {
+        const url = new URL(location.href);
+        url.searchParams.delete('activity');
+        url.searchParams.delete('work');
+        url.searchParams.set('channel', destination.settings === 'thread' ? 'thread-settings'
+            : destination.settings === 'account' ? 'settings' : 'inbox');
+        for (const key of ['thread', 'app', 'kind', 'entry'] as const) {
+            const value = destination[key];
+            if (value) url.searchParams.set(key, value);
+            else url.searchParams.delete(key);
+        }
+        if (url.href !== location.href) {
+            if (replace) history.replaceState(null, '', url);
+            else history.pushState({fromActivity: !!activity,
+                channelBack: !!destination.settings || (channel && !channel.thread && !!destination.thread)}, '', url);
+        }
+        setActivity(null);
+        setChannel(destination);
+        setOverlayOpen(false);
+        if (destination.settings !== 'thread' && (!channel || destination.settings !== channel.settings)) {
+            requestAnimationFrame(() => document.getElementById('channel-title')?.focus({preventScroll: true}));
         }
     }
 
@@ -318,13 +295,14 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
     });
 
     function changeSidebarWidth(width: number) {
-        const value = Math.max(minSidebarWidth, Math.min(maxSidebarWidth, width));
+        const value = clampSidebar(width);
         setSidebarWidth(value);
         remember('sidebar-width', String(value));
     }
 
     function beginResize(event: PointerEvent<HTMLDivElement>) {
         if (event.button !== 0) return;
+        event.preventDefault();
         resize.current = {x: event.clientX, width: sidebarWidth};
         event.currentTarget.setPointerCapture(event.pointerId);
         event.currentTarget.focus();
@@ -347,15 +325,11 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
     async function signOut() {
         try {
             await post('/session/logout');
-            const prefixes = ['pending', 'stop', 'recovery'].map(name => `linkmind.${name}.${owner}.`);
-            for (const key of Object.keys(sessionStorage)) {
-                if (prefixes.some(prefix => key.startsWith(prefix))) sessionStorage.removeItem(key);
-            }
-            history.replaceState(null, '', location.pathname);
-            onSignOut();
         } catch (failure) {
             setError(errorMessage(failure));
+            return;
         }
+        onSignOut();
     }
 
     function selectModel(model: Choice) {
@@ -364,6 +338,7 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
 
     const sidebarButton = <button ref={headerToggle} className="icon-button show-sidebar" type="button"
         aria-label={isNarrow ? '会话列表' : '显示侧栏'} aria-controls="workspace-sidebar" aria-expanded={sidebarVisible}
+        title={isNarrow ? '会话列表' : `显示侧栏（${modifier}B）`} aria-keyshortcuts={mac ? 'Meta+B' : 'Control+B'}
         onClick={toggleSidebar}><Icon name={isNarrow ? 'menu' : 'side'}/></button>;
     const pending = attention.data?.pending ?? 0;
 
@@ -371,8 +346,9 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
         style={{'--sidebar-width': `${sidebarWidth}px`} as CSSProperties}>
         <aside id="workspace-sidebar" className="sidebar" aria-label="会话" inert={!sidebarVisible}>
             <div className="sidebar-brand">
-                <span className="brand">LinkMind</span>
+                <Brand/>
                 <button type="button" className="icon-button" aria-label={isNarrow ? '关闭侧栏' : '隐藏侧栏'}
+                    aria-keyshortcuts={mac ? 'Meta+B' : 'Control+B'}
                     title={isNarrow ? '关闭侧栏' : `隐藏侧栏（${modifier}B）`} onClick={toggleSidebar}><Icon name="side"/></button>
             </div>
             <nav className="sidebar-primary" aria-label="工作区导航">
@@ -380,21 +356,28 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
                     aria-keyshortcuts={mac ? 'Meta+N' : 'Control+N'}>
                     <Icon name="plus"/>{creating ? '正在新建…' : '新建对话'}<kbd aria-hidden="true">{modifier}N</kbd>
                 </button>
-                <button ref={quickSearch} type="button" className="nav-action" aria-haspopup="dialog"
+                <button ref={quickSearch} type="button" className="nav-action" aria-haspopup="dialog" aria-expanded={showSearch}
                     aria-keyshortcuts={mac ? 'Meta+K' : 'Control+K'} onClick={() => setShowSearch(true)}>
                     <Icon name="search"/>搜索<kbd aria-hidden="true">{modifier}K</kbd></button>
-                {main && <button type="button" className="nav-action" aria-current={!activity && current === main.id ? 'page' : undefined}
-                    onClick={() => navigate(main.id)}><Icon name="assistant"/>{main.title}</button>}
+                {main && <button type="button" className="nav-action" aria-current={chatting && current === main.id ? 'page' : undefined}
+                    onClick={() => navigate(main.id)}><AssistantAvatar profile={assistant.profile}/><span className="assistant-name">{assistant.profile?.displayName || main.title}</span></button>}
                 <button type="button" className="nav-action" aria-current={activity ? 'page' : undefined}
                     onClick={() => openActivity({tab: 'pending'})}>
                     <Icon name="activity"/>活动{pending > 0 && <span className="activity-count" aria-label={`${pending} 条待处理`}>
                         {pending > 99 ? '99+' : pending}</span>}
                 </button>
+                <button type="button" className="nav-action" aria-current={channel ? 'page' : undefined}
+                    onClick={() => openChannel(lastChannel(owner))}>
+                    <Icon name="channel"/>Channel
+                </button>
             </nav>
             <nav className="session-list" aria-label="会话列表">
                 <div className="session-heading">
-                    <h2><button type="button" aria-expanded={showConversations} aria-controls="ordinary-conversations"
-                        onClick={() => setShowConversations(!showConversations)}>对话<Icon name="chevron"/></button></h2>
+                    <h2><button type="button" className="session-fold" aria-expanded={showConversations} aria-controls="ordinary-conversations"
+                        onClick={() => {
+                            remember('conversations-folded', String(showConversations));
+                            setShowConversations(!showConversations);
+                        }}>对话<Icon name="chevron"/></button></h2>
                     <button type="button" className="icon-button" aria-label="添加会话" title="新建普通对话"
                         disabled={creating} onClick={() => void create()}><Icon name="plus"/></button>
                 </div>
@@ -402,7 +385,7 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
                     {conversations.length === 0 && <p className="session-empty">还没有普通对话</p>}
                     {conversations.map(item => <div className="session-row" key={item.id}>
                         <button type="button" title={item.title} className="session-link"
-                            aria-current={!activity && current === item.id ? 'page' : undefined} onClick={() => navigate(item.id)}>
+                            aria-current={chatting && current === item.id ? 'page' : undefined} onClick={() => navigate(item.id)}>
                             <span>{item.title}</span>
                             {item.updatedAt && <time dateTime={item.updatedAt} aria-hidden="true">{relativeTime(item.updatedAt)}</time>}
                         </button>
@@ -418,9 +401,13 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
                 <div className="sidebar-footer-row">
                     <button type="button" className="nav-action settings-entry" aria-haspopup="dialog"
                         onClick={() => setSettingsSection('general')}><Icon name="gear"/>设置</button>
-                    <div className="account"><span title={owner}>{owner}</span><button type="button" onClick={signOut}>退出</button></div>
+                    <div className="account">
+                        <button type="button" className="account-name" title={username} aria-label={username + '，账号与安全'}
+                            onClick={() => setSettingsSection('account')}>{username}</button>
+                        <button type="button" onClick={signOut}>退出</button>
+                    </div>
                 </div>
-                <ConnectionStatus failuresOnly/>
+                <ConnectionStatus/>
             </footer>
             <div className="sidebar-resize" role="separator" tabIndex={0} aria-label="侧栏宽度" aria-orientation="vertical"
                 aria-controls="workspace-sidebar" aria-valuemin={minSidebarWidth} aria-valuemax={maxSidebarWidth} aria-valuenow={sidebarWidth}
@@ -431,19 +418,27 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
         {mobileSidebar && <div className="sidebar-scrim" onClick={toggleSidebar} aria-hidden="true"/>}
         <main className="workspace-main" inert={mobileSidebar}>
             {error && <div className="workspace-error" role="alert">{error}</div>}
-            {!current && !activity && <div className="workspace-loading" role="status">正在打开工作区…</div>}
-            {current && <div className="workspace-chat" hidden={Boolean(activity)}>
-                <Chat key={current} releaseIntro={!activity && !mobileSidebar ? releases.intro : null}
+            {(conversationError || modelError) && <div className="workspace-error" role="alert">
+                {conversationError ? '会话加载失败，' + conversationError : '模型加载失败，' + modelError}{' '}
+                <button type="button" onClick={() => {
+                    if (conversationError) setRevision(value => value + 1);
+                    if (modelError) reloadModels();
+                }}>重试</button>
+            </div>}
+            {!current && chatting && !conversationError && !modelError && <div className="workspace-loading" role="status">正在打开工作区…</div>}
+            {current && <PollingEnabled value={chatting}><div className="workspace-chat" hidden={!chatting}>
+                <Chat key={current} assistant={assistant} releaseIntro={chatting && !mobileSidebar ? releases.intro : null}
                     releasePrompt={main?.id === current ? releasePrompt : undefined} clearPrompt={() => setReleasePrompt(undefined)} conversationId={current} owner={owner} models={models}
                     onActivity={() => {setRevision(value => value + 1); attention.refresh();}}
                     navigate={navigate} focusMessage={focusMessage} focusRevision={focusRevision}
                     selectedModel={choices[current]} onSelectModel={selectModel} onModelContext={setChatModel}
                     openSettings={setSettingsSection} organize={action => void organize(current, action)}
                     organizationVersion={organized?.id === current ? organized.version : 0}
-                    openWorkActivity={work => openActivity({tab: 'watching', work})} sidebarButton={!activity ? sidebarButton : null}/>
-            </div>}
+                    openWorkActivity={work => openActivity({tab: 'watching', work})} sidebarButton={chatting ? sidebarButton : null}/>
+            </div></PollingEnabled>}
+            {channel && <ChannelView owner={owner} selection={channel} open={openChannel} models={models} sidebarButton={sidebarButton}/>}
             {activity && <Activity selection={activity} open={openActivity} models={models} mainId={main?.id} sidebarButton={sidebarButton}
-                onChanged={attention.refresh} onSettings={() => setSettingsSection('connections')}
+                onChanged={attention.refresh} onSettings={() => setSettingsSection('connections')} onChannel={openChannel}
                 onAssistant={() => {if (main) navigate(main.id);}}/>}
         </main>
         {releases.dialog(destination => {
@@ -456,28 +451,108 @@ function Workspace({owner, onSignOut}: {owner: string; onSignOut: () => void}) {
                 navigate(main.id, null, true);
             }
         })}
-        <HistorySearch shown={showSearch} open={navigate} close={() => setShowSearch(false)}
-            create={() => void create()} settings={() => setSettingsSection('general')} revision={revision}
-            conversations={main ? [main, ...conversations] : conversations}/>
-        <SettingsDialog section={settingsSection} models={models} choice={activeModel?.choice ?? choices[current ?? ''] ?? models[0]}
+        <HistorySearch shown={showSearch} open={navigate} close={() => setShowSearch(false)} revision={revision}
+            actions={[
+                {title: '新建对话', detail: '普通聊天', shortcut: `${modifier}N`, run: () => void create()},
+                {title: '活动', detail: '待处理的事项', run: () => openActivity({tab: 'pending'})},
+                {title: 'Channel', detail: '渠道会话', run: () => openChannel(lastChannel(owner))},
+                {title: '打开设置', detail: '通用设置', run: () => setSettingsSection('general')},
+            ]}
+            conversations={main ? [{...main, title: assistant.profile?.displayName || main.title}, ...conversations] : conversations}/>
+        <SettingsDialog session={session} assistant={assistant} section={settingsSection} models={models} choice={activeModel?.choice ?? choices[current ?? ''] ?? models[0]}
             onSelectModel={activeModel?.locked || !current ? undefined : selectModel} onClose={() => setSettingsSection(null)}
-            theme={theme} onThemeChange={setTheme}/>
+            appearance={appearance} onAppearanceChange={setAppearance}/>
     </div>;
+}
+
+function clearWorkspace(owner: string) {
+    try {
+        sessionStorage.removeItem('linkmind.channel.' + owner);
+        const prefixes = ['pending', 'stop', 'recovery'].map(name => `linkmind.${name}.${owner}.`);
+        prefixes.push('linkmind.work.control.', 'linkmind.voice.');
+        for (const key of Object.keys(sessionStorage)) {
+            if (prefixes.some(prefix => key.startsWith(prefix))) sessionStorage.removeItem(key);
+        }
+    } catch { /* Storage restrictions must not leave the previous workspace visible. */ }
+    history.replaceState(null, '', location.pathname);
+}
+
+function restorePreferences(user: Session) {
+    if (user.role !== 'ADMIN') return;
+    // Keep the old workspace's per-chat search preference and any unsent requests in this browser.
+    try {
+        for (const [storage, names] of [[localStorage, ['webSearch']], [sessionStorage, ['channel', 'pending', 'stop', 'recovery']]] as const) {
+            for (const key of Object.keys(storage)) {
+                const prefix = names.map(name => 'linkmind.' + name + '.local').find(p => key === p || key.startsWith(p + '.'));
+                if (!prefix) continue;
+                const next = prefix.slice(0, -5) + user.owner + key.slice(prefix.length);
+                if (storage.getItem(next) === null) storage.setItem(next, storage.getItem(key)!);
+                storage.removeItem(key);
+            }
+        }
+    } catch { /* Browser storage is optional. */ }
 }
 
 function App() {
     const [session, setSession] = useState<Session | null>();
     const [error, setError] = useState('');
+    const channel = useRef<BroadcastChannel | null>(null);
+
+    function enter(user: Session) {
+        restorePreferences(user);
+        bindOwner(user.owner);
+        setError('');
+        setSession(user);
+    }
+
+    function leave(message = '') {
+        if (session) clearWorkspace(session.owner);
+        bindOwner();
+        setSession(null);
+        setError(message);
+    }
+
+    useLayoutEffect(() => {
+        const theme = preference('theme');
+        if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+    }, []);
+
     useEffect(() => {
-        api<Session>('/session').then(setSession).catch(failure => {
+        const controller = new AbortController();
+        api<Session>('/session', {signal: controller.signal}).then(enter).catch(failure => {
+            if (controller.signal.aborted) return;
             if (!(failure instanceof ApiError && failure.status === 401)) setError(errorMessage(failure));
             setSession(null);
         });
+        return () => controller.abort();
     }, []);
 
-    if (session === undefined) return <main className="sign-in" role="status">正在连接 LinkMind…</main>;
-    return session ? <Workspace key={session.owner} owner={session.owner} onSignOut={() => setSession(null)}/>
-        : <SignIn onSignIn={setSession} initialError={error}/>;
+    useEffect(() => {
+        const updates = new BroadcastChannel('linkmind.account');
+        channel.current = updates;
+        updates.onmessage = () => {
+            if (session) clearWorkspace(session.owner);
+            location.replace(location.pathname);
+        };
+        const expired = () => leave('登录已失效，请重新登录');
+        const restored = (e: PageTransitionEvent) => { if (e.persisted) location.reload(); };
+        window.addEventListener('linkmind-session-expired', expired);
+        window.addEventListener('pageshow', restored);
+        return () => {
+            window.removeEventListener('linkmind-session-expired', expired);
+            window.removeEventListener('pageshow', restored);
+            updates.close();
+        };
+    }, [session]);
+
+    if (session === undefined) return <main className="connecting" role="status">正在连接 LinkMind…</main>;
+    return session ? <Workspace key={session.owner} session={session} onSignOut={() => {
+        channel.current?.postMessage('logout');
+        leave();
+    }}/> : <SignIn onSignIn={user => {
+        channel.current?.postMessage('login');
+        enter(user);
+    }} initialError={error}><ConnectionStatus/></SignIn>;
 }
 
-createRoot(document.getElementById('root')!).render(<App/>);
+createRoot(document.getElementById('root')!).render(<><App/><Splash/></>);

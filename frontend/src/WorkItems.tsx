@@ -1,10 +1,12 @@
 import {useId, useRef, useState} from 'react';
 import type {FormEvent} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
-import {EffortPicker, effortLabel, ReasoningDetails} from './Reasoning';
-import type {AvailableModel, QueueItem, WorkAction, WorkCommand, WorkItem} from './api';
+import {EffortPicker, ReasoningDetails, visibleReasoning} from './Reasoning';
+import type {AvailableModel, WorkAction, WorkCommand, WorkItem} from './api';
 import {usePolling} from './usePolling';
 import {Icon} from './WorkspaceControls';
+import {PendingQueue} from './PendingQueue';
+import {ScheduleControls} from './WorkSchedules';
 
 export function workStateLabel(item: WorkItem) {
     if (item.reading && !item.reading.current) return '来源已失效';
@@ -14,6 +16,8 @@ export function workStateLabel(item: WorkItem) {
     if (item.reading?.awaitingReview) return '等待应用操作确认';
     if (item.state === 'WAITING' && item.wakeAt && !item.question)
         return '将在 ' + new Date(item.wakeAt).toLocaleString('zh-CN', {hour12: false}) + ' 继续';
+    if (item.state === 'WAITING' && !item.question && item.schedule?.nextAt)
+        return '下次执行 ' + new Date(item.schedule.nextAt).toLocaleString('zh-CN', {hour12: false});
     if (item.state === 'WAITING') return item.question ? '等你答复' : '等待后续事件';
     if (item.turnState === 'RUNNING') {
         if (item.receipts.some(receipt => receipt.turnId === item.activeTurnId && receipt.state === 'DISPATCHED')) return '正在执行工具';
@@ -48,7 +52,6 @@ export function WorkCard({item, model, update, openActivity}: {
     const [draft, setDraft] = useState(() => command?.text ?? '');
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
-    const [editing, setEditing] = useState<{item: QueueItem; text: string} | null>(null);
     const running = useRef(false);
     const pending = useRef<{version: number; text: string; operationId: string} | undefined>(undefined);
     const paused = item.state === 'PAUSED';
@@ -79,7 +82,7 @@ export function WorkCard({item, model, update, openActivity}: {
         }
     }
 
-    async function request(path: string, payload: unknown, onSuccess: () => void) {
+    async function request(path: string, payload: unknown, onSuccess: () => void, onConflict?: () => void) {
         if (running.current) return;
         running.current = true;
         setBusy(true);
@@ -94,7 +97,7 @@ export function WorkCard({item, model, update, openActivity}: {
                 sessionStorage.removeItem(storage);
                 setCommand(null);
             }
-            if (path.startsWith('queue/') && failure instanceof ApiError && failure.status === 409) setEditing(null);
+            if (failure instanceof ApiError && failure.status === 409) onConflict?.();
             setError(errorMessage(failure));
         } finally {
             running.current = false;
@@ -135,24 +138,16 @@ export function WorkCard({item, model, update, openActivity}: {
         });
     }
 
-    function changeQueue(row: QueueItem, action: 'EDIT' | 'UP' | 'DOWN' | 'REMOVE' | 'STEER', neighborId?: string) {
-        void request(`queue/${row.messageId}`, {
-            action, version: row.version, neighborId, text: action === 'EDIT' ? editing?.text : undefined,
-            targetTurnId: action === 'STEER' ? item.activeTurnId : undefined,
-        }, () => {
-            if (editing?.item.messageId === row.messageId) setEditing(null);
-        });
-    }
-
     return <article className="work-item" data-work-id={item.id} data-work-version={item.version}>
         <header><strong>{item.title}</strong><span className="muted" data-work-state={item.state} role="status">{workStateLabel(item)}</span></header>
+        {item.schedule && <ScheduleControls item={item} update={update} disabled={disabled}/>}
         {item.reading && <p className="muted" data-reading-progress>
             {new Date(item.reading.from).toLocaleString('zh-CN')} 至 {new Date(item.reading.until).toLocaleString('zh-CN')}
             {' · '}{item.reading.finished ? '扫描结束' : '已获取'} {item.reading.messages} 条 · {item.reading.batches} 批
             {item.reading.partial && ' · 存在记录缺口'} · 仅本次读取
         </p>}
         {openActivity && <button type="button" className="work-activity-link" onClick={() => openActivity(item.id)}>在活动中查看<Icon name="chevron"/></button>}
-        <ReasoningDetails parts={item.reasoning ?? []}/>
+        <ReasoningDetails groups={visibleReasoning(item.reasoning ?? [])}/>
         {item.deliveries.map(delivery => <div key={delivery.id} className="work-delivery" data-work-delivery={delivery.kind}
             data-delivery-id={delivery.id}>
             <span className="muted">{deliveryLabel[delivery.kind]}</span>
@@ -176,33 +171,7 @@ export function WorkCard({item, model, update, openActivity}: {
                 <span className="muted">{inputLabel[input.status]}</span>
             </div>)}
         </details>}
-        {queue.length > 0 && <section className="pending-queue" aria-label="事项待发队列">
-            <h3>事项待发队列</h3>
-            <ol>{queue.map((row, index) => <li key={row.messageId} data-work-queue={row.messageId}>
-                {editing?.item.messageId === row.messageId ? <>
-                    <textarea aria-label="编辑事项排队消息" value={editing.text} maxLength={6000} rows={2}
-                        onChange={event => setEditing({...editing, text: event.target.value})} disabled={disabled}/>
-                    <div className="queue-actions">
-                        <button type="button" disabled={disabled || !editing.text.trim()}
-                            onClick={() => changeQueue(editing.item, 'EDIT')}>保存</button>
-                        <button type="button" disabled={busy} onClick={() => setEditing(null)}>取消编辑</button>
-                    </div>
-                </> : <>
-                    <div className="message-text">{row.text}</div>
-                    <span className="muted">{row.model} · {effortLabel(row.reasoningEffort)}</span>
-                    <div className="queue-actions">
-                        <button type="button" disabled={disabled} onClick={() => setEditing({item: row, text: row.text})}>编辑</button>
-                        <button type="button" disabled={disabled || index === 0}
-                            onClick={() => changeQueue(row, 'UP', queue[index - 1]?.messageId)}>上移</button>
-                        <button type="button" disabled={disabled || index === queue.length - 1}
-                            onClick={() => changeQueue(row, 'DOWN', queue[index + 1]?.messageId)}>下移</button>
-                        {item.activeTurnId && <button type="button" disabled={disabled} title="沿用正在运行轮次的档位"
-                            onClick={() => changeQueue(row, 'STEER')}>转为当轮改向</button>}
-                        <button type="button" disabled={disabled} onClick={() => changeQueue(row, 'REMOVE')}>撤回排队</button>
-                    </div>
-                </>}
-            </li>)}</ol>
-        </section>}
+        <PendingQueue work queue={queue} busy={busy} disabled={disabled} target={item.activeTurnId} request={request}/>
         {item.state !== 'WITHDRAWN' && <form onSubmit={reply}>
             <label htmlFor={answerId}>{item.question && !paused ? '答复事项' : '补充事项要求'}</label>
             <textarea id={answerId} rows={2} value={draft} maxLength={6000}
@@ -239,7 +208,8 @@ export function WorkCard({item, model, update, openActivity}: {
 export function WorkItems({conversationId, models, openActivity}: {
     conversationId: string; models: AvailableModel[]; openActivity: (workId: string) => void;
 }) {
-    const {data: items = [], setData: setItems, error} = usePolling<WorkItem[]>(`/conversations/${conversationId}/work`, true, 1000);
+    const {data: items = [], setData: setItems, error} = usePolling<WorkItem[]>(
+        `/conversations/${conversationId}/work`, true, 1000);
 
     function update(item: WorkItem) {
         setItems(previous => previous?.map(current => current.id === item.id && current.version <= item.version ? item : current));

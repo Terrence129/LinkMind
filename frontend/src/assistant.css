@@ -1,0 +1,22 @@
+.assistant-avatar { width: 1.25rem; height: 1.25rem; border-radius: 50%; flex-shrink: 0; }
+.assistant-portrait {
+    display: inline-grid; place-items: center; width: 52px; height: 52px; flex: none;
+    border-radius: 50%; background: var(--fill); color: var(--ink);
+}
+.assistant-portrait .assistant-avatar { width: 100%; height: 100%; }
+.assistant-portrait svg { width: 25px; height: 25px; }
+.assistant-buttons { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+/* FreeHand Web welcome and project chips (MIT, see ../LICENSE.FreeHand). */
+.assistant-welcome { text-align: center; color: var(--muted); overflow-wrap: anywhere; }
+.assistant-welcome p { margin: 4px 0; }
+.assistant-welcome .assistant-buttons { justify-content: center; margin-top: 22px; }
+.assistant-welcome .where {
+    display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; font-size: 14.5px;
+    border: 1px solid transparent; border-radius: 7px; background: none; transition: background var(--quick) var(--ease);
+}
+.assistant-welcome .where:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+.assistant-welcome .where b { color: var(--ink); font-weight: 550; }
+.assistant-welcome .where svg { width: 16px; height: 16px; color: var(--soft); }
+.assistant-settings .settings-row input[type=text] { max-width: 62%; }
+.assistant-settings .settings-row textarea { min-height: 68px; font: inherit; }
+.nav-action .assistant-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

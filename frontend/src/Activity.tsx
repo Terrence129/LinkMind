@@ -1,3 +1,4 @@
+import {WorkSchedules} from './WorkSchedules';
 import {reasons} from './turnReasons';
 import {useLayoutEffect, useRef, useState} from 'react';
 import type {ReactNode} from 'react';
@@ -5,6 +6,7 @@ import {api, errorMessage} from './api';
 import type {AvailableModel, WorkItem, WorkSource} from './api';
 import {DirectoryStatus, ChannelQuestion, channelRecordStatus} from './Channel';
 import type {ChannelRecord, ChannelStatus} from './Channel';
+import type {ChannelLocation} from './ChannelView';
 import {WorkCard, workStateLabel} from './WorkItems';
 import {NoticeDetail, noticeState} from './Notices';
 import {ConnectorActivity, ConnectorRequests} from './Connectors';
@@ -14,6 +16,7 @@ import {usePolling} from './usePolling';
 const tabs = {pending: '待我处理', watching: '正在关注', log: '记录'} as const;
 type Tab = keyof typeof tabs;
 type Open = (destination: ActivityLocation) => void;
+type OpenChannel = (destination: ChannelLocation) => void;
 type Application = string;
 export type ActivityLocation = {tab: Tab; work?: string; entry?: string; app?: Application; thread?: string};
 
@@ -58,14 +61,16 @@ function Wait({data, error, retry}: {data: unknown; error?: string; retry: () =>
     return data === undefined ? <p className="muted" role="status">正在读取…</p> : null;
 }
 
-export function Activity({selection, open, onAssistant, onSettings, onChanged, sidebarButton, models, mainId}: {
-    selection: ActivityLocation; open: Open; onAssistant: () => void; onSettings: () => void;
+export function Activity({selection, open, onAssistant, onSettings, onChannel, onChanged, sidebarButton, models, mainId}: {
+    selection: ActivityLocation; open: Open; onAssistant: () => void; onSettings: () => void; onChannel: OpenChannel;
     onChanged: () => void; sidebarButton: ReactNode; models: AvailableModel[]; mainId?: string;
 }) {
     const [connectorCount, setConnectorCount] = useState(0);
     const listsWork = selection.tab === 'pending' || (selection.tab === 'watching' && !selection.work);
-    const work = usePolling<WorkItem[]>(`/conversations/${mainId}/work?openOnly=true`, !!mainId && listsWork, 2500);
+    const filter = selection.tab === 'pending' ? 'pendingOnly' : 'openOnly';
+    const work = usePolling<WorkItem[]>(`/conversations/${mainId}/work?${filter}=true`, !!mainId && listsWork, 2500);
     const waiting = work.data?.filter(item => item.state === 'WAITING' && item.question) ?? [];
+    const assignments = work.data?.filter(item => !item.schedule);
     const scroll = useRef<HTMLDivElement>(null);
     useLayoutEffect(() => {
         if (scroll.current) scroll.current.scrollTop = 0;
@@ -100,19 +105,21 @@ export function Activity({selection, open, onAssistant, onSettings, onChanged, s
                         </div>
                         <WorkCard item={item} model={modelFor(item, models)} update={update}/>
                     </details>)}
-                    <Entries path="/activity/records?pending=true" open={open} onChanged={onChanged} empty={!connectorCount && !waiting.length && !!work.data
+                    <Entries path="/activity/records?pending=true" open={open} onChannel={onChannel} onChanged={onChanged} empty={!connectorCount && !waiting.length && !!work.data
                         ? '当前没有需要你处理的请示。' : undefined} pending/>
                 </>}
+                {selection.tab === 'watching' && !selection.work && work.data &&
+                    <WorkSchedules items={work.data} update={update} open={id => open({tab: 'watching', work: id})}/>}
                 {selection.tab === 'watching' && (selection.work
-                    ? <WatchDetail key={selection.work} id={selection.work} models={models} open={open} onSettings={onSettings} onChanged={onChanged}/>
-                    : work.data && (work.data.length ? <ul className="activity-list" aria-label="委托事项">
-                        {work.data.map(item => <li key={item.id}><button type="button" className="activity-row"
+                    ? <WatchDetail key={selection.work} id={selection.work} models={models} open={open} onSettings={() => onChannel({settings: 'account'})} onChanged={onChanged}/>
+                    : assignments && (assignments.length ? <ul className="activity-list" aria-label="委托事项">
+                        {assignments.map(item => <li key={item.id}><button type="button" className="activity-row"
                             onClick={() => open({tab: 'watching', work: item.id})}>
                             <span><strong>{item.title}</strong><small>{item.reading ? '一次性历史读取 · ' + item.reading.messages + ' 条' : item.sources?.length ? item.sources.map(source => source.title).join('、') : '未添加应用来源'}</small></span>
                             <small>{workStateLabel(item)}</small><Icon name="chevron"/>
                         </button></li>)}
-                    </ul> : <Empty action={<button type="button" onClick={onAssistant}>打开私人助手</button>}>向私人助手交代一件事后，就可以在这里为它添加关注来源。</Empty>))}
-                {selection.tab === 'log' && <Records selection={selection} open={open} onChanged={onChanged}/>}
+                    </ul> : !work.data?.length && <Empty action={<button type="button" onClick={onAssistant}>打开私人助手</button>}>向私人助手交代一件事后，就可以在这里为它添加关注来源。</Empty>))}
+                {selection.tab === 'log' && <Records selection={selection} open={open} onChanged={onChanged} onChannel={onChannel}/>}
             </div>
         </div>
     </section>;
@@ -141,7 +148,7 @@ function WatchDetail({id, models, open, onSettings, onChanged}: {
                 </header>
                 <ul className="activity-list">
                     {(item.sources ?? []).map(source => <li key={source.threadId} className="activity-source">
-                        <div><strong>{source.title}</strong><small className="muted">{source.label} · {source.kind === 'group' ? source.observeAll ? '群聊全部新消息' : '群聊点名' : '好友私聊'}</small></div>
+                        <div><strong>{source.title}</strong><small className="muted">{source.label} · {source.kind === 'group' ? source.observeAll ? '群聊全部新消息' : '群内点名和引用助手' : '好友私聊'}</small></div>
                         <span className="muted">{!isOpen(item) ? '事项已结束' : item.state === 'PAUSED' ? '已暂停' : !source.available
                             ? '来源暂不可用' : source.replyScope ? '按事项范围回复' : '仅关注'}</span>
                         <button type="button" onClick={() => setEditor(source)} aria-label={`管理 ${source.title}`}>管理</button>
@@ -161,7 +168,7 @@ function SourceEditor({item, source, onSaved, onClose, onSettings, onFailure}: {
     item: WorkItem; source?: WorkSource; onSaved: (item: WorkItem) => void; onClose: () => void;
     onSettings: () => void; onFailure: () => void;
 }) {
-    const status = usePolling<ChannelStatus>('/channel', isOpen(item), 4000);
+    const status = usePolling<ChannelStatus[]>('/channel/accounts', isOpen(item), 4000);
     const [selected, setSelected] = useState(source?.threadId ?? '');
     const [canReply, setCanReply] = useState(Boolean(source?.replyScope));
     const [scope, setScope] = useState(source?.replyScope ?? '');
@@ -169,10 +176,12 @@ function SourceEditor({item, source, onSaved, onClose, onSettings, onFailure}: {
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState('');
     const mutation = useRef(false);
-    const threads = status.data?.threads.filter(thread => !thread.ownerLinked
-        && !item.sources?.some(existing => existing.threadId === thread.id && source?.threadId !== thread.id)) ?? [];
+    const active = status.data?.filter(account => account.enabled) ?? [];
+    const threads = active.flatMap(account => account.threads.filter(thread => !thread.ownerLinked
+        && !item.sources?.some(existing => existing.threadId === thread.id && source?.threadId !== thread.id))
+        .map(thread => ({...thread, account})));
     const thread = threads.find(candidate => candidate.id === selected);
-    const editable = isOpen(item) && Boolean(status.data?.enabled);
+    const editable = isOpen(item) && active.length > 0;
 
     async function save(remove: boolean) {
         if (mutation.current || !selected) return;
@@ -198,17 +207,17 @@ function SourceEditor({item, source, onSaved, onClose, onSettings, onFailure}: {
 
     return <form className="activity-source-editor" onSubmit={event => {event.preventDefault(); void save(removing);}}>
         <Wait data={isOpen(item) ? status.data : null} error={status.error} retry={status.refresh}/>
-        {isOpen(item) && status.data && !status.data.enabled && <p>请先在应用连接开启连接。 <button type="button" onClick={onSettings}>打开应用连接</button></p>}
+        {isOpen(item) && status.data && !active.length && <p>请先开启渠道收发。 <button type="button" onClick={onSettings}>打开 Channel</button></p>}
         <label>外部会话<select value={selected} disabled={!!source || !editable || saving} required onChange={event => setSelected(event.target.value)}>
             <option value="">选择好友或群聊</option>
             {source && !thread && <option value={source.threadId}>{source.title}</option>}
             {threads.map(candidate => <option key={candidate.id} value={candidate.id}>
-                {candidate.kind === 'group' ? '群聊' : '好友'} · {candidate.title}
+                {candidate.account.label} · {candidate.kind === 'group' ? '群聊' : '好友'} · {candidate.title}
             </option>)}
         </select></label>
-        {status.data && !source && <DirectoryStatus status={status.data} thread={threads[0]}/>}
-        {thread?.kind === 'group' && <p className="muted">{status.data?.overrides.some(o => o.id === selected && o.observeAll)
-            ? '接收普通群消息，仅在被点名时可回复。' : '仅关注点名 Agent 的新消息。'}</p>}
+        {thread && !source && <DirectoryStatus status={thread.account} thread={thread}/>}
+        {thread?.kind === 'group' && <p className="muted">{thread.account.overrides.some(o => o.id === selected && o.observeAll)
+            ? '接收普通群消息。自然接话还需在本群开启，并授权事项回复。' : '仅关注 @ 或引用助手的新消息。'}</p>}
         {editable && !removing && <>
             <label>处理方式<select value={canReply ? 'reply' : 'watch'} disabled={saving} onChange={event => setCanReply(event.target.value === 'reply')}>
                 <option value="watch">仅关注</option><option value="reply">按事项范围回复</option>
@@ -217,10 +226,10 @@ function SourceEditor({item, source, onSaved, onClose, onSettings, onFailure}: {
                 <textarea value={scope} rows={3} required maxLength={4000} disabled={saving}
                     placeholder="例如：可以回复已确认的地点。对方问我是否参加时，先问我。"
                     onChange={event => setScope(event.target.value)}/>
-                <small className="muted">回复同时受应用连接里的会话范围约束。</small>
+                <small className="muted">回复同时受Channel 里的会话范围约束。</small>
             </label> : <p className="muted">这项委托可处理新消息并在需要时请示你。此会话暂停自动回复。</p>}
         </>}
-        {removing && <p>移除后，后续消息将沿用应用连接里的会话回复设置。</p>}
+        {removing && <p>移除后，后续消息将沿用Channel 里的会话回复设置。</p>}
         {error && <p className="activity-error" role="alert">{error}</p>}
         <div className="activity-actions">
             {removing ? <button type="submit" disabled={saving}>{saving ? '正在移除…' : '确认移除'}</button>
@@ -232,10 +241,10 @@ function SourceEditor({item, source, onSaved, onClose, onSettings, onFailure}: {
     </form>;
 }
 
-function Records({selection, open, onChanged}: {selection: ActivityLocation; open: Open; onChanged: () => void}) {
+function Records({selection, open, onChanged, onChannel}: {selection: ActivityLocation; open: Open; onChanged: () => void; onChannel: OpenChannel}) {
     const {entry, app, thread, work} = selection;
     const filters = usePolling<Filters>('/activity/filters', !entry, 7000);
-    if (entry) return <RecordDetail id={entry} close={() => open({...selection, entry: undefined})} open={open} onChanged={onChanged}/>;
+    if (entry) return <RecordDetail id={entry} close={() => open({...selection, entry: undefined})} open={open} onChanged={onChanged} onChannel={onChannel}/>;
 
     const filter = new URLSearchParams();
     if (app) filter.set('app', app);
@@ -260,7 +269,7 @@ function Records({selection, open, onChanged}: {selection: ActivityLocation; ope
             </select></label>
         </div>
         {filters.error && <Wait data={filters.data} error={filters.error} retry={filters.refresh}/>}
-        <Entries key={path} path={path} open={target => open({...selection, ...target})} empty="暂无符合条件的记录。" onChanged={onChanged}/>
+        <Entries key={path} path={path} open={target => open({...selection, ...target})} empty="暂无符合条件的记录。" onChanged={onChanged} onChannel={onChannel}/>
     </>;
 }
 
@@ -277,8 +286,14 @@ function RecordMeta({record}: {record: ActivityRecord}) {
     </span>;
 }
 
-function Entries({path, open, pending, empty, onChanged}: {
-    path: string; open: Open; pending?: boolean; empty?: string; onChanged: () => void;
+function ChannelLink({record, open}: {record: ChannelRecord; open: OpenChannel}) {
+    const notice = record.decision === 'NOTICE';
+    return <button type="button" onClick={() => open({app: record.application, thread: record.threadId,
+        entry: notice ? undefined : record.id})}>{notice ? '打开会话' : '查看原消息'}<Icon name="external"/></button>;
+}
+
+function Entries({path, open, pending, empty, onChanged, onChannel}: {
+    path: string; open: Open; pending?: boolean; empty?: string; onChanged: () => void; onChannel: OpenChannel;
 }) {
     const [pages, setPages] = useState<Cursor[]>([]);
     const cursor = pages.at(-1);
@@ -298,7 +313,10 @@ function Entries({path, open, pending, empty, onChanged}: {
                     <RecordMeta record={record}/>
                     <h2>{record.decisionText}</h2>
                     <blockquote className="activity-snippet">{record.text}</blockquote>
-                    <div className="activity-links"><button type="button" onClick={() => open({tab: 'log', entry: record.id})}>查看原文<Icon name="chevron"/></button></div>
+                    <div className="activity-links">
+                        <ChannelLink record={record} open={onChannel}/>
+                        <button type="button" onClick={() => open({tab: 'log', entry: record.id})}>活动详情<Icon name="chevron"/></button>
+                    </div>
                     <ChannelQuestion item={record} key={record.turn} onAnswered={() => {
                         setData(previous => previous && {...previous, entries: previous.entries.filter(item => item.id !== record.id)});
                         setNoticed(true);
@@ -318,12 +336,13 @@ function Entries({path, open, pending, empty, onChanged}: {
     </>;
 }
 
-function RecordDetail({id, close, open, onChanged}: {id: string; close: () => void; open: Open; onChanged: () => void}) {
+function RecordDetail({id, close, open, onChanged, onChannel}: {id: string; close: () => void; open: Open; onChanged: () => void; onChannel: OpenChannel}) {
     const {data: item, error, refresh, setData} = usePolling<ActivityRecord>(`/activity/records/${encodeURIComponent(id)}`, true, 1800);
     return <>
         <div className="activity-links activity-detail-nav">
             <button type="button" onClick={close}>返回记录</button>
             {item?.workId && <button type="button" onClick={() => open({tab: 'watching', work: item.workId!})}>查看委托<Icon name="chevron"/></button>}
+            {item?.threadId && <ChannelLink record={item} open={onChannel}/>}
             {item?.threadId && <button type="button" onClick={() => open({tab: 'log', app: item.application, thread: item.threadId})}>查看同一会话<Icon name="chevron"/></button>}
         </div>
         <Wait data={item} error={error} retry={refresh}/>

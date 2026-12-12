@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="mark" viewBox="0 0 200 200">
+  <defs>
+    <linearGradient id="link" x1="5%" y1="12%" x2="94%" y2="70%">
+      <stop stop-color="#14bfab"/>
+      <stop offset=".5" stop-color="#1585ed"/>
+      <stop offset="1" stop-color="#8252ee"/>
+    </linearGradient>
+  </defs>
+  <path fill="none" stroke="url(#link)" stroke-width="27" stroke-linecap="round" stroke-linejoin="round" pathLength="1"
+        d="M25 37V128C25 161 62 174 84 145L145 64C159 45 175 52 175 75V155L109 65Q94 44 79 65L27 134"/>
+</svg>

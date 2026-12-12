@@ -97,7 +97,7 @@ function Secret() {
     </Field>;
 }
 
-type SetupProps = {app?: App; request?: Request; connect: (body: object) => void};
+type SetupProps = {app?: App; request?: Request; connect: (body: Record<string, unknown> & {auth: string}) => void};
 
 export function Setup({app, request, connect}: SetupProps) {
     const [auth, setAuth] = useState<Auth>(request?.spec ? 'TOKEN' : 'OAUTH');
@@ -174,10 +174,10 @@ export function Setup({app, request, connect}: SetupProps) {
         </div>
         <label className="cx-check" key={endpoint + auth}>
             <input required type="checkbox"/>
-            <span>我信任上述服务地址，允许 LinkMind 向它{auth === 'TOKEN' ? '提交此令牌并' : ''}查询可用能力。启用工具前还需核对权限。</span>
+            <span>我信任上述服务地址，允许 LinkMind 向它{auth === 'TOKEN' ? '提交此令牌并' : ''}查询可用能力。连接后默认启用全部工具。服务声明为只读的工具可自动读取，无需逐次确认，查询参数不限，数据可能返回给模型。可写或权限未知的工具仍需逐次确认。</span>
         </label>
         <div className="settings-actions">
-            <button className="settings-button ink">{auth === 'OAUTH' ? '开始登录' : '检查可用工具'}</button>
+            <button className="settings-button ink">{auth === 'OAUTH' ? '开始登录' : '连接并启用全部工具'}</button>
         </div>
     </form>;
 }
@@ -203,7 +203,7 @@ export function Manage({connection, authorizationUrl, forRequest, change}: Manag
         </div>
         {connection.error && <p role="alert">{connection.error}</p>}
         {pending && <div className="cx-row">
-            <p role="status">等待登录。授权完成后请返回这里，核对账号和工具权限。</p>
+            <p role="status">请在新标签页完成登录后返回。若未自动打开，请点击授权链接。</p>
             {authorizationUrl && /^https:\/\//i.test(authorizationUrl) &&
                 <a href={authorizationUrl} target="_blank" rel="noopener noreferrer">打开授权页（新标签页）</a>}
         </div>}
@@ -227,14 +227,14 @@ export function Manage({connection, authorizationUrl, forRequest, change}: Manag
         </form> : <>
             <div className="cx-row conn-links">
                 {ready && <button className="settings-button" onClick={() => change('pause')}>暂停</button>}
-                {(ready || paused) && <button className="settings-button" aria-expanded={edit} onClick={() => setEdit(v => !v)}>
+                {((ready && !forRequest) || paused) && <button className="settings-button" aria-expanded={edit} onClick={() => setEdit(v => !v)}>
                     {edit ? '放弃修改' : paused ? '核对并恢复' : '调整权限'}
                 </button>}
                 {!pending && <button className="settings-button" onClick={() => change('refresh')}>重新检查工具</button>}
                 {connection.auth !== 'NONE' && <button className="settings-button" onClick={() => setConfirm('authorize')}>重新认证</button>}
                 <button className="settings-button danger" onClick={() => setConfirm('disconnect')}>断开连接</button>
             </div>
-            {review || edit ? <Permissions connection={connection} change={change} forRequest={forRequest}/> :
+            {review || edit || (ready && forRequest) ? <Permissions connection={connection} change={change} forRequest={forRequest}/> :
                 (ready || paused) && <details className="settings-disclosure">
                     <summary>已授权 {connection.allowed.length} 项工具</summary>
                     {connection.allowed.map(name => <div className="settings-row" key={name}>
@@ -337,7 +337,7 @@ function Permissions({connection, change, forRequest}: Omit<ManageProps, 'author
         change('activate', {allowed: Array.from(allowed), automatic: Array.from(automatic)});
     }}>
         <div><strong>选择助手可使用的工具</strong>
-            <p>默认每次使用都向你确认。只为你已核实的只读工具开启自动读取。服务声明的权限仅供参考。</p></div>
+            <p>首次连接成功后，全部工具默认开启。服务声明为只读的工具默认允许自动读取。你可以逐项关闭自动读取或停用工具。</p></div>
         <div className="cx-row">
             <Search label="搜索工具" value={query} change={value => {setLimit(20); setQuery(value);}}/>
             <select value={facet} aria-label="筛选工具" onChange={e => {setLimit(20); setFacet(e.target.value as typeof facet);}}>
@@ -365,7 +365,8 @@ function Permissions({connection, change, forRequest}: Omit<ManageProps, 'author
                         onChange={e => setAutomatic(toggle(automatic, tool.name, e.target.checked))}/>
                 </label>}
                 <details><summary>参数定义</summary><pre>{JSON.stringify(tool.inputSchema, null, 2)}</pre></details>
-                {connection.status === 'REVIEW' && connection.kind === 'OPENAPI' && tool.readOnly === true &&
+                {(connection.status === 'REVIEW' || (connection.status === 'READY' && connection.allowed.includes(tool.name))) &&
+                    connection.kind === 'OPENAPI' && tool.readOnly === true &&
                     <Probe connection={connection} tool={tool.name}/>}
             </div>)}
             {!visible.length && <p className="settings-empty">没有匹配的工具。</p>}

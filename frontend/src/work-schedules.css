@@ -1,0 +1,5 @@
+.work-schedules .schedule-controls { margin: 0 16px 12px; }
+.schedule-controls p { margin: 5px 0; }
+.schedule-controls form { grid-template-columns: minmax(0, 1fr); }
+.schedule-controls .settings-segments { width: min(100%, 320px); }
+.schedule-controls :where(.settings-segment) { flex: 1; min-width: 0; min-height: 36px; border: 0; background: none; font-size: 13px; }

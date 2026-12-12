@@ -1,0 +1,139 @@
+/* The floating label and inline reveal control follow LibreChat, using LinkMind theme variables. */
+.connecting, .sign-in {
+    min-height: 100dvh;
+    display: grid;
+    place-items: center;
+}
+.connecting { color: var(--muted); }
+.sign-in { grid-template-rows: auto 1fr; padding: 0 24px; }
+.sign-in > header {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 76px;
+}
+.sign-in > section {
+    width: min(100%, 360px);
+    min-width: 0;
+    padding-block: 28px max(92px, 17dvh);
+    text-align: center;
+}
+.sign-in h1 {
+    font-size: 28px;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: -.025em;
+    margin: 0 0 32px;
+}
+.access-help, .access-notice, .sign-in > section > .form-error {
+    font-size: 14px;
+    margin: -12px auto 24px;
+}
+.access-help { color: var(--muted); text-align: start; }
+.access-notice { color: var(--ok); }
+.account-form fieldset {
+    margin: 0;
+    min-width: 0;
+    padding: 0;
+    border: none;
+    display: grid;
+    gap: 18px;
+    text-align: start;
+}
+.account-field { min-width: 0; }
+.account-form .account-navigation { display: block; text-align: center; }
+.account-input { position: relative; }
+.account-form .account-input input:not([type="checkbox"]) {
+    min-width: 0;
+    width: 100%;
+    height: 52px;
+    padding: 0 46px 0 15px;
+    background: var(--bg);
+    color: var(--ink);
+    border: var(--line);
+    border-radius: 12px;
+    font: 16px/1.5 var(--sans);
+    transition: border-color var(--quick), box-shadow var(--quick);
+}
+.account-form .account-input input[name="username"] { padding-right: 15px; }
+.account-form .account-input input:hover { border-color: var(--faint); }
+.account-form .account-input input:focus { border-color: var(--soft); box-shadow: var(--ring); }
+.account-form .account-input input[aria-invalid="true"] { border-color: var(--red); }
+.account-input label {
+    position: absolute;
+    top: 50%;
+    left: 12px;
+    padding-inline: 4px;
+    background: var(--bg);
+    color: var(--muted);
+    font-size: 15px;
+    transform: translateY(-50%);
+    transition: top var(--quick) var(--ease), font-size var(--quick), color var(--quick);
+    pointer-events: none;
+}
+.account-input input:is(:focus, :not(:placeholder-shown), :autofill) + label { top: 0; color: var(--soft); font-size: 12px; }
+.account-input input[aria-invalid="true"] + label { color: var(--red); }
+.account-input button.reveal-secret {
+    position: absolute;
+    inset: 50% 5px auto auto;
+    height: 40px;
+    width: 40px;
+    margin-top: -20px;
+}
+.reveal-secret .workspace-icon { width: 19px; height: 19px; }
+.account-field small { display: block; font-size: 12.5px; line-height: 1.5; margin: 6px 3px 0; }
+.account-field small:not(.form-error) { color: var(--muted); }
+.account-form .form-error { margin-block: 6px 0; }
+.account-form p.form-error { margin-top: -4px; font-size: 13px; }
+.account-submit {
+    margin-top: 4px;
+    min-height: 48px;
+    width: 100%;
+    color: var(--bg);
+    background: var(--ink);
+    border: 0;
+    border-radius: 12px;
+    font-size: 15px;
+    font-weight: 500;
+    transition: opacity var(--quick), transform var(--quick);
+}
+.account-submit:hover:not(:disabled) { opacity: .86; }
+.account-submit:active:not(:disabled) { transform: scale(.99); }
+.access-switch { margin-top: 18px; color: var(--muted); }
+.access-link {
+    appearance: none;
+    color: var(--ink);
+    border: 0;
+    font-weight: 500;
+    min-height: 40px;
+    background: none;
+    padding: 0 4px;
+    text-underline-offset: 4px;
+}
+.access-link:hover, .access-link:focus-visible { text-decoration: underline; }
+.access-link.forgot { display: block; margin: 5px 0 0 auto; font-size: 13px; color: var(--soft); }
+.account-edit { margin-top: 28px; }
+.account-edit .account-form { max-width: 400px; }
+.account-edit .account-input input:not([type="checkbox"]) { height: 46px; border-radius: 10px; }
+.account-edit .settings-button { justify-self: start; }
+.recovery-code { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.recovery-code code {
+    font: 14px/1.6 var(--mono);
+    background: var(--fill);
+    border-radius: 8px;
+    padding: 6px 9px;
+    overflow-wrap: anywhere;
+    user-select: all;
+}
+@media (max-width: 520px) {
+    .sign-in { padding-inline: 22px; }
+    .sign-in > header { min-height: 64px; }
+    .sign-in > section { padding-bottom: max(56px, 14dvh); }
+    .sign-in h1 { font-size: 26px; }
+    .access-link { min-height: 44px; }
+}
+@media (max-height: 620px) {
+    .sign-in > section { padding-block: 18px 30px; }
+}

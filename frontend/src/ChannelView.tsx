@@ -1,0 +1,232 @@
+import {lazy, Suspense, useEffect, useLayoutEffect, useRef, useState} from 'react';
+import type {ReactNode} from 'react';
+import type {AvailableModel} from './api';
+import {ChannelTime, type ChannelStatus, type ChannelThread} from './Channel';
+import {emojiText} from './channelEmoji';
+import {ChannelAvatar, type Face} from './ChannelAvatar';
+import {Icon} from './WorkspaceControls';
+import {usePolling} from './usePolling';
+import './channel.css';
+
+const ChannelSettings = lazy(() => import('./Wechat').then(m => ({default: m.ChannelSettings})));
+const DouyinSettings = lazy(() => import('./Douyin').then(m => ({default: m.DouyinSettings})));
+const ChannelMessages = lazy(() => import('./ChannelMessages').then(m => ({default: m.ChannelMessages})));
+
+type Kind = ChannelThread['kind'];
+export type ChannelLocation = {app?: string; kind?: Kind; thread?: string; entry?: string; settings?: 'account' | 'thread'};
+type Thread = Pick<ChannelThread, 'id' | 'kind' | 'title' | 'ownerLinked'> & {
+    faces?: Face[];
+    preview: {text: string; createdAt: string} | null;
+    agentUnread: number | null;
+};
+type Inbox = Pick<ChannelStatus, 'status' | 'directoryStatus' | 'account'> & {
+    apps: {id: string; label: string}[];
+    application: string;
+    avatar?: string;
+    previewsAvailable: boolean;
+    unreadStatus: 'READY' | 'PARTIAL' | 'UNAVAILABLE';
+    threads: Thread[];
+};
+const filters = [{label: '全部', kind: undefined}, {label: '私聊', kind: 'direct'}, {label: '群聊', kind: 'group'}] as const;
+const states: Record<string, string> = {
+    STARTING: '正在启动', VERIFY: '待验证', SCAN: '待扫码', EXPIRED: '登录已过期', ACCOUNT_MISMATCH: '账号不符',
+    ONLINE: '账号在线', RECONNECTING: '正在重连', UNAVAILABLE: '服务暂不可用', LOGIN_REQUIRED: '请重新登录',
+    LISTENING: '正在接收', CONNECTING: '连接中', OFF: '收发已关闭', DISCONNECTED: '正在重连',
+    CURSOR_EXPIRED: '需重新开启收发', MODEL_UNAVAILABLE: '回复模型不可用', UNCONFIGURED: '未连接',
+};
+
+export function channelLocation(): ChannelLocation | null {
+    const query = new URLSearchParams(location.search);
+    if (!query.has('channel') || query.has('activity')) return null;
+    const kind = query.get('kind');
+    return {app: query.get('app') || undefined, thread: query.get('thread') || undefined,
+        kind: kind === 'direct' || kind === 'group' ? kind : undefined,
+        entry: query.get('entry') || undefined, settings: query.get('channel') === 'settings' ? 'account'
+            : query.get('channel') === 'thread-settings' && query.get('thread') ? 'thread' : undefined};
+}
+
+export function lastChannel(owner: string): ChannelLocation {
+    try {
+        const raw = sessionStorage.getItem('linkmind.channel.' + owner);
+        if (raw) {
+            const {app, thread, kind} = JSON.parse(raw);
+            return {app, thread, kind};
+        }
+    } catch { /* Navigation still works without browser storage. */ }
+    return {};
+}
+
+function ThreadRow({thread, selected, choose}: {thread: Thread; selected: boolean; choose: () => void}) {
+    const {preview, title, kind} = thread;
+    const count = thread.agentUnread ?? 0;
+    const unread = count > 0 ? `Agent 有 ${count} 条未读` : '';
+    const subtitle = preview?.text ? emojiText(preview.text) : (thread.ownerLinked ? '已验证本人' : kind === 'group' ? '群聊' : '私聊');
+    return <button type="button" className="channel-row" aria-current={selected ? 'true' : undefined}
+        aria-label={title + (kind === 'group' ? '，群聊' : '，私聊') + (unread ? '，' + unread : '')}
+        aria-description={subtitle} onClick={choose}>
+        <ChannelAvatar faces={thread.faces ?? [{name: title}]} group={kind === 'group'}/>
+        <span className="channel-summary">
+            <span><strong title={title}>{title}</strong><ChannelTime iso={preview?.createdAt}/></span>
+            <span><small title={subtitle}>{subtitle}</small>{unread &&
+                <span className="activity-count" title={unread}>{count > 99 ? '99+' : count}</span>}</span>
+        </span>
+    </button>;
+}
+
+export function ChannelView({owner, selection, open, models, sidebarButton}: {
+    owner: string; selection: ChannelLocation; open: (next: ChannelLocation, replace?: boolean) => void;
+    models: AvailableModel[]; sidebarButton: ReactNode;
+}) {
+    const {app, kind, thread, entry} = selection;
+    const settings = selection.settings === 'account';
+    const configuring = selection.settings === 'thread';
+    const view = useRef<HTMLElement>(null);
+    const list = useRef<HTMLDivElement>(null);
+    const [compact, setCompact] = useState<boolean>();
+    const path = '/channel/inbox' + (app ? '?app=' + encodeURIComponent(app) : '');
+    const {data, error, refresh} = usePolling<Inbox>(path, true, settings ? 30000 : 8000);
+    const application = data?.application ?? app;
+    const wechat = !application || application === 'wechat';
+    const douyin = application === 'douyin';
+    const label = data?.apps.find(item => item.id === application)?.label ?? (wechat ? '微信' : douyin ? '抖音' : application);
+    const threads = (data?.threads ?? []).filter(t => !kind || t.kind === kind)
+        .sort((a, b) => (Date.parse(b.preview?.createdAt || '') || 0) - (Date.parse(a.preview?.createdAt || '') || 0));
+    const selected = threads.find(t => t.id === thread);
+    const empty = !data?.threads.length;
+    const missing = !!thread && !selected;
+    const unconfigured = data?.status === 'UNCONFIGURED';
+    const directory = data?.directoryStatus;
+    const account = {name: data?.account ?? '', avatar: data?.avatar};
+
+    useLayoutEffect(() => {
+        const element = view.current!;
+        const measure = () => setCompact(element.clientWidth < 680);
+        measure();
+        const observer = new ResizeObserver(measure);
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, []);
+
+    useEffect(() => {
+        if (settings || !data || error) return;
+        if (!thread && compact === false && threads.length) {
+            open({app, kind, thread: threads[0].id}, true);
+            return;
+        }
+        if (missing) return;
+        try {
+            sessionStorage.setItem('linkmind.channel.' + owner, JSON.stringify({app: data.application, thread, kind}));
+        } catch { /* URL navigation remains available. */ }
+    }, [settings, data, error, thread, kind, compact, owner]);
+
+    useLayoutEffect(() => {
+        if (settings) return;
+        if (selected && !compact) list.current?.querySelector<HTMLElement>('[aria-current]')?.scrollIntoView({block: 'nearest'});
+        if ((compact || configuring) && selected) document.getElementById('channel-thread-title')?.focus({preventScroll: true});
+    }, [selected?.id, compact, settings, configuring]);
+
+    function back() {
+        if (history.state?.channelBack) history.back();
+        else open(selection.settings ? {...selection, settings: undefined} : {app, kind}, true);
+    }
+
+    const configure = () => open({...selection, settings: 'account'});
+    const backButton = <button type="button" className="channel-action" onClick={back}>
+        <Icon name="back"/>{settings && history.state?.fromActivity ? '返回活动' : '返回会话'}</button>;
+
+    return <section className="channel-view" ref={view} aria-labelledby="channel-title">
+        <header className="activity-heading">
+            {sidebarButton}<h1 id="channel-title" tabIndex={-1}>{settings ? label + '设置' : 'Channel'}</h1>
+            {data && !error && !settings && <div className="channel-account">
+                {(data.avatar || data.account) && <><ChannelAvatar faces={[account]}/>
+                    <span className="channel-account-name">{data.account || label + '账号'}</span></>}
+                <small data-status={data.status}>{states[data.status] ?? data.status}</small>
+            </div>}
+        </header>
+        {settings && <>
+            <div className="channel-bar">{backButton}</div>
+            <div className="channel-settings settings-page" role="region" aria-label={label + '设置'}>
+                <div className="settings-content">
+                    <Suspense fallback={<p role="status">正在打开设置…</p>}>
+                        {wechat ? <ChannelSettings application="wechat" models={models} account={account} directory={data?.threads}/>
+                            : douyin ? <DouyinSettings models={models}/> : <p>此应用暂无可用的设置。</p>}
+                    </Suspense>
+                </div>
+            </div>
+        </>}
+        <div className="channel-inbox" hidden={!!settings}>
+            <div className="channel-bar">
+                <nav className="activity-tabs" aria-label="消息应用">
+                    {data?.apps.map(item => <button key={item.id} type="button" aria-current={application === item.id ? 'page' : undefined}
+                        onClick={() => { if (application !== item.id) open({app: item.id}); }}>{item.label}</button>)}
+                </nav>
+                {(wechat || douyin) && <button type="button" className="channel-action" onClick={configure}><Icon name="gear"/>{label}设置</button>}
+            </div>
+            {error ? <div className="activity-empty"><p role="alert">{error}</p><div className="activity-actions">
+                <button type="button" onClick={refresh}>重新读取</button>
+                {app && <button type="button" onClick={() => open({}, true)}>返回 Channel</button>}
+            </div></div>
+            : !data ? <p className="channel-hint" role="status">正在读取会话…</p>
+            : unconfigured ? <div className="activity-empty">
+                <p>尚未连接{label}。{wechat && '请先在本机登录 Agent WeChat 并配置连接。'}</p>
+                {(wechat || douyin) && <button type="button" onClick={configure}>打开{label}设置</button>}
+            </div> : <>
+                {directory === 'LOADING' && <p className="channel-hint" role="status">正在同步会话…</p>}
+                {directory === 'PARTIAL' && <p className="channel-hint" role="status">{douyin ? '仅显示已缓存的聊天记录，离线期间的消息可能不完整。' : '目录同步不完整，已保留上次的会话。'}</p>}
+                {(directory === 'UNAVAILABLE' || (data.account !== null && !data.previewsAvailable)) &&
+                    <div className="channel-hint" role="status">同步暂不可用，请检查应用登录状态。
+                        <button type="button" className="channel-action" onClick={refresh}>重试</button>
+                    </div>}
+                <div className="channel-split">
+                    <section className="channel-index" aria-label="渠道会话" hidden={!!compact && !!thread}>
+                        <div className="channel-filters" role="group" aria-label="会话类型">
+                            {filters.map(option => <button type="button" className="channel-filter" key={option.label} aria-pressed={kind === option.kind}
+                                onClick={() => open({app, kind: option.kind,
+                                    thread: !option.kind || option.kind === selected?.kind ? thread : undefined})}>{option.label}</button>)}
+                        </div>
+                        {data.previewsAvailable && data.unreadStatus !== 'READY' &&
+                            <p className="channel-hint" role="status">{data.unreadStatus === 'PARTIAL'
+                                ? 'Agent 未读数仅统计已同步的来信。' : 'Agent 未读数暂不可用。'}</p>}
+                        <div className="channel-rows" ref={list}>
+                            {threads.map(item => <ThreadRow key={item.id} thread={item} selected={item.id === thread}
+                                choose={() => open({app, kind, thread: item.id})}/>)}
+                            {!threads.length && directory !== 'LOADING' && <p className="channel-hint">
+                                {empty ? '当前账号暂无可用会话' : kind === 'group' ? '暂无群聊' : '暂无私聊'}</p>}
+                        </div>
+                    </section>
+                    <section className="channel-room" aria-label="消息流" hidden={!!compact && !thread}>
+                        {compact && !(configuring && selected) && backButton}
+                        {selected ? <>
+                            <header className="channel-room-title">
+                                <ChannelAvatar faces={selected.faces ?? [{name: selected.title}]} group={selected.kind === 'group'}/>
+                                <div>
+                                    <h2 id="channel-thread-title" tabIndex={-1} dir="auto">{selected.title}</h2>
+                                    <small>{selected.kind === 'group' ? '群聊' : '私聊'}{selected.ownerLinked && ' · 已验证本人'}</small>
+                                </div>
+                                {(wechat || douyin) && <button type="button" className="channel-action"
+                                    onClick={configuring ? back : () => open({...selection, settings: 'thread'})}>
+                                    <Icon name={configuring ? 'back' : 'sliders'}/>{configuring ? '返回消息' : '会话配置'}
+                                </button>}
+                            </header>
+                            {configuring && (wechat || douyin) && <div className="channel-settings settings-page" role="region" aria-label="会话配置">
+                                <div className="settings-content">
+                                    <Suspense fallback={<p role="status">正在打开设置…</p>}>
+                                        <ChannelSettings application={douyin ? 'douyin' : 'wechat'} key={selected.id} models={models} threadId={selected.id}/>
+                                    </Suspense>
+                                </div>
+                            </div>}
+                            <div className="channel-feed" hidden={configuring && (wechat || douyin)}>
+                                <Suspense fallback={<p role="status">正在打开会话…</p>}>
+                                    <ChannelMessages key={selected.id + (entry ?? '')} thread={selected} entry={entry}
+                                        active={!settings && !configuring} account={account} destinations={data.threads} refreshInbox={refresh}/>
+                                </Suspense>
+                            </div>
+                        </> : <div className="activity-empty">
+                            {missing ? '该会话暂不可用，请返回列表选择其他会话。' : !empty && threads.length ? '选择会话查看消息' : null}
+                        </div>}
+                    </section>
+                </div>
+            </>}
+        </div>
+    </section>;
+}

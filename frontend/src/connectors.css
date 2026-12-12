@@ -28,26 +28,32 @@
 .cx .cx-busy { position: sticky; top: 0; padding: 8px 12px; background: var(--side); color: var(--ink); border-radius: 8px; z-index: 1; }
 .cx a { color: var(--ink); text-underline-offset: 3px; }
 .cx .section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 14px; }
-.settings-dialog .cx .section-head h3 { margin: 0; }
-.settings-dialog .cx .section-tools { display: flex; flex: none; gap: 6px; margin: 0; }
-.settings-dialog .cx button.settings-button { gap: 8px; padding-block: 0; }
-.settings-dialog .cx .section-tools .settings-button .workspace-icon { width: 14px; height: 14px; margin-right: 4px; vertical-align: -2px; }
-.settings-dialog .cx .settings-button.quiet-btn { background: none; color: var(--muted); }
-.settings-dialog .cx button.settings-button.quiet-btn:hover:not(:disabled) { background: var(--fill); color: var(--ink); }
-.settings-dialog .cx .back-link { margin: 0 0 14px -10px; color: var(--muted); }
-.settings-dialog .cx .back-link + .section-head { margin-top: 4px; }
+.settings-dialog .cx {
+    .section-head h3 { margin: 0; }
+    .section-tools { display: flex; flex: none; gap: 6px; margin: 0; }
+    button.settings-button { gap: 8px; padding-block: 0; }
+    .section-tools .settings-button .workspace-icon { width: 14px; height: 14px; margin-right: 4px; vertical-align: -2px; }
+    .settings-button.quiet-btn { background: none; color: var(--muted); }
+    button.settings-button.quiet-btn:hover:not(:disabled) { background: var(--fill); color: var(--ink); }
+    .back-link { margin: 0 0 14px -10px; color: var(--muted); }
+    .back-link + .section-head { margin-top: 4px; }
+}
 .cx .back-link .workspace-icon { width: 15px; height: 15px; margin-right: 4px; transform: rotate(180deg); }
 
 /* Service picker */
-.settings-dialog .cx .service-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 10px;
-  margin-top: 14px; }
-.settings-dialog .cx .service-tile { display: flex; align-items: center; gap: 12px; padding: 14px; min-width: 0; text-align: left;
-  border: 1px solid var(--settings-border); border-radius: 14px; background: var(--settings-card); color: var(--ink);
-  transition: border-color .12s ease, background-color .12s ease, transform .12s ease; }
-.settings-dialog .cx .service-tile:hover { border-color: color-mix(in srgb, var(--ink) 22%, transparent);
-  background: color-mix(in srgb, var(--ink) 3%, var(--settings-card)); }
-.settings-dialog .cx .service-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.settings-dialog .cx .service-tile .words { min-width: 0; }
+.settings-dialog .cx {
+    .service-grid {
+        display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
+        gap: 10px; margin-top: 14px;
+    }
+    .service-tile { display: flex; align-items: center; gap: 12px; padding: 14px; min-width: 0; text-align: left;
+      border: var(--line); border-radius: 14px; background: var(--settings-card); color: var(--ink);
+      transition: border-color .12s ease, background-color .12s ease, transform .12s ease; }
+    .service-tile:hover { border-color: color-mix(in srgb, var(--ink) 22%, transparent);
+      background: color-mix(in srgb, var(--ink) 3%, var(--settings-card)); }
+    .service-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .service-tile .words { min-width: 0; }
+}
 .cx .service-tile .words > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cx .service-tile b { font-size: 13.5px; font-weight: 500; }
 .cx .service-tile .words span { margin-top: 2px; font-size: 12px; color: var(--muted); }
@@ -62,28 +68,32 @@
 /* The header is a native button. Its details stay inside the same rounded group. */
 .cx-connections { overflow: hidden; }
 .settings-dialog .cx .model-conn { width: 100%; transition: background-color .12s ease; }
-.settings-dialog .cx-connections > * + * { border-top: 1px solid var(--settings-border); }
-.settings-dialog .cx .svc.model-conn { gap: 14px; min-height: 60px; }
-.settings-dialog .cx .model-conn:hover { background: color-mix(in srgb, var(--ink) 3%, var(--settings-card)); }
-.settings-dialog .cx .model-conn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.settings-dialog .cx .model-conn .workspace-icon { flex: none; width: 15px; height: 15px; color: var(--faint);
-  transition: transform .15s ease; }
-.settings-dialog .cx .model-conn.open .workspace-icon { transform: rotate(180deg); }
-.settings-dialog .cx .model-conn .what .svc-line .state.ok { color: var(--ok); }
-.settings-dialog .cx .model-conn .what { flex: 1; min-width: 0; }
-.settings-dialog .cx .model-conn .what b { display: block; font-weight: 500; font-size: 14px; line-height: 1.4;
-  color: var(--ink); }
-.settings-dialog .cx .model-conn .what span { display: block; margin-top: 3px; font-size: 13px; line-height: 1.5;
-  color: var(--muted); overflow-wrap: anywhere; }
-.settings-dialog .cx .model-conn .what .svc-line { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 2px; }
-.settings-dialog .cx .model-conn .what .svc-line > span { margin: 0; min-width: 0; }
-.settings-dialog .cx .model-conn .what .svc-detail { color: var(--muted); overflow: hidden; text-overflow: ellipsis;
-  white-space: nowrap; display: block; }
-.settings-dialog .cx .model-conn.open .what .svc-detail { white-space: normal; }
-.settings-dialog .cx .model-conn .what .svc-line .state { display: inline-flex; flex: none; color: var(--soft); font-size: 12px; }
-.settings-dialog .cx .model-conn .what .svc-line .state::before { content: "·"; margin-right: 8px; color: var(--faint); }
-.settings-dialog .cx .model-conn .what .svc-line .state.warn { color: var(--amber); }
-.settings-dialog .cx .conn-sub { padding: 16px 20px 16px 70px; background: color-mix(in srgb, var(--ink) 2%, var(--settings-card)); }
+.settings-dialog .cx-connections > * + * { border-top: var(--line); }
+.settings-dialog .cx {
+    .svc.model-conn { gap: 14px; min-height: 60px; }
+    .model-conn {
+        &:hover { background: color-mix(in srgb, var(--ink) 3%, var(--settings-card)); }
+        &:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+        .workspace-icon { flex: none; width: 15px; height: 15px; color: var(--faint);
+          transition: transform .15s ease; }
+        &.open .workspace-icon { transform: rotate(180deg); }
+        .what .svc-line .state.ok { color: var(--ok); }
+        .what { flex: 1; min-width: 0; }
+        .what b { display: block; font-weight: 500; font-size: 14px; line-height: 1.4;
+          color: var(--ink); }
+        .what span { display: block; margin-top: 3px; font-size: 13px; line-height: 1.5;
+          color: var(--muted); overflow-wrap: anywhere; }
+        .what .svc-line { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 2px; }
+        .what .svc-line > span { margin: 0; min-width: 0; }
+        .what .svc-detail { color: var(--muted); overflow: hidden; text-overflow: ellipsis;
+          white-space: nowrap; display: block; }
+        &.open .what .svc-detail { white-space: normal; }
+        .what .svc-line .state { display: inline-flex; flex: none; color: var(--soft); font-size: 12px; }
+        .what .svc-line .state::before { content: "·"; margin-right: 8px; color: var(--faint); }
+        .what .svc-line .state.warn { color: var(--amber); }
+    }
+    .conn-sub { padding: 16px 20px 16px 70px; background: color-mix(in srgb, var(--ink) 2%, var(--settings-card)); }
+}
 .cx .conn-links { gap: 4px; margin-left: -8px; }
 .settings-dialog .cx .conn-links .settings-button { padding-inline: 12px; }
 .cx .cx-address { font: 12px/1.5 var(--mono); color: var(--soft); }
@@ -91,9 +101,8 @@
 
 /* MCP fields and the protocol selector use the same controls as the rest of Settings. */
 .settings-dialog .cx :is(input[type="search"], input[type="password"], input[type="email"], input[type="url"]) {
-  width: 280px; max-width: 100%; height: var(--settings-control-height); margin: 0; padding: 0 12px; flex: none;
-  border: 1px solid transparent; border-radius: 10px; background: var(--fill); color: var(--ink); font-size: 13.5px;
-  transition: border-color .12s ease, box-shadow .12s ease, background-color .12s ease; }
+    width: 280px; padding: 0 12px; background: var(--fill); font-size: 13.5px;
+}
 .cx .settings-segments .settings-segment { width: auto; padding: 0 14px; font-size: 13.5px; }
 .cx .settings-segment[aria-pressed="true"] { font-weight: 500; }
 @media (prefers-reduced-motion: no-preference) {
@@ -105,28 +114,17 @@
 .cx .cx-field { display: grid; gap: 8px; }
 .cx .cx-check { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; padding: 4px; font-size: 13px; line-height: 1.55; color: var(--soft); }
 .cx .cx-check input { margin: 2px 0; width: 16px; height: 16px; flex: none; accent-color: var(--ink); }
-.settings-dialog .cx input.settings-switch[type="checkbox"] {
-    appearance: none;
-    position: relative;
-    flex: none;
-    width: 40px;
-    height: 24px;
-    margin: 0;
-    border-radius: 999px;
-    background: var(--fill-strong);
-    transition: background-color 180ms ease;
-    cursor: pointer;
-}
-.settings-dialog .cx input.settings-switch[type="checkbox"]:checked { background: var(--accent); }
-.cx input.settings-switch:checked::after { transform: translateX(16px); }
+.settings-dialog .cx input.settings-switch[type="checkbox"] { appearance: none; margin: 0; cursor: pointer; }
 .cx label:has(input[type="checkbox"]) { cursor: pointer; }
 .cx :is(input[type="checkbox"], a):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.cx .cx-tool + .cx-tool { border-top: 1px solid var(--settings-border); }
-.cx .cx-tool .settings-row { padding-bottom: 8px; }
-.cx .cx-tool details { margin: 0 20px; font-size: 13px; }
-.cx .cx-tool summary { padding: 6px 0; cursor: pointer; color: var(--muted); }
-.cx .cx-tool details:last-child, .cx .cx-tool details[open] { padding-bottom: 10px; }
-.cx .cx-tool summary:hover { color: var(--ink); }
+.cx .cx-tool {
+    & + .cx-tool { border-top: var(--line); }
+    .settings-row { padding-bottom: 8px; }
+    details { margin: 0 20px; font-size: 13px; }
+    summary { padding: 6px 0; cursor: pointer; color: var(--muted); }
+    details:last-child, details[open] { padding-bottom: 10px; }
+    summary:hover { color: var(--ink); }
+}
 .cx-confirmation pre { margin: 12px 0; font: inherit; line-height: 1.6; }
 .cx-confirmation strong { display: block; font-weight: 500; }
 .cx .cx-log { padding: 14px 20px; }
@@ -134,7 +132,6 @@
 .cx pre { white-space: pre-wrap; font: 12.5px/1.6 var(--mono); margin: 8px 0 0; padding: 12px; border-radius: 10px; background: var(--fill); }
 
 /* The same rows also appear in chat and activity, outside the preferences window. */
-.cx-activity, .work-items.cx { --settings-card: color-mix(in srgb, var(--ink) 1.6%, var(--bg)); --settings-border: var(--hair); }
 .cx .cx-button {
     min-height: var(--settings-control-height, 34px);
     padding: 4px 16px;

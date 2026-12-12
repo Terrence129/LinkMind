@@ -1,5 +1,5 @@
-import {useEffect, useState} from 'react';
-import {api, errorMessage} from './api';
+import {useState} from 'react';
+import {usePolling} from './usePolling';
 
 type Fact = {itemId: string; revision: number; statement: string};
 type Overview = {
@@ -9,25 +9,10 @@ type Overview = {
 };
 
 export function MemorySettings() {
-    const [page, setPage] = useState<Overview>();
-    const [error, setError] = useState('');
     const [cursors, setCursors] = useState<string[]>([]);
-    useEffect(() => {
-        const controller = new AbortController();
-        const after = cursors.at(-1);
-        api<Overview>('/memory/overview' + (after ? '?after=' + encodeURIComponent(after) : ''), {signal: controller.signal})
-            .then(value => { if (!controller.signal.aborted) setPage(value); })
-            .catch(reason => { if (!controller.signal.aborted) setError(errorMessage(reason)); });
-        return () => controller.abort();
-    }, [cursors]);
-
-    function load(next: string[]) {
-        setPage(undefined);
-        setError('');
-        setCursors(next);
-    }
-
-    if (error) return <div role="alert">{error} <button onClick={() => load([])}>重试</button></div>;
+    const after = cursors.at(-1);
+    const {data: page, error, refresh} = usePolling<Overview>('/memory/overview' + (after ? '?after=' + encodeURIComponent(after) : ''));
+    if (error) return <div role="alert">{error} <button onClick={refresh}>重试</button></div>;
     if (!page) return <p role="status">正在读取记忆…</p>;
     const next = page.nextAfterItemId;
     const topics = new Map<string, Overview['revisions']>();
@@ -54,9 +39,9 @@ export function MemorySettings() {
         </section>)}
         {!topics.size && <p className="settings-empty">当前没有更多有效记忆</p>}
         <footer>
-            <button onClick={() => load([])}>刷新</button>
-            {cursors.length > 0 && <button onClick={() => load(cursors.slice(0,-1))}>上一页</button>}
-            {next && <button onClick={() => load([...cursors,next])}>下一页</button>}
+            <button onClick={after ? () => setCursors([]) : refresh}>刷新</button>
+            {cursors.length > 0 && <button onClick={() => setCursors(cursors.slice(0,-1))}>上一页</button>}
+            {next && <button onClick={() => setCursors([...cursors,next])}>下一页</button>}
         </footer>
     </div>;
 }

@@ -1,6 +1,6 @@
 export type App = {id: string; name: string; description: string; provider: string; endpoint: string};
 export type Catalog = {apps: App[]; warning?: string};
-export type Tool = {name: string; description: string; readOnly: boolean; inputSchema: object};
+type Tool = {name: string; description: string; readOnly: boolean; inputSchema: object};
 export type Auth = 'NONE' | 'TOKEN' | 'OAUTH';
 export type Connection = {
     id: string; name: string; account: string; endpoint: string; auth: Auth; kind: 'MCP' | 'OPENAPI';
@@ -15,7 +15,7 @@ export type Request = {
     appId?: string; endpoint?: string; spec?: string; compatibleIds?: string[]; connectionId?: string; tool?: string;
     arguments?: object; createdAt: string; intervalSeconds?: number;
 };
-export type Watch = {id: string; connectionId: string; tool: string; intervalSeconds: number; status: string; detail?: string};
+type Watch = {id: string; connectionId: string; tool: string; intervalSeconds: number; status: string; detail?: string};
 export type Snapshot = {
     delivery?: {email: string; revision: string | null};
     connections: Connection[]; requests: Request[]; watches: Watch[];

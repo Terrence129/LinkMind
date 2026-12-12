@@ -1,57 +1,102 @@
-import {useLayoutEffect, useRef, useState} from 'react';
+import {Fragment, lazy, Suspense, useLayoutEffect, useRef, useState} from 'react';
 import type {PointerEvent} from 'react';
 import type {AvailableModel, Choice} from './api';
 import {DraftAudienceForm, RuntimeSettings} from './RuntimeSettings';
-import {WechatSettings} from './Wechat';
+import {effortLabel} from './Reasoning';
 import {Connectors} from './Connectors';
 import {MemorySettings} from './MemorySettings';
+import {AssistantSettings, type AssistantState} from './AssistantSettings';
+import {AccountSettings, type Session} from './Account';
+import {Icon} from './WorkspaceControls';
 import './settings.css';
 
-export type Theme = 'system' | 'light' | 'dark';
-export type SettingsSection = 'general' | 'appearance' | 'models' | 'context' | 'connections' | 'memory' | 'audiences';
+const VoiceSettings = lazy(() => import('./VoiceSettings'));
+const UsageSettings = lazy(() => import('./UsageSettings'));
+
+export type Appearance = {
+    theme: 'system' | 'light' | 'dark';
+    font: 'system' | 'serif' | 'mono';
+    density: 'comfortable' | 'compact';
+    size: number;
+};
+type AppearanceProps = {appearance: Appearance; onAppearanceChange: (value: Appearance) => void};
+export const fontSizes = [12, 13, 14, 15, 16, 17, 18, 20, 22];
+const defaultAppearance: Appearance = {theme: 'system', font: 'system', density: 'comfortable', size: 14};
+export type SettingsSection = 'account' | 'general' | 'voice' | 'appearance' | 'models' | 'context' | 'connections' | 'memory' | 'audiences' | 'assistant' | 'usage';
 
 type SettingsPage = {id: SettingsSection; title: string; description: string; group?: string};
 const pages: SettingsPage[] = [
     {id: 'general', title: '通用', description: '设置每轮对话可以使用的时间、步骤和费用。'},
-    {id: 'appearance', title: '外观', description: '选择 LinkMind 在此浏览器使用的主题。'},
+    {id: 'appearance', title: '外观', description: '调整主题、文字和间距。更改会立即生效并保存在此浏览器。'},
+    {id: 'account', title: '账号与安全', description: '管理登录密码和恢复方式。'},
+    {id: 'assistant', title: '私人助手', description: '自定义你在网页上使用的私人助手。这些设置不影响普通聊天或渠道身份。'},
+    {id: 'voice', title: '声音', description: '调整口述、朗读和语音消息使用的声音。'},
     {id: 'models', title: '模型', description: '查看可用模型，并选择当前对话下一轮使用的模型。'},
     {id: 'context', title: '上下文', description: '设置当前模型的输出上限，以及长对话如何压缩较早的历史。'},
-    {id: 'connections', title: '应用连接', group: '连接', description: '连接应用，管理账号、工具权限和持续关注的范围。'},
-    {id: 'memory', title: '记忆', group: '数据', description: '查看私人助手对你的基本认识和当前有效的长期记忆。'},
+    {id: 'connections', title: '应用连接', group: '工具', description: '连接应用，管理账号、工具权限和持续关注的范围。'},
+    {id: 'usage', title: '用量与费用', group: '数据', description: '按本地日期核对模型调用、已知估算和缺少计价依据的记录。'},
+    {id: 'memory', title: '记忆', description: '查看私人助手对你的基本认识和当前有效的长期记忆。'},
     {id: 'audiences', title: '草稿受众', description: '登记名称后，可在私聊中指定允许写进草稿的内容。'},
 ];
 
-const themeChoices: [Theme, string][] = [['system', '系统'], ['light', '浅色'], ['dark', '深色']];
+// FreeHand Web, app.js glyphs and workbench.js preferences (MIT, see ../LICENSE.FreeHand).
+const themeChoices: [Appearance['theme'], string, string][] = [
+    ['system', '系统', 'M4 5h16v11H4zM9 20h6M12 16v4'],
+    ['light', '浅色', 'M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM12 2.5v2M12 19.5v2M4.6 4.6L6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4L6 18M18 6l1.4-1.4'],
+    ['dark', '深色', 'M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z'],
+];
 
-function ThemeIcon({theme}: {theme: Theme}) {
-    return <svg viewBox="0 0 24 24" aria-hidden="true">
-        {theme === 'system' && <>
-            <rect x="3" y="4" width="18" height="13" rx="2"/>
-            <path d="M8 21h8m-4-4v4"/>
-        </>}
-        {theme === 'light' && <>
-            <circle cx="12" cy="12" r="4"/>
-            <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>
-        </>}
-        {theme === 'dark' && <path d="M20.6 15.3A8.8 8.8 0 0 1 8.7 3.4a9 9 0 1 0 11.9 11.9Z"/>}
-    </svg>;
-}
-
-function Appearance({theme, onThemeChange}: {theme: Theme; onThemeChange: (theme: Theme) => void}) {
-    return <section aria-labelledby="appearance-heading">
-        <h3 id="appearance-heading">主题</h3>
+function AppearanceSettings({appearance, onAppearanceChange}: AppearanceProps) {
+    return <section className="appearance-settings">
+        <h3>外观</h3>
         <div className="settings-card">
             <div className="settings-row">
-                <div className="settings-label"><strong>配色</strong><small>“系统”跟随设备的浅色或深色设置</small></div>
+                <div className="settings-label"><strong>主题</strong><small>“系统”跟随设备的浅色或深色设置</small></div>
                 <div className="settings-segments" role="group" aria-label="主题">
-                    {themeChoices.map(([value, label]) => <button className="settings-segment" key={value} type="button"
-                        aria-label={label} title={label} aria-pressed={value === theme} onClick={() => onThemeChange(value)}>
-                        <ThemeIcon theme={value}/>
+                    {themeChoices.map(([theme, label, path]) => <button className="settings-segment" key={theme} type="button"
+                        aria-label={label} title={label} aria-pressed={appearance.theme === theme}
+                        onClick={() => onAppearanceChange({...appearance, theme})}>
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d={path}/></svg>
+                    </button>)}
+                </div>
+            </div>
+            <div className="settings-row">
+                <div className="settings-label"><strong>密度</strong><small>会话列表与消息之间的间距</small></div>
+                <div className="settings-segments" role="group" aria-label="密度">
+                    {(['comfortable', 'compact'] as const).map(density => <button className="settings-segment" key={density}
+                        type="button" aria-pressed={appearance.density === density} onClick={() => onAppearanceChange({...appearance, density})}>
+                        {density === 'compact' ? '紧凑' : '舒适'}
                     </button>)}
                 </div>
             </div>
         </div>
+        <h3>文字</h3>
+        <div className="settings-card">
+            <label className="settings-row">
+                <span className="settings-label"><strong>字体</strong><small>用于对话与输入框</small></span>
+                <select aria-label="字体" value={appearance.font}
+                    onChange={event => onAppearanceChange({...appearance, font: event.target.value as Appearance['font']})}>
+                    <option value="system">系统</option><option value="serif">衬线</option><option value="mono">等宽</option>
+                </select>
+            </label>
+            <label className="settings-row">
+                <span className="settings-label"><strong>字号</strong></span>
+                <select aria-label="字号" value={appearance.size}
+                    onChange={event => onAppearanceChange({...appearance, size: Number(event.target.value)})}>
+                    {fontSizes.map(size => <option key={size} value={size}>{size} px</option>)}
+                </select>
+            </label>
+        </div>
+        <div className="settings-actions">
+            <button className="settings-button" type="button" onClick={() => onAppearanceChange(defaultAppearance)}>恢复默认外观</button>
+        </div>
     </section>;
+}
+
+function ProviderMark({name, large}: {name: string; large?: boolean}) {
+    return <span className={large ? 'svc-mark large' : 'svc-mark'} aria-hidden="true">
+        <span className="initial">{Array.from(name.trim())[0]?.toUpperCase() || '?'}</span>
+    </span>;
 }
 
 function Models({models, choice, onSelectModel}: {
@@ -67,26 +112,32 @@ function Models({models, choice, onSelectModel}: {
     const current = models.find(model => model.provider === choice?.provider && model.model === choice.model);
     if (!defaults) return <div className="settings-card"><p className="settings-empty">请在后端配置至少一个文本模型。</p></div>;
 
-    return <>
-        <div className="settings-model-hero">
-            <span className="settings-provider large" aria-hidden="true">{defaults.provider.slice(0, 1)}</span>
+    return <div className="cx">
+        <div className="settings-card settings-model-hero">
+            <ProviderMark name={defaults.provider} large/>
             <div>
                 <span>新对话默认模型</span>
-                <strong>{defaults.model}</strong>
-                <small>{defaults.provider}</small>
+                <strong title={defaults.model}>{defaults.model}</strong>
+                <small>{defaults.provider}{defaults.defaultEffort && ' · 思考强度 ' + effortLabel(defaults.defaultEffort)}</small>
             </div>
         </div>
         <h3>可用模型</h3>
-        {Array.from(providers, ([provider, options]) => {
+        <div className="settings-card cx-connections">{Array.from(providers, ([provider, options]) => {
             const selected = current?.provider === provider ? current : undefined;
-            return <details className="settings-disclosure settings-model-connection" key={provider}>
-                <summary>
-                    <span className="settings-provider" aria-hidden="true">{provider.slice(0, 1)}</span>
-                    <span className="settings-label"><strong>{provider}</strong>
-                        <small>{selected ? `当前对话 · ${selected.model}` : `${options.length} 个模型`}</small>
+            return <details className="settings-model-connection" name="model-provider" key={provider}>
+                <summary className="settings-row svc model-conn">
+                    <ProviderMark name={provider}/>
+                    <span className="what"><b>{provider}</b>
+                        <span className="svc-line"><span className="svc-detail" title={selected?.model}>
+                            {selected ? `当前对话 · ${selected.model}` : `${options.length} 个模型`}
+                        </span></span>
                     </span>
+                    {provider === defaults.provider && <span className="svc-default" title={'新对话使用 ' + defaults.model}>
+                        <Icon name="check"/>默认
+                    </span>}
+                    <Icon name="down"/>
                 </summary>
-                {onSelectModel ? <label className="settings-row settings-model-option">
+                {onSelectModel ? <label className="settings-row conn-sub">
                     <span className="settings-label"><strong>当前对话模型</strong>
                         {selected?.cloud && <small>将允许使用的对话内容发送给所选云模型。</small>}
                     </span>
@@ -95,21 +146,21 @@ function Models({models, choice, onSelectModel}: {
                         <option value="" disabled>选择模型</option>
                         {options.map(model => <option key={model.model} value={model.model}>{model.model}</option>)}
                     </select>
-                </label> : <ul className="settings-model-list">
+                </label> : <ul className="conn-sub settings-model-list">
                     {options.map(model => <li key={model.model}>{model.model}{model.cloud && ' · 云模型'}</li>)}
                 </ul>}
             </details>;
-        })}
-    </>;
+        })}</div>
+    </div>;
 }
 
-export function SettingsDialog({section, models, choice, onSelectModel, theme, onThemeChange, onClose}: {
+export function SettingsDialog({session, assistant, section, models, choice, onSelectModel, appearance, onAppearanceChange, onClose}: AppearanceProps & {
+    session: Session;
+    assistant: AssistantState;
     section: SettingsSection | null;
     models: AvailableModel[];
     choice?: Choice;
     onSelectModel?: (choice: Choice) => void;
-    theme: Theme;
-    onThemeChange: (theme: Theme) => void;
     onClose: () => void;
 }) {
     const dialog = useRef<HTMLDialogElement>(null);
@@ -145,12 +196,20 @@ export function SettingsDialog({section, models, choice, onSelectModel, theme, o
     }
 
     return <dialog ref={dialog} tabIndex={-1} className="settings-dialog" aria-label="设置"
-        onClose={event => { if (!event.currentTarget.open) onClose(); }}
+        onClose={event => {
+            if (event.currentTarget.open) return;
+            onClose();
+            setTimeout(() => {
+                if (dialog.current && !dialog.current.open && document.activeElement === document.body) {
+                    document.getElementById('message')?.focus({preventScroll: true});
+                }
+            });
+        }}
         onCancel={event => {
             event.preventDefault();
             const field = document.activeElement;
             if (field instanceof HTMLInputElement && event.currentTarget.contains(field) && field.value
-                && (field.type === 'text' || field.type === 'number')) {
+                && ['text', 'password', 'search', 'email', 'url', 'tel', 'number'].includes(field.type)) {
                 field.blur();
             } else {
                 event.currentTarget.close();
@@ -166,6 +225,7 @@ export function SettingsDialog({section, models, choice, onSelectModel, theme, o
             pointerDown.current = null;
             if (start?.id === event.pointerId && outside(event) && Math.hypot(start.x - event.clientX, start.y - event.clientY) < 6) {
                 event.preventDefault();
+                event.stopPropagation();
                 event.currentTarget.close();
             }
         }}>
@@ -176,11 +236,11 @@ export function SettingsDialog({section, models, choice, onSelectModel, theme, o
         <div className="settings-layout">
             <nav className="settings-nav" aria-label="设置栏目">
                 <div className="settings-caption">设置</div>
-                {pages.map(item => <div key={item.id} className="settings-nav-item">
-                    {item.group && <div className="settings-group">{item.group}</div>}
+                {pages.map(item => <Fragment key={item.id}>
+                    {item.group && <h3 className="settings-group">{item.group}</h3>}
                     <button className="settings-tab" type="button" aria-current={current === item.id ? 'page' : undefined}
                         onClick={() => select(item.id)}>{item.title}</button>
-                </div>)}
+                </Fragment>)}
             </nav>
             <div className="settings-page" ref={page} role="region" aria-labelledby="settings-page-heading">
                 <header className="settings-page-header">
@@ -189,18 +249,22 @@ export function SettingsDialog({section, models, choice, onSelectModel, theme, o
                 </header>
                 <div className="settings-content">
                     <RuntimeSettings active={section !== null} section={current} choice={choice ?? models[0]}/>
-                    {current === 'appearance' && <Appearance theme={theme} onThemeChange={onThemeChange}/>}
+                    {section !== null && <Suspense fallback={<p role="status">正在打开设置…</p>}>
+                        {current === 'account' && <AccountSettings session={session}/>}
+                        {current === 'assistant' && <AssistantSettings assistant={assistant}/>}
+                        {current === 'usage' && <UsageSettings/>}
+                        {current === 'voice' && <VoiceSettings/>}
+                        {current === 'connections' && <Connectors/>}
+                        {current === 'memory' && <MemorySettings/>}
+                    </Suspense>}
+                    {current === 'appearance' && <AppearanceSettings appearance={appearance} onAppearanceChange={onAppearanceChange}/>}
                     {current === 'models' && <Models models={models} choice={choice} onSelectModel={onSelectModel}/>}
-                    {current === 'connections' && section !== null && <Connectors>
-                        <WechatSettings active choice={choice ?? models[0]}/>
-                    </Connectors>}
-                    {section !== null && current === 'memory' && <MemorySettings/>}
                     {current === 'audiences' && <DraftAudienceForm/>}
                 </div>
             </div>
         </div>
         <button className="settings-close" type="button" aria-label="关闭" title="关闭（Esc）" onClick={() => dialog.current?.close()}>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+            <Icon name="close"/>
         </button>
     </dialog>;
 }

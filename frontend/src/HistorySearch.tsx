@@ -2,19 +2,18 @@ import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {KeyboardEvent, PointerEvent} from 'react';
 import {api, errorMessage} from './api';
 import type {Conversation, SearchPage} from './api';
-import {Icon} from './WorkspaceControls';
 
-export function HistorySearch({shown, conversations, open, close, create, settings, revision}: {
+export function HistorySearch({shown, conversations, open, close, actions: commands, revision}: {
     shown: boolean;
     conversations: Conversation[];
     open: (conversationId: string, messageId?: string | null) => void;
     close: () => void;
-    create: () => void;
-    settings: () => void;
+    actions: {title: string; detail: string; shortcut?: string; run: () => void}[];
     revision: number;
 }) {
     const dialog = useRef<HTMLDialogElement>(null);
     const input = useRef<HTMLInputElement>(null);
+    const results = useRef<HTMLDivElement>(null);
     const outsideDown = useRef<{id: number; x: number; y: number} | null>(null);
     const request = useRef<AbortController | null>(null);
     const [draft, setDraft] = useState('');
@@ -23,14 +22,16 @@ export function HistorySearch({shown, conversations, open, close, create, settin
     const [error, setError] = useState('');
     const [active, setActive] = useState(0);
     const [retry, setRetry] = useState(0);
+    const [pressed, setPressed] = useState<{page?: SearchPage}>();
     const term = draft.trim();
-    const matches = result?.term === term ? result.page : undefined;
+    const matches = pressed ? pressed.page : result?.term === term ? result.page : undefined;
 
     useLayoutEffect(() => {
         const box = dialog.current;
         if (!box) return;
         if (shown && !box.open) {
             setDraft('');
+            setPressed(undefined);
             setResult(undefined);
             setActive(0);
             setError('');
@@ -38,6 +39,10 @@ export function HistorySearch({shown, conversations, open, close, create, settin
             input.current?.focus({preventScroll: true});
         } else if (!shown && box.open) box.close();
     }, [shown]);
+
+    useLayoutEffect(() => {
+        if (shown && results.current) results.current.scrollTop = 0;
+    }, [shown, term]);
 
     async function search(text: string, previous?: SearchPage) {
         request.current?.abort();
@@ -83,14 +88,12 @@ export function HistorySearch({shown, conversations, open, close, create, settin
         run();
     }
 
+    const query = term.toLowerCase();
     const rows = term ? (matches?.hits ?? []).map(hit => ({key: hit.conversationId, title: hit.title,
         snippet: hit.snippet, detail: hit.archived ? '已归档' : '', run: () => open(hit.conversationId, hit.messageId)}))
         : conversations.slice(0, 40).map(item => ({key: item.id, title: item.title, snippet: '',
             detail: item.entry === 'MAIN' ? '私人助手' : '', run: () => open(item.id)}));
-    const actions = term ? [] : [
-        {key: 'create', title: '新建对话', icon: 'plus' as const, run: create},
-        {key: 'settings', title: '打开设置', icon: 'gear' as const, run: settings},
-    ];
+    const actions = commands.filter(action => (action.title + ' ' + action.detail).toLowerCase().includes(query));
     const more = matches?.next ? {key: 'more', title: '更多结果', run: () => void search(term, matches)} : null;
     const options = more ? [...rows, ...actions, more] : [...rows, ...actions];
     const position = Math.min(active, options.length - 1);
@@ -106,9 +109,12 @@ export function HistorySearch({shown, conversations, open, close, create, settin
         } else if (event.key === 'Enter') {
             event.preventDefault();
             const item = options[position];
-            if (!item || pending) return;
+            if (!item || (item === more && pending)) return;
             if (item === more) item.run();
             else select(item.run);
+        } else if (event.key === 'Escape') {
+            event.preventDefault();
+            close();
         }
     }
 
@@ -120,7 +126,11 @@ export function HistorySearch({shown, conversations, open, close, create, settin
 
     function optionProps(index: number) {
         return {id: optionId(index), tabIndex: -1, role: 'option', 'aria-selected': index === position,
-            className: 'palette-option', onPointerMove: () => setActive(index)} as const;
+            className: 'palette-option', onPointerDown: (event: PointerEvent) => {
+                if (term && event.button === 0) setPressed({page: matches});
+            }, onPointerMove: (event: PointerEvent) => {
+                if (event.pointerType !== 'touch') setActive(index);
+            }} as const;
     }
 
     return <dialog ref={dialog} className="workspace-dialog search-palette" aria-labelledby="palette-title"
@@ -129,21 +139,22 @@ export function HistorySearch({shown, conversations, open, close, create, settin
             outsideDown.current = event.button === 0 && isOutside(event)
                 ? {id: event.pointerId, x: event.clientX, y: event.clientY} : null;
         }} onPointerUp={event => {
+            // Keep the pressed row in place through its click when remote results arrive.
+            if (pressed) window.setTimeout(() => setPressed(undefined), 0);
             const start = outsideDown.current;
             outsideDown.current = null;
             if (start?.id === event.pointerId && isOutside(event) && Math.hypot(start.x - event.clientX, start.y - event.clientY) < 6) close();
-        }} onPointerCancel={() => {outsideDown.current = null;}}>
+        }} onPointerCancel={() => {outsideDown.current = null; setPressed(undefined);}}>
         <h2 id="palette-title">快速跳转</h2>
         <input ref={input} id="history-search" className="palette-search" type="search" role="combobox"
-            aria-label="搜索聊天" placeholder="搜索聊天" autoComplete="off" spellCheck={false} maxLength={160}
+            aria-label="搜索聊天" placeholder="搜索对话和操作…" autoComplete="off" spellCheck={false} maxLength={160}
             aria-autocomplete="list" aria-expanded={shown} aria-controls="palette-results"
             aria-activedescendant={position >= 0 ? optionId(position) : undefined}
             value={draft} onChange={event => {
-                request.current?.abort();
                 setDraft(event.target.value);
                 setActive(0);
             }} onKeyDown={onKeyDown}/>
-        <div id="palette-results" role="listbox" aria-label="快速切换结果" aria-busy={pending}>
+        <div ref={results} id="palette-results" role="listbox" aria-label="快速切换结果" aria-busy={pending}>
             {rows.length > 0 && <div role="group" aria-label="对话">
                 <h3>对话</h3>
                 {rows.map((item, index) => <button key={item.key} type="button" {...optionProps(index)}
@@ -155,14 +166,17 @@ export function HistorySearch({shown, conversations, open, close, create, settin
             </div>}
             {actions.length > 0 && <div role="group" aria-label="操作">
                 <h3>操作</h3>
-                {actions.map((item, index) => <button key={item.key} type="button" {...optionProps(rows.length + index)}
-                    onClick={() => select(item.run)}><Icon name={item.icon}/><span>{item.title}</span><kbd aria-hidden="true">↵</kbd></button>)}
+                {actions.map((item, index) => <button key={item.title} type="button" {...optionProps(rows.length + index)}
+                    onClick={() => select(item.run)}>
+                    <span className="palette-title">{item.title}</span><small>{item.detail}</small>
+                    <kbd className={item.shortcut ? 'shortcut' : undefined} aria-hidden="true">{item.shortcut || '↵'}</kbd>
+                </button>)}
             </div>}
             {more && <button type="button" {...optionProps(options.length - 1)} disabled={pending} onClick={more.run}>{more.title}</button>}
         </div>
         {error ? <div className="palette-status form-error" role="alert">{error}
             <button type="button" onClick={() => setRetry(value => value + 1)}>重试</button></div>
             : <p className="palette-status" role="status">{pending ? '正在搜索对话…'
-                : matches && !rows.length ? '没有匹配的对话' : '↑ ↓ 选择 · Enter 打开 · Esc 关闭'}</p>}
+                : matches && !options.length ? '没有匹配的对话或操作' : '↑ ↓ 选择 · Enter 打开 · Esc 关闭'}</p>}
     </dialog>;
 }
