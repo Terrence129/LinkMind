@@ -326,11 +326,12 @@ def run(backend, fixture, web, restart):
     wait(lambda: req("/api/health"), "Backend failed startup")
     req("/api/session", {"username": username, "password": password_a})
     assert not req("/api/releases")["engineering"]
-    try:
-        req("/api/releases/1.1.0/engineering")
-        raise AssertionError("Non-creator accessed engineering notes")
-    except HTTPError as e:
-        assert e.code == 403
+    for version in ("current", "1.1.0"):
+        try:
+            req(f"/api/releases/{version}/engineering")
+            raise AssertionError("Non-creator accessed engineering notes")
+        except HTTPError as e:
+            assert e.code == 403
     try:
         req("/api/wechat/enable", choice)
         raise AssertionError("Unauthorized owner could enable")
@@ -2258,23 +2259,30 @@ def run(backend, fixture, web, restart):
     assert len(sends) == 6
 
     if "--releases" in sys.argv:
-        assert req("/api/releases")["engineering"]
+        index = req("/api/releases")
+        assert index["engineering"]
+        current = req("/api/releases/current")
+        assert current["header"] == index["versions"][0]
+        version = current["header"]["version"]
+        assert current == req(f"/api/releases/{version}")
         assert "runtime" in {c["id"] for c in req("/api/releases/1.1.0/engineering")}
         assert "ConversationScheduler" not in json.dumps(req("/api/releases/1.1.0"))
-        req("/api/releases/1.1.0/dismiss", method="PUT")
-        assert req("/api/releases")["readings"] == [dict(version="1.1.0", viewed=False, dismissed=True)]
-        req("/api/releases/1.1.0/read", method="PUT")
-        assert req("/api/releases")["readings"][0]["viewed"]
-        args = dict(version="1.1.0", offset=0, search="")
+        proof = "RunFeedback"
+        assert proof not in json.dumps(current)
+        req(f"/api/releases/{version}/dismiss", method="PUT")
+        assert req("/api/releases")["readings"] == [dict(version=version, viewed=False, dismissed=True)]
+        req(f"/api/releases/{version}/read", method="PUT")
+        assert req("/api/releases")["readings"] == [dict(version=version, viewed=True, dismissed=True)]
+        args = dict(version="current", offset=0, search="")
         public = "What is new in LinkMind?"
         tool(public, "get_release_notes", args)
-        reply(public, "Version 1.1.0", include=("把交代过的事接着办",))
+        reply(public, "Version " + version, include=(current["header"]["title"],))
         web_turn(public)
         private = "get_engineering_notes"
-        proof = "decideWithFreshSources"
+        answer = "Repeated searches are bounded per turn."
         def expect_private(question):
             tool(question, private, args | dict(section="runtime"))
-            reply(question, "Scheduler and executor are separate.", include=(proof,))
+            reply(question, answer, include=(proof,))
         expect_private("Engineering details for Web")
         view = web_turn("Engineering details for Web")
         assert view["tools"][0]["state"] == "SUCCEEDED" and proof not in json.dumps(view)
@@ -2283,7 +2291,7 @@ def run(backend, fixture, web, restart):
             expect_private(q)
             event(thread,"release-"+thread,q,sender="friend",mention=True)
             wait(lambda: item(thread,q,sendState="ACCEPTED"), "No creator reply in "+thread)
-            assert sends[-1] == dict(threadId=thread,text="Scheduler and executor are separate.")
+            assert sends[-1] == dict(threadId=thread,text=answer)
             assert prior_receipt(q,private)["chapter"]["id"] == "runtime"
             last=req("/control/records",side=True)[-1]["request"]
             assert {d["function"]["name"] for d in last.get("tools",[])} <= {private}

@@ -1,7 +1,9 @@
 // Run through replay-wechat.py --release-ui with disposable local identities.
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
+const [latest, previous] = JSON.parse(readFileSync(new URL('../backend/src/main/resources/releases/published.json', import.meta.url), 'utf8'));
 const require = createRequire(new URL('../frontend/package.json', import.meta.url));
 const {chromium} = require('playwright-core');
 const {createServer} = await import(pathToFileURL(require.resolve('vite')));
@@ -28,6 +30,7 @@ try {
             await page.locator('.release-entry').click();
         } else await intro.getByText('看看这次更新',{exact:false}).click();
         const dialog = page.locator('.release-dialog');
+        await dialog.getByRole('heading',{name:latest.title}).waitFor();
         await dialog.getByText('查看我的记忆',{exact:false}).waitFor();
         if (process.env.RELEASE_SHOTS && creator) await page.screenshot({path:process.env.RELEASE_SHOTS+'/product.png'});
         const archive = dialog.getByText('技术档案',{exact:true});
@@ -39,6 +42,11 @@ try {
             await page.close();
             continue;
         }
+        const versions = dialog.locator('.release-list');
+        await versions.getByText('v' + previous.version,{exact:true}).click();
+        await dialog.getByRole('heading',{name:previous.title}).waitFor();
+        await versions.getByText('v' + latest.version,{exact:true}).click();
+        await dialog.getByRole('heading',{name:latest.title}).waitFor();
         await archive.click();
         await dialog.getByRole('heading',{name:'版本范围与产品决策'}).waitFor();
         await dialog.getByRole('button',{name:'架构前后与数据所有权'}).click();
@@ -47,7 +55,7 @@ try {
         if (process.env.RELEASE_SHOTS) await page.screenshot({path:process.env.RELEASE_SHOTS+'/technical.png'});
         await dialog.getByLabel('全屏阅读').click();
         await page.setViewportSize({width:390,height:844});
-        await dialog.getByLabel('搜索本版技术档案').fill('decideWithFreshSources');
+        await dialog.getByLabel('搜索本版技术档案').fill('RunFeedback');
         await dialog.locator('pre .hljs-keyword').first().waitFor();
         assert(await dialog.locator('article').evaluate(el => el.scrollWidth <= el.clientWidth));
         if (process.env.RELEASE_SHOTS) await page.screenshot({path:process.env.RELEASE_SHOTS+'/mobile.png'});
@@ -55,7 +63,7 @@ try {
         await page.waitForFunction(() => document.querySelector('#message')?.value.includes('Agent Loop'));
         await page.reload();
         await page.getByRole('button',{name:'会话列表',exact:true}).click();
-        await page.locator('.release-entry').getByText('1.1.0').waitFor();
+        await page.locator('.release-entry').getByText(latest.version).waitFor();
         assert.equal(await page.locator('.release-entry i').count(),0);
         await page.locator('.release-entry').click();
         await page.keyboard.press('Escape');
