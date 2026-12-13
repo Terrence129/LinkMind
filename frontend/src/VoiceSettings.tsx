@@ -1,7 +1,8 @@
 import {useState} from 'react';
 import {usePolling} from './usePolling';
 import {api,errorMessage,post} from './api';
-import {Player,Recorder,SoundIcon,sound,toWave,useAudioUrl} from './Voice';
+import VoiceLibrary from './VoiceLibrary';
+import {Player,Recorder,SoundIcon,toWave,useAudioUrl} from './Voice';
 import type {Settings} from './Voice';
 
 const modes={MATCH:'语音来就语音回',TEXT:'只回文字',VOICE:'优先语音',BOTH:'文字和语音',AUTO:'由助手判断'};
@@ -18,14 +19,11 @@ export default function VoiceSettings() {
     const [sample,setSample]=useState<Blob>();
     const [recording,setRecording]=useState(false);
     const [consent,setConsent]=useState(false);
-    const [line,setLine]=useState('你好，我是你的助手。今天有什么安排？');
-    const [preview,setPreview]=useState<Blob>();
     const [deleting,setDeleting]=useState('');
     const sampleUrl=useAudioUrl(sample);
-    const audio=useAudioUrl(preview);
     async function change(send:()=>Promise<Settings>) {
         if (busy) return;
-        setError('');setBusy(true);setPreview(undefined);
+        setError('');setBusy(true);
         try {
             setData(await send());
             window.dispatchEvent(new Event('voice-settings'));
@@ -49,12 +47,6 @@ export default function VoiceSettings() {
     function save(values:object,at=scope) {
         void change(()=>post<Settings>('/voice/settings',{...preference(at),scope:at,...values}));
     }
-    async function listen() {
-        setBusy(true);setError('');setPreview(undefined);
-        try {setPreview(await sound('/preview',{voice:current,text:line}));}
-        catch(e) {setError(errorMessage(e));}
-        finally {setBusy(false);}
-    }
     function close() {
         setOpen(false);setRecording(false);setName('');setConsent(false);setSample(undefined);
     }
@@ -75,7 +67,7 @@ export default function VoiceSettings() {
         <fieldset disabled={busy}>
             <legend>回复偏好</legend>
             <label className="voice-row">应用到
-                <select value={scope} onChange={e=>{setScope(e.target.value);setPreview(undefined);}}>
+                <select value={scope} onChange={e=>{setScope(e.target.value);}}>
                     {data.scopes.map(s=><option key={s.scope} value={s.scope}>{s.parent && s.parent!=='global'?'会话 · ':''}{s.label}</option>)}
                 </select>
             </label>
@@ -85,25 +77,13 @@ export default function VoiceSettings() {
                     {Object.entries(modes).map(([id,label])=><option key={id} value={id}>{label}</option>)}
                 </select>
             </label>
-            <label className="voice-row">音色
-                <select value={own?.voice ?? (global?current:'')} onChange={e=>save({voice:e.target.value || null})}>
-                    {!global && <option value="">跟随上级{!own?.voice?' · '+(active?.name ?? '已失效'):''}</option>}
-                    {!active && <option value={current} disabled>音色已失效，请重选</option>}
-                    {data.sounds.map(s=><option key={s.id} value={s.id} disabled={s.status!=='OK'}>
-                        {s.name}{s.custom?' · 克隆':''}{s.status!=='OK'?' · '+statuses[s.status]:''}
-                    </option>)}
-                </select>
-            </label>
-            {!active && <p role="alert">已选声音不可用，请重新选择。</p>}
-            <div className="voice-sample">
-                <input aria-label="试听内容" value={line} maxLength={500} onChange={e=>setLine(e.target.value)}/>
-                <button type="button" disabled={!enabled || active?.status!=='OK' || !line.trim()} onClick={()=>void listen()}>
-                    <SoundIcon name="play"/>试听</button>
-            </div>
-            {audio && <Player src={audio} label="音色试听" auto/>}
         </fieldset>
+        <VoiceLibrary key={scope} sounds={data.sounds} active={active} enabled={enabled} busy={busy}
+            inherited={!global && !own?.voice} canInherit={!global && !!own?.voice}
+            select={voice=>save({voice})}/>
         <fieldset disabled={busy}>
             <legend>我的声音</legend>
+            <p>克隆音色使用 Flash，可在音色库中试听和选用。</p>
             {data.sounds.filter(s=>s.custom).map(s=><div key={s.id} className="voice-row">
                 <div><strong>{s.name}</strong><p>{statuses[s.status]}</p></div>
                 <div className="voice-line">

@@ -2066,7 +2066,13 @@ def run(backend, fixture, web, restart):
         exact = propose("EXACT","line one"+chr(10)+"line two!")
         reply("line one","wrong wording")
         review(exact)
-        status(exact,"FAILED")
+        failed = status(exact,"FAILED")
+        assert req("/api/activity/attention")["pending"]==1
+        assert req("/api/activity/records?pending=true")["entries"][0]["id"]==failed["id"]
+        ack = "/api/activity/records/"+failed["id"]+"/acknowledge"
+        assert req(ack, dict(version=failed["version"],state="FAILED"))
+        assert req("/api/activity/attention")["pending"]==0
+        assert req("/api/activity/records/"+failed["id"])["sendState"]=="FAILED"
         assert len(sends)==1
         send = propose("SEND","four PM update")
         tool("four PM update","decide_reply",{"decision":"ASK","text":"Which meeting?"})
@@ -2161,7 +2167,12 @@ def run(backend, fixture, web, restart):
         missing = propose("SEND","uncertain submission")
         reply("uncertain submission","uncertain",include=("approvedMaterial",))
         review(missing)
-        status(missing,"UNKNOWN")
+        unknown = status(missing,"UNKNOWN")
+        pending_ids = lambda: {r["id"] for r in req("/api/activity/records?pending=true")["entries"]}
+        assert unknown["id"] in pending_ids()
+        assert req("/api/activity/records/"+unknown["id"]+"/acknowledge", dict(version=unknown["version"],state="UNKNOWN"))
+        assert unknown["id"] not in pending_ids()
+        assert req("/api/activity/records/"+unknown["id"])["sendState"]=="UNKNOWN"
         time.sleep(6)
         assert len(sends)==7 and sends[-1]["text"]=="uncertain"
         print("Passed notice revocation before dispatch and no retry after unknown submission",flush=True)
@@ -2267,7 +2278,7 @@ def run(backend, fixture, web, restart):
         assert current == req(f"/api/releases/{version}")
         assert "runtime" in {c["id"] for c in req("/api/releases/1.1.0/engineering")}
         assert "ConversationScheduler" not in json.dumps(req("/api/releases/1.1.0"))
-        proof = "RunFeedback"
+        proof = "SpeechCloud.speak"
         assert proof not in json.dumps(current)
         req(f"/api/releases/{version}/dismiss", method="PUT")
         assert req("/api/releases")["readings"] == [dict(version=version, viewed=False, dismissed=True)]
@@ -2279,20 +2290,20 @@ def run(backend, fixture, web, restart):
         reply(public, "Version " + version, include=(current["header"]["title"],))
         web_turn(public)
         private = "get_engineering_notes"
-        answer = "Repeated searches are bounded per turn."
+        answer = "Voice selection is validated before synthesis."
         def expect_private(question):
-            tool(question, private, args | dict(section="runtime"))
+            tool(question, private, args | dict(section="voice"))
             reply(question, answer, include=(proof,))
         expect_private("Engineering details for Web")
         view = web_turn("Engineering details for Web")
         assert view["tools"][0]["state"] == "SUCCEEDED" and proof not in json.dumps(view)
         for thread in ("friend", "group-a"):
-            q = "Explain the runtime in " + thread
+            q = "Explain the voice in " + thread
             expect_private(q)
             event(thread,"release-"+thread,q,sender="friend",mention=True)
             wait(lambda: item(thread,q,sendState="ACCEPTED"), "No creator reply in "+thread)
             assert sends[-1] == dict(threadId=thread,text=answer)
-            assert prior_receipt(q,private)["chapter"]["id"] == "runtime"
+            assert prior_receipt(q,private)["chapter"]["id"] == "voice"
             last=req("/control/records",side=True)[-1]["request"]
             assert {d["function"]["name"] for d in last.get("tools",[])} <= {private}
         event("group-a","plain-owner","@assistant not a native mention",sender="friend")

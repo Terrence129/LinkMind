@@ -2,6 +2,7 @@ package com.linkmind.channel.activity;
 
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
 
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -10,6 +11,11 @@ import java.util.UUID;
 
 @Mapper
 public interface ActivityMapper {
+    String NOTICE_PENDING = """
+            (n.state='QUESTION' OR (n.state='REVIEW' AND n.composition->>'auto' IS DISTINCT FROM 'true')
+             OR (n.state IN ('FAILED','UNKNOWN') AND n.acknowledged_state IS DISTINCT FROM n.state))
+            """;
+
     String RECORDS = """
             SELECT id, application, coalesce((SELECT c.label FROM channel_resource r JOIN channel_connection c ON c.id=r.connection_id
               WHERE r.conversation_id=activity.thread_id), application) AS label, thread_id, thread_title, thread_kind, coalesce(origin.turn_id,activity.turn) AS turn, text, decision, decision_text,
@@ -28,7 +34,7 @@ public interface ActivityMapper {
                        t.state,n.created_at,
                        CASE WHEN w.grant_version=m.fixture_tools_version THEN w.id END,
                        CASE WHEN w.grant_version=m.fixture_tools_version THEN w.title END,
-                       n.state='QUESTION' OR (n.state='REVIEW' AND n.composition->>'auto' IS DISTINCT FROM 'true')
+                       """ + NOTICE_PENDING + """
                 FROM conversation_notice n JOIN channel_connection c ON c.id=n.connection_id
                 JOIN channel_resource h ON h.conversation_id=n.target JOIN conversation m ON m.id=n.main_id AND m.owner_id=n.owner_id
                 LEFT JOIN delegated_work w ON w.id=n.work_id
@@ -58,11 +64,15 @@ public interface ActivityMapper {
     List<Entry> records(String owner, String app, UUID thread, UUID work, boolean pending,
                         OffsetDateTime before, UUID beforeId, int limit);
 
-    @Select("""
-            SELECT count(*) FROM conversation_notice WHERE owner_id=#{owner}
-              AND (state='QUESTION' OR (state='REVIEW' AND composition->>'auto' IS DISTINCT FROM 'true'))
-            """)
+    @Select("SELECT count(*) FROM conversation_notice n WHERE n.owner_id=#{owner} AND " + NOTICE_PENDING)
     long noticeAttention(String owner);
+
+    @Update("""
+            UPDATE conversation_notice SET acknowledged_state=state
+            WHERE owner_id=#{owner} AND id=#{id} AND version=#{version}
+              AND state=#{state} AND state IN ('FAILED','UNKNOWN')
+            """)
+    int acknowledge(String owner, UUID id, long version, String state);
 
     @Select(RECORDS + " AND id=#{id}")
     Optional<Entry> entry(String owner, UUID id);

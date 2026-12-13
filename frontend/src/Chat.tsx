@@ -13,7 +13,7 @@ import {PendingQueue, type QueueRequest} from './PendingQueue';
 import {WorkItems} from './WorkItems';
 import {TurnProcess} from './TurnProcess';
 import {QuoteSelection} from './QuoteSelection';
-import {Notices} from './Notices';
+import {useNotices} from './Notices';
 import {ConnectorRequests, useConnectorReceipts} from './Connectors';
 import {isWebTool, useWebSearch, WebActivity, MessageBody, WebSearchControl} from './WebSearch';
 import {ModelControl} from './ModelControl';
@@ -242,11 +242,12 @@ function messageStatus(message: Message, turn?: Turn) {
 export type ChatModelContext = {conversationId: string; choice?: AvailableModel; locked: boolean};
 
 export function Chat({composerPreferences, assistant, releaseIntro, releasePrompt, clearPrompt, conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, sidebarButton,
-    openSettings, selectedModel, onSelectModel, onModelContext, organize, organizationVersion, openWorkActivity}: {
+    openSettings, selectedModel, onSelectModel, onModelContext, organize, organizationVersion, openWorkActivity, openReceipt}: {
     composerPreferences: ComposerPreferences;
     assistant: AssistantState;
     releaseIntro: ReactNode; releasePrompt?: string; clearPrompt: () => void;
     conversationId: string; owner: string; models: AvailableModel[]; onActivity: () => void;
+    openReceipt: (id: string) => void;
     openWorkActivity: (workId: string) => void;
     navigate: (conversation: string, message?: string | null) => void; focusMessage: string | null; focusRevision: number; sidebarButton: ReactNode;
     openSettings: (section: SettingsSection) => void;
@@ -348,6 +349,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
     const canSend = !sending && !pendingStop && Boolean(pending || (choice && draft.trim()));
     const isChoiceLocked = pending !== null;
     const mainEntry = history?.conversation.entry === 'MAIN';
+    const outbound = useNotices(conversationId, mainEntry, openReceipt);
     const displayTitle = (mainEntry && assistant.profile?.displayName) || history?.conversation.title;
     const ordinaryChat = history?.conversation.entry === 'CHAT';
 
@@ -617,6 +619,17 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
         }
     }
 
+    function recovery(turn: Turn) {
+        return <div key={turn.id} className="active-turn">
+            <span role="status">{resumed.has(turn.id)
+                ? '已创建恢复轮次' : reasons[turn.reason ?? 'WORKER_INTERRUPTED']}</span>
+            {!resumed.has(turn.id) &&
+                <button type="button" disabled={resuming !== null} onClick={() => void resume(turn)}>
+                    {resuming === turn.id ? '正在恢复…' : '恢复本轮'}
+                </button>}
+        </div>;
+    }
+
     return (
         <>
             <header className="thread-heading">
@@ -715,6 +728,8 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
                             {message.role === 'user' && process}
                             {closesTurn && !(settled && message.role === 'assistant')
                                 && <WebActivity tools={tools}/>}
+                            {mainEntry && closesTurn && outbound.receipts(message.turnId)}
+                            {closesTurn && turn?.state === 'INTERRUPTED' && recovery(turn)}
                             {closesTurn && turn?.reason && turn.state !== 'COMPLETED' && turn.state !== 'INTERRUPTED' &&
                                 <p className="turn-notice" role="status">{reasons[turn.reason] ?? '回复未完成'}</p>}
                             {closesTurn && (turn?.reason === 'OUTPUT_TRUNCATED' || turn?.reason === 'MATERIAL_UNAVAILABLE') &&
@@ -725,14 +740,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
                                 }}>{turn.reason === 'OUTPUT_TRUNCATED' ? '调整强度并重试' : '移除回执并编辑'}</button>}
                         </div>;
                     })}
-                    {notices.filter(turn => turn.state === 'INTERRUPTED').map(turn => <div key={turn.id} className="active-turn">
-                        <span role="status">{resumed.has(turn.id)
-                            ? '已创建恢复轮次' : reasons[turn.reason ?? 'WORKER_INTERRUPTED']}</span>
-                        {!resumed.has(turn.id) &&
-                            <button type="button" disabled={resuming !== null} onClick={() => void resume(turn)}>
-                                {resuming === turn.id ? '正在恢复…' : '恢复本轮'}
-                            </button>}
-                    </div>)}
+                    {notices.filter(turn => turn.state === 'INTERRUPTED' && !byTurn.get(turn.id)?.first).map(recovery)}
                     {notices.filter(turn => turn.state !== 'INTERRUPTED' && !byTurn.get(turn.id)?.first)
                         .map(turn => <p key={turn.id} className="turn-notice" role="status">{reasons[turn.reason ?? ''] ?? '回复未完成'}</p>)}
                     {pendingStop && <div className="active-turn" role="status">
@@ -742,7 +750,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
                     {mainEntry && !active.length && !draft && releaseIntro}
                     {mainEntry && <WorkItems conversationId={conversationId} models={models} openActivity={openWorkActivity}/>}
-                    {mainEntry && <Notices main={conversationId}/>}
+                    {mainEntry && outbound.prompts}
                     {(mainEntry || ordinaryChat) && <ConnectorRequests conversationId={conversationId} changed={changed}/>}
                 </section>
             </div>

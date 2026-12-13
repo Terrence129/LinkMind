@@ -84,6 +84,29 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         return row;
     }
 
+    record VoiceInfo(int seconds, String transcript) {}
+
+    // Local playback uses the bridge's WAV only. Never trigger cloud recognition while browsing.
+    Object voice(ChannelMapper.Connection c, String thread, String message, String revision, boolean info) {
+        if (!audio.readable(c)) throw ChannelInbox.missing();
+        verify(c);
+        String account = c.accountId();
+        var row = original(account, thread, message);
+        if (!actions(row).contains("voice") || !fingerprint(row).equals(revision)) throw ChannelInbox.missing();
+        var clip = audio.read(account, message);
+        if (clip == null) throw ChannelInbox.missing();
+        var wave = com.linkmind.voice.Wave.read(clip.data());
+        String transcript = info && "incoming".equals(field(row,"direction")) ?
+                audio.arrivals().source(c.ownerId(), c.id(), thread, message)
+                        .filter(s -> field(row,"serverId").equals(s.server()) && clip.digest().equals(s.digest()))
+                        .map(com.linkmind.channel.ChannelAudio.Source::transcript)
+                        .filter(t -> !ChannelInbox.linkCode(t.strip())).orElse(null) : null;
+        verify(c);
+        if (!revision.equals(fingerprint(original(account, thread, message))) || !audio.readable(c))
+            throw ChannelInbox.missing();
+        return info ? new VoiceInfo(Math.max(1, (int)Math.round(wave.seconds())), transcript) : wave.bytes();
+    }
+
     static boolean usable(JsonNode row) {
         return !row.hasNonNull("recall") && !credential(row.path("body")) && !credential(row.path("quote"))
                 && !"recalled".equals(field(row.path("quote"), "state"));
@@ -272,6 +295,7 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         var actions = new HashSet<String>();
         if (!field(row, "body").isBlank() && type != 47) actions.add("copy");
         if (!usable(row) || !Set.of("incoming", "outgoing").contains(field(row, "direction"))) return actions;
+        if (type==34) actions.add("voice");
         if (type==3 || type==49 && app==6) actions.add("attachment");
         boolean text = type == 1 && !field(row, "body").isBlank();
         boolean link = type == 49 && app == 5;

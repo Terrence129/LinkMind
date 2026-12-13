@@ -15,7 +15,11 @@ record WechatAudio(WechatClient client, VoiceService voices, ChannelMapper chann
     record Recording(byte[] data,String digest) {}
 
     boolean permitted(ChannelMapper.Connection c) {
-        return voices.enabled(c.ownerId()) && channels.connection(c.ownerId(),c.id()).filter(v->v.enabled()
+        return voices.enabled(c.ownerId()) && readable(c);
+    }
+
+    boolean readable(ChannelMapper.Connection c) {
+        return channels.connection(c.ownerId(),c.id()).filter(v->v.enabled()
                 && v.version()==c.version() && v.accountId().equals(c.accountId()) && v.ownUsername().equals(c.ownUsername()))
                 .isPresent() && channels.permissions(c.ownerId(),c.id()).filter(p->p.mediaRead() && p.version()==c.version()).isPresent();
     }

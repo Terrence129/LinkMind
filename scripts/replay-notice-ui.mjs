@@ -343,7 +343,14 @@ try {
             await submit.click();
             await card.getByText('平台已接受，未核实对方实收', {exact:true}).waitFor();
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-            console.log('Passed mobile notice review, private answer and receipt');
+            const receipt = page.locator('.message-block button[data-notice="' + NOTICE_ID + '"]');
+            assert(!(await receipt.innerText()).includes('four PM update'));
+            await receipt.click();
+            const detail = page.locator('article[data-notice="' + NOTICE_ID + '"]:visible');
+            await detail.getByText('发送凭证', {exact:true}).click();
+            await detail.getByText('平台消息编号 receipt-' + NOTICE_ID, {exact:true}).waitFor();
+            assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+            console.log('Passed mobile notice review, private answer, inline receipt and activity detail');
         }
     } finally { await browser.close(); }
 } finally { await server.close(); }

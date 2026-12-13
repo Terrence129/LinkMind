@@ -442,6 +442,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                     selectedModel={choices[current]} onSelectModel={selectModel} onModelContext={setChatModel}
                     openSettings={setSettingsSection} organize={action => void organize(current, action)}
                     organizationVersion={organized?.id === current ? organized.version : 0}
+                    openReceipt={entry => openActivity({tab: 'log', entry})}
                     openWorkActivity={work => openActivity({tab: 'watching', work})} sidebarButton={chatting ? sidebarButton : null}/>
             </div></PollingEnabled>}
             {channel && <ChannelView owner={owner} selection={channel} open={openChannel} models={models} sidebarButton={sidebarButton}/>}

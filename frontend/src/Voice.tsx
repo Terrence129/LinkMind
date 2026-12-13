@@ -9,7 +9,7 @@ export type Settings = {
     configured: boolean;
     scopes: {scope: string; label: string; parent: string | null}[];
     preferences: {scope: string; mode: Mode | null; voice: string | null; enabled: boolean}[];
-    sounds: {id: string; name: string; status: string; custom: boolean}[];
+    sounds: {id: string; name: string; status: string; custom: boolean; model: "Flash" | "Plus"; language: string; gender: string; sample: string}[];
 };
 type Clips = {messages: string[]; choice: {enabled: boolean; mode: Mode}};
 export type Transcript = {clip?: string; text: string};

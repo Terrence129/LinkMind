@@ -299,3 +299,37 @@
 .wx-find { padding: 0 12px; }
 .wx-find .wx-search { margin: 6px 0; flex: 1; }
 .channel-message:focus { outline: 2px solid currentColor; outline-offset: -2px; border-radius: 10px; }
+
+.channel-message[data-voice] { gap:13px; }
+.channel-message[data-voice] > .channel-avatar { margin-top:30px; border-radius:6px; width:40px; height:40px; }
+.channel-message[data-voice] header { min-height:24px; }
+.channel-voice {
+    --bubble:light-dark(#fff,#2c2c2e);
+    display:flex; align-items:center; gap:8px; position:relative; max-width:100%; height:42px;
+    padding:0 13px; margin-top:5px; border:0; border-radius:8px; color:light-dark(#191919,#d5d5d5);
+    background:var(--bubble); box-shadow:0 0 0 1px light-dark(#0001,transparent);
+    font:500 16px/1 system-ui,sans-serif; font-variant-numeric:tabular-nums; white-space:nowrap; cursor:pointer;
+}
+.channel-voice::before {
+    content:""; position:absolute; left:-5px; width:11px; height:11px; border-radius:2px;
+    background:var(--bubble); transform:rotate(45deg);
+}
+.outbound .channel-voice {
+    --bubble:light-dark(#95ec69,#07c160);
+    color:#061f11; margin-left:auto; flex-direction:row-reverse;
+}
+.outbound .channel-voice::before { left:auto; right:-5px; }
+.outbound .channel-voice svg { transform:scaleX(-1); }
+.channel-voice:not(:disabled):hover { filter:brightness(.94); }
+.channel-voice:disabled { cursor:default; }
+.channel-voice-hint { display:block; color:var(--muted); margin-top:5px; }
+.outbound .channel-voice-hint { text-align:right; }
+.channel-message .channel-transcript { background:light-dark(#f3f3f3,#2c2c2e); border-radius:8px; padding:9px 13px; width:fit-content; }
+.channel-voice[aria-pressed=true] g path { animation:channel-wave 1s steps(1,end) infinite; }
+.channel-voice[aria-pressed=true] g path:last-child { animation-name:channel-wave-outer; }
+@keyframes channel-wave { 0% {opacity:0} 33% {opacity:1} }
+@keyframes channel-wave-outer { 0% {opacity:0} 66% {opacity:1} }
+@media (prefers-reduced-motion:reduce) {
+    .channel-voice[aria-pressed=true] g path { animation:none; }
+    .channel-voice[aria-pressed=true] { outline:2px solid currentColor; }
+}

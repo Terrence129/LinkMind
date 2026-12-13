@@ -31,13 +31,13 @@ try {
         } else await intro.getByText('看看这次更新',{exact:false}).click();
         const dialog = page.locator('.release-dialog');
         await dialog.getByRole('heading',{name:latest.title}).waitFor();
-        await dialog.getByText('查看我的记忆',{exact:false}).waitFor();
+        await dialog.getByText('查看活动',{exact:false}).waitFor();
         if (process.env.RELEASE_SHOTS && creator) await page.screenshot({path:process.env.RELEASE_SHOTS+'/product.png'});
         const archive = dialog.getByText('技术档案',{exact:true});
         if (!creator) {
             assert.equal(await archive.count(),0);
-            await dialog.getByText('查看我的记忆',{exact:false}).click();
-            await page.locator('dialog[open]').waitFor();
+            await dialog.getByText('查看活动',{exact:false}).click();
+            await page.locator('#activity-title').waitFor();
             assert.equal(await dialog.count(),0);
             await page.close();
             continue;
@@ -55,12 +55,12 @@ try {
         if (process.env.RELEASE_SHOTS) await page.screenshot({path:process.env.RELEASE_SHOTS+'/technical.png'});
         await dialog.getByLabel('全屏阅读').click();
         await page.setViewportSize({width:390,height:844});
-        await dialog.getByLabel('搜索本版技术档案').fill('RunFeedback');
-        await dialog.locator('pre .hljs-keyword').first().waitFor();
+        await dialog.getByLabel('搜索本版技术档案').fill('SpeechCloud.speak');
+        await dialog.locator('pre .hljs-string').first().waitFor();
         assert(await dialog.locator('article').evaluate(el => el.scrollWidth <= el.clientWidth));
         if (process.env.RELEASE_SHOTS) await page.screenshot({path:process.env.RELEASE_SHOTS+'/mobile.png'});
         await dialog.getByText('让助手讲解这章').click();
-        await page.waitForFunction(() => document.querySelector('#message')?.value.includes('Agent Loop'));
+        await page.waitForFunction(() => document.querySelector('#message')?.value.includes('音色选择与合成'));
         await page.reload();
         await page.getByRole('button',{name:'会话列表',exact:true}).click();
         await page.locator('.release-entry').getByText(latest.version).waitFor();

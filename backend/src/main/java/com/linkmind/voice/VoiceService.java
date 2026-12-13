@@ -1,6 +1,7 @@
 package com.linkmind.voice;
 
 import com.linkmind.conversation.ConversationSchema;
+import com.linkmind.voice.VoiceCatalog.Sound;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -10,16 +11,14 @@ import java.text.BreakIterator;
 import java.util.*;
 
 import static com.linkmind.voice.SpeechCloud.invalid;
+import static com.linkmind.voice.VoiceCatalog.BUILTIN;
 
 @Service
 public class VoiceService {
     public enum Mode { TEXT, MATCH, VOICE, BOTH, AUTO }
     public record Preference(String scope,String voice,Mode mode,boolean enabled) {}
     public record Choice(String voice,Mode mode,boolean enabled) {}
-    record Sound(String id,String name,String status,boolean custom) {}
     record Settings(boolean configured,List<Sound> sounds,List<VoiceMapper.Option> scopes,List<Preference> preferences) {}
-    private static final List<Sound> BUILTIN = List.of(new Sound("longanhuan_v3.1","安欢","OK",false),
-            new Sound("xunanchuan_v3.1","南川","OK",false),new Sound("longanlingxin_v3.1","灵心","OK",false));
     private final VoiceMapper mapper;
     private final SpeechCloud cloud;
     private final ConversationSchema schema;
@@ -33,7 +32,7 @@ public class VoiceService {
     Settings settings(String owner) {
         var sounds = new ArrayList<>(BUILTIN);
         for (var p : mapper.profiles(owner)) {
-            sounds.add(new Sound(p.id().toString(),p.name(),p.workspace().equals(cloud.workspace) ? p.status() : "UNAVAILABLE",true));
+            sounds.add(new Sound(p.id().toString(),p.name(),p.workspace().equals(cloud.workspace) ? p.status() : "UNAVAILABLE",true,"Flash","我的声音","","你好，我是你的助手。今天有什么安排？"));
         }
         return new Settings(cloud.configured(),sounds,mapper.scopes(owner),mapper.settings(owner));
     }

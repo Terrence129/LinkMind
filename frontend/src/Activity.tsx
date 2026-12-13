@@ -106,7 +106,7 @@ export function Activity({selection, open, onAssistant, onSettings, onChannel, o
                         <WorkCard item={item} model={modelFor(item, models)} update={update}/>
                     </details>)}
                     <Entries path="/activity/records?pending=true" open={open} onChannel={onChannel} onChanged={onChanged} empty={!connectorCount && !waiting.length && !!work.data
-                        ? '当前没有需要你处理的请示。' : undefined} pending/>
+                        ? '当前没有需要你处理的操作。' : undefined} pending/>
                 </>}
                 {selection.tab === 'watching' && !selection.work && work.data &&
                     <WorkSchedules items={work.data} update={update} open={id => open({tab: 'watching', work: id})}/>}
@@ -301,14 +301,14 @@ function Entries({path, open, pending, empty, onChanged, onChannel}: {
     const {data, error, refresh, setData} = usePolling<Page>(path + suffix, true, 2600);
     const next = data?.next;
     const [noticed, setNoticed] = useState(false);
-    const heading = pending ? '外部请示' : '活动记录';
+    const heading = pending ? '待处理的外部操作' : '活动记录';
     return <>
         <Wait data={data} error={error} retry={refresh}/>
         {pending && noticed && <p role="status" className="muted">已提交答复，可在记录中查看处理进度。</p>}
         {data?.entries.length ? <ul className="activity-list" aria-label={heading}>
             {data.entries.map(record => <li key={record.id}>
                 {pending && record.decision === 'NOTICE' ?
-                    <NoticeDetail id={record.id} onChanged={() => {refresh(); onChanged();}}/>
+                    <NoticeDetail pending id={record.id} onChanged={() => {refresh(); onChanged();}}/>
                 : pending && record.threadId !== null ? <article className="activity-question activity-record">
                     <RecordMeta record={record}/>
                     <h2>{record.decisionText}</h2>

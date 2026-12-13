@@ -12,6 +12,8 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
@@ -37,6 +39,26 @@ class SpeechCloud {
         return workspace.matches("[A-Za-z0-9][A-Za-z0-9-]{0,62}") && !key.isEmpty();
     }
 
+    static URI audioUrl(String signedUrl) {
+        // Preserve the signature and never download over plain HTTP.
+        var url = URI.create(signedUrl.startsWith("http://") ? "https" + signedUrl.substring(4) : signedUrl);
+        if (!"https".equals(url.getScheme()) || url.getHost() == null || url.getRawUserInfo() != null
+                || url.getPort() != -1 || !url.getHost().endsWith(".aliyuncs.com")) throw unavailable();
+        return url;
+    }
+
+    static Wave readAudio(byte[] bytes) {
+        // DashScope can leave streaming size markers in a completed 44-byte-header WAV.
+        var header = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        if (bytes.length >= 44 && header.getInt(4) == 0x7fffffbf
+                && header.getInt(12) == 0x20746d66 && header.getInt(16) == 16
+                && header.getInt(36) == 0x61746164 && header.getInt(40) == 0x7fffff9b) {
+            header.putInt(4, bytes.length - 8);
+            header.putInt(40, bytes.length - 44);
+        }
+        return Wave.read(bytes);
+    }
+
     String transcribe(Wave recording) {
         if (recording.seconds() > 300 || recording.pcm().length + 44 > Wave.MAX_BYTES) throw invalid("录音过长，请分段录制");
         var audio = Map.of("type","input_audio","input_audio",Map.of("data",data(recording)));
@@ -51,13 +73,14 @@ class SpeechCloud {
     }
 
     Wave speak(String text, String voice) {
-        var input = Map.of("text",text,"voice",voice,"format","wav","sample_rate",24000);
-        var audio = post("audio/tts/SpeechSynthesizer",Map.of("model",TTS,"input",input)).path("audio");
+        boolean plus = voice.startsWith("plus:");
+        String model = plus ? "qwen-audio-3.1-tts-plus" : TTS;
+        String preset = plus ? voice.substring("plus:".length()) : voice;
+        var input = Map.of("text",text,"voice",preset,"format","wav","sample_rate",24000);
+        var audio = post("audio/tts/SpeechSynthesizer",Map.of("model",model,"input",input)).path("audio");
         try {
-            var url = URI.create(audio.path("url").asString(""));
-            if (!"https".equals(url.getScheme()) || url.getHost()==null || url.getRawUserInfo()!=null
-                    || url.getPort()!=-1 || !url.getHost().endsWith(".aliyuncs.com")) throw unavailable();
-            return Wave.read(fetch(HttpRequest.newBuilder(url).GET(), 24_000_000));
+            var url = audioUrl(audio.path("url").asString(""));
+            return readAudio(fetch(HttpRequest.newBuilder(url).GET(), 24_000_000));
         } catch (IllegalArgumentException invalid) {
             throw unavailable();
         }

@@ -530,6 +530,7 @@ async function crashRecovery() {
         await route.continue();
     });
     const from = view => view.waitForResponse(response => response.url().endsWith('/resume')).then(response => read(response, 202));
+    await page.locator('.message-block').filter({hasText: partial}).getByRole('button', {name:'恢复本轮'}).waitFor();
     const resumed = Promise.all([from(page), from(second)]);
     await Promise.all([page.getByRole('button', {name: '恢复本轮'}).click(), second.getByRole('button', {name: '恢复本轮'}).click()]);
     const replies = await resumed;

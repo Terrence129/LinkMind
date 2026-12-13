@@ -113,7 +113,7 @@ class ChannelBrowser {
     }
 
     record Messages(List<Message> messages, String nextCursor, boolean partial, Set<String> sent,
-                    String originalId, Message anchor,Set<String> manual, String source) {}
+                    String originalId, Message anchor,Set<String> manual, String source, Long mediaVersion) {}
 
     @GetMapping("/threads/{id}/messages")
     Messages messages(HttpServletRequest request, @PathVariable UUID id, @RequestParam(required = false) String cursor,
@@ -141,9 +141,12 @@ class ChannelBrowser {
         var ids = page.messages().stream().filter(m -> "outgoing".equals(m.direction()))
                 .map(Message::serverId).filter(s -> !s.isBlank()).distinct().toList();
         Set<String> sent = ids.isEmpty() ? Set.of() : mapper.sentMessages(owner, id, ids);
+        Long mediaVersion = connection.enabled() && "wechat".equals(connection.application())
+                ? mapper.permissions(owner, connection.id()).filter(p -> p.mediaRead() && p.version() == connection.version())
+                    .map(p -> p.version()).orElse(null) : null;
         return new Messages(page.messages().stream().map(m -> display(connection, id, m)).toList(),
                 page.nextCursor(), page.partial(), sent, original, display(connection, id, page.anchor()),
-                ids.isEmpty()?Set.of():manual.manual(owner,id,json.writeValueAsString(ids)),page.source());
+                ids.isEmpty()?Set.of():manual.manual(owner,id,json.writeValueAsString(ids)),page.source(),mediaVersion);
     }
 
     private Message display(Connection connection, UUID thread, Message m) {

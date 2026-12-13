@@ -70,6 +70,23 @@ record WechatActions(AccountAccess access, ConversationSchema schema, ChannelMap
         return new Members(list,field(page,"nextCursor"));
     }
 
+    @GetMapping("/voice")
+    org.springframework.http.ResponseEntity<?> voice(HttpServletRequest request, @PathVariable UUID source,
+            @RequestParam String message, @RequestParam String revision, @RequestParam(defaultValue="false") boolean info) {
+        var c = account(request);
+        var target = thread(c.ownerId(), source);
+        if (!c.id().equals(target.connectionId())) throw ChannelInbox.missing();
+        try {
+            var body = archive.voice(c, target.threadId(), message, revision, info);
+            if (!target.equals(thread(c.ownerId(), source))) throw ChannelInbox.missing();
+            return org.springframework.http.ResponseEntity.ok().header("Cache-Control","private, no-store")
+                    .header("X-Content-Type-Options","nosniff")
+                    .header("Content-Type", info ? "application/json" : "audio/wav").body(body);
+        } catch (IllegalArgumentException | WechatClient.Unavailable unavailable) {
+            throw ChannelInbox.missing();
+        }
+    }
+
     @GetMapping("/attachment")
     org.springframework.http.ResponseEntity<byte[]> attachment(HttpServletRequest request,@PathVariable UUID source,
             @RequestParam String message,@RequestParam String revision) {

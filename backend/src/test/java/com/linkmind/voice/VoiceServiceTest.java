@@ -7,12 +7,37 @@ import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class VoiceServiceTest {
+    @Test void signedDownloadsPreserveQueryAndRequireTrustedHttps() {
+        String suffix = "://dashscope-result-sgp.oss-ap-southeast-1.aliyuncs.com/a%20b?Signature=a%2Bb%3D";
+        assertEquals("https" + suffix, SpeechCloud.audioUrl("http" + suffix).toString());
+        assertEquals("https" + suffix, SpeechCloud.audioUrl("https" + suffix).toString());
+        for (String url : List.of("http://x.aliyuncs.com.example.org", "http://user@x.aliyuncs.com",
+                "http://x.aliyuncs.com:8080", "ftp://x.aliyuncs.com")) {
+            assertThrows(ResponseStatusException.class, () -> SpeechCloud.audioUrl(url));
+        }
+    }
+
+    @Test void onlyCloudAudioAcceptsThePairedStreamingLengths() {
+        var wave = new Wave(24000, new byte[]{1,2,3,4});
+        var bytes = wave.bytes();
+        var header = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        header.putInt(4, 0x7fffffbf);
+        assertThrows(IllegalArgumentException.class, () -> SpeechCloud.readAudio(bytes));
+        header.putInt(40, 0x7fffff9b);
+        assertThrows(IllegalArgumentException.class, () -> Wave.read(bytes));
+        assertThrows(IllegalArgumentException.class, () -> SpeechCloud.readAudio(Arrays.copyOf(bytes,47)));
+        assertArrayEquals(wave.bytes(), SpeechCloud.readAudio(bytes).bytes());
+        assertArrayEquals(wave.bytes(), SpeechCloud.readAudio(wave.bytes()).bytes());
+    }
+
     @Test void voiceAndModeInheritIndependentlyAndCannotEnableThemselves() {
         var all=List.of(new Preference("room",null,Mode.TEXT,true),
                 new Preference("global","mine",Mode.MATCH,true),
@@ -32,6 +57,33 @@ class VoiceServiceTest {
                     case "save","start","rejected" -> { writes.add(method.getName()); yield null; }
                     default -> throw new AssertionError(method);
                 });
+    }
+
+    @Test void singaporeCatalogBindsModelAndVoiceAcrossPreferencesAndSynthesis() {
+        var json = new ObjectMapper();
+        var requests = new java.util.ArrayList<JsonNode>();
+        var cloud = new SpeechCloud(json,"workspace","test") {
+            @Override JsonNode post(String path,Object body) {
+                requests.add(json.valueToTree(body));
+                throw unavailable();
+            }
+        };
+        var service = new VoiceService(preferences(new java.util.ArrayList<>()),cloud,null);
+        var sounds = service.settings("owner").sounds();
+        assertEquals(88,sounds.stream().map(VoiceCatalog.Sound::id).distinct().count());
+        assertEquals(84,sounds.stream().filter(s->s.model().equals("Flash")).count());
+        assertEquals(4,sounds.stream().filter(s->s.model().equals("Plus")).count());
+        assertEquals("longanhuan_v3.1",VoiceService.inherit(List.of(),null,null).voice());
+        for (var s : sounds) {
+            assertFalse(s.sample().isBlank());
+            service.save("owner",new Preference("global",s.id(),Mode.MATCH,true));
+            assertThrows(ResponseStatusException.class,()->service.render("owner",s.id(),s.sample()));
+            var request = requests.removeFirst();
+            assertEquals("qwen-audio-3.1-tts-"+s.model().toLowerCase(java.util.Locale.ROOT),request.path("model").asString());
+            assertEquals(s.id().replace("plus:",""),request.at("/input/voice").asString());
+        }
+        assertThrows(ResponseStatusException.class,()->service.render("owner","plus:Emily_v3.1","Hello"));
+        assertTrue(requests.isEmpty());
     }
 
     @Test void unavailableVoiceDoesNotPreventRevokingCloudAccess() {

@@ -6,33 +6,39 @@
 
 **范围与实现 · 2026-12-13**　已定先做 A 和 B，包含 Channel 收发与音色克隆。声音默认全局统一，允许单独调整。近期优先用云端 API，不要求本机部署语音模型。C 保留。现有约束沿用[产品决策](../product-decisions.md#决策台账)与 [Channel 授权](../channel/README.md#五种权限分别判断)。下文区分已接入的能力与目标验收场景。
 
-**当前实现。** Web 已接入口述、朗读、语音消息、预设及克隆音色管理。微信已接入原生语音收取、获准回查、原会话回复和分段回执。Web 自动合成由打开的对话页面触发。在同一标签页等待回答时刷新或切换会话，回到原对话可继续处理，已生成的语音可回放。主动外发仍沿用本人提供附件和原有审批流程，未开放直接指定克隆音色跨会话外发。真实云端音质、计费与普通微信对端实收待验证。
+**当前实现。** Web 已接入口述、朗读、语音消息、预设及克隆音色管理。微信已接入原生语音收取、获准回查、原会话回复和分段回执。Web 自动合成由打开的对话页面触发。在同一标签页等待回答时刷新或切换会话，回到原对话可继续处理，已生成的语音可回放。主动外发仍沿用本人提供附件和原有审批流程，未开放直接指定克隆音色跨会话外发。微信私聊的原生语音收发和 Channel 回放已由用户亲测通过。普通群实收、系统音质评测和实际计费待验证。
 
 [文档首页](../README.md) · [开通与配置](#开通与配置) · [范围](#本次交付什么) · [输入与朗读](#口述和朗读) · [语音消息](#听懂一条语音消息) · [回复与发送](#什么时候用语音回答) · [音色](#给助手设置声音) · [执行与恢复](#一次语音交互怎样完成) · [微信适配](#微信语音适配方案) · [云端 API](#怎样接入云端语音服务) · [技术核查](#现状与参考) · [验收](#怎样验收)
 
 ## 开通与配置
 
-LinkMind 使用阿里云百炼（Model Studio）新加坡区。识别、合成和克隆共用一组服务端凭据，无需本地部署模型。云端语音默认关闭，等待审核期间可以照常用文字对话。
+**当前使用国际站（新加坡）。** 中国站（北京）保留为另一套接入方案。云端语音默认关闭，文字对话不受影响。
 
-### 注册与身份审核
-
-在[阿里云国际站](https://www.alibabacloud.com/)注册或登录。若控制台提示需要身份验证，按页面要求提交资料。已提交的用户可在 **Account Center → Identity Verification** 查看进度。
-
-| 页面状态 | 下一步 |
-| --- | --- |
-| **Under Review**（审核中） | 资料已收到，通常约需 **3 个工作日**。等待邮件通知即可，无需重新提交或改动 LinkMind 配置。超过 3 个工作日仍未收到邮件，先检查垃圾邮件，再联系阿里云技术支持。 |
-| **Verification Successful**（已通过） | 直接从[开通百炼并获取凭据](#开通百炼并获取凭据)继续。 |
-| **Failed**（未通过） | 查看页面说明，按具体原因更正资料后重新提交。 |
-
-审核状态和处理时间以[阿里云个人身份验证说明](https://www.alibabacloud.com/help/en/account/verify-your-identity-individual-account)及本人账号页面为准。请勿把证件资料、认证截图或密钥放入仓库。
+| 方案 | 业务空间专属域名 | LinkMind 接入进度 |
+| --- | --- | --- |
+| 国际站 · 新加坡 | `{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com` | 前后端已对接。已验证音色列表鉴权和下方 88 个预设组合的短句合成 |
+| 中国站 · 华北 2（北京） | `{WorkspaceId}.cn-beijing.maas.aliyuncs.com` | 待适配、待验证。当前版本只替换凭据仍会请求新加坡，请勿填入北京密钥 |
 
 ### 开通百炼并获取凭据
 
-1. 进入 [Model Studio 新加坡控制台](https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key)，确认地域为 **Singapore**，按页面提示开通服务。先看[额度及使用条件](https://www.alibabacloud.com/help/en/model-studio/new-free-quota)，识别、合成和克隆可能计费。
-2. 在 [API Keys](https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key) 点 **Create API Key**。第一次用可选 **Default workspace**，确认后保存密钥。这里用普通的 [Model Studio API Key](https://www.alibabacloud.com/help/en/model-studio/get-api-key)，不要填账号 AccessKey 或编程套餐密钥。
-3. 在同一地域打开[工作空间管理](https://modelstudio.console.alibabacloud.com/?tab=globalset)，找到刚才的空间，复制 **Workspace ID**，例如 `llm-xxxxxxxxxxxxxxxx`。也可按[官方图示](https://www.alibabacloud.com/help/en/model-studio/obtain-the-app-id-and-workspace-id)从当前空间查看。填 ID，别填空间名称或应用 ID。
+按所选方案完成其中一组步骤。[两站账号相互独立](https://help.aliyun.com/zh/account/aliyun-vs-alibaba-cloud)，开通前分别核对所需模型、克隆权限和费用。
+
+#### 国际站（新加坡）
+
+1. 登录[阿里云国际站](https://www.alibabacloud.com/)，按提示完成账号验证，进入 [Model Studio 新加坡控制台](https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key)。
+2. 确认地域为 **Singapore**，在选定的工作空间创建 [API Key](https://www.alibabacloud.com/help/en/model-studio/get-api-key)。如下载了凭据 CSV，取 `workspaceId` 和 `apiKey`，并核对 `apiHost` 与上表新加坡域名一致。不要把 CSV 放进仓库。
+
+#### 中国站（北京）
+
+1. 在[阿里云中国站](https://www.aliyun.com/)注册或登录，按页面提示完成实名认证。进入[百炼控制台](https://bailian.console.aliyun.com/)，选择 **华北 2（北京）**，开通服务并核对模型权限及费用。
+2. 按[获取 API Key](https://help.aliyun.com/zh/model-studio/get-api-key)创建北京地域的百炼 API Key，记下所属业务空间。请勿使用账号 AccessKey。
+3. 从该业务空间的详情复制 **Workspace ID**，不要填空间名称或应用 ID。请勿将证件、认证截图或密钥放入仓库。
+
+接入北京前，需同步调整后端请求域名、鉴权失败提示和「设置 → 声音」的地域说明。确认请求指向北京后，再按下方字段配置北京业务空间的凭据。
 
 ### 配置 LinkMind
+
+每次部署只配置一组凭据，识别、合成和克隆共用。当前版本按新加坡方案填写。
 
 在仓库根目录的 `.env.local` 追加或更新下面两行，保留已有配置。把等号右侧换成实际值，不加引号。此文件已被 Git 忽略。密钥只放后端，别发到聊天、截图或前端环境变量中。
 
@@ -42,6 +48,17 @@ DASHSCOPE_API_KEY=填写同一工作空间的APIKey
 ```
 
 按[本机启动说明](../../README.md#本机启动)重启后端，刷新网页。已有 IntelliJ 启动项可直接重启 `LinkMindApplication`，工作目录为仓库根目录。开关可用只说明后端读到了配置，接下来分别用试听、口述和克隆验证各项服务。
+
+### 音色库与合成费用
+
+进入 **设置 → 声音**，先选「应用到」的范围，再到音色库切换模型、搜索名称或语言、筛选男声或女声。留空使用对应语言的示例，也可以输入自定义短句。浏览和试听都不改偏好，点「选用」才保存模型与音色。会话可固定使用当前继承的声音，也可恢复跟随上级。
+
+| 新加坡站模型 | [官方预设音色](https://www.alibabacloud.com/help/en/model-studio/qwen-audio-tts-voice-list) | [按量计费美元标价](https://www.alibabacloud.com/help/en/model-studio/model-pricing) |
+| --- | --- | --- |
+| Flash | 4 个多语种与方言、15 个英语、65 个其他语种 | 每百万输入 Token 0.23 美元，每百万输出 Token 1.87 美元，分开计费 |
+| Plus | 安欢、南川、灵心、风悦，与 Flash 共享这四个名字 | 每万计费字符 0.30 美元，每个汉字计 2 个字符 |
+
+试听也会消耗额度。价格与音色目录为 2026-12-13 核对的静态信息，实际费用以百炼账单为准。原有偏好和克隆音色继续使用 Flash。选择英文或其他单语音色时，请用对应语言朗读，系统不会自动翻译。
 
 ### 第一次试用
 
@@ -196,15 +213,15 @@ Web 复用同一次提交标识，Channel 按原消息去重。转写只补齐�
 
 **近期方案。** React 负责录音、试听和播放。现有 Java 21 / Spring Boot 后端核验权限、调用语音 HTTP API，并将转写交给同一 Agent。沿用 PostgreSQL 与 MyBatis 保存消息关联、音色归属、偏好和回执。音频由后端按原消息权限提供，浏览器不持有供应商密钥。微信协议和媒体转换仍交给 Agent WeChat。无需再安装推理服务、下载模型权重或准备 GPU。
 
-**当前使用阿里云百炼新加坡区。** 同一工作空间可覆盖短音频识别、预设声音、克隆和音色管理。工作空间 ID 与 API Key 需匹配地域。先用完整录音和完整回答做 A、B，无需维持通话连接。下表为官方接口契约，尚未用项目账号调用。
+**地域与请求地址。** 按[百炼地域说明](https://help.aliyun.com/zh/model-studio/regions/)，使用[所选方案](#开通与配置)的 HTTPS 域名拼接下表路径。工作空间、密钥和目标地域必须一致。调用失败不自动切换地域。先用完整录音和完整回答做 A、B，无需维持通话连接。下表列出新加坡接入使用的接口，接入北京时需逐项核实模型、音色和格式支持。
 
 | 操作 | HTTP 接口 | LinkMind 如何处理 |
 | --- | --- | --- |
-| [口述或语音消息转写](https://www.alibabacloud.com/help/en/model-studio/qwen-audio-asr-http-api) | `qwen-audio-3.1-asr-flash` · `POST /api/v1/services/aigc/multimodal-generation/generation` | 将实际音频编码为 Base64 Data URI，放入 `input_audio.data`，无需提供公开链接。取最终 `output.text`。口述返回草稿，语音消息按原来源处理 |
-| [朗读和语音回复](https://www.alibabacloud.com/help/en/model-studio/qwen-audio-tts-http-api) | `qwen-audio-3.1-tts-flash` · `POST /api/v1/services/audio/tts/SpeechSynthesizer` | 传 `input.text` 和 `input.voice`，可用预设或已启用的克隆音色。非流式结果 `output.audio.url` 有效期 24 小时。后端及时取回并核验文件，需回放或审核时保存实际音频，不用临时链接充当历史记录 |
-| [创建、查询及删除音色](https://www.alibabacloud.com/help/en/model-studio/voice-clone-design-http-api) | `voice-enrollment` · `POST /api/v1/services/audio/tts/customization` | 用 `create_voice` 提交样本并指定同一 `target_model`，记录 `output.voice_id`。用 `query_voice` 查到 `OK` 后才允许试听启用。`DEPLOYING` 显示处理中，`UNDEPLOYED` 提示未通过。删除调用 `delete_voice` |
+| [口述或语音消息转写](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-http-api) | `qwen-audio-3.1-asr-flash` · `POST /api/v1/services/aigc/multimodal-generation/generation` | 将实际音频编码为 Base64 Data URI，放入 `input_audio.data`，无需提供公开链接。取最终 `output.text`。口述返回草稿，语音消息按原来源处理 |
+| [朗读和语音回复](https://help.aliyun.com/zh/model-studio/qwen-audio-tts-http-api) | `qwen-audio-3.1-tts-flash` 或 `qwen-audio-3.1-tts-plus` · `POST /api/v1/services/audio/tts/SpeechSynthesizer` | 传 `input.text` 和 `input.voice`，可用预设或已启用的克隆音色。非流式结果 `output.audio.url` 有效期 24 小时。后端及时取回并核验文件，需回放或审核时保存实际音频，不用临时链接充当历史记录 |
+| [创建、查询及删除音色](https://help.aliyun.com/zh/model-studio/voice-clone-design-http-api) | `voice-enrollment` · `POST /api/v1/services/audio/tts/customization` | 用 `create_voice` 提交样本并指定同一 `target_model`，记录 `output.voice_id`。用 `query_voice` 查到 `OK` 后才允许试听启用。`DEPLOYING` 显示处理中，`UNDEPLOYED` 提示未通过。删除调用 `delete_voice` |
 
-**录音格式要分开。** 浏览器按实际支持能力选择 WebM/Opus 或 MP4。[短音频识别](https://docs.modelstudio.console.alibabacloud.com/en/model-studio/non-realtime-speech-recognition-user-guide)支持这两类输入，单次最长 5 分钟。更长的录音需先分段核对覆盖，或提示超限，不能静默丢掉尾部。[克隆样本](https://www.alibabacloud.com/help/en/model-studio/voice-cloning-user-guide)接受 16 位 WAV、MP3、M4A，至少 16 kHz，最多 60 秒、10 MB。建议录制 10–20 秒清晰独白。浏览器可将 WebM 解码后导出单声道 16 位 WAV，不能只改扩展名。
+**录音格式要分开。** 浏览器按实际支持能力选择 WebM/Opus 或 MP4。[短音频识别](https://help.aliyun.com/zh/model-studio/non-realtime-speech-recognition-user-guide)支持这两类输入，单次最长 5 分钟。更长的录音需先分段核对覆盖，或提示超限，不能静默丢掉尾部。[克隆样本](https://help.aliyun.com/zh/model-studio/voice-cloning-user-guide)接受 16 位 WAV、MP3、M4A，至少 16 kHz，最多 60 秒、10 MB。建议录制 10–20 秒清晰独白。浏览器可将 WebM 解码后导出单声道 16 位 WAV，不能只改扩展名。
 
 **全局音色属于助手。** 本地音色记录关联所有者、服务、地域、工作空间、目标模型、云端音色 ID 和版本。会话设置只引用本人音色。切换模型或工作空间前检查可用性，不自动拿旧样本去另一家重新克隆。创建超时先核对原请求和云端列表，避免重复创建。未保存的试听也要清理临时云端音色。接口限流或不可用时保留原消息，单独重试转换，不重跑业务动作。
 
@@ -222,7 +239,7 @@ Web 复用同一次提交标识，Channel 按原消息去重。转写只补齐�
 **公开体验与参考实现。** [Dots 的消息与通话说明](https://learn.chatgpt.com/docs/dots/channels)区分口述消息与通话，切换入口仍可继续找同一助手。LinkMind 采用这种接续体验，微信授权与音色继承按本文约定。
 
 - [OpenClaw 的口述说明](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/docs/nodes/talk.md#L19-L24)描述了切换草稿后怎样丢弃迟到结果，[语音交付逻辑](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/src/tts/tts-delivery.ts#L12-L51)按渠道能力区分语音与音频文件。可复用这两个判断。
-- Agent WeChat 的[入站处理](https://github.com/thisnick/agent-wechat/blob/271c0d790e8ec4d8643cfeccf13ecb67150b9a26/packages/openclaw-extension/src/native-monitor.ts#L325-L348)在接纳后取媒体、转写并重查来源。[发送测试](https://github.com/thisnick/agent-wechat/blob/271c0d790e8ec4d8643cfeccf13ecb67150b9a26/packages/openclaw-extension/src/native-media.send.test.ts#L255-L280)区分同一音频按语音或文件发出，[回执核对](https://github.com/thisnick/agent-wechat/blob/271c0d790e8ec4d8643cfeccf13ecb67150b9a26/packages/openclaw-extension/src/native-send.ts#L14-L54)逐条校验真实消息。上述证据来自上游代码，微信实收仍需本项目另验。
+- Agent WeChat 的[入站处理](https://github.com/thisnick/agent-wechat/blob/271c0d790e8ec4d8643cfeccf13ecb67150b9a26/packages/openclaw-extension/src/native-monitor.ts#L325-L348)在接纳后取媒体、转写并重查来源。[发送测试](https://github.com/thisnick/agent-wechat/blob/271c0d790e8ec4d8643cfeccf13ecb67150b9a26/packages/openclaw-extension/src/native-media.send.test.ts#L255-L280)区分同一音频按语音或文件发出，[回执核对](https://github.com/thisnick/agent-wechat/blob/271c0d790e8ec4d8643cfeccf13ecb67150b9a26/packages/openclaw-extension/src/native-send.ts#L14-L54)逐条校验真实消息。上述证据来自上游代码，项目实测见下方验收记录。
 
 ### 接入前的技术核查记录
 
@@ -237,9 +254,15 @@ Web 复用同一次提交标识，Channel 按原消息去重。转写只补齐�
 | 分段回执 | 按[上游部分成功用例](https://github.com/thisnick/agent-wechat/blob/271c0d790e8ec4d8643cfeccf13ecb67150b9a26/packages/openclaw-extension/src/native-media.send.test.ts#L620-L635)构造回执。顶层已接受、第一段已接受、第二段待核对时，原转换逻辑返回 `ACCEPTED` 且未保留分段证据。仅凭该结果无法证明全部段落已被接受 |
 | 其他模拟回执 | 保持顶层已接受和非空微信消息号，分别模拟缺段、重复消息号、上传来源不符、本地消息待写入或状态未知，接入前均返回 `ACCEPTED`。作为对照，改成账号不符、会话不符或顶层 `needs_review` 时均返回 `UNKNOWN` |
 
-**待验证。** 百炼账号开通情况、真实转写准确度、音色相似度、等待时间、费用及微信实收仍无结论。开源项目 [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)、[Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) 和 [CosyVoice](https://github.com/QwenAudio/CosyVoice) 保留作能力参考，近期不安排自部署。
+**验证范围。** 新加坡站已逐个验证 84 个 Flash 和 4 个 Plus 预设的短句合成、下载和 WAV 解析。音质、转写准确度、克隆相似度、等待时间、实际账单及普通微信群实收仍待验证。北京方案尚未联调。开源项目 [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)、[Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) 和 [CosyVoice](https://github.com/QwenAudio/CosyVoice) 保留作能力参考，近期不安排自部署。
 
 ## 怎样验收
+
+**2026-12-13 · 1.3.0 微信私聊亲测通过。** 微信端截图与 Channel 同一组消息的时长一致，分别为 3 秒、6 秒和 5 秒。两端登录账号不同，收发方向以各自账号为准。用户确认语音气泡和回放通过。未据此判定所有微信群、长语音分段或克隆音色均通过。
+
+桌面和手机宽度的浏览器回放分别见 `node scripts/replay-channel-voice.mjs` 和 `node scripts/replay-voice-library.mjs`。两者均需先构建前端，使用模拟数据，覆盖收发气泡、播放互斥、切换模型及恢复跟随。
+
+**按地域分别验收。** 核对设置页、鉴权提示和后端实际请求的地域一致。分别验证口述转写、预设音色试听、克隆后试听及删除。模拟鉴权失败，确认没有向另一地域发起请求。每个地域单独记录结果。
 
 **贯穿场景 · 从 Web 到真实微信再回 Web。** 准备已开通的语音 API、已配对的本人私聊、获准查询历史和媒体的普通微信群、两条先后改变聚会时间的消息，以及一段获准使用的音色样本。测试群关闭自动接待和主动发送，保留历史读取。
 

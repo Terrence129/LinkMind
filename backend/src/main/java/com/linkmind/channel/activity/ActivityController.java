@@ -8,6 +8,8 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
@@ -65,6 +67,15 @@ public class ActivityController {
         String owner = owner(request);
         return activity.entry(owner, id).map(row -> view(row, !inbox.connections(owner).isEmpty()))
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "找不到这条活动记录"));
+    }
+
+    record Acknowledgement(long version, String state) {}
+
+    @PostMapping("/api/activity/records/{id}/acknowledge")
+    boolean acknowledge(HttpServletRequest request, @PathVariable UUID id, @RequestBody Acknowledgement input) {
+        if (activity.acknowledge(owner(request), id, input.version(), input.state()) != 1)
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "记录已变化，请刷新后再试");
+        return true;
     }
 
     @GetMapping("/api/activity/filters")

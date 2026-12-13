@@ -6,9 +6,10 @@ import {ChannelAvatar, type Face} from './ChannelAvatar';
 import {usePolling, usePollingVisible} from './usePolling';
 import {Icon} from './WorkspaceControls';
 import {useChannelActions, type Destination, type Message} from './ChannelActions';
+import {ChannelVoice} from './ChannelVoice';
 import {emojiText} from './channelEmoji';
 
-type Page = {source?: 'platform' | 'fallback' | 'cache'; manual?:string[]; messages: Message[]; sent: string[]; nextCursor: string | null; partial: boolean;
+type Page = {mediaVersion?:number|null; source?: 'platform' | 'fallback' | 'cache'; manual?:string[]; messages: Message[]; sent: string[]; nextCursor: string | null; partial: boolean;
     originalId: string | null; anchor: Message | null};
 type Thread = Pick<ChannelThread, 'title' | 'id' | 'kind'> & {faces?: Face[]; agentUnreadIds?: string[]};
 
@@ -20,12 +21,13 @@ function Sticker({id, thread}: {id: string; thread: string}) {
             onError={() => setFailed(true)}/>;
 }
 
-function MessageRow({message, thread, manual, sent, original, account, toolbar, quoted, unread}: {
-    message: Message; thread: Thread; manual:boolean; sent: boolean; original: boolean; account: Face;
+function MessageRow({message, mediaVersion, thread, manual, sent, original, account, toolbar, quoted, unread}: {
+    mediaVersion:number|null; message: Message; thread: Thread; manual:boolean; sent: boolean; original: boolean; account: Face;
     toolbar: ReturnType<typeof useChannelActions>['toolbar'];
     quoted?: Message;
     unread: boolean;
 }) {
+    const voice = message.actions?.includes('voice') && message.revision;
     const outgoing = message.direction === 'outgoing';
     const direct = message.direction === 'incoming' && thread.kind === 'direct';
     const face = outgoing ? account : direct ? {name: thread.title, avatar: thread.faces?.[0]?.avatar ?? message.avatar}
@@ -38,7 +40,7 @@ function MessageRow({message, thread, manual, sent, original, account, toolbar, 
     const excerpt = quote && <><strong>{quotedAuthor}</strong>{' · '}
         {emojiText(quoted && !quoted.revision ? quoted.text : quote.text)}</>;
     return <article className={'channel-message' + (outgoing ? ' outbound' : '')} data-original={original || undefined}
-        data-message={message.id} tabIndex={-1}>
+        data-voice={voice ? true : undefined} data-message={message.id} tabIndex={-1}>
         <ChannelAvatar faces={[face]}/>
         <div>
             <header>
@@ -49,7 +51,8 @@ function MessageRow({message, thread, manual, sent, original, account, toolbar, 
                 {unread && <small>Agent 未读</small>}
                 {toolbar(message, author)}
             </header>
-            {message.share ? <div className="channel-share" aria-label="作品卡片">
+            {voice ? <ChannelVoice key={voice+':'+mediaVersion} thread={thread.id} message={message.id}
+                revision={voice} allowed={mediaVersion!==null}/> : message.share ? <div className="channel-share" aria-label="作品卡片">
                 <small>抖音作品</small>
                 <strong dir="auto">{message.share.title || '未提供标题'}</strong>
                 <span>{message.share.author ? '作者 ID · ' + message.share.author : '未提供作者'}</span>
@@ -195,7 +198,7 @@ export function ChannelMessages({wechat, remoteHistory, thread, entry, active, a
     const unread = new Set(thread.agentUnreadIds);
     function row(message: Message) {
         const quoted = message.quote && originals.get(message.quote.serverId);
-        return <MessageRow key={message.id} message={message} thread={thread} account={account} toolbar={toolbar} manual={manual.has(message.serverId)} unread={unread.has(message.id)}
+        return <MessageRow mediaVersion={data?.mediaVersion ?? null} key={message.id} message={message} thread={thread} account={account} toolbar={toolbar} manual={manual.has(message.serverId)} unread={unread.has(message.id)}
             quoted={quoted !== message ? quoted : undefined} original={message.id === data?.originalId} sent={sent.has(message.serverId)}/>;
     }
 

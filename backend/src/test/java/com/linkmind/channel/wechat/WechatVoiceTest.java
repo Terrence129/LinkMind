@@ -11,6 +11,17 @@ import static org.junit.jupiter.api.Assertions.*;
 class WechatVoiceTest {
     private final ObjectMapper json=new ObjectMapper();
 
+    @Test void playbackUsesNativeTypeInBothDirectionsAndHonorsRecall() {
+        var row=json.createObjectNode().put("type",34).put("direction","incoming");
+        assertTrue(WechatArchive.actions(row).contains("voice"));
+        row.put("direction","outgoing");
+        assertTrue(WechatArchive.actions(row).contains("voice"));
+        row.putObject("recall");
+        assertFalse(WechatArchive.actions(row).contains("voice"));
+        var text=json.createObjectNode().put("type",1).put("body","[语音]").put("direction","incoming");
+        assertFalse(WechatArchive.actions(text).contains("voice"));
+    }
+
     @Test void voiceNeedsNoBodyAndDoesNotInventAMention() {
         var peer=json.createObjectNode().put("id","friend").put("kind","direct");
         var voice=json.createObjectNode().put("id","m").put("type",34).put("direction","incoming")
