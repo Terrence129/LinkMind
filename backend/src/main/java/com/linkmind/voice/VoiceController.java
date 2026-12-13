@@ -106,13 +106,14 @@ record VoiceController(VoiceService voices, VoiceMapper mapper, AccountAccess ac
         String owner=web(request,conversation);
         var visible=mapper.reply(conversation,message).orElseThrow(TurnJournal::notFound);
         if (!com.linkmind.conversation.session.Session.digest(visible.body()).equals(input.revision())) throw changed();
-        var choice=voices.choice(owner,"web",null);
+        var plan=voices.plan(owner,"web",null,visible.turn(),visible.spoken());
+        var choice=plan.choice();
         if (input.reply()) {
-            if (!visible.web() || !voices.plan(owner,"web",null,visible.turn(),visible.spoken()).spoken()) throw changed();
+            if (!visible.web() || !plan.spoken()) throw changed();
             var cached=mapper.audio(owner,conversation,message);
             if (cached.isPresent()) return audio(cached.get().audio());
         }
-        var data=voices.render(owner,choice.voice(),ChannelText.PLAIN_TEXT.render(visible.body(),20000)).bytes();
+        var data=voices.render(owner,plan,ChannelText.PLAIN_TEXT.render(visible.body(),20000)).bytes();
         web(request,conversation);
         if (!voices.current(owner,choice,"web",null) || !mapper.reply(conversation,message).filter(visible::equals).isPresent())
             throw changed();

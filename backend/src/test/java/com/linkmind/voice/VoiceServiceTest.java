@@ -86,6 +86,73 @@ class VoiceServiceTest {
         assertTrue(requests.isEmpty());
     }
 
+    @Test void voiceDoesNotDuplicateItsScriptUnlessRequestedOrConfigured() {
+        for (Mode preference : List.of(Mode.AUTO,Mode.MATCH,Mode.VOICE,Mode.TEXT))
+            assertEquals(Mode.VOICE,VoiceReplyTool.delivery("VOICE","DEFAULT",preference));
+        assertEquals(Mode.BOTH,VoiceReplyTool.delivery("VOICE","DEFAULT",Mode.BOTH));
+        assertEquals(Mode.VOICE,VoiceReplyTool.delivery("VOICE","OMIT",Mode.BOTH));
+        assertEquals(Mode.BOTH,VoiceReplyTool.delivery("VOICE","EXPLICITLY_REQUESTED",Mode.AUTO));
+        assertEquals(Mode.TEXT,VoiceReplyTool.delivery("TEXT","DEFAULT",Mode.AUTO));
+        assertNull(VoiceReplyTool.delivery("BOTH","DEFAULT",Mode.AUTO));
+        assertNull(VoiceReplyTool.delivery("VOICE","",Mode.AUTO));
+    }
+
+    @Test void dialectCapabilitiesAndToneAreBoundToTheSelectedVoice() {
+        var flash = VoiceCatalog.BUILTIN.getFirst().id();
+        var clone = java.util.UUID.randomUUID().toString();
+        assertEquals(8, SpeechStyle.dialects(flash).size());
+        assertEquals(20, SpeechStyle.dialects(clone).size());
+        assertFalse(new SpeechStyle("广东话","").valid("Emily_v3.1"));
+        assertFalse(new SpeechStyle("不存在的方言","").valid(flash));
+        assertFalse(new SpeechStyle("","x".repeat(81)).valid(flash));
+        for (String voice : List.of(flash,"plus:"+flash,clone)) {
+            SpeechStyle.dialects(voice).forEach((name,code)->{
+                assertTrue(VoiceReplyTool.scriptGuidance(name).contains(name));
+                var input = new java.util.HashMap<String,Object>();
+                new SpeechStyle(name,"轻声").apply(input,voice);
+                if (voice.equals(flash)) {
+                    assertEquals(List.of(code),input.get("language_hints"));
+                    assertEquals("轻声",input.get("instruction"));
+                } else {
+                    assertFalse(input.containsKey("language_hints"));
+                    assertEquals("请讲"+name+"。轻声",input.get("instruction"));
+                }
+            });
+        }
+    }
+
+    @Test void spokenReplyCarriesTurnStyleAcrossSegmentsButNotIntoTheNextTurn() {
+        var json = new ObjectMapper();
+        var requests = new java.util.ArrayList<JsonNode>();
+        var cloud = new SpeechCloud(json,"workspace","test") {
+            @Override JsonNode post(String path,Object body) {
+                requests.add(json.valueToTree(body).path("input"));
+                throw unavailable();
+            }
+        };
+        var turn = java.util.UUID.randomUUID();
+        var mapper = (VoiceMapper) java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{VoiceMapper.class},(proxy,method,args)->switch(method.getName()) {
+                    case "settings" -> List.of(new Preference("global",null,Mode.MATCH,true));
+                    case "format" -> turn.equals(args[0]) ? java.util.Optional.of(
+                            new VoiceService.Format(Mode.VOICE,true,false,"广东话","温柔")) : java.util.Optional.empty();
+                    default -> throw new AssertionError(method);
+                });
+        var service = new VoiceService(mapper,cloud,null);
+        var plan = service.plan("owner","web",null,turn,false);
+        assertTrue(plan.spoken());
+        for (var text : List.of("你今晚得唔得閒呀？","你今天晚上有空吗？")) {
+            assertThrows(ResponseStatusException.class,()->service.render("owner",plan,text));
+            var input = requests.removeFirst();
+            assertEquals(text,input.path("text").asString());
+            assertEquals("zh-yue",input.at("/language_hints/0").asString());
+            assertEquals("温柔",input.path("instruction").asString());
+        }
+        var next = service.plan("owner","web",null,java.util.UUID.randomUUID(),false);
+        assertFalse(next.spoken());
+        assertEquals(SpeechStyle.DEFAULT,next.style());
+    }
+
     @Test void unavailableVoiceDoesNotPreventRevokingCloudAccess() {
         var writes=new java.util.ArrayList<String>();
         var service=new VoiceService(preferences(writes),new SpeechCloud(new ObjectMapper(),"workspace","test"),null);

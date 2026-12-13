@@ -93,7 +93,7 @@ record WechatVoiceDelivery(VoiceService voices, WechatClient client, ChannelMapp
 
     private void render(Connection c,Reply r,Plan plan,String text,List<Segment> target) {
         if (!allowed(c,r,plan) || target.size()>=16) throw new IllegalArgumentException();
-        var wave=voices.render(c.ownerId(),plan.choice().voice(),text);
+        var wave=voices.render(c.ownerId(),plan,text);
         if (wave.seconds()<=60) { target.add(new Segment(text,wave)); return; }
         if (!plan.split() || text.length()<4) throw new IllegalArgumentException();
         int limit=Math.max(2,text.length()/2);

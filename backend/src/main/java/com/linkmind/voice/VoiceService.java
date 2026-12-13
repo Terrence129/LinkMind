@@ -70,18 +70,25 @@ public class VoiceService {
         return cloud.configured() ? value : new Choice(value.voice(),value.mode(),false);
     }
 
-    public record Format(Mode mode,boolean personal,boolean split) {}
-    public record Plan(Choice choice,Mode mode,boolean split,boolean explicit) {
+    Choice replyChoice(String owner,UUID turn,boolean web) {
+        if (web) return choice(owner,"web",null);
+        return mapper.replyScope(owner,turn).map(s -> choice(owner,s.parent(),s.scope())).orElse(null);
+    }
+
+    public record Format(Mode mode,boolean personal,boolean split,String dialect,String tone) {}
+    public record Plan(Choice choice,Mode mode,boolean split,boolean explicit,SpeechStyle style) {
         public boolean spoken() { return choice.enabled() && (mode==Mode.VOICE || mode==Mode.BOTH); }
     }
 
     public Plan plan(String owner,String parent,String room,UUID turn,boolean incomingVoice) {
         var choice=choice(owner,parent,room);
         var format=turn==null ? null : mapper.format(turn).orElse(null);
+        var style = format == null || format.mode()==Mode.TEXT ? SpeechStyle.DEFAULT :
+                new SpeechStyle(format.dialect(),format.tone());
         if (format!=null && (format.personal() || choice.mode()==Mode.AUTO))
-            return new Plan(choice,format.mode(),format.split(),true);
+            return new Plan(choice,format.mode(),format.split(),true,style);
         Mode mode=choice.mode()==Mode.MATCH ? (incomingVoice ? Mode.VOICE : Mode.TEXT) : choice.mode();
-        return new Plan(choice,mode,false,false);
+        return new Plan(choice,mode,false,false,style);
     }
 
     public boolean enabled(String owner) {
@@ -122,13 +129,21 @@ public class VoiceService {
     }
 
     /** Split only for the provider's request size. Output remains one recording. */
+    public Wave render(String owner, Plan plan, String text) {
+        return render(owner, plan.choice().voice(), text, plan.style());
+    }
+
     public Wave render(String owner,String voice,String text) {
+        return render(owner,voice,text,SpeechStyle.DEFAULT);
+    }
+
+    private Wave render(String owner,String voice,String text,SpeechStyle style) {
         requireEnabled(owner);
         if (text==null || text.isBlank() || text.length()>20000) throw invalid("请提供可朗读的正文");
         var clips=new ArrayList<Wave>();
         for (String section : sections(text,500)) {
             requireEnabled(owner);
-            clips.add(cloud.speak(section,resolve(owner,voice)));
+            clips.add(cloud.speak(section,resolve(owner,voice),style));
         }
         requireEnabled(owner);
         resolve(owner,voice);

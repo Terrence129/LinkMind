@@ -73,10 +73,15 @@ class SpeechCloud {
     }
 
     Wave speak(String text, String voice) {
+        return speak(text, voice, SpeechStyle.DEFAULT);
+    }
+
+    Wave speak(String text, String voice, SpeechStyle style) {
         boolean plus = voice.startsWith("plus:");
         String model = plus ? "qwen-audio-3.1-tts-plus" : TTS;
         String preset = plus ? voice.substring("plus:".length()) : voice;
-        var input = Map.of("text",text,"voice",preset,"format","wav","sample_rate",24000);
+        var input = new java.util.HashMap<String,Object>(Map.of("text",text,"voice",preset,"format","wav","sample_rate",24000));
+        style.apply(input,voice);
         var audio = post("audio/tts/SpeechSynthesizer",Map.of("model",model,"input",input)).path("audio");
         try {
             var url = audioUrl(audio.path("url").asString(""));

@@ -67,7 +67,19 @@ interface VoiceMapper {
     record Reply(String body,boolean spoken,boolean web,UUID turn) {}
 
     @Select("""
-        SELECT receipt::jsonb->>'mode',(receipt::jsonb->>'personal')::boolean,(receipt::jsonb->>'split')::boolean
+        SELECT h.conversation_id::text AS scope,h.title AS label,h.connection_id::text AS parent
+        FROM channel_event e JOIN channel_thread h ON h.connection_id=e.connection_id
+          AND h.thread_id=CASE WHEN e.turn_id=#{turn} THEN e.thread_id ELSE coalesce(e.private_thread_id,e.thread_id) END
+        WHERE h.owner_id=#{owner} AND h.available AND (e.turn_id=#{turn} OR e.private_turn_id=#{turn}
+          OR e.id=(SELECT event_id FROM channel_owner_origin WHERE turn_id=#{turn}))
+        LIMIT 1
+        """)
+    Optional<Option> replyScope(String owner,UUID turn);
+
+    @Select("""
+        SELECT receipt::jsonb->>'mode' AS mode,(receipt::jsonb->>'personal')::boolean AS personal,
+               (receipt::jsonb->>'split')::boolean AS split,
+               coalesce(receipt::jsonb->>'dialect','') AS dialect,coalesce(receipt::jsonb->>'tone','') AS tone
         FROM conversation_tool_call WHERE turn_id=#{turn} AND tool='reply_format' AND state='SUCCEEDED'
         ORDER BY step DESC,batch_index DESC LIMIT 1
         """)

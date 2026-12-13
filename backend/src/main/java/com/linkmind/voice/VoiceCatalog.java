@@ -8,15 +8,24 @@ final class VoiceCatalog {
     record Sound(String id, String name, String status, boolean custom, String model,
                  String language, String gender, String sample) {}
 
+    private static final List<Sound> SHARED = multilingualVoices();
     static final List<Sound> BUILTIN = catalog();
 
-    private static List<Sound> catalog() {
+    static boolean multilingual(String voice) {
+        return SHARED.stream().anyMatch(s -> s.id().equals(voice) || ("plus:"+s.id()).equals(voice));
+    }
+
+    private static List<Sound> multilingualVoices() {
         var shared = new ArrayList<Sound>();
         shared.add(flash("longanhuan_v3.1", "安欢", "多语种与方言", "女", "你好，我是你的助手。今天有什么安排？"));
         shared.add(flash("xunanchuan_v3.1", "南川", "多语种与方言", "男", "你好，我是你的助手。今天有什么安排？"));
         shared.add(flash("longanlingxin_v3.1", "灵心", "多语种与方言", "女", "你好，我是你的助手。今天有什么安排？"));
         shared.add(flash("longanfengyue_v3.1", "风悦", "多语种与方言", "女", "你好，我是你的助手。今天有什么安排？"));
-        var sounds = new ArrayList<>(shared);
+        return List.copyOf(shared);
+    }
+
+    private static List<Sound> catalog() {
+        var sounds = new ArrayList<>(SHARED);
         sounds.add(flash("Emily_v3.1", "Emily", "英语 · 英式", "女", "Hello, how can I help you today?"));
         sounds.add(flash("Luna_v3.1", "Luna", "英语 · 英式", "女", "Hello, how can I help you today?"));
         sounds.add(flash("Eric_v3.1", "Eric", "英语 · 英式", "男", "Hello, how can I help you today?"));
@@ -98,7 +107,7 @@ final class VoiceCatalog {
         sounds.add(flash("qwen-audio-3.1-tts-flash-sailom_th", "Sailom", "泰语", "男", "สวัสดี วันนี้เป็นอย่างไรบ้าง"));
         sounds.add(flash("qwen-audio-3.1-tts-flash-hiraya_tl", "Hiraya", "菲律宾语（他加禄语）", "女", "Kumusta ka ngayong araw?"));
         // The four multilingual presets share vendor IDs. Keep existing Flash preferences intact.
-        for (var s : shared) {
+        for (var s : SHARED) {
             sounds.add(new Sound("plus:" + s.id(), s.name(), "OK", false, "Plus",
                     s.language(), s.gender(), s.sample()));
         }

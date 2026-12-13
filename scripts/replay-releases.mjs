@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
-const [latest, previous] = JSON.parse(readFileSync(new URL('../backend/src/main/resources/releases/published.json', import.meta.url), 'utf8'));
+const releases = JSON.parse(readFileSync(new URL('../backend/src/main/resources/releases/published.json', import.meta.url), 'utf8'));
+const [latest] = releases;
+// Keep diagram, link and source search checks on the release that contains those examples.
+const examples = releases.find(entry => entry.version === '1.3.0');
 const require = createRequire(new URL('../frontend/package.json', import.meta.url));
 const {chromium} = require('playwright-core');
 const {createServer} = await import(pathToFileURL(require.resolve('vite')));
@@ -21,8 +24,11 @@ try {
         await page.getByLabel('密码', {exact: true}).fill(creator ? RELEASE_PASSWORD : RELEASE_USER_PASSWORD);
         await page.getByRole('button',{name:'登录',exact:true}).click();
         const intro = page.getByLabel('助手升级介绍');
-        await intro.waitFor();
-        if (creator) {
+        if (!latest.announce) {
+            await page.locator('.release-entry i').waitFor();
+            assert.equal(await intro.count(),0);
+            await page.locator('.release-entry').click();
+        } else if (creator) {
             await intro.getByLabel('关闭升级提醒').click();
             await page.waitForFunction(async () => (await (await fetch('/api/releases')).json()).readings[0]?.dismissed);
             await page.reload();
@@ -31,6 +37,9 @@ try {
         } else await intro.getByText('看看这次更新',{exact:false}).click();
         const dialog = page.locator('.release-dialog');
         await dialog.getByRole('heading',{name:latest.title}).waitFor();
+        const versions = dialog.locator('.release-list');
+        await versions.getByText('v' + examples.version,{exact:true}).click();
+        await dialog.getByRole('heading',{name:examples.title}).waitFor();
         await dialog.getByText('查看活动',{exact:false}).waitFor();
         if (process.env.RELEASE_SHOTS && creator) await page.screenshot({path:process.env.RELEASE_SHOTS+'/product.png'});
         const archive = dialog.getByText('技术档案',{exact:true});
@@ -42,11 +51,6 @@ try {
             await page.close();
             continue;
         }
-        const versions = dialog.locator('.release-list');
-        await versions.getByText('v' + previous.version,{exact:true}).click();
-        await dialog.getByRole('heading',{name:previous.title}).waitFor();
-        await versions.getByText('v' + latest.version,{exact:true}).click();
-        await dialog.getByRole('heading',{name:latest.title}).waitFor();
         await archive.click();
         await dialog.getByRole('heading',{name:'版本范围与产品决策'}).waitFor();
         await dialog.getByRole('button',{name:'架构前后与数据所有权'}).click();
