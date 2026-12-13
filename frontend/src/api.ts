@@ -80,7 +80,7 @@ export type ToolProgress = {
     state: 'DISPATCHED' | 'SUCCEEDED' | 'SKIPPED' | 'FAILED' | 'UNKNOWN';
     reason: string | null;
     receipt: {query?: string; sources?: WebSource[]; truncated?: boolean; rooms?: {name: string; hour: number; seats: number}[]; reserved?: boolean; reader?: string; draft?: string;
-        status?: string; revision?: number; importId?: string} | null;
+        status?: string; detail?: string; revision?: number; importId?: string} | null;
     memoryActivity?: {kind: MemoryActivityKind; count: number} | null;
 };
 export type MemoryActivityKind = 'READ' | 'ADD' | 'UPDATE' | 'FORGET';

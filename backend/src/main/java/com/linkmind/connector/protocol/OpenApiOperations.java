@@ -94,7 +94,7 @@ final class OpenApiOperations {
         String verb = method.toUpperCase(java.util.Locale.ROOT);
         String description = verb + " " + route + " " +
                 operation.path("summary").asString(operation.path("description").asString(""));
-        return new Operation(new Tool(name, description.strip(), input, method.equals("get")),
+        return new Operation(new Tool(name, description.strip(), input, method.equals("get"), method.equals("delete")),
                 verb, route, pathKeys, queryKeys);
     }
 

@@ -1,6 +1,6 @@
 package com.linkmind.channel.wechat;
 
-import com.linkmind.channel.wechat.WechatDispatch.Receipt;
+import com.linkmind.channel.DeliveryReceipt;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -10,18 +10,18 @@ import static com.linkmind.channel.wechat.WechatMessage.field;
 
 /** A media job can be accepted even when only some of its native voice notes were accepted. */
 final class WechatVoiceReceipt {
-    static Receipt check(WechatClient client,ObjectMapper json,String account,String thread,String source,
+    static DeliveryReceipt check(WechatClient client,ObjectMapper json,String account,String thread,String source,
                          String expectedJob,JsonNode job,JsonNode previous) {
         var current=verify(key->client.read(account,"/messages/"+WechatClient.segment(key)),json,account,thread,source,expectedJob,job);
         return reconcile(json,previous,current);
     }
 
     /** A later, shorter job response can't erase a known segment or replace an accepted message. */
-    static Receipt reconcile(ObjectMapper json,JsonNode previous,Receipt current) {
+    static DeliveryReceipt reconcile(ObjectMapper json,JsonNode previous,DeliveryReceipt current) {
         if (previous==null || current.evidence()==null) return current;
         var before=previous.path("items");
         var after=json.readTree(current.evidence()).path("items");
-        var uncertain=new Receipt("UNKNOWN",current.sendId(),null,null);
+        var uncertain=new DeliveryReceipt("UNKNOWN",current.sendId(),null,null);
         if (before.size()>after.size()) return uncertain;
         for (int i=0;i<before.size();i++) {
             var original=before.get(i);
@@ -31,12 +31,12 @@ final class WechatVoiceReceipt {
         return current;
     }
 
-    static Receipt verify(java.util.function.Function<String,JsonNode> lookup,ObjectMapper json,String account,String thread,
+    static DeliveryReceipt verify(java.util.function.Function<String,JsonNode> lookup,ObjectMapper json,String account,String thread,
                           String source,String expectedJob,JsonNode job) {
         String id=field(job,"id");
         if (id.isBlank() || (expectedJob!=null && !expectedJob.equals(id)) || !"send".equals(field(job,"kind"))
                 || !account.equals(field(job,"accountId")) || !thread.equals(field(job,"threadId"))
-                || source.isBlank() || !source.equals(field(job,"sourceId"))) return new Receipt("UNKNOWN",null,null,null);
+                || source.isBlank() || !source.equals(field(job,"sourceId"))) return new DeliveryReceipt("UNKNOWN",null,null,null);
         var result=job.path("result");
         var chunks=result.path("chunks");
         var ids=result.path("messageIds");
@@ -92,6 +92,6 @@ final class WechatVoiceReceipt {
         else if (Set.of("failed","cancelled").contains(state) && allFailed && ids.isEmpty()
                 && field(job,"serverMessageId").isBlank() && (chunks.isMissingNode() || chunks.isArray() && chunks.size()<=256))
             outcome=state.toUpperCase(Locale.ROOT);
-        return new Receipt(outcome,id,"ACCEPTED".equals(outcome) && chunks.size()==1 ? first : null,proof.toString());
+        return new DeliveryReceipt(outcome,id,"ACCEPTED".equals(outcome) && chunks.size()==1 ? first : null,proof.toString());
     }
 }

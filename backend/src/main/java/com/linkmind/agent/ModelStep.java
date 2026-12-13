@@ -4,13 +4,11 @@ import com.linkmind.agent.context.ContextWindow.Plan;
 import com.linkmind.agent.context.ContextWindow.SummaryResult;
 import com.linkmind.agent.context.ContextWindow;
 import com.linkmind.agent.context.RequestContext;
-import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.conversation.context.InputGuard;
 import com.linkmind.conversation.context.StepContext;
-import com.linkmind.conversation.session.ConversationHistory;
 import com.linkmind.conversation.session.Session.Message;
 import com.linkmind.conversation.turn.ModelRequests;
-import com.linkmind.conversation.turn.Turn.NativeUse;
+import com.linkmind.conversation.turn.Turn.Exchange;
 import com.linkmind.conversation.turn.Turn.Step;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.TurnJournal;
@@ -21,9 +19,7 @@ import com.linkmind.model.ModelFailure;
 import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
-import tools.jackson.databind.ObjectMapper;
 
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -41,15 +37,13 @@ final class ModelStep {
     private final int mergeBytes;
     private final TurnJournal journal;
     private final InputGuard guard;
-    private final ConversationHistory history;
     private final StepContext contexts;
     private final ModelRequests requestsLog;
     private final ModelClient model;
     private final RequestContext requests;
-    private final ObjectMapper json;
 
-    ModelStep(TurnJournal journal, InputGuard guard, ConversationHistory history, StepContext contexts, ModelRequests requestsLog, ModelClient model,
-              RequestContext requests, ContextWindow context, ObjectMapper json,
+    ModelStep(TurnJournal journal, InputGuard guard, StepContext contexts, ModelRequests requestsLog, ModelClient model,
+              RequestContext requests, ContextWindow context,
               @Value("${linkmind.events.merge-millis}") int mergeMillis,
               @Value("${linkmind.events.merge-bytes}") int mergeBytes) {
         if (mergeMillis < 0 || mergeMillis > 1000 || mergeBytes < 1 || mergeBytes > 65_536) {
@@ -60,91 +54,61 @@ final class ModelStep {
         this.mergeBytes = mergeBytes;
         this.journal = journal;
         this.guard = guard;
-        this.history = history;
         this.contexts = contexts;
         this.requestsLog = requestsLog;
         this.model = model;
         this.requests = requests;
-        this.json = json;
     }
 
-    Attempt decide(Turn turn, Map<UUID, Input> exchanges, Map<UUID, NativeUse> uses,
+    Attempt decide(Turn turn, Map<UUID, Exchange> exchanges,
                    String purpose, int decision, ExecutionBudget budget) {
         for (int refresh = 0; ; refresh++) {
             budget.require();
-            var prepared = contexts.prepare(turn, uses);
+            var prepared = contexts.prepare(turn, exchanges);
             if (prepared.isEmpty()) return null;
             try {
-                return decision(turn, prepared.get(), exchanges, purpose, decision, budget);
+                return decision(turn, prepared.get(), purpose, decision, budget);
             } catch (ModelFailure failure) {
                 if (refresh > 0 || !"CONTEXT_CHANGED".equals(failure.getMessage())) throw failure;
             }
         }
     }
 
-    private Attempt decision(Turn turn, Step step, Map<UUID, Input> exchanges, String purpose, int decision, ExecutionBudget budget) {
-        var materials = requests.assemble(turn, step, exchanges, purpose);
+    private Attempt decision(Turn turn, Step step, String purpose, int decision, ExecutionBudget budget) {
+        var materials = requests.assemble(turn, step, purpose);
         var base = materials.base();
         var entries = materials.entries();
-        budget.feedback.contribute(step, turn.settings().maxSteps() - decision, base);
-        var planningStep = decision == turn.settings().maxSteps()
-                ? step.forDecision(decision, step.definitions().stream().filter(d -> step.declared(d.name()).orElseThrow().policy().completion() != AgentTool.Completion.CONTINUE).toList()) : step;
+        var planningStep = budget.feedback.plan(step, decision, turn.settings().maxSteps(), base);
         var policy = turn.settings().context();
         int retries = policy == null ? 0 : policy.overflowRetries();
-        for (int retry = 0; retry <= retries; retry++) {
+        for (int retry = 0; ; retry++) {
             budget.require();
             boolean overflow = retry > 0;
             Plan plan = context.plan(turn, planningStep, base, entries, overflow,
                     (inputs, ids, output) -> summarize(turn, step, inputs, ids, output, budget));
-            budget.require();
             Attempt attempt = perform(turn,step,plan,overflow ? "RETRY" : purpose,decision,budget,null);
             var call = attempt.call();
             var result = attempt.result();
-            boolean emitted = attempt.emitted();
-            if ("OUTPUT_TRUNCATED".equals(result.reason()) && !emitted && call.decision() < turn.settings().maxSteps()
-                    && call.facts().stream().anyMatch(fact -> turn.turnId().equals(fact.turnId())
-                        && "SUCCEEDED".equals(fact.state()) && step.declared(fact.tool()).map(t -> !t.policy().read()).orElse(false))) {
-                requestsLog.closeRequest(turn, call, result);
-                return reportCommittedWork(turn,call,plan,budget);
+            if (attempt.emitted()) return attempt;
+            if ("OUTPUT_TRUNCATED".equals(result.reason()) && call.decision() < turn.settings().maxSteps()) {
+                boolean committed = call.facts().stream().anyMatch(fact -> turn.turnId().equals(fact.turnId())
+                        && "SUCCEEDED".equals(fact.state()) && step.declared(fact.tool()).map(t -> !t.policy().read()).orElse(false));
+                if (committed) {
+                    requestsLog.closeRequest(turn, call, result);
+                    var report = context.committedReport(turn, call, plan, entries);
+                    return perform(turn, call, report, "RETRY", call.decision() + 1, budget, null);
+                }
+                if (call.decision() == decision && !budget.retriedContinuation
+                        && "TOOL_CONTINUATION".equals(purpose) && !call.operations().isEmpty()) {
+                    budget.retriedContinuation = true;
+                    requestsLog.closeRequest(turn, call, result);
+                    return decision(turn, step, "RETRY", decision + 1, budget);
+                }
             }
-            if ("OUTPUT_TRUNCATED".equals(result.reason()) && !emitted && call.decision() == decision
-                    && decision < turn.settings().maxSteps() && !budget.retriedContinuation
-                    && "TOOL_CONTINUATION".equals(purpose) && !call.operations().isEmpty()) {
-                budget.retriedContinuation = true;
-                requestsLog.closeRequest(turn,call,result);
-                return decision(turn,step,exchanges,"RETRY",decision+1,budget);
-            }
-            if (result.reason().equals("CONTEXT_FULL") && call.decision() == decision && !emitted && retry < retries && policy.autoCompact()) {
-                requestsLog.closeRequest(turn, call, result);
-            } else {
-                return attempt;
-            }
+            if (!"CONTEXT_FULL".equals(result.reason()) || call.decision() != decision
+                    || retry >= retries || !policy.autoCompact()) return attempt;
+            requestsLog.closeRequest(turn, call, result);
         }
-        throw new ModelFailure("CONTEXT_FULL");
-    }
-
-    /** A response can exhaust its output allowance after a write is already durable. Give the
-     * owner a read-only report without repeating any action or replaying discarded material. */
-    private Attempt reportCommittedWork(Turn turn, Step step, Plan plan, ExecutionBudget budget) {
-        budget.require();
-        var inputs = new ArrayList<Input>();
-        inputs.add(new Input("system", "The last response reached its output limit before producing a reply. "
-                + "Reply in the user's language with a brief account of actual progress and any unfinished parts. "
-                + "Use the user's description of the target. Include only confirmed outcomes; omit internal identifiers and speculation."));
-        var ids = new ArrayList<UUID>();
-        var visible = new HashSet<>(plan.visibleIds());
-        var content = history.content(step.context());
-        for (Message message : step.context()) {
-            if (visible.contains(message.id()) && turn.turnId().equals(message.turnId()) && "user".equals(message.role())) {
-                inputs.add(new Input("user",content.apply(message)));
-                ids.add(message.id());
-            }
-        }
-        var receipts = step.facts().stream().filter(fact -> turn.turnId().equals(fact.turnId())).toList();
-        inputs.add(new Input("system", "Operation receipts in this turn, including any partial or pending outcomes: " + json.writeValueAsString(receipts)));
-        int tokens = model.estimate(turn.choice(),turn.settings().forSummary(),inputs,List.of(),plan.output());
-        var report = new Plan(inputs,ids,List.of(),List.of(),null,plan.output(),tokens);
-        return perform(turn,step,report,"RETRY",step.decision()+1,budget,null);
     }
 
     private SummaryResult summarize(Turn turn, Step step, List<Input> inputs, List<UUID> ids, int output,
@@ -173,29 +137,29 @@ final class ModelStep {
                     plan.summaryId(),plan.tokens(),definitions,decision,previous,delay);
             if (admitted.isEmpty()) throw new ModelFailure(previous == null ? "CONTEXT_CHANGED" : "MATERIAL_UNAVAILABLE");
             Step call = admitted.get();
-            // Provider previews can echo inputs. Keep private material and tool receipts out of previews.
-            boolean preview = !call.hasPrivateContext() && plan.summaryId()==null && call.facts().isEmpty()
-                    && turn.resumedFrom()==null && plan.inputs().stream().allMatch(i -> i.nativeItems().isEmpty());
-            var output = new CallOutput(turn,call,preview,budget);
             Result result;
-            boolean emitted;
-            try {
-                if (summarizing) {
-                    summary.setLength(0);
-                    result = generate(turn,call,plan.inputs(),definitions,plan.output(),budget,
-                            () -> requestsLog.acceptSummary(turn,admitted.get()), chunk -> {
-                                summary.append(chunk);
-                                return summary.length()<=100_000;
-                            },null,null);
-                } else {
-                    result = generate(turn,call,plan.inputs(),definitions,plan.output(),budget,
-                            () -> requestsLog.accepted(turn,admitted.get()),output::reply,output::thought,output);
+            boolean emitted = false;
+            if (summarizing) {
+                summary.setLength(0);
+                result = generate(turn, call, plan.inputs(), definitions, plan.output(), budget,
+                        () -> requestsLog.acceptSummary(turn, admitted.get()), chunk -> {
+                            summary.append(chunk);
+                            return summary.length() <= 100_000;
+                        }, null, null);
+            } else {
+                // Provider previews can echo inputs. Keep private material and tool receipts out of previews.
+                boolean preview = !call.hasPrivateContext() && plan.summaryId() == null && call.facts().isEmpty()
+                        && turn.resumedFrom() == null && plan.inputs().stream().allMatch(i -> i.nativeItems().isEmpty());
+                var output = new CallOutput(turn, call, preview, budget);
+                try {
+                    result = generate(turn, call, plan.inputs(), definitions, plan.output(), budget,
+                            () -> requestsLog.accepted(turn, admitted.get()), output::reply, output::thought, output);
+                } finally {
+                    emitted = output.flush();
                 }
-            } finally {
-                emitted = output.flush();
+                call = output.call;
+                output.reasoning.settle(result.reason());
             }
-            call = output.call;
-            output.reasoning.settle(result.reason());
             requestsLog.account(turn,call,result,budget.account(result));
             if ("CONTEXT_CHANGED".equals(result.reason())) {
                 requestsLog.closeRequest(turn,call,result);
@@ -309,7 +273,7 @@ final class ModelStep {
         private final Step call;
         private final boolean showText;
         private final Map<String, StreamBuffer> blocks = new LinkedHashMap<>();
-        private final Set<String> seen = new java.util.HashSet<>();
+        private final Set<String> seen = new HashSet<>();
         private int remaining = 12_000;
         private int segment;
         private boolean thinking;

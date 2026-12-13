@@ -10,13 +10,13 @@ import java.util.UUID;
 @Mapper
 public interface ChannelAudio {
     record Arrival(UUID connection,String thread,String message,String sender,String server,long version,long cursor,
-                   String trigger,String watches,boolean spoken,int attempts) {}
+                   String trigger,String watches,boolean spoken,int attempts,java.time.OffsetDateTime recordedAt) {}
     record Source(String digest,String transcript,String server) {}
 
     @Insert("""
         INSERT INTO channel_audio(connection_id,thread_id,message_id,sender_id,server_id,grant_version,cursor,
-                                  trigger_kind,watches,spoken)
-        VALUES(#{connection},#{thread},#{message},#{sender},#{server},#{version},#{cursor},#{trigger},#{watches},#{spoken})
+                                  trigger_kind,watches,spoken,recorded_at)
+        VALUES(#{connection},#{thread},#{message},#{sender},#{server},#{version},#{cursor},#{trigger},#{watches},#{spoken},#{recordedAt})
         ON CONFLICT DO NOTHING
         """)
     void register(Arrival arrival);
@@ -26,7 +26,7 @@ public interface ChannelAudio {
 
     @Select("""
         SELECT a.connection_id,a.thread_id,a.message_id,a.sender_id,a.server_id,a.grant_version,a.cursor,a.trigger_kind,
-               a.watches,a.spoken,a.attempts FROM channel_audio a JOIN channel_route c ON a.connection_id=c.id
+               a.watches,a.spoken,a.attempts,a.recorded_at FROM channel_audio a JOIN channel_route c ON a.connection_id=c.id
         WHERE c.owner_id=#{owner} AND c.id=#{connection} AND a.state='WAITING' AND a.retry_at<=now()
         AND NOT EXISTS(SELECT FROM channel_audio b WHERE b.connection_id=c.id AND b.thread_id=a.thread_id
                         AND b.state='WAITING' AND b.cursor<a.cursor)

@@ -29,9 +29,11 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
     private final DouyinDelivery delivery;
     private final ConversationSchema schema;
     private final AtomicBoolean polling=new AtomicBoolean();
-    private volatile Instant refreshAfter=Instant.MIN;
+    private record Cache(UUID connection,Instant refreshAfter,String status,Directory directory) {}
+    private static final Directory NO_DIRECTORY = new Directory(new Face("", null), Map.of(), null);
+    private static final Cache EMPTY=new Cache(null,Instant.MIN,"LOADING",NO_DIRECTORY);
+    private volatile Cache cache=EMPTY;
     private volatile String state="OFF";
-    private volatile Map<String,Preview> previews=Map.of();
 
     DouyinChannel(ChannelMapper mapper, ChannelInbox inbox, ChannelReplies replies, DouyinProcess child,
                   DouyinSession session, DouyinDelivery delivery, ConversationSchema schema) {
@@ -54,8 +56,9 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
     public Reader reader() { return this; }
     public boolean supports(ChannelMapper.Permissions grants, ChannelMapper.Access access) {
         return grants!=null && !grants.archiveRead() && !grants.mediaRead() &&
-                (access==null || !access.history() && !Boolean.TRUE.equals(access.ownerRequests())
-                        && !Boolean.TRUE.equals(access.naturalReplies()));
+                (access==null || !Boolean.TRUE.equals(access.naturalReplies())
+                        && (!access.history() || mapper.ownedThread(child.owner,access.id())
+                            .filter(t->t.available() && t.connectionId().equals(grants.connection()) && t.kind().equals("group")).isPresent()));
     }
     public boolean configuredFor(String owner) {
         return child.authorised(owner) && child.installed() && mapper.application(owner,application()).filter(session::matches).isPresent();
@@ -65,7 +68,16 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
         if (mapper.application(owner,application()).filter(Connection::enabled).isEmpty()) return "OFF";
         return "ONLINE".equals(state)?"LISTENING":state;
     }
-    public String refresh(String owner) { return configuredFor(owner) && "ONLINE".equals(state)?"PARTIAL":"UNAVAILABLE"; }
+    public String refresh(String owner) {
+        if (!configuredFor(owner)) return "UNAVAILABLE";
+        if (!"ONLINE".equals(state)) {
+            return child.generation()!=null && Set.of("OFF","CONFIRM","AUTHENTICATING","STARTING").contains(state)
+                    ? "LOADING" : "UNAVAILABLE";
+        }
+        var current=cache;
+        return mapper.application(owner,application()).filter(c->c.id().equals(current.connection()))
+                .map(c->current.status()).orElse("LOADING");
+    }
 
     public void enable(String owner, Choice choice, UUID connection, Long version) {
         if (!configuredFor(owner) || !"ONLINE".equals(session.inspect(owner).state())) throw ChannelInbox.inactive();
@@ -90,18 +102,27 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
             try {
                 if (!child.authorised(child.owner) || !child.installed()) {
                     child.stop();
-                    previews=Map.of();
+                    cache=EMPTY;
                     state="OFF";
                     return;
                 }
-                var bound=mapper.application(child.owner,application()).filter(session::matches);
-                if (bound.filter(Connection::enabled).isPresent()) child.start(true);
-                if (child.generation()==null) { state=bound.filter(Connection::enabled).isPresent()?"UNAVAILABLE":"OFF"; previews=Map.of(); return; }
+                synchronized (child) {
+                    var active=mapper.application(child.owner,application()).filter(session::matches).filter(Connection::enabled);
+                    active.ifPresent(c->child.start(c,true));
+                    if (child.generation()==null) { state=active.isPresent()?"UNAVAILABLE":"OFF"; cache=EMPTY; return; }
+                }
                 var status=session.inspect(child.owner);
                 state=status.state();
-                if (!"ONLINE".equals(state)) { previews=Map.of(); return; }
+                if (!"ONLINE".equals(state)) { cache=EMPTY; return; }
                 var c=mapper.application(child.owner,application()).filter(session::matches).orElseThrow();
-                if (Instant.now().isAfter(refreshAfter)) sync(c);
+                if (!c.id().equals(cache.connection()) || Instant.now().isAfter(cache.refreshAfter())) {
+                    try { sync(c); }
+                    catch (RuntimeException failure) {
+                        // A directory failure must not interrupt event processing or send reconciliation.
+                        log.warn("Douyin directory sync failed ({})",failure.getClass().getSimpleName());
+                        cache=new Cache(c.id(),Instant.now().plusSeconds(8),"UNAVAILABLE",NO_DIRECTORY);
+                    }
+                }
                 if (c.enabled()) drain(c);
                 else configure(c);
                 mapper.application(child.owner,application()).filter(current->c.id().equals(current.id()) && current.version()==c.version())
@@ -132,7 +153,8 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
                 // An event captured before a grant change may not inherit the new permissions.
                 var message=event.path("revision").asLong(-1)==c.version() ? DouyinMessage.read(event,c) : null;
                 if (message!=null && message.trigger()==ChannelMapper.Trigger.OBSERVE &&
-                        !mapper.observing(c.ownerId(),c.id(),message.thread())) message=null;
+                        !mapper.observing(c.ownerId(),c.id(),message.thread()) &&
+                        !mapper.hasPrompt(c.ownerId(),c.id(),message.thread(),message.sender())) message=null;
                 inbox.receive(c,c.cursor(),seq,message,null);
             }
             var now=mapper.application(c.ownerId(),application()).orElseThrow();
@@ -146,40 +168,76 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
         var data=child.call(Map.of("op","directory","account",c.accountId(),"identity",c.ownUsername()));
         var pages=new ArrayList<ChannelInbox.DirectoryPage>();
         var next=new HashMap<String,Preview>();
+        var incoming=new HashMap<String,Set<String>>();
+        String status=data.path("status").asString("PARTIAL");
+        if (!data.path("peers").isArray()) throw new IllegalStateException("抖音目录响应缺少会话列表");
+        boolean counted=data.has("status") && !"UNAVAILABLE".equals(status);
         for (String kind:List.of("direct","group")) {
             var peers=new ArrayList<ChannelInbox.Peer>();
+            boolean complete=data.path(kind).asBoolean(false);
             for (var p:data.path("peers")) {
                 String id=p.path("thread").asString("");
                 String title=p.path("title").asString("");
-                if (!kind.equals(p.path("kind").asString("")) || !id.matches("[0-9:_-]{1,128}") || title.isBlank()) continue;
+                if (!kind.equals(p.path("kind").asString(""))) continue;
+                if (!id.matches("[0-9:_-]{1,128}") || title.isBlank()) {
+                    complete=false;
+                    status="PARTIAL";
+                    continue;
+                }
+                if (p.path("incoming").isArray()) {
+                    var ids=new HashSet<String>();
+                    for (var item:p.path("incoming")) {
+                        String message=item.asString("");
+                        if (!message.isBlank()) ids.add(message);
+                    }
+                    incoming.put(id,Set.copyOf(ids));
+                } else counted=false;
                 peers.add(new ChannelInbox.Peer(id,kind,title));
                 var m=p.path("latest");
-                if (m.isObject() && id.equals(m.path("thread").asString("")) && !ChannelInbox.linkCode(m.path("text").asString("").strip())) {
-                    next.put(id,new Preview(m.path("text").asString(""),m.path("createdAt").asString(""),title,List.of()));
-                }
+                var faces = new ArrayList<Face>();
+                for (var member : p.path("faces")) faces.add(face(member));
+                if (faces.isEmpty()) faces.add(new Face(title, null));
+                String body = id.equals(m.path("thread").asString("")) ? m.path("text").asString("") : "";
+                if (ChannelInbox.linkCode(body.strip())) body = "";
+                String by = m.path("displayName").asString("");
+                if ("group".equals(kind) && !by.isBlank() && !body.isBlank()) body = by + " · " + body;
+                next.put(id,new Preview(body,m.path("createdAt").asString(""),title,faces));
             }
-            pages.add(new ChannelInbox.DirectoryPage(kind,peers,false));
+            pages.add(new ChannelInbox.DirectoryPage(kind,peers,complete));
         }
         inbox.syncDirectory(c,pages,Set.of(),start);
-        previews=Map.copyOf(next);
-        refreshAfter=Instant.now().plusSeconds(8);
+        cache=new Cache(c.id(),Instant.now().plusSeconds("LOADING".equals(status)?1:8),status,
+                new Directory(face(data.path("self")), Map.copyOf(next),counted ? new Incoming(Map.copyOf(incoming),true) : null));
+    }
+
+    private static Face face(JsonNode node) {
+        return new Face(node.path("name").asString(""),node.path("avatar").asString(null));
     }
 
     public Directory previews(Connection c, Set<String> threads) {
         if (!session.matches(c)) throw ChannelInbox.missing();
-        return new Directory("抖音 · "+c.accountId(),previews,null);
+        var current=cache;
+        return c.id().equals(current.connection()) ? current.directory() : NO_DIRECTORY;
     }
 
     public Page messages(Connection c,ChannelMapper.Thread thread,String cursor,String anchor) {
+        return page(c,thread,cursor,anchor,false);
+    }
+
+    public Page history(Connection c,ChannelMapper.Thread thread,String cursor,String anchor) {
+        return page(c,thread,cursor,anchor,c.enabled() && "group".equals(thread.kind()));
+    }
+
+    private Page page(Connection c,ChannelMapper.Thread thread,String cursor,String anchor,boolean platform) {
         if (!session.matches(c)) throw ChannelInbox.missing();
-        var page=child.call(Map.of("op","messages","account",c.accountId(),"identity",c.ownUsername(),
-                "thread",thread.threadId(),"before",Objects.toString(cursor,""),"anchor",Objects.toString(anchor,"")));
+        var page=child.messages(c,thread.threadId(),cursor,anchor,platform,true);
         var messages=new ArrayList<Message>();
         for (var row:page.path("messages")) {
             var message=display(thread,row);
             if (message!=null) messages.add(message);
         }
-        return new Page(messages,page.path("nextCursor").asString(null),true,display(thread,page.path("anchor")));
+        return new Page(messages,page.path("nextCursor").asString(null),true,display(thread,page.path("anchor")),
+                page.path("source").asString("cache"));
     }
 
     private Message display(ChannelMapper.Thread thread, JsonNode m) {
@@ -188,11 +246,34 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
         String id=m.path("id").asString("");
         String text=m.path("text").asString("");
         if (id.isBlank() || ChannelInbox.linkCode(text.strip())) return null;
-        return new Message(id,id,m.path("sender").asString(""),null,
+        return new Message(id,id,m.path("displayName").asString(""),m.path("avatar").asString(null),
                 m.path("outgoing").asBoolean(false)?"outgoing":"incoming",
-                m.path("createdAt").asString(""),text,null,false,Set.of(),null,DouyinMessage.share(m));
+                m.path("createdAt").asString(""),text,null,false,
+                m.has("share") || m.path("incomplete").asBoolean(false) || text.isBlank() ? Set.of() : Set.of("copy"),
+                null,DouyinMessage.share(m));
     }
 
-    public Picture avatar(Connection account,String subject) { return null; }
+    // Only SDK portrait URLs registered by ChannelBrowser reach this adapter. Never follow redirects.
+    public Picture avatar(Connection account,String subject) {
+        if (!session.matches(account)) return null;
+        var uri = java.net.URI.create(subject);
+        String host = uri.getHost();
+        if (!"https".equals(uri.getScheme()) || uri.getRawUserInfo()!=null || uri.getPort()!=-1 || host==null
+                || !(host.endsWith(".douyinpic.com") || host.endsWith(".byteimg.com"))) return null;
+        try {
+            var request = (javax.net.ssl.HttpsURLConnection) uri.toURL().openConnection();
+            request.setInstanceFollowRedirects(false);
+            request.setConnectTimeout(2500);
+            request.setReadTimeout(3500);
+            try {
+                if (request.getResponseCode()!=200) return null;
+                try (var body=request.getInputStream()) {
+                    return Picture.read(request.getContentType(),body,1024*1024);
+                }
+            } finally { request.disconnect(); }
+        } catch (java.io.IOException unavailable) {
+            return null;
+        }
+    }
     public Picture sticker(Connection account,ChannelMapper.Thread thread,String id) { return null; }
 }

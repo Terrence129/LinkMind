@@ -1,6 +1,6 @@
 export type App = {id: string; name: string; description: string; provider: string; endpoint: string};
 export type Catalog = {apps: App[]; warning?: string};
-type Tool = {name: string; description: string; readOnly: boolean; inputSchema: object};
+type Tool = {name: string; description: string; readOnly: boolean; destructive?: boolean; inputSchema: object};
 export type Auth = 'NONE' | 'TOKEN' | 'OAUTH';
 export type Connection = {
     id: string; name: string; account: string; endpoint: string; auth: Auth; kind: 'MCP' | 'OPENAPI';

@@ -9,6 +9,7 @@ import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -37,7 +38,7 @@ public interface ConversationMapper {
     void markNativeSteer(UUID turnId, int call, Long through);
     boolean hasPendingNativeSteer(@Param("turnId") UUID turnId);
     boolean needsSteerReceipt(UUID turnId, long after, long through);
-    void appendReasoning(UUID turnId, int call, String block, String text);
+    boolean appendReasoning(UUID turnId, long cutoff, int call, String block, String text);
     int settleReasoning(UUID turnId, int call, String outcome);
     Message moveQueuedMessage(UUID id, UUID turnId, long sequence);
 
@@ -55,12 +56,13 @@ public interface ConversationMapper {
 
     void cancelUnfinishedCalls(UUID turnId, String reason);
 
+    boolean hasQueuedTurns();
     boolean tryLockAdmission();
     Optional<UUID> lockNextQueuedConversation(Set<String> owners, int capacity);
 
     Optional<ClaimedTurn> claimNextTurn(UUID conversationId, UUID worker, int seconds);
 
-    Optional<Snapshot> renewWorker(UUID turnId, UUID worker, int seconds);
+    Optional<Long> renewWorker(UUID turnId, UUID worker, int seconds);
     void releaseWorker(UUID turnId, UUID worker);
     void clearOrphan(@Param("turnId") UUID turnId);
     Optional<Orphan> lockOrphan(@Param("owners") Set<String> owners);
@@ -75,31 +77,18 @@ public interface ConversationMapper {
     List<SettingsRow> readSettings(String owner, String provider, String model);
     void writeSettings(String owner, String provider, String model, String settings);
     void deleteSettings(String owner, String provider, String model);
-    void recordCallInput(UUID turnId, int step, String ids, String sourceIds, UUID summary, Integer tokens);
-    void recordUsage(UUID turnId, int step, String usage);
+    void recordAccounting(UUID turnId, int step, java.math.BigDecimal cost, String usage, String failure);
     void finishOpenCall(UUID turnId, int step, String reason, String usage);
-    @org.apache.ibatis.annotations.Update("""
-            UPDATE conversation_model_call SET decision_number=#{decision},retry_of=#{prior},retry_delay_ms=#{delay}
-            WHERE turn_id=#{turn} AND sequence=#{number}
-            """)
-    void recordAttempt(UUID turn,int number,int decision,Integer prior,Integer delay);
-
-    @org.apache.ibatis.annotations.Update("""
-            UPDATE conversation_model_call SET failure_detail=CAST(#{detail} AS jsonb)
-            WHERE turn_id=#{turn} AND sequence=#{number}
-            """)
-    void recordFailure(UUID turn,int number,String detail);
 
     List<String> searchActivity(String owner, UUID conversationId, UUID turnId, long cutoff, long version,
                                 String query, int offset, int limit);
 
     List<UUID> recoveryCandidates(@Param("turn") UUID turn);
 
-    List<UUID> recoverySources(@Param("turn") UUID turn);
+    List<ToolRow> recoveryTools(@Param("turn") UUID turn);
 
-    List<UUID> recoverableReads(@Param("turn") UUID turn);
+    Optional<UUID> originalWrite(UUID turn, ToolRow row);
 
-    void recordCost(UUID turnId, int step, java.math.BigDecimal cost);
     List<SummaryRow> listSummaries(UUID conversationId, long cutoff);
     void insertSummary(@Param("row") SummaryRow row);
     record SettingsRow(String provider, String settings) {}
@@ -135,10 +124,10 @@ public interface ConversationMapper {
 
     List<Message> listModelContext(UUID conversationId, UUID turnId, long cutoff);
 
-    int nextCallSequence(@Param("turnId") UUID turnId);
-
-    void insertModelCall(UUID turnId, int sequence, String purpose, long cutoff, String messageIds,
-                         UUID assistantId, String toolDefinitions, String toolResultIds);
+    record ModelCall(UUID turnId, String purpose, long cutoff, String messageIds,
+                     UUID assistantId, String toolDefinitions, String toolResultIds, String sourceIds,
+                     UUID summary, Integer tokens, int decision, Integer prior, Integer delay) {}
+    int insertModelCall(ModelCall call);
 
     void markCallAccepted(UUID turnId, int step);
 
@@ -147,7 +136,7 @@ public interface ConversationMapper {
     @org.apache.ibatis.annotations.Select("SELECT EXISTS(SELECT FROM conversation_message WHERE id=#{id} AND text='')")
     boolean replyEmpty(UUID id);
 
-    void appendMessageText(UUID id, String text);
+    boolean appendMessageText(UUID turnId, long cutoff, UUID id, String text);
 
     void finishCall(UUID turnId, int step, String reason, String usage);
 
@@ -167,7 +156,8 @@ public interface ConversationMapper {
 
     boolean hasPriorEffect(UUID conversationId, ToolRow row);
 
-    List<UUID> listInterruptedTurns(@Param("conversationId") UUID conversationId);
+    @org.apache.ibatis.annotations.MapKey("id")
+    Map<UUID, Turn.Ending> listInterruptedTurns(@Param("conversationId") UUID conversationId);
 
     boolean ownsToolResult(UUID conversationId, UUID operationId);
 
@@ -175,11 +165,14 @@ public interface ConversationMapper {
 
     List<UUID> listRequiredToolResults(@Param("turnId") UUID turnId);
 
-    void insertTool(@Param("row") ToolRow row);
+    @org.apache.ibatis.annotations.MapKey("id")
+    Map<String, Turn.Proposal> existingProposals(UUID turnId, List<Turn.Proposal> proposals);
 
-    void dispatchTool(@Param("operationId") UUID operationId);
+    void insertTools(List<ToolRow> rows);
 
-    void settleTool(UUID operationId, String state, String reason, String receipt);
+    Optional<ToolRow> dispatchTool(@Param("operationId") UUID operationId);
+
+    Optional<ToolRow> settleTool(UUID operationId, String state, String reason, String receipt);
 
     void insertTurn(UUID id, UUID conversationId, String entry, long sequence, String provider, String model,
                     String configuration, WebSearch webSearch);
@@ -191,19 +184,21 @@ public interface ConversationMapper {
     Message insertMessage(UUID id, UUID conversationId, UUID turnId, long sequence, String role, UUID clientId,
                           String text);
 
-    boolean isRunning(@Param("turnId") UUID turnId);
+    Optional<Long> runningSteerThrough(@Param("turnId") UUID turnId);
+
+    default boolean isRunning(UUID turnId) {
+        return runningSteerThrough(turnId).isPresent();
+    }
 
     void endTurn(UUID turnId, String state, String reason, int seconds);
 
-    long nextEventSequence(UUID turnId, int seconds);
-
-    void insertEvent(UUID turnId, long sequence, String kind, String payload);
+    void insertEvent(UUID turnId, int seconds, String kind, String payload);
 
     record EventRow(long sequence, String kind, String payload) {}
     record ExistingMessage(UUID messageId, UUID turnId, String text, String provider, String model,
                            UUID requiredToolResult, String deliveryFingerprint) {}
     record QueueItem(@com.fasterxml.jackson.annotation.JsonIgnore UUID conversationId, UUID messageId, UUID turnId, long position, long version, String text, String provider, String model, String reasoningEffort) {}
-    record ClaimedTurn(UUID id, String provider, String model, String configuration, String owner, UUID resumedFrom, WebSearch webSearch) {}
+    record ClaimedTurn(UUID id, String provider, String model, String configuration, String owner, UUID resumedFrom, WebSearch webSearch, String entry) {}
     record ToolAccess(boolean allowed, long version) {}
     record ToolRow(UUID conversationId, UUID operationId, UUID turnId, int step, int batchIndex, String callId, String tool,
                    Integer definitionVersion, long accessVersion, String argumentHash,

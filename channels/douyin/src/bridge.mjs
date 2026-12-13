@@ -1,9 +1,9 @@
+import {ContactDirectory,eligible,restoreFriend} from './directory.mjs'
 import {accountId, envelope, receipt, threadId} from './content.mjs'
+import {Profiles,label} from './profiles.mjs'
 
-const label = contact => (contact.name || contact.remark || contact.nickname ||
-  (contact.groupId ? '群聊 ' + contact.groupId : '好友 ' + contact.uid)).replaceAll('\0','').slice(0,160)
-const eligible = c => threadId(c.threadId) && accountId(c.conversationShortId) &&
-  (c.groupId ? c.isParticipant !== false : accountId(c.uid) && !c.blocked)
+// Same wire format as ChannelInbox.linkCode. Exclude codes from both preview and unread IDs.
+const pairingCode = m => /^LinkMind-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(m.text.trim())
 
 export class Bridge {
   state = 'STARTING'
@@ -18,8 +18,11 @@ export class Bridge {
     this.client = client
     this.account = client.createAccount(restore ? {accountId: expected} : {login:{method:'qr'}})
     const a = this.account
+    let challenge
     const fail = () => {
-      if (this.state!=='ACCOUNT_MISMATCH') this.state = 'LOGIN_REQUIRED'
+      challenge = null
+      if (this.state==='VERIFY') this.state = 'VERIFY_FAILED'
+      else if (!['ACCOUNT_MISMATCH','VERIFY_FAILED'].includes(this.state)) this.state = 'LOGIN_REQUIRED'
       this.qr = null
     }
     client.on('system.login.qrcode', ({account, qrcodeBase64}) => {
@@ -28,10 +31,25 @@ export class Bridge {
       this.qr = qrcodeBase64
       account.continueLogin().catch(fail)
     })
-    client.on('system.login.verification', () => { this.state = 'VERIFY'; this.qr = null })
+    client.on('system.login.verification', async ({verification}) => {
+      if (challenge === verification) return
+      challenge = verification
+      this.state = 'VERIFY'
+      this.qr = null
+      try {
+        // The SDK owns the loopback page and its short-lived challenge token.
+        await verification.open()
+        if (challenge !== verification || this.state !== 'VERIFY') return
+        challenge = null
+        this.state = this.readyAccount() ? 'ONLINE' : 'AUTHENTICATING'
+      } catch {
+        if (challenge === verification && this.state === 'VERIFY') fail()
+      }
+    })
     client.on('system.offline', fail)
     client.on('system.reconnecting', () => { this.gap = true; this.state = 'RECONNECTING' })
     client.on('system.online', ({account}) => {
+      challenge = null
       this.qr = null
       if (account !== a || !accountId(a.uid) || !accountId(a.imUid) ||
           (expected && a.uid !== expected) || (this.uid && (a.uid !== this.uid || a.imUid !== this.imUid))) {
@@ -39,6 +57,9 @@ export class Bridge {
         void client.logout().catch(fail)
         return
       }
+      this.historyPages = new Map()
+      this.directory = new ContactDirectory(a)
+      this.profiles = new Profiles(a)
       this.uid = a.uid
       this.imUid = a.imUid
       this.journal ??= openJournal(this.uid)
@@ -46,7 +67,7 @@ export class Bridge {
     })
     client.on('message', event => {
       if (!this.ready() || event.account !== a || !this.revision || !['private','group'].includes(event.chatType)) return
-      const c = event.chatType === 'group' ? event.group : event.friend
+      const c = event.chatType === 'group' ? event.group : event.friend && restoreFriend(a,event.friend,event)
       if (!c || !eligible(c) || (event.chatType === 'group') !== Boolean(c.groupId)) return
       const m = envelope(a, c, {msgId:event.serverMessageId, threadId:event.threadId,
         senderUid:event.senderUid, content:event.rawContent, status:event.status,
@@ -86,13 +107,17 @@ export class Bridge {
     this.journal.append(0,{op:'change', thread, id:accountId(id)})
   }
 
-  ready() {
+  readyAccount() {
     const a = this.account
-    return this.state === 'ONLINE' && a.state === 'online' && this.uid === a.uid && this.imUid === a.imUid
+    return Boolean(this.uid) && a.state === 'online' && this.uid === a.uid && this.imUid === a.imUid
+  }
+
+  ready() {
+    return this.state === 'ONLINE' && this.readyAccount()
   }
 
   contacts() {
-    return [...this.account.fl.values(), ...this.account.gl.values()].filter(eligible)
+    return this.directory.contacts()
   }
 
   contact(thread) {
@@ -100,7 +125,16 @@ export class Bridge {
   }
 
   snapshot(c, count=500) {
-    return c.getCachedHistory(count).map(row => envelope(this.account,c,row)).filter(Boolean)
+    return this.normalize(c,c.getCachedHistory(count))
+  }
+
+  normalize(c, rows) {
+    return rows.map(row => {
+      const message = envelope(this.account,c,row)
+      const name = message && c.memberList?.get(message.sender)?.nickname
+      if (typeof name === 'string' && !name.includes('\0')) message.senderName = name.slice(0,80)
+      return message
+    }).filter(Boolean)
   }
 
   // Never open a conversation as a side effect of an owner read.
@@ -113,11 +147,55 @@ export class Bridge {
       anchor:anchor ? rows.find(m => m.id === anchor) : null}
   }
 
+  // Only the owner archive operation calls this. Use the inbox query directly:
+  // opening a conversation or importing its history would change local state.
+  async history({thread,before,anchor}) {
+    const c = this.contact(thread)
+    if (!c?.groupId || c.groupId !== thread || c.isParticipant !== true) throw Error('Unavailable group')
+    const short = c.conversationShortId
+    const pages = this.historyPages
+    const page = anchor ? pages.get(thread+'/'+anchor) : before
+    const local = () => ({...this.page(c,before,anchor),source:'fallback'})
+    if (page && accountId(page)) return local()
+    const cursor = page?.startsWith('platform:') ? accountId(page.slice('platform:'.length)) : ''
+    if (page && !cursor) throw Error('Invalid cursor')
+    const im = this.account.im
+    let result
+    try {
+      result = await im.getMessages({threadId:thread,conversationShortId:short,conversationType:2,
+        inboxType:c.inboxType ?? 0,count:50,direction:'older',cursor:cursor || undefined})
+    } catch { /* Network failures can only fall back on the initial page. */ }
+    const current = this.contact(thread)
+    if (!this.ready() || pages !== this.historyPages || this.account.im !== im ||
+        current?.groupId !== thread || current.isParticipant !== true || current.conversationShortId !== short)
+      throw Error('Group changed')
+    if (result?.statusCode !== 0 || !Array.isArray(result.messages)) {
+      if (cursor) throw Error('Platform page unavailable')
+      return local()
+    }
+    const messages = this.normalize(current,result.messages.filter(row => {
+      if (row.threadId !== thread || (row.conversationType != null && row.conversationType !== 2) ||
+          (row.conversationShortId && row.conversationShortId !== short) || !accountId(row.msgId)) return false
+      const cached = current.getCachedMessage?.(row.msgId)
+      return !cached?.deleted && cached?.status !== 1
+    })).filter(m => !m.incomplete && !pairingCode(m)).sort((a,b)=>b.createdAt.localeCompare(a.createdAt))
+    // Long-message details re-read their original page. Retain only keys, never message bodies.
+    for (const m of messages) {
+      const key = thread+'/'+m.id
+      pages.delete(key)
+      pages.set(key,page || '')
+      if (pages.size > 500) pages.delete(pages.keys().next().value)
+    }
+    const next = result.hasMore && accountId(result.cursor)
+    return {source:'platform',messages,partial:true,anchor:anchor ? messages.find(m=>m.id===anchor) : null,
+      nextCursor:next && next !== cursor ? 'platform:'+next : null}
+  }
+
   async verify(request) {
     const c = this.contact(request.thread)
     if (!c || !this.ready()) return false
     const list = c.groupId ? await this.account.getGroupList(true) : await this.account.getFriendList()
-    const verified = list.find(t => t.threadId===c.threadId && eligible(t))
+    const verified = list.find(t => t.threadId===c.threadId && (c.groupId ? eligible(t) : restoreFriend(this.account,t)))
     if (!verified || !this.ready() || (c.groupId ? verified.groupId!==c.groupId || verified.isParticipant!==true : verified.uid!==c.uid)) return false
     const s = request.source
     if (!s) return true
@@ -129,6 +207,7 @@ export class Bridge {
 
   async handle(r) {
     if (r.op === 'status') return {state:this.state, uid:this.uid, imUid:this.imUid, qr:this.qr,
+      nickname:this.account.nickname?.slice(0,80),
       gap:this.gap, restricted:this.restricted, lastReceived:this.lastReceived}
     if (!this.uid || this.uid!==r.account || this.imUid!==r.identity) throw Error('Wrong account')
     if (r.op === 'receipt') return this.journal.lookup(r.operation, r.thread)
@@ -142,10 +221,27 @@ export class Bridge {
     if (!this.ready()) throw Error('Offline')
     switch (r.op) {
       case 'next': return {event:this.journal.next(r.cursor)}
-      case 'directory': return {peers:this.contacts().map(c => ({thread:c.threadId,
-        title:label(c),kind:c.groupId?'group':'direct',latest:this.snapshot(c,1).at(-1)}))}
-      case 'messages': return this.page(this.contact(r.thread),r.before,r.anchor)
-      case 'verify': return {ok:!this.restricted && await this.verify(r)}
+      case 'directory': {
+        const d = this.directory
+        d.refresh()
+        const peers = this.contacts().map(c=>{
+          const rows = this.snapshot(c).filter(m=>!pairingCode(m))
+          return {thread:c.threadId,title:label(c),kind:c.groupId?'group':'direct',latest:rows.at(-1),
+            faces:this.profiles.directory(c,rows),
+            incoming:rows.filter(m=>!m.outgoing && !m.incomplete).map(m=>m.id)}
+        })
+        return {self:this.profiles.self(),peers,status:d.status(peers.length),group:d.groups.complete,direct:d.friends.complete}
+      }
+      case 'history':
+      case 'messages': {
+        const c = this.contact(r.thread)
+        const page = r.op==='history' ? await this.history(r) : this.page(c,r.before,r.anchor)
+        if (!r.display) return page
+        await this.profiles.display(c,page)
+        if (!this.ready() || this.contact(r.thread)!==c) throw Error('Contact changed')
+        return page
+      }
+      case 'verify': return {ok:!this.restricted && await this.verify(r), restricted:this.restricted}
       case 'send': {
         if (!r.operation || !r.text || !this.revision || this.revision!==r.revision || this.restricted)
           throw Error('Inactive')
@@ -155,7 +251,7 @@ export class Bridge {
           let response
           try { response = await c.sendMsg(r.text) } catch (error) { response = error.response }
           const result = receipt(response)
-          if (result.state==='FAILED' && response?.statusCode===3) this.restricted = true
+          if (result.restricted) this.restricted = true
           return result
         })
       }

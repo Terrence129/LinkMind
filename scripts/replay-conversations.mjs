@@ -115,11 +115,11 @@ function submit(client, chat, data, requestHeaders = headers, origin = web) {
     return client.post(`${origin}/api/conversations/${chat}/turns`, {headers: requestHeaders, data});
 }
 
-async function send(page, text) {
+async function send(page, text, key = 'Enter') {
     await page.getByLabel('消息', {exact: true}).fill(text);
     const receipt = page.waitForResponse(response => response.url().endsWith('/turns')
         && response.request().method() === 'POST');
-    await page.getByRole('button', {name: '发送', exact: true}).click();
+    await page.locator('#message').press(key);
     return json(await receipt, 202);
 }
 
@@ -262,7 +262,8 @@ async function main() {
     await plan(alpha, [{text: 'A 的跟进答复。'}, ...success]);
     const activeA = await send(page, a2);
     await reply(page, 'A 修改中').waitFor();
-    const followA = await send(page, a3);
+    // Exercise implicit append from API clients. The composer now explicitly steers a running turn.
+    const followA = await json(await submit(page.request, a, modelBody(a3)), 202);
     const extraA = modelBody(a4);
     const extraReceipt = await json(await submit(peerPage.request, a, extraA), 202);
     assert.equal(followA.turnId, activeA.turnId);
@@ -314,14 +315,15 @@ async function main() {
     const first = await send(page, q1);
     await reply(page, '队首开始。').waitFor();
     await selectChatModel(page, 'fixture', 'replay-beta');
-    const queuedB = await send(page, q2);
+    const queuedB = await send(page, q2, 'ControlOrMeta+Enter');
     await selectChatModel(page, 'fixture', 'replay-alpha');
-    const queuedC = await send(page, q3);
+    const queuedC = await send(page, q3, 'ControlOrMeta+Enter');
     assert.equal(new Set([first.turnId, queuedB.turnId, queuedC.turnId]).size, 3);
     const qHistory = await history(page.request, q);
     assert.deepEqual(qHistory.turns.map(item => item.state), ['RUNNING', 'QUEUED', 'QUEUED']);
-    await page.locator(`[data-turn-id="${queuedB.turnId}"]`).getByRole('button', {name: '取消排队'}).click();
-    await page.getByText('已取消排队', {exact: true}).waitFor();
+    const queuedRow = page.locator(`[data-queue-message-id="${queuedB.messageId}"]`);
+    await queuedRow.getByRole('button', {name: '撤回'}).click();
+    await queuedRow.waitFor({state: 'detached'});
     assert.equal((await turn(page.request, first.turnId)).turn.state, 'RUNNING');
     await release(qGate);
     await reply(page, '队列 C 已完成。').waitFor();

@@ -125,11 +125,11 @@ public class ChannelTurns {
         return sessions.deliver(new Input(conversation, "EXTERNAL", owner, route.choice(), text, operation), route.effort(), search);
     }
 
-    public void startOwnerRequest(String owner, UUID connection, UUID groupTurn, UUID event, String text) {
+    public UUID startOwnerRequest(String owner, UUID connection, UUID groupTurn, UUID event, String text) {
         var receipt = queueChannel(owner,connection,sessions.main(owner).id(),text,event,true);
         if (channel.bindOrigin(groupTurn,receipt.turnId()) != 1 || channel.decide(event,"OWNER",null)!=1)
             throw new IllegalStateException("Owner request changed while locked");
-        observeChannelTurn(groupTurn);
+        return receipt.turnId();
     }
 
     public void observeChannelTurn(UUID turn) {
@@ -166,6 +166,7 @@ public class ChannelTurns {
         if (notices.internal(work.turnId())) return finishNotice(work,step,connection);
         var origin = channel.originRoute(work.turnId());
         if (origin.isPresent()) {
+            if ("pending".equals(channel.reviewState(work.turnId()).orElse(null))) return true;
             if (connection == null || !guard.callInputsCurrent(work,step)) {
                 journal.endTurn(work.turnId(),"CANCELLED","EXTERNAL_ACCESS_CHANGED");
                 return false;
@@ -207,23 +208,17 @@ public class ChannelTurns {
             journal.endTurn(work.turnId(), "CANCELLED", "MATERIAL_UNAVAILABLE");
             return false;
         }
-        // A possible continuation requires an explicit delivery decision. Never
-        // interpret raw model text as a control signal or publish it to the group.
-        if (inbound.get().requiresDecision()) {
-            channel.decide(inbound.get().id(), "IGNORE", null);
-            journal.endTurn(work.turnId(), "FAILED", "EXTERNAL_REPLY_INVALID");
-            return false;
-        }
         String text = mapper.listReplies(work.turnId()).stream()
                 .filter(reply -> reply.id().equals(step.assistant().id()))
                 .map(Message::text).findFirst().orElse("").strip();
-        if (text.isEmpty()) return true;
-        if (!Session.validText(text, inbound.get().ownerTurn() ? 20000 : 2000)) {
+        int limit = inbound.get().ownerTurn() ? 20000 : 2000;
+        if (!Session.validText(text, limit)) {
+            if (!inbound.get().ownerTurn()) channel.decide(inbound.get().id(), "FAILURE", null);
             journal.endTurn(work.turnId(), "FAILED", "EXTERNAL_REPLY_INVALID");
             return false;
         }
         channel.decide(inbound.get().id(), "REPLY",
-                tools.format(connection.application()).render(text,inbound.get().ownerTurn() ? 20000 : 2000));
+                tools.format(connection.application()).render(text,limit));
         return true;
     }
 }

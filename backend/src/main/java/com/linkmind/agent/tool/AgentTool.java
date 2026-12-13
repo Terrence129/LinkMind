@@ -16,7 +16,19 @@ import java.util.function.Supplier;
 
 /** A provider binds the actual definition to its execution policy and handler for one request. */
 public record AgentTool(Definition definition, Policy policy, Handler handler, Group group,
-                        java.util.function.Predicate<JsonNode> parallelRead) {
+                        java.util.function.Predicate<JsonNode> parallelRead, ReadPolicy readPolicy) {
+    public AgentTool(Definition definition, Policy policy, Handler handler, Group group,
+                     java.util.function.Predicate<JsonNode> parallelRead) {
+        this(definition, policy, handler, group, parallelRead, null);
+    }
+
+    /** Only stable reads opt in. Polling and mutable reads remain repeatable. */
+    public record ReadPolicy(int maxUses, int stalledBatches, Function<JsonNode, List<String>> evidence) {}
+
+    public static AgentTool boundedRead(Definition definition, Handler handler, ReadPolicy limits) {
+        return new AgentTool(definition, Policy.PARALLEL, handler, null, null, limits);
+    }
+
     public AgentTool(Definition definition, Policy policy, Handler handler, Group group) {
         this(definition,policy,handler,group,null);
     }
@@ -39,11 +51,11 @@ public record AgentTool(Definition definition, Policy policy, Handler handler, G
     }
     public enum Completion { CONTINUE, DIRECT, CLOSED }
     public enum Policy {
-        READ, PRIVATE_READ, PARALLEL, WRITE, ALONE, CLOSE, DIRECT, SUMMARY;
+        READ, PRIVATE_READ, PARALLEL, WRITE, ALONE, GATE, CLOSE, DIRECT, SUMMARY;
 
         public boolean read() { return this == READ || this == PRIVATE_READ || parallel() || this == DIRECT; }
         boolean parallel() { return this == PARALLEL || this == SUMMARY; }
-        boolean exclusive() { return this == PRIVATE_READ || this == ALONE || completion() != Completion.CONTINUE; }
+        boolean exclusive() { return this == PRIVATE_READ || this == ALONE || this == GATE || completion() != Completion.CONTINUE; }
         public Completion completion() {
             return this == DIRECT ? Completion.DIRECT : this == CLOSE ? Completion.CLOSED : Completion.CONTINUE;
         }

@@ -64,6 +64,7 @@ class ConnectorOAuthTest {
         String verifier;
         Runnable afterSend;
         String authorization;
+        String scopes = "tasks.read\",\"tasks.write";
         String challenge = "Bearer resource_metadata=\"https://tools.example/meta\", scope=\"tasks.read\"";
 
         Provider() { super(""); }
@@ -76,8 +77,8 @@ class ConnectorOAuthTest {
                 case "https://tools.example/meta":
                     return ok("""
                             {"resource":"https://tools.example/mcp","authorization_servers":["https://login.example/users"],
-                             "scopes_supported":["tasks.read","tasks.write"]}
-                            """);
+                             "scopes_supported":["%s"]}
+                            """.formatted(scopes));
                 case "https://login.example/users/.well-known/openid-configuration":
                 case "https://login.example/.well-known/oauth-authorization-server/users":
                     return ok("""
@@ -156,7 +157,7 @@ class ConnectorOAuthTest {
         var oauth=client("");
         var query=fields(URI.create(oauth.start("a",URL,REF)).getRawQuery());
         String state=query.get("state");
-        assertEquals("tasks.read",query.get("scope"));
+        assertEquals("tasks.read tasks.write",query.get("scope"));
         assertEquals(URL,query.get("resource"));
         assertEquals(REDIRECT,query.get("redirect_uri"));
         assertEquals("S256",query.get("code_challenge_method"));
@@ -191,7 +192,7 @@ class ConnectorOAuthTest {
         var query=fields(URI.create(client("").start("a",URL,REF)).getRawQuery());
         assertEquals("offline",query.get("access_type"));
         assertEquals("consent",query.get("prompt"));
-        assertEquals("tasks.read",query.get("scope"));
+        assertEquals("tasks.read tasks.write",query.get("scope"));
         store.revoke("a",REF);
         options=options.replace(ISSUER,ISSUER+"/other");
         assertFalse(client("").start("b",URL,"other").contains("access_type"));
@@ -266,21 +267,27 @@ class ConnectorOAuthTest {
         assertEquals(2,http.exchanges);
     }
 
-    @Test void advertisedScopesAreNeverRequestedByDefault() {
+    @Test void requestsResourceScopesWithoutAChallengeScope() {
         http.challenge="Bearer resource_metadata=\"https://tools.example/meta\"";
         var request=fields(URI.create(client("").start("a",URL,REF)).getRawQuery());
-        assertFalse(request.containsKey("scope"));
+        assertEquals("tasks.read tasks.write",request.get("scope"));
+    }
+
+    @Test void malformedResourceScopeCannotInsertAnotherPermission() {
+        http.scopes="tasks.read another";
+        assertThrows(IllegalArgumentException.class,()->client("").start("a",URL,REF));
+        assertEquals(0,http.registrations);
     }
 
     @Test void ignoresScopeFromUnrelatedAuthenticationScheme() {
         http.challenge="Basic realm=\"private\", scope=\"all\"";
         var request=fields(URI.create(client("").start("a",URL,REF)).getRawQuery());
-        assertFalse(request.containsKey("scope"));
+        assertEquals("tasks.read tasks.write",request.get("scope"));
     }
 
     @Test void doesNotBorrowScopeFromTrailingBasicChallenge() {
         http.challenge="Bearer realm=\"private\", Basic scope=\"all\"";
-        assertFalse(fields(URI.create(client("").start("a",URL,REF)).getRawQuery()).containsKey("scope"));
+        assertEquals("tasks.read tasks.write",fields(URI.create(client("").start("a",URL,REF)).getRawQuery()).get("scope"));
     }
 
     @Test void missingRequiredIssuerNeverSendsCode() {

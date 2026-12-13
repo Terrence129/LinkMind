@@ -61,6 +61,7 @@ class ChannelConcurrencyDatabaseTest {
             for (int i=0;i<TurnQueue.CAPACITY;i++) chat("busy",true);
             chat("busy",false);
             var next=chat("waiting",false);
+            assertTrue(turns.hasQueuedTurns());
             assertTrue(turns.lockNextQueuedConversation(owners,TurnQueue.CAPACITY).isEmpty());
             db.update("""
                     UPDATE conversation_turn SET worker_until=now()-interval '1 second'
@@ -77,7 +78,8 @@ class ChannelConcurrencyDatabaseTest {
             var conversation=chat("busy",true);
             var turn=db.queryForObject("SELECT id FROM conversation_turn WHERE conversation_id=?",UUID.class,conversation);
             var worker=db.queryForObject("SELECT worker_id FROM conversation_turn WHERE id=?",UUID.class,turn);
-            assertTrue(turns.renewWorker(turn,worker,10).isPresent());
+            turns.markSteer(turn, 7);
+            assertEquals(7L, turns.renewWorker(turn,worker,10).orElseThrow());
             transaction.executeWithoutResult(peer -> assertFalse(turns.tryLockAdmission()));
             // Transaction time still predates expiry. A delayed heartbeat must use the actual time.
             db.update("UPDATE conversation_turn SET worker_until=clock_timestamp() WHERE id=?",turn);

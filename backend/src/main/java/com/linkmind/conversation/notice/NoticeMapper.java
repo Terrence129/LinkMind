@@ -1,5 +1,6 @@
 package com.linkmind.conversation.notice;
 
+import com.linkmind.channel.DeliveryReceipt;
 import org.apache.ibatis.annotations.*;
 
 import java.util.List;
@@ -64,11 +65,24 @@ public interface NoticeMapper {
     @Select("SELECT EXISTS(SELECT FROM notice_attempt WHERE turn_id=#{turn})")
     boolean internal(UUID turn);
 
+    // Only the initial input of a live, verified group mention can authorize a direct text send.
+    String DIRECT_INPUT = """
+            AND m.role='user'
+            AND NOT EXISTS(SELECT FROM delegated_work_message d WHERE d.id=m.client_message_id)
+            AND NOT EXISTS(SELECT FROM channel_event e WHERE e.private_turn_id=m.turn_id)
+            AND (NOT EXISTS(SELECT FROM channel_owner_origin o WHERE o.turn_id=m.turn_id)
+                OR EXISTS(SELECT FROM channel_owner_origin o
+                    JOIN channel_owner_request r ON r.id=o.event_id
+                    JOIN channel_event e ON e.id=r.id
+                    WHERE o.turn_id=m.turn_id AND o.initial AND o.event_id=m.client_message_id
+                      AND e.trigger_kind='MENTION' AND NOT e.review_only))
+            """;
+
     @Select("""
-            SELECT EXISTS (SELECT FROM conversation_message m WHERE m.id=#{origin} AND m.role='user'
-                AND NOT EXISTS (SELECT FROM delegated_work_message d WHERE d.id=m.client_message_id))
-            """)
-    boolean personalInput(UUID origin);
+            SELECT EXISTS(SELECT FROM conversation_message m
+              WHERE m.turn_id=#{turn} AND (CAST(#{origin} AS uuid) IS NULL OR m.id=#{origin})
+            """ + DIRECT_INPUT + ")")
+    boolean directInput(UUID turn, UUID origin);
 
     @Insert("""
             INSERT INTO conversation_notice(id,owner_id,main_id,source_turn,source_message,work_id,watch_id,
@@ -150,10 +164,9 @@ public interface NoticeMapper {
               WHERE n.id=#{id} AND n.version=#{version} AND n.state='REVIEW' AND c.enabled AND c.direct_send
                 AND n.grant_version=c.version AND n.work_id IS NULL AND n.composition->>'auto'='true'
                 AND n.composition->>'kind' IN ('TEXT','FORWARD','COMBINE','FAVORITE') AND n.mode IN ('SEND','EXACT')
-                AND NOT EXISTS(SELECT FROM channel_event e WHERE e.private_turn_id=n.source_turn)
-                AND NOT EXISTS(SELECT FROM channel_owner_origin o WHERE o.turn_id=n.source_turn)
-                AND NOT EXISTS(SELECT FROM delegated_work_message d WHERE d.id=m.client_message_id))
-            """)
+                AND (n.composition->>'kind'='TEXT' OR NOT EXISTS(
+                    SELECT FROM channel_owner_origin o WHERE o.turn_id=n.source_turn))
+            """ + DIRECT_INPUT + ")")
     boolean automatic(UUID id,long version);
 
     @Update("""
@@ -177,16 +190,16 @@ public interface NoticeMapper {
     int claim(UUID id, long version,String payload);
 
     @Update("""
-            UPDATE conversation_notice SET state=CASE WHEN #{state}='DISPATCHED'
-              AND (composition->>'voiceCheckUntil')::timestamptz<=now() THEN 'UNKNOWN' ELSE #{state} END,
-              checked_at=now(),send_id=coalesce(send_id,#{send}),
-              server_id=coalesce(#{server},server_id),version=version+1,
-              composition=CASE WHEN CAST(#{evidence} AS jsonb) IS NULL THEN composition
-                 ELSE jsonb_set(composition,'{evidence}',CAST(#{evidence} AS jsonb)) END
+            UPDATE conversation_notice SET state=CASE WHEN #{result.state}='DISPATCHED'
+              AND (composition->>'voiceCheckUntil')::timestamptz<=now() THEN 'UNKNOWN' ELSE #{result.state} END,
+              checked_at=now(),send_id=coalesce(send_id,#{result.sendId}),
+              server_id=coalesce(#{result.serverId},server_id),version=version+1,
+              composition=CASE WHEN CAST(#{result.evidence} AS jsonb) IS NULL THEN composition
+                 ELSE jsonb_set(composition,'{evidence}',CAST(#{result.evidence} AS jsonb)) END
             WHERE id=#{id} AND state IN ('DISPATCHED','UNKNOWN')
-              AND (send_id IS NULL OR CAST(#{send} AS text) IS NULL OR send_id=#{send})
+              AND (send_id IS NULL OR CAST(#{result.sendId} AS text) IS NULL OR send_id=#{result.sendId})
             """)
-    void receipt(UUID id, String state, String send, String server,String evidence);
+    void receipt(UUID id, DeliveryReceipt result);
 
     @Update("""
             UPDATE conversation_notice n SET state='FAILED',version=version+1
@@ -195,13 +208,20 @@ public interface NoticeMapper {
             """)
     void recover(String owner);
 
+    String RETURNABLE = """
+            (state IS DISTINCT FROM returned_state AND (
+                (work_id IS NOT NULL AND state IN ('ACCEPTED','FAILED','UNKNOWN','CANCELLED','DRAFT','ASSESS','SKIPPED'))
+                OR (work_id IS NULL AND composition->>'reportToOrigin'='true'
+                    AND state IN ('ACCEPTED','FAILED','UNKNOWN','CANCELLED','SKIPPED'))))
+            """;
+
     @Select("""
-            SELECT n.id,n.owner_id FROM conversation_notice n WHERE n.owner_id=#{owner} AND n.work_id IS NOT NULL
-              AND n.state IN ('ACCEPTED','FAILED','UNKNOWN','CANCELLED','DRAFT','ASSESS','SKIPPED')
-              AND n.state IS DISTINCT FROM n.returned_state ORDER BY created_at LIMIT 12
-            """)
+            SELECT id,owner_id,work_id,state,(SELECT label FROM channel_connection WHERE id=n.connection_id) AS label,
+                composition->'evidence'->>'detail' AS detail
+            FROM conversation_notice n WHERE owner_id=#{owner} AND
+            """ + RETURNABLE + " ORDER BY n.created_at LIMIT 12")
     List<Pending> pending(String owner);
-    record Pending(UUID id, String ownerId) {}
+    record Pending(UUID id, String ownerId, UUID workId, String state, String label, String detail) {}
 
     @Update("UPDATE conversation_notice SET returned_state=state WHERE id=#{id} AND state=#{state} AND returned_state IS DISTINCT FROM state")
     int returned(UUID id, String state);

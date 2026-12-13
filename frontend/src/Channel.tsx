@@ -39,8 +39,10 @@ function deliveryStatus(item: ChannelRecord) {
     if (item.decision === 'OWNER' && item.sendState) return '回复原群 · ' + (receipts[item.sendState] ?? '等待核对');
     if (item.sendState) return receipts[item.sendState] ?? '等待核对';
     if (item.decision === 'OBSERVE') return '仅记录来件';
+    if (item.decision === 'ACK') return '本条不回复，可继续接话';
     if (item.decision === 'IGNORE') return item.turnState === 'FAILED' ? '未获得有效回复决定，未发送' : '已略过';
-    if (item.turnState === 'QUEUED' || item.turnState === 'RUNNING') return '正在处理';
+    if (item.turnState === 'QUEUED') return '排队中';
+    if (item.turnState === 'RUNNING') return '正在处理';
     if (item.turnState === 'CANCELLED') return '已取消';
     if (item.turnState === 'FAILED' || item.turnState === 'INTERRUPTED') return '处理未完成';
     return '未生成发送动作';

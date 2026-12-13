@@ -19,6 +19,7 @@ import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -105,15 +106,31 @@ public class WorkInbox {
     }
 
     @Transactional
-    public void returnNotice(String owner, UUID id) {
-        var n = notices.find(owner,id).orElseThrow();
-        var item = lockOwnedWork(owner,n.workId());
-        if (notices.returned(id,n.state())!=1 || item.isEmpty() || item.get().closed()) return;
+    public void returnNotice(NoticeMapper.Pending n) {
+        var owner=n.ownerId();
+        var id=n.id();
+        if (n.workId()==null) {
+            String result = switch (n.state()) {
+                case "ACCEPTED" -> "平台已接受，未确认对方实收。";
+                case "FAILED" -> "发送失败，没有自动重发。";
+                case "UNKNOWN" -> "发送结果待核对，请勿重复发送。";
+                case "CANCELLED", "SKIPPED" -> "已停止，未发送。";
+                default -> null;
+            };
+            if (result!=null && notices.returned(id,n.state())==1) {
+                String detail=n.detail()==null ? "" : n.detail()+"。";
+                channel.queueDeliveryReport(id,n.label()+"消息 · "+result+detail);
+            }
+            return;
+        }
+        var notice=notices.find(owner,id).orElseThrow();
+        var item = lockOwnedWork(owner,notice.workId());
+        if (notices.returned(id,notice.state())!=1 || item.isEmpty() || item.get().closed()) return;
         var worker = item.get();
-        var receipt = json.createObjectNode().put("noticeId",id.toString()).put("state",n.state());
-        if (channel.watch(n.target(),worker.id()).filter(s -> s.workId().equals(worker.id()) && s.replyScope()!=null).isPresent())
-            receipt.put("result",n.output()).put("serverId",n.serverId());
-        receive(worker,owner,"notice",id+"-"+n.state(),json.writeValueAsString(receipt),
+        var receipt = json.createObjectNode().put("noticeId",id.toString()).put("state",notice.state());
+        if (channel.watch(notice.target(),worker.id()).filter(s -> s.workId().equals(worker.id()) && s.replyScope()!=null).isPresent())
+            receipt.put("result",notice.output()).put("serverId",notice.serverId());
+        receive(worker,owner,"notice",id+"-"+notice.state(),json.writeValueAsString(receipt),
                 worker.question()==null && !worker.state().equals("PAUSED"));
     }
 
@@ -166,29 +183,47 @@ public class WorkInbox {
         if (items.isEmpty()) return List.of();
         var workers = items.stream().map(WorkAccess.Item::workerId).toList();
         var scansByWork = scans.progressByWork(workers);
-        var tools = byWork(mapper.listTools(workers), ConversationMapper.ToolRow::conversationId);
+        var tools = mapper.listTools(workers);
         var reasoning = byWork(mapper.listReasoning(workers, null), Turn.ReasoningPart::conversationId);
         var queues = byWork(mapper.listQueue(workers), ConversationMapper.QueueItem::conversationId);
         var deliveries = byWork(works.deliveries(items), WorkView.Delivery::workId);
         var activity = byWork(works.activity(items), WorkView.Activity::workId);
         var inputs = byWork(works.inputStatuses(items), WorkView.InputStatus::workId);
         var sources = byWork(channel.watchSources(items.stream().map(WorkAccess.Item::id).toList()), ChannelMapper.WatchSource::workId);
+        var questions = items.stream().filter(item -> item.question() != null)
+                .collect(Collectors.toMap(WorkAccess.Item::id, WorkAccess.Item::lastTurnId));
+        var events = byWork(questions.isEmpty() ? List.of() : channel.watchEvents(questions), ChannelMapper.WatchEvent::workId);
+        var recurring = items.stream().filter(WorkAccess.Item::recurring).toList();
+        Map<UUID, WorkSchedule.Last> runs = recurring.isEmpty() ? Map.of() : works.lastRuns(recurring);
+
+        var readers = scansByWork.isEmpty() ? null : json.writeValueAsString(items.stream()
+                .filter(item -> scansByWork.containsKey(item.id())).map(WorkAccess.Item::workerId).toList());
+        Set<UUID> staleWorkers = readers == null ? Set.of() : scans.invalidWorkers(readers);
+        Set<UUID> reviews = readers == null ? Set.of() : works.pendingReviews(readers);
+        var receipts = receiptsByWorker(tools, staleWorkers, forModel);
         return items.stream().map(item -> {
             var id = item.id();
             var worker = item.workerId();
+            boolean stale = staleWorkers.contains(worker);
             var p = scansByWork.get(id);
             var reading = p == null ? null : new WorkView.Reading(p.fromTime(), p.untilTime(), p.batches(), p.messages(),
-                    p.finished(), p.partial(), scans.current(worker), works.awaitingReview(worker));
-            boolean stale = reading != null && !reading.current();
-            var progress = history.toolProgress(stale ? List.of() : tools.apply(worker).stream()
-                    .filter(tool -> !workTools.contains(tool.tool())).toList());
-            var receipts = forModel ? history.checkedTools(progress) : history.projectTools(progress, false);
+                    p.finished(), p.partial(), !stale, reviews.contains(worker));
             return new WorkView(id, item.title(), item.state(), item.version(), stale ? null : item.question(), item.eventKey(),
-                    item.turnState(), item.reason(), item.activeTurnId(), stale ? List.of() : deliveries.apply(id), receipts,
+                    item.turnState(), item.reason(), item.activeTurnId(), stale ? List.of() : deliveries.apply(id), receipts.apply(worker),
                     stale ? List.of() : activity.apply(id), inputs.apply(id), item.closed() ? List.of() : queues.apply(worker),
                     item.provider(), item.model(), item.reasoningEffort(), stale ? List.of() : reasoning.apply(worker),
-                    sources.apply(id), item.question() == null ? List.of() : channel.watchEvents(id, item.lastTurnId()),
-                    item.wakeAt(), reading, item.schedule().map(s -> s.view(item, works.lastRun(id))).orElse(null));
+                    sources.apply(id), events.apply(id), item.wakeAt(), reading,
+                    item.schedule().map(s -> s.view(item, runs.get(id))).orElse(null));
         }).toList();
+    }
+
+    private Function<UUID, List<Turn.ToolProgress>> receiptsByWorker(
+            List<ConversationMapper.ToolRow> tools, Set<UUID> stale, boolean forModel) {
+        var visible = tools.stream().filter(t -> !stale.contains(t.conversationId()) && !workTools.contains(t.tool())).toList();
+        var progress = history.toolProgress(visible);
+        var receipts = forModel ? history.checkedTools(progress) : history.projectTools(progress, false);
+        var workers = visible.stream().collect(Collectors.toMap(ConversationMapper.ToolRow::operationId,
+                ConversationMapper.ToolRow::conversationId));
+        return byWork(receipts, receipt -> workers.get(receipt.operationId()));
     }
 }

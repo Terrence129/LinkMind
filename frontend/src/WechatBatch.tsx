@@ -113,7 +113,7 @@ export function WechatBatch({status, grants, directory, disabled, error, apply}:
                 {setting('naturalReplies', '允许自然接话', grants.receiveReplies
                     ? '助手发言后，模型会读取后续普通文字消息，判断是否在追问。' : '需先开启「接待新消息」。', grants.receiveReplies)}
                 {setting('ownerRequests', '本人 @ 助手时直接在群内回复', status.ownerSubject
-                    ? '可使用已授权的个人工具，邮件等私人内容也可能发到群里，所有群成员可见。' : '需先在好友私聊中完成本人配对。', !!status.ownerSubject)}
+                    ? '同时开启自然接话后，交谈中本人无需重复 @ 也能使用个人工具。邮件等私人内容可能发到群里，所有群成员可见。' : '需先在好友私聊中完成本人配对。', !!status.ownerSubject)}
                 {setting('observeAll', '让关注事项接收普通群消息', '只允许已关注这些群的事项观察，回复仍需另行授权。')}
             </>}
             <label className="settings-row">

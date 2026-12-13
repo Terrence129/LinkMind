@@ -15,7 +15,7 @@ import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -39,7 +39,7 @@ class ToolDispatcherTest {
         var snapshot = new ToolRegistry(List.of(s -> List.of(tool))).snapshot(scope);
         var audience = new ConversationContext.Snapshot(scope, List.of(), PersonalContext.EMPTY, snapshot);
         return new Step(1, 1, 1, List.of(), null, Turn.Inputs.EMPTY, snapshot.definitions(), 1, List.of(),
-                Set.of(), Set.of(), List.of(), audience);
+                Map.of(), Map.of(), List.of(), audience);
     }
 
     private ToolCallParser.ParsedCall call(String id, String tool) {
@@ -89,6 +89,26 @@ class ToolDispatcherTest {
         assertFalse(step.definitions().getFirst().parameters().has("additionalProperties"));
         assertEquals("TOOL_NOT_DECLARED", dispatch(step, call("a", name)).results().getFirst().reason());
         assertEquals(0, writes.get());
+    }
+
+    @Test void readReservationsFollowProposalOrderAcrossParallelWaves() {
+        var limits = new AgentTool.ReadPolicy(3, 2, data -> List.of(data.toString()));
+        var step = declare(AgentTool.boundedRead(definition, this::write, limits));
+        var calls = java.util.stream.IntStream.range(0, 100).mapToObj(i ->
+                new ToolCallParser.ParsedCall(new Proposal("call-" + i, name, "key-" + (i / 2)),
+                        json.createObjectNode().put("n", i / 2))).toList();
+        var budget = new ExecutionBudget(turn);
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var results = dispatcher.dispatch(turn, step, calls, budget, pool).results();
+            assertEquals(100, results.size());
+            assertEquals("DUPLICATE_READ", results.get(1).reason());
+            assertEquals("TOOL_READ_LIMIT", results.getLast().reason());
+            assertEquals(List.of(0, 1, 2), results.stream().filter(r -> r.receipt() != null)
+                    .map(r -> r.receipt().get("n").asInt()).toList());
+            assertEquals("TOOL_READ_LIMIT", dispatcher.dispatch(turn, step, List.of(call("next", name)),
+                    budget, pool).results().getFirst().reason());
+            assertEquals(3, writes.get());
+        }
     }
 
     @Test void adjacentCallsOnlyAreGroupedAndAnUnknownCallNeverFallsThrough() {

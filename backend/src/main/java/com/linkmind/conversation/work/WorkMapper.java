@@ -1,15 +1,18 @@
 package com.linkmind.conversation.work;
 
 import com.linkmind.connector.ConnectorMapper;
+import com.linkmind.conversation.notice.NoticeMapper;
 import com.linkmind.conversation.session.Session;
 import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Insert;
+import org.apache.ibatis.annotations.MapKey;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -37,6 +40,13 @@ interface WorkMapper extends WorkAccess {
     @Options(timeout=5)
     @Select("SELECT EXISTS(SELECT FROM connector_operation o WHERE conversation_id=#{worker} AND " + ConnectorMapper.PENDING + ")")
     boolean awaitingReview(UUID worker);
+
+    @Options(timeout=5)
+    @Select("""
+            SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{workers} AS jsonb)) requested
+            WHERE EXISTS(SELECT FROM connector_operation o WHERE o.conversation_id=requested.value::uuid
+            """ + " AND " + ConnectorMapper.PENDING + ")")
+    Set<UUID> pendingReviews(String workers);
 
     @Select("SELECT entry FROM conversation WHERE id = #{id}")
     String entry(UUID id);
@@ -249,8 +259,8 @@ interface WorkMapper extends WorkAccess {
             """ + DUE_ALARM + " UNION ALL SELECT m.owner_id " + DUE_SCHEDULE + """
             UNION ALL SELECT owner_id FROM conversation_notice
               WHERE state IN ('REVIEW','QUESTION','RUNNING','READY')
-                 OR (work_id IS NOT NULL AND state IS DISTINCT FROM returned_state
-                     AND state IN ('ACCEPTED','FAILED','UNKNOWN','CANCELLED','DRAFT','ASSESS','SKIPPED'))
+                 OR
+            """ + NoticeMapper.RETURNABLE + """
             ) jobs WHERE owner_id IN
             <foreach collection="owners" item="owner" open="(" separator="," close=")">#{owner}</foreach>
             </script>
@@ -274,18 +284,21 @@ interface WorkMapper extends WorkAccess {
             """)
     void addSchedule(UUID work, WorkSchedule rule, OffsetDateTime next);
 
-    @Select("""
+    @MapKey("workId")
+    @Select(DETAILS + """
             SELECT r.scheduled_for, r.recorded_at,
                 CASE WHEN t.state='COMPLETED' THEN coalesce((
                     SELECT CASE WHEN d.kind='QUESTION' THEN 'ASKED' ELSE d.kind END
                     FROM conversation_tool_call c JOIN delegated_work_message d ON d.id=c.operation_id
                     WHERE c.turn_id=t.id AND d.work_id=r.work_id ORDER BY d.version DESC LIMIT 1
                 ),'QUIET') ELSE coalesce(t.state,r.outcome) END AS status
-            FROM (SELECT * FROM work_schedule_run WHERE work_id=#{work} ORDER BY recorded_at DESC LIMIT 1) r
+            FROM (SELECT * FROM work_schedule_run WHERE work_id=w.id ORDER BY recorded_at DESC LIMIT 1) r
             LEFT JOIN delegated_work_input i ON i.work_id=r.work_id AND i.source='schedule' AND i.source_id=r.id::text
             LEFT JOIN conversation_turn t ON t.id=i.turn_id
+            ) detail
+            </script>
             """)
-    WorkSchedule.Last lastRun(UUID work);
+    Map<UUID, WorkSchedule.Last> lastRuns(List<Item> items);
 
     @Select("SELECT to_regclass('work_schedule') IS NOT NULL")
     boolean scheduleTableInstalled();

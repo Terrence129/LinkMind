@@ -24,10 +24,37 @@ public class RuntimeSettings {
     private final Context context;
     private final Map<Choice, Capacity> configured;
     private final Capacity custom;
+    private final Map<String, Ceiling> ceilings;
+
+    public record ReadLimits(int searches, int stalledBatches) {
+        public ReadLimits {
+            if (searches < 1 || stalledBatches < 1) throw new IllegalArgumentException("Invalid read limits");
+        }
+    }
+
+    public record Ceiling(int steps, int seconds, ReadLimits reads) {
+        Ceiling(Environment env, String prefix) {
+            this(number(env, prefix + ".steps"), number(env, prefix + ".seconds"),
+                    new ReadLimits(number(env, prefix + ".searches"), number(env, "runtime.stalled-batches")));
+            if (steps < 1 || seconds < 1) throw new IllegalArgumentException("Invalid " + prefix);
+        }
+    }
+
+    public Settings bounded(String entry, Settings settings) {
+        if (settings.readLimits() != null) return settings;
+        var ceiling = ceilings.get(entry);
+        return new Settings(settings.url(), settings.idleSeconds(), settings.protocol(), settings.thinking(),
+                Math.min(settings.maxSteps(), ceiling.steps()), Math.min(settings.turnSeconds(), ceiling.seconds()),
+                settings.toolParallelism(), settings.costUsd(), settings.context(), settings.capacity(),
+                settings.reasoningEffort(), settings.reasoningEfforts(), ceiling.reads());
+    }
 
     public RuntimeSettings(ConversationMapper mapper, ObjectMapper json, Environment env) {
         this.mapper = mapper;
         this.json = json;
+        var personal = new Ceiling(env, "runtime.personal");
+        ceilings = Map.of("MAIN", personal, "CHAT", personal, "EXTERNAL", new Ceiling(env, "runtime.external"),
+                "WORKER", new Ceiling(env, "runtime.worker"));
         budget = new Budget(number(env, "runtime.max-steps"), number(env, "runtime.turn-timeout-seconds"),
                 number(env, "model.idle-seconds"), number(env, "runtime.tool-parallelism"),
                 env.getRequiredProperty("linkmind.runtime.cost-usd", BigDecimal.class));
@@ -69,7 +96,7 @@ public class RuntimeSettings {
         }
         Capacity capacity = capacity(choice, route);
         Effective effective = capacity == null ? null : currentContext.effective(capacity);
-        return new View(currentBudget, currentContext, capacity, effective);
+        return new View(currentBudget, currentContext, capacity, effective, ceilings);
     }
 
     public Settings snapshot(String owner, Choice choice, Settings route) {
@@ -84,7 +111,7 @@ public class RuntimeSettings {
         // 入队时冻结预算和窗口参数，稍后修改页面设置只影响新建的轮次。
         return new Settings(route.url(), view.budget().idleSeconds(), route.protocol(), route.thinking(),
                 view.budget().maxSteps(), view.budget().turnSeconds(), view.budget().toolParallelism(),
-                view.budget().costUsd(), view.context(), view.capacity(), route.reasoningEffort(), route.reasoningEfforts());
+                view.budget().costUsd(), view.context(), view.capacity(), route.reasoningEffort(), route.reasoningEfforts(), null);
     }
 
     @Transactional
@@ -236,6 +263,6 @@ public class RuntimeSettings {
     }
 
     public record ConfiguredCapacity(String provider, String model, Capacity capacity) {}
-    public record View(Budget budget, Context context, Capacity capacity, Effective effective) {}
+    public record View(Budget budget, Context context, Capacity capacity, Effective effective, Map<String, Ceiling> ceilings) {}
     public record Update(Budget budget, Context context, Boolean resetBudget, Boolean resetContext) {}
 }

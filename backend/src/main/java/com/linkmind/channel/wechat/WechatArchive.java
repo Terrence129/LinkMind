@@ -9,7 +9,7 @@ import com.linkmind.channel.ChannelEndpoint.Preview;
 import com.linkmind.channel.archive.HistoryWindow;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.archive.ChannelArchive;
-import org.springframework.beans.factory.annotation.Value;
+
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -32,23 +32,17 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
     private final WechatClient client;
     private final WechatAudio audio;
     private final ObjectMapper json;
-    private final String owner;
-    private final String account;
-
-    WechatArchive(WechatClient client, WechatAudio audio, ObjectMapper json, @Value("${linkmind.wechat.owner}") String owner,
-                  @Value("${linkmind.wechat.account}") String account) {
+    WechatArchive(WechatClient client,WechatAudio audio,ObjectMapper json) {
         this.client=client;
         this.audio=audio;
         this.json=json;
-        this.owner=owner;
-        this.account=account;
     }
 
     public String application() { return "wechat"; }
 
     void verify(ChannelMapper.Connection connection) {
-        if (!client.configured() || !connection.ownerId().equals(owner)
-                || (!account.isBlank() && !connection.accountId().equals(account))) throw new IllegalArgumentException();
+        if (!client.configured() || !connection.ownerId().equals(client.owner())
+                || !connection.accountId().equals(client.account())) throw new IllegalArgumentException();
         var status=client.read(connection.accountId(),"");
         if (!field(status,"id").equals(connection.accountId()) || !field(status,"ownUsername").equals(connection.ownUsername())
                 || !status.path("authenticated").asBoolean(false)) throw new IllegalArgumentException();
@@ -133,7 +127,7 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
             incoming = null;
         }
         verify(account);
-        return new ChannelEndpoint.Directory(ownName, result, incoming);
+        return new ChannelEndpoint.Directory(new ChannelEndpoint.Face(ownName, account.ownUsername()), result, incoming);
     }
 
     // One local profile, IDs only. Resume large histories over successive inbox polls.
@@ -278,6 +272,7 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         var actions = new HashSet<String>();
         if (!field(row, "body").isBlank() && type != 47) actions.add("copy");
         if (!usable(row) || !Set.of("incoming", "outgoing").contains(field(row, "direction"))) return actions;
+        if (type==3 || type==49 && app==6) actions.add("attachment");
         boolean text = type == 1 && !field(row, "body").isBlank();
         boolean link = type == 49 && app == 5;
         boolean common = text || link || type == 3 || type == 43 || type == 48;

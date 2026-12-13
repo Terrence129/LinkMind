@@ -1,5 +1,6 @@
 package com.linkmind.channel.douyin;
 
+import com.linkmind.channel.DeliveryReceipt;
 import com.linkmind.channel.ChannelInbox;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.ChannelMapper.Connection;
@@ -11,17 +12,16 @@ import com.linkmind.conversation.notice.NoticeService;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.JsonNodeFactory;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 @Service
 record DouyinDelivery(ChannelMapper mapper, ChannelInbox inbox, NoticeMapper notices,
                       NoticeService instructions, DouyinProcess child, ObjectMapper json) {
-    record Result(String state,String send,String server) {}
-    private static final Result UNKNOWN=new Result("UNKNOWN",null,null);
-
     void run(Connection c) {
         for (var e:mapper.unsettled(c)) {
             if (mapper.checkReply(e.id(),e.sendState())==1) finish(e,submit(c,e.id(),e.destination(),null));
@@ -37,7 +37,7 @@ record DouyinDelivery(ChannelMapper mapper, ChannelInbox inbox, NoticeMapper not
         }
     }
 
-    private void finish(Inbound e,Result r) { mapper.sendState(e.id(),r.state,r.send,r.server); }
+    private void finish(Inbound e,DeliveryReceipt r) { mapper.sendState(e.id(),r.state(),r.sendId(),r.serverId()); }
 
     private void reply(Connection c,Inbound e) {
         String text=e.privateTurnId()==null ? e.decisionText() : mapper.privateReply(e.id()).orElse(null);
@@ -64,8 +64,15 @@ record DouyinDelivery(ChannelMapper mapper, ChannelInbox inbox, NoticeMapper not
             var composition=json.readTree(n.composition());
             if (!c.enabled() || !"TEXT".equals(composition.path("kind").asString("")) ||
                     composition.hasNonNull("replyTo") || !composition.path("mentions").isEmpty() ||
-                    n.output()==null || !verify(c,n.threadId(),null)) {
+                    n.output()==null) {
                 notices.cancel(n.id(),n.version());
+                return;
+            }
+            var verification=verification(c,n.threadId(),null);
+            if (!verification.path("ok").asBoolean(false)) {
+                if (verification.path("restricted").asBoolean(false))
+                    notices.invalid(n.id(),n.version(),"平台先前拒绝发送，本次连接已暂停自动发信");
+                else notices.cancel(n.id(),n.version());
                 return;
             }
             text="EXACT".equals(n.mode())?n.output():ChannelText.PLAIN_TEXT.render(n.output(),2000);
@@ -73,7 +80,7 @@ record DouyinDelivery(ChannelMapper mapper, ChannelInbox inbox, NoticeMapper not
             if (!instructions.claim(c,n,payload)) return;
         }
         var r=submit(c,n.id(),n.threadId(),text);
-        notices.receipt(n.id(),r.state,r.send,r.server,null);
+        notices.receipt(n.id(),r);
     }
 
     private void report(Connection c, WorkNotice n) {
@@ -97,23 +104,27 @@ record DouyinDelivery(ChannelMapper mapper, ChannelInbox inbox, NoticeMapper not
             if (!inbox.claimWorkNotice(c,n.id())) return;
         }
         var r=submit(c,n.id(),n.threadId(),text);
-        mapper.workNoticeState(n.id(),r.state,r.send,r.server);
+        mapper.workNoticeState(n.id(),r.state(),r.sendId(),r.serverId());
     }
 
     private boolean verify(Connection c,String thread,Map<String,String> source) {
-        if (!child.authorised(c.ownerId())) return false;
+        return verification(c,thread,source).path("ok").asBoolean(false);
+    }
+
+    private JsonNode verification(Connection c,String thread,Map<String,String> source) {
+        if (!child.authorised(c.ownerId())) return json.createObjectNode();
         var request=new HashMap<String,Object>();
         request.put("op","verify");
         request.put("account",c.accountId());
         request.put("identity",c.ownUsername());
         request.put("thread",thread);
         if (source!=null) request.put("source",source);
-        return child.call(request).path("ok").asBoolean(false);
+        return child.call(request);
     }
 
     // A null body can only look up the original operation, never submit it again.
-    private Result submit(Connection c,UUID operation,String thread,String text) {
-        if (!child.authorised(c.ownerId())) return UNKNOWN;
+    private DeliveryReceipt submit(Connection c,UUID operation,String thread,String text) {
+        if (!child.authorised(c.ownerId())) return DeliveryReceipt.UNKNOWN;
         var request=new HashMap<String,Object>();
         request.put("op",text==null?"receipt":"send");
         request.put("operation",operation.toString());
@@ -123,19 +134,32 @@ record DouyinDelivery(ChannelMapper mapper, ChannelInbox inbox, NoticeMapper not
         request.put("revision",c.version());
         if (text!=null) request.put("text",text);
         try { return result(child.call(request),operation,c.accountId(),thread); }
-        catch (RuntimeException interrupted) { return UNKNOWN; }
+        catch (RuntimeException interrupted) { return DeliveryReceipt.UNKNOWN; }
     }
 
-    static Result result(JsonNode response, UUID operation, String account, String thread) {
+    static DeliveryReceipt result(JsonNode response, UUID operation, String account, String thread) {
         if (!account.equals(response.path("account").asString("")) || !thread.equals(response.path("thread").asString(""))
-                || !operation.toString().equals(response.path("operation").asString(""))) return UNKNOWN;
+                || !operation.toString().equals(response.path("operation").asString(""))) return DeliveryReceipt.UNKNOWN;
         String state=response.path("state").asString("");
         String send=response.path("send").asString("");
         String server=response.path("server").asString("");
-        if (send.isBlank() || send.length()>128) return UNKNOWN;
-        if ("FAILED".equals(state)) return new Result("FAILED",send,null);
+        if (send.isBlank() || send.length()>128) return DeliveryReceipt.UNKNOWN;
+        // Never persist the raw platform response, which can contain user data.
+        var codes=JsonNodeFactory.instance.objectNode();
+        for (String key : List.of("statusCode","checkCode")) {
+            var code=response.path(key);
+            if (code.isIntegralNumber() && code.canConvertToInt()) codes.put(key,code.intValue());
+        }
+        if ("FAILED".equals(state)) {
+            if (response.path("restricted").asBoolean(false)) codes.put("detail","平台拒绝发送，本次连接已暂停自动发信");
+            else if (response.path("contentRejected").asBoolean(false)) codes.put("detail","消息未通过平台内容检查");
+        } else if (response.path("pendingReview").asBoolean(false)) {
+            codes.put("detail","消息可能仍在审核中");
+        }
+        String evidence=codes.isEmpty() ? null : codes.toString();
+        if ("FAILED".equals(state)) return new DeliveryReceipt("FAILED",send,null,evidence);
         if ("ACCEPTED".equals(state) && server.matches("[1-9][0-9]{0,39}") &&
-                !response.path("pendingReview").asBoolean(false)) return new Result("ACCEPTED",send,server);
-        return new Result("UNKNOWN",send,null);
+                !response.path("pendingReview").asBoolean(false)) return new DeliveryReceipt("ACCEPTED",send,server,evidence);
+        return new DeliveryReceipt("UNKNOWN",send,null,evidence);
     }
 }

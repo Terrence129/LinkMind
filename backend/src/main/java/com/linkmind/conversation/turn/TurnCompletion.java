@@ -21,6 +21,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -55,11 +56,12 @@ public class TurnCompletion {
         boolean external = "EXTERNAL".equals(works.entry(work.conversationId()));
         var connection = external || ownerChannel ? channel.lockTurn(work.owner(),work.turnId()) : Optional.<ChannelMapper.Connection>empty();
         journal.lock(work.conversationId());
-        if (!mapper.isRunning(work.turnId())) {
+        var cursor = mapper.runningSteerThrough(work.turnId());
+        if (cursor.isEmpty()) {
             return StepFinish.STOP;
         }
         if (mapper.hasPendingNativeSteer(work.turnId())) reason = "MODEL_STEER_UNCERTAIN";
-        else if (journal.steerThrough(work.turnId()) > step.cutoff()) reason = "STEERED";
+        else if (cursor.get() > step.cutoff()) reason = "STEERED";
         mapper.finishCall(work.turnId(), step.number(), reason, usage == null ? null : json.writeValueAsString(usage));
         if ("STEERED".equals(reason)) return StepFinish.STEERED;
         if (!"STOP".equals(reason)) {
@@ -91,32 +93,33 @@ public class TurnCompletion {
     @Transactional
     public ProposalAdmission saveProposals(Turn work, Step step, Result result, List<Proposal> proposals) {
         journal.lock(work.conversationId());
-        if (!mapper.isRunning(work.turnId())) {
+        var cursor = mapper.runningSteerThrough(work.turnId());
+        if (cursor.isEmpty()) {
             return ProposalAdmission.STOP;
         }
-        if (journal.steerThrough(work.turnId()) > step.cutoff()) {
+        if (cursor.get() > step.cutoff()) {
             mapper.finishCall(work.turnId(), step.number(), "STEERED", journal.usage(result));
             return ProposalAdmission.STEERED;
         }
+        var previous = proposals.isEmpty() ? Map.<String, Proposal>of() : mapper.existingProposals(work.turnId(), proposals);
         var ids = new HashSet<String>();
         var pending = new java.util.ArrayList<ToolRow>();
         for (int index = 0; index < proposals.size(); index++) {
             var proposal = proposals.get(index);
-            var existing = mapper.findTool(work.turnId(), proposal.id());
-            if (!ids.add(proposal.id()) || existing.filter(row -> !row.tool().equals(proposal.name())
-                    || !row.argumentHash().equals(proposal.fingerprint())).isPresent()) {
+            var existing = previous.get(proposal.id());
+            if (!ids.add(proposal.id()) || existing != null && !existing.equals(proposal)) {
                 mapper.finishCall(work.turnId(), step.number(), "TOOL_CALL_CONFLICT", journal.usage(result));
                 journal.endTurn(work.turnId(), "FAILED", "TOOL_CALL_CONFLICT");
                 return ProposalAdmission.STOP;
             }
-            if (existing.isPresent()) continue;
+            if (existing != null) continue;
             Integer version = step.definitions().stream().filter(d -> d.name().equals(proposal.name()))
                     .map(Definition::version).findFirst().orElse(null);
             pending.add(new ToolRow(work.conversationId(), UUID.randomUUID(), work.turnId(), step.number(), index, proposal.id(),
                     proposal.name(), version, step.accessVersion(), proposal.fingerprint(), "PROPOSED", null, null));
         }
         mapper.finishCall(work.turnId(), step.number(), result.reason(), journal.usage(result));
-        pending.forEach(mapper::insertTool);
+        if (!pending.isEmpty()) mapper.insertTools(pending);
         return ProposalAdmission.ADMITTED;
     }
 }

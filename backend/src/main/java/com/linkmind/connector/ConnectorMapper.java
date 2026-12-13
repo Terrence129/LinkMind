@@ -132,6 +132,43 @@ public interface ConnectorMapper {
     String CURRENT = "(SELECT true FROM connector_current_operation cur WHERE cur.id=o.id AND cur.source_turn=o.source_turn LIMIT 1) IS TRUE";
     String PENDING = "state='PENDING' AND " + CURRENT;
 
+    @Select("""
+            SELECT EXISTS (SELECT FROM connector_operation WHERE review_turn=#{turn}
+              AND connection_id=#{connection} AND revision=#{revision}
+              AND ((state='RETURNED' AND #{read}) OR (state='CANCELLED' AND payload::jsonb->>'id'=#{key})))
+            """)
+    boolean continuationAllowed(UUID turn,UUID connection,long revision,String key,boolean read);
+
+    @Select("SELECT EXISTS (SELECT FROM connector_operation WHERE review_turn=#{turn} AND state='PENDING' AND review_version=changed_at)")
+    boolean hasReview(UUID turn);
+
+    @Update("UPDATE connector_operation SET review_turn=NULL,review_version=NULL WHERE review_turn=#{turn} AND state='PENDING'")
+    void ignoreReview(UUID turn);
+
+    String REPLY = """
+            AND o.review_turn=#{reply} AND o.review_version=o.changed_at AND o.kind='CALL'
+            AND EXISTS (SELECT FROM channel_owner_entry e JOIN conversation_turn t ON t.id=e.turn_id
+                WHERE e.turn_id=#{reply} AND e.allowed AND t.state='RUNNING' AND t.conversation_id=o.conversation_id)
+            AND NOT EXISTS (SELECT FROM conversation_tool_call WHERE turn_id=#{reply}
+                AND tool='connector_decide' AND state='SUCCEEDED')
+            AND channel_reply_memory_current(#{reply})
+            """;
+
+    @Select(OPS+" AND "+PENDING+" "+REPLY+" ORDER BY created_at,id")
+    List<Operation> reviews(String owner,UUID reply);
+
+    @Select("SELECT EXISTS (SELECT FROM connector_operation o WHERE id=#{id} AND state='PENDING' "+REPLY+")")
+    boolean replyCurrent(UUID id,UUID reply);
+
+    @Select("""
+            SELECT NOT EXISTS (SELECT FROM connector_operation o JOIN conversation_turn t ON t.id=o.review_turn
+                WHERE o.id=#{id} AND t.state<>'COMPLETED')
+            """)
+    boolean webReviewAllowed(UUID id);
+
+    @Update("UPDATE channel_owner_origin SET review_action=#{action} WHERE turn_id=#{reply} AND initial AND review_action IS NULL")
+    void reviewAction(UUID reply,String action);
+
     @Options(timeout=5)
     @Select("SELECT count(*) FROM connector_operation o WHERE owner_id=#{owner} AND " + PENDING)
     long pendingCount(String owner);
@@ -144,20 +181,32 @@ public interface ConnectorMapper {
             """)
     List<Operation> pending(String owner, UUID conversation);
 
+    @Select("""
+            SELECT EXISTS (SELECT FROM conversation_turn t JOIN conversation_message m ON m.turn_id=t.id
+              WHERE t.id=#{turn} AND t.entry IN ('MAIN','CHAT') AND t.resumed_from IS NULL
+                AND m.role='user' AND m.sequence<=#{cutoff}
+                AND NOT EXISTS (SELECT FROM conversation_message later WHERE later.conversation_id=t.conversation_id
+                    AND later.role='user' AND later.sequence>m.sequence)
+                AND NOT EXISTS (SELECT FROM connector_operation WHERE review_turn=t.id)
+                AND NOT EXISTS (SELECT FROM connector_operation WHERE receipt_turn=t.id)
+                AND NOT EXISTS (SELECT FROM channel_owner_entry WHERE turn_id=t.id AND NOT allowed))
+            """)
+    boolean ownerInstruction(UUID turn,long cutoff);
+
     @Select(OPS+"""
             AND connection_id=#{connection} AND revision=#{revision}
             AND (conversation_id=#{conversation} OR (kind='CALL' AND CAST(#{payload} AS jsonb)->>'readOnly'='false'))
-            AND kind=#{kind} AND (state IN ('ACTIVE','RETRYING','DISPATCHED','UNKNOWN') OR
+            AND kind=#{kind} AND (state IN ('ACTIVE','RETRYING','AUTOMATIC','DISPATCHED','UNKNOWN') OR
                 (""" + PENDING + """
                 ) OR
-                (state='RETURNED' AND source_turn IN (
+                (state='RETURNED' AND (review_turn=#{turn} OR source_turn IN (
                     WITH RECURSIVE chain AS (
                         SELECT id,resumed_from FROM conversation_turn WHERE id=#{turn}
                         UNION
                         SELECT t.id,t.resumed_from FROM conversation_turn t JOIN chain p ON p.resumed_from=t.id
                         WHERE t.conversation_id=#{conversation}
                     ) SELECT id FROM chain
-                )))
+                ))))
             AND payload::jsonb->>'id'=CAST(#{payload} AS jsonb)->>'id'
             AND payload::jsonb->'arguments'=CAST(#{payload} AS jsonb)->'arguments'
             ORDER BY created_at DESC LIMIT 1

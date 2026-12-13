@@ -44,7 +44,7 @@ record WorkWakeups(ConversationSchema schema, AccountAccess access, WorkMapper w
                 else if ("REVIEW".equals(n.state()) && notices.automatic(n.id(),n.version()))
                     attempt(() -> instructions.activate(owner,n));
             }
-            for (var result : notices.pending(owner)) attempt(() -> inbox.returnNotice(owner,result.id()));
+            for (var result : notices.pending(owner)) attempt(() -> inbox.returnNotice(result));
         }
     }
 

@@ -1,3 +1,4 @@
+import type {ComposerPreferences} from './followUp';
 import {Brand, Splash} from './Brand';
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {CSSProperties, KeyboardEvent, PointerEvent} from 'react';
@@ -84,6 +85,13 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     const [showConversations, setShowConversations] = useState(() => preference('conversations-folded') !== 'true');
     const [showSearch, setShowSearch] = useState(false);
     const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
+    const [composerPreferences, setComposerPreferences] = useState<ComposerPreferences>(() => {
+        const enter = preference('enter');
+        return {
+            followUp: preference('followUp') === 'QUEUE' ? 'QUEUE' : 'STEER',
+            enter: enter === 'always' || enter === 'multiline' ? enter : 'enter',
+        };
+    });
     const [appearance, setAppearance] = useState<Appearance>(() => {
         const theme = preference('theme'), font = preference('font'), size = Number(preference('size'));
         return {
@@ -427,7 +435,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
             </div>}
             {!current && chatting && !conversationError && !modelError && <div className="workspace-loading" role="status">正在打开工作区…</div>}
             {current && <PollingEnabled value={chatting}><div className="workspace-chat" hidden={!chatting}>
-                <Chat key={current} assistant={assistant} releaseIntro={chatting && !mobileSidebar ? releases.intro : null}
+                <Chat key={current} composerPreferences={composerPreferences} assistant={assistant} releaseIntro={chatting && !mobileSidebar ? releases.intro : null}
                     releasePrompt={main?.id === current ? releasePrompt : undefined} clearPrompt={() => setReleasePrompt(undefined)} conversationId={current} owner={owner} models={models}
                     onActivity={() => {setRevision(value => value + 1); attention.refresh();}}
                     navigate={navigate} focusMessage={focusMessage} focusRevision={focusRevision}
@@ -459,7 +467,11 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                 {title: '打开设置', detail: '通用设置', run: () => setSettingsSection('general')},
             ]}
             conversations={main ? [{...main, title: assistant.profile?.displayName || main.title}, ...conversations] : conversations}/>
-        <SettingsDialog session={session} assistant={assistant} section={settingsSection} models={models} choice={activeModel?.choice ?? choices[current ?? ''] ?? models[0]}
+        <SettingsDialog composerPreferences={composerPreferences} onComposerChange={value => {
+            setComposerPreferences(value);
+            remember('followUp', value.followUp);
+            remember('enter', value.enter);
+        }} session={session} assistant={assistant} section={settingsSection} models={models} choice={activeModel?.choice ?? choices[current ?? ''] ?? models[0]}
             onSelectModel={activeModel?.locked || !current ? undefined : selectModel} onClose={() => setSettingsSection(null)}
             appearance={appearance} onAppearanceChange={setAppearance}/>
     </div>;

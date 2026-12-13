@@ -101,7 +101,7 @@ public class ConversationHistory {
         var row=mapper.listTurnTools(turnId).stream().filter(t->t.operationId().equals(operation)
                 && MemoryTools.EVIDENCE_READS.contains(t.tool()) && "SUCCEEDED".equals(t.state()))
                 .findFirst().orElseThrow(TurnJournal::notFound);
-        if (!dependencies.currentOperations(turn.conversationId(),json.writeValueAsString(List.of(operation)))) {
+        if (!dependencies.staleOperations(turn.conversationId(),json.writeValueAsString(List.of(operation))).isEmpty()) {
             throw new ResponseStatusException(HttpStatus.GONE,"这次查询的出处已失效");
         }
         var receipt=json.readTree(row.receipt());

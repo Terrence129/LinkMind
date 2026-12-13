@@ -3,6 +3,7 @@ package com.linkmind.conversation.turn;
 import com.linkmind.agent.tool.AgentTool.Outcome;
 import com.linkmind.conversation.ConversationMapper.ToolRow;
 import com.linkmind.conversation.ConversationMapper;
+import com.linkmind.conversation.RuntimeSettings;
 import com.linkmind.conversation.session.Session;
 import com.linkmind.conversation.turn.Turn.Snapshot;
 import com.linkmind.conversation.turn.Turn.ToolProgress;
@@ -22,7 +23,7 @@ import java.util.UUID;
 
 @Service
 public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.linkmind.channel.ChannelMapper channel,
-                          @Value("${linkmind.events.replay-seconds}") int replaySeconds) {
+                          RuntimeSettings runtime, @Value("${linkmind.events.replay-seconds}") int replaySeconds) {
     public TurnJournal {
         if (replaySeconds < 1) throw new IllegalArgumentException("Invalid events.replay-seconds");
     }
@@ -70,9 +71,9 @@ public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.link
         if (!row.state().equals("PROPOSED") && !row.state().equals("DISPATCHED")) {
             return progress(row);
         }
-        mapper.settleTool(row.operationId(), outcome.state(), outcome.reason(),
+        var settled = mapper.settleTool(row.operationId(), outcome.state(), outcome.reason(),
                 outcome.receipt() == null ? null : json.writeValueAsString(outcome.receipt()));
-        ToolProgress progress = progress(mapper.findTool(row.turnId(), row.callId()).orElseThrow());
+        ToolProgress progress = progress(settled.or(() -> mapper.findTool(row.turnId(), row.callId())).orElseThrow());
         appendEvent(row.turnId(), "tool", progress);
         return progress;
     }
@@ -97,7 +98,7 @@ public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.link
     public UUID createTurn(UUID session, String entry, long sequence, Choice choice, Settings settings, Turn.WebSearch webSearch) {
         UUID id = UUID.randomUUID();
         mapper.insertTurn(id, session, entry, sequence, choice.provider(), choice.model(),
-                json.writeValueAsString(settings), webSearch);
+                json.writeValueAsString(runtime.bounded(entry, settings)), webSearch);
         return id;
     }
 
@@ -119,8 +120,7 @@ public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.link
     }
 
     public void appendEvent(UUID turnId, String kind, Object payload) {
-        long sequence = mapper.nextEventSequence(turnId, replaySeconds);
-        mapper.insertEvent(turnId, sequence, kind, json.writeValueAsString(payload));
+        mapper.insertEvent(turnId, replaySeconds, kind, json.writeValueAsString(payload));
     }
 
     public static ResponseStatusException notFound() {

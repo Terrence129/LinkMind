@@ -95,10 +95,18 @@ function path(page, suffix) {
 const history = page => page.request.get(path(page, 'messages')).then(body);
 const view = (page, id) => page.request.get(`${web}/api/turns/${id}`).then(body);
 
-async function send(page, text, mode = '发送') {
+async function interruptAndSend(page) {
+    await page.getByRole('button', {name: '更多发送方式'}).click();
+    await page.getByRole('menuitem', {name: '打断后发送'}).click();
+}
+
+async function send(page, text, mode = '发送', key) {
     await page.getByLabel('消息', {exact: true}).fill(text);
+    // The server may already be running while the browser is still displaying QUEUED.
+    if (mode !== '发送') await page.getByRole('button', {name: '更多发送方式'}).waitFor({timeout});
     const sent = page.waitForResponse(response => response.url() === path(page, 'turns') && response.request().method() === 'POST');
-    await page.locator('form.composer').getByRole('button', {name: mode, exact: true}).click();
+    if (mode === '打断后发送') await interruptAndSend(page);
+    else await page.locator('#message').press(key ?? (mode === '排队发送' ? 'ControlOrMeta+Enter' : 'Enter'));
     const response = await sent;
     return {receipt: await body(response, 202), input: response.request().postDataJSON()};
 }
@@ -133,6 +141,47 @@ async function startLong(page, model, marker, gate) {
         return current.turn.state === 'RUNNING' && await prefix.isVisible();
     }, 'Long output must become visible while still running');
     return {...sent.receipt, first, late};
+}
+
+async function composerPreferences(model) {
+    const page = await open(model);
+    const initial = tag(), queued = tag(), correction = tag();
+    try {
+        await page.locator('.settings-entry').click();
+        await page.getByLabel('生成时追加消息').selectOption('QUEUE');
+        await page.getByLabel('发送快捷键').selectOption('multiline');
+        await page.keyboard.press('Escape');
+        await page.reload();
+        await selectChatModel(page, model.provider, model.model);
+        const old = await startLong(page, model, initial, initial);
+        const editor = page.locator('#message');
+        assert(await editor.evaluate(element => element === document.activeElement));
+        assert.match(await page.locator('.composer-keys').innerText(), /Enter 排队发送.*Shift\+Enter 当轮改向/);
+        await editor.fill(queued);
+        await editor.press('Shift+Enter');
+        await editor.press('Enter');
+        assert.equal(await editor.inputValue(), queued + '\n\n');
+        await rules(model, queued, answer(model, queued));
+        const next = await send(page, queued + '\n第二行', '排队发送', 'ControlOrMeta+Enter');
+        assert.equal(next.input.delivery, 'QUEUE');
+        await rules(model, correction, answer(model, correction));
+        const steer = await send(page, correction, '当轮改向', 'ControlOrMeta+Shift+Enter');
+        assert.equal(steer.input.delivery, 'STEER');
+        assert.equal(steer.input.targetTurnId, old.turnId);
+        await state(page, old.turnId, 'COMPLETED');
+        await state(page, next.receipt.turnId, 'COMPLETED');
+        await release(initial);
+        const marker = tag();
+        const stop = await startLong(page, model, marker, marker);
+        await editor.fill('保留草稿');
+        await editor.press('Escape');
+        await state(page, stop.turnId, 'CANCELLED');
+        assert.equal(await editor.inputValue(), '保留草稿');
+        await release(marker);
+        console.log('PASS persisted follow-up preference, multiline shortcut inversion and Escape with draft');
+    } finally {
+        await page.close();
+    }
 }
 
 async function steerAndQueue(model, useMain) {
@@ -221,7 +270,7 @@ async function interrupt(model, useMain = false) {
             first = {input, receipt: await body(response, 202)};
             await route.abort('connectionreset');
         });
-        await page.locator('form.composer').getByRole('button', {name: '打断后发送', exact: true}).click();
+        await interruptAndSend(page);
         await waitFor(() => first, 'Replacement did not commit');
         await page.unroute(pattern);
         assert.equal(first.input.targetTurnId, old.turnId);
@@ -543,6 +592,7 @@ async function thinkingLive(model) {
 }
 
 try {
+    if (!live && !process.env.LINKMIND_REPLAY_CASE) await composerPreferences(models[0]);
     if (process.env.LINKMIND_REPLAY_CASE === 'native-memory') await nativeMemoryRevocation(models[0]);
     if (process.env.LINKMIND_REPLAY_CASE === 'native-thinking') await nativeThinking(models[0]);
     for (const [index, model] of models.entries()) {

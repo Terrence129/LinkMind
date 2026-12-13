@@ -14,6 +14,7 @@ type Context = {
 };
 type View = {
     budget: Budget; context: Context;
+    ceilings?: Record<'MAIN' | 'EXTERNAL' | 'WORKER', {steps: number; seconds: number; reads: {searches: number}}>;
     capacity: {window: number; maxOutput: number; inputPerMillion: number | null; outputPerMillion: number | null} | null;
     effective: {output: number; summaryOutput: number; hardInput: number; trigger: number; retain: number} | null;
 };
@@ -156,6 +157,12 @@ export function RuntimeSettings({choice, section, active}: {choice?: Choice; sec
                             setBudgetDraft(previous => ({...previous, [key]: value}));
                         }}/>
                 </div>
+                {view.ceilings && <p className="settings-note">
+                    实际执行取本人预算和会话上限中较小的值。<br/>
+                    私人对话每轮最多 {view.ceilings.MAIN.steps} 步、{view.ceilings.MAIN.seconds} 秒、{view.ceilings.MAIN.reads.searches} 次搜索。<br/>
+                    外部会话每轮最多 {view.ceilings.EXTERNAL.steps} 步、{view.ceilings.EXTERNAL.seconds} 秒、{view.ceilings.EXTERNAL.reads.searches} 次搜索。<br/>
+                    后台事项每轮最多 {view.ceilings.WORKER.steps} 步、{view.ceilings.WORKER.seconds} 秒。联网仍需授权。
+                </p>}
                 <SettingsActions {...saving} onReset={() => void change(section, {resetBudget: true}, '已恢复部署默认预算。')}
                     resetLabel="恢复部署默认预算"/>
             </fieldset>

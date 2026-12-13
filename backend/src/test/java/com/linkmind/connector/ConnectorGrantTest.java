@@ -56,17 +56,44 @@ class ConnectorGrantTest {
             var setup=new Connections.Setup(null,"App","team","https://example.org/mcp","NONE",null,null,null);
             var failed=service.add("user",setup).connection();
             assertEquals("INVALID",failed.status());
-            var refresh=new Connections.Change(failed.version(),null,null,null,null);
+            var refresh=new Connections.Change(failed.version(),null,null,null,null,null);
             var ready=service.change("user",failed.id(),"refresh",refresh).connection();
             assertEquals("READY",ready.status());
             assertEquals(List.of("read","write"),ready.allowed());
             assertEquals(List.of("read"),ready.automatic());
             assertFalse(rows.get(ready.id()).initialDiscovery());
-            var narrow=new Connections.Change(ready.version(),List.of("read"),List.of(),null,null);
+            var narrow=new Connections.Change(ready.version(),List.of("read"),List.of(),null,null,null);
             service.change("user",ready.id(),"activate",narrow);
             var refreshed=service.change("user",ready.id(),"refresh",refresh).connection();
             assertEquals(List.of("read"),refreshed.allowed());
             assertTrue(refreshed.automatic().isEmpty());
+        } finally { http.close(); }
+    }
+
+    @Test void onlyExplicitReauthorizationCanRestoreAllTools() throws Exception {
+        var http=new ConnectorHttp("");
+        try {
+            var transport=new ConnectorTransport(http,Set.of()) {
+                @Override public List<Tool> discover(String endpoint,String token,String spec) {
+                    var schema=json.createObjectNode().put("type","object");
+                    return List.of(new Tool("update","",schema,false),new Tool("list","",schema,true));
+                }
+            };
+            var tx=new TransactionTemplate() {
+                @Override public <T> T execute(TransactionCallback<T> action) { return action.doInTransaction(null); }
+            };
+            var vault=new ConnectorVault(Base64.getEncoder().encodeToString(new byte[32]),"unused");
+            var service=new Connections(mapper,transport,http,vault,null,null,json,tx);
+            var setup=new Connections.Setup(null,"App","team","https://example.org/mcp","TOKEN","token",null,null);
+            var a=service.add("user",setup).connection();
+            for (Boolean enable:Arrays.asList(null,false,true)) {
+                var change=new Connections.Change(a.version(),null,null,null,"new-token",enable);
+                a=service.change("user",a.id(),"authorize",change).connection();
+                assertEquals(Boolean.TRUE.equals(enable)?"READY":"REVIEW",a.status());
+                assertFalse(rows.get(a.id()).initialDiscovery());
+            }
+            assertEquals(List.of("list","update"),a.allowed());
+            assertEquals(List.of("list"),a.automatic());
         } finally { http.close(); }
     }
 
@@ -117,6 +144,30 @@ class ConnectorGrantTest {
             assertEquals(1,end.path("tools").size());
             assertFalse(end.has("nextOffset"));
         } finally { http.close(); }
+    }
+
+    @Test void searchIncludesGrantedInputSourcesOutsideTheDirectMatches() {
+        var id=UUID.randomUUID();
+        var tools=json.createArrayNode();
+        var allowed=json.createArrayNode();
+        for (int i=0;i<12;i++) {
+            allowed.add("report"+i);
+            tools.addObject().put("name","report"+i).put("description","").put("readOnly",true)
+                    .putObject("inputSchema").put("type","object").putArray("required").add("workspaceRef");
+        }
+        for (String name:List.of("resolve","private","mutate")) {
+            if (!name.equals("private")) allowed.add(name);
+            tools.addObject().put("name",name).put("description","List workspaceRef values")
+                    .put("readOnly",!name.equals("mutate")).putObject("inputSchema").put("type","object");
+        }
+        rows.put(id,new Account(id,"user","App","team","https://example.org/mcp","NONE",null,null,
+                "READY",1,tools.toString(),allowed.toString(),"[]",null,false));
+        var directory=new ConnectorDirectory(connections,new AppCatalog(null,json,""),json,false);
+        var page=directory.search("user","report",0);
+        assertEquals("resolve",page.at("/tools/0/name").asString());
+        assertEquals(10,page.path("tools").size());
+        assertEquals(3,directory.search("user","report",10).path("tools").size());
+        assertTrue(directory.search("user","unrelated",0).path("tools").isEmpty());
     }
 
     @Test void missingAuthorizationShowsRecoveryInsteadOfOfferingTools() {

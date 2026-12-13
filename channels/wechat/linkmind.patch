@@ -1,0 +1,448 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -24,7 +24,7 @@
+ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net"] }
+ axum = "0.8"
+ clap = { version = "4", features = ["derive"] }
+-rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
++rusqlite = { version = "0.44", features = ["bundled-sqlcipher-vendored-openssl", "fallible_uint"] }
+ sha2 = "0.10"
+ uuid = { version = "1", features = ["v4"] }
+ tempfile = "3"
+@@ -35,7 +35,7 @@
+ base64 = "0.22"
+ chrono = { version = "0.4", features = ["serde"] }
+ pinyin = "0.11"
+-quick-xml = "0.38"
++quick-xml = "0.41"
+ zeroize = "1"
+ 
+ # Encrypted-profile fixtures retain production KDF parameters. Optimize their
+--- a/crates/wechat-api/src/lib.rs
++++ b/crates/wechat-api/src/lib.rs
+@@ -26,14 +26,12 @@
+ mod media_tickets;
+ mod moments;
+ mod read_state;
+-mod red_packets;
+ mod routing;
+ #[cfg(test)]
+ mod schema_listing;
+ mod stickers;
+ #[cfg(test)]
+ mod test_accounts;
+-mod transfers;
+ use anyhow::{bail, Context, Result};
+ use axum::{
+     extract::{DefaultBodyLimit, Extension, Path, Query, Request, State},
+@@ -987,8 +985,7 @@
+         .merge(stickers::routes())
+         .merge(favorites::routes())
+         .merge(actions::routes())
+-        .merge(transfers::routes())
+-        .merge(red_packets::routes())
++        // LinkMind does not expose payment routes.
+         .merge(forwards::routes())
+         .merge(groups::routes())
+         .merge(contact_requests::routes())
+--- a/crates/wechat-hub/src/lib.rs
++++ b/crates/wechat-hub/src/lib.rs
+@@ -309,7 +309,19 @@
+ 
+ /// Opens the store and core, binds the listeners and starts the account workers.
+ async fn open(options: &Options, token: &str) -> Result<Opened> {
++    anyhow::ensure!(options.network.is_none() && options.listen.ip().is_loopback(), "local hub only");
+     let store = Arc::new(Store::open(&options.data_dir)?);
++    let accounts = store.accounts()?;
++    anyhow::ensure!(accounts.len() <= 1, "unexpected account count");
++    for account in accounts {
++        let profile = store.root.join("accounts").join(&account.id).join("profile");
++        anyhow::ensure!(account.storage_mode == "managed" && account.profile_path == profile
++            && std::fs::canonicalize(&profile)? == profile, "unexpected profile");
++    }
++    // This private installation has exactly one controller per boot.
++    for grant in store.access_tokens()? {
++        if !grant.revoked { store.revoke_token(&grant.id)?; }
++    }
+     let core = Core::new(store.clone(), options.storage_key_file.as_deref())?;
+     let bound = async {
+         if let Some(key) = &options.profile_format_key {
+--- a/crates/wechat-profile/src/favorites/xml.rs
++++ b/crates/wechat-profile/src/favorites/xml.rs
+@@ -87,7 +87,7 @@
+                 }
+             }
+             Event::Text(e) => {
+-                let raw = e.xml_content().map_err(bad)?;
++                let raw = e.xml_content(quick_xml::XmlVersion::Implicit1_0).map_err(bad)?;
+                 text.push_str(&quick_xml::escape::unescape(&raw).map_err(bad)?);
+             }
+             Event::CData(e) => text.push_str(&e.decode().map_err(bad)?),
+--- a/crates/wechat-profile/src/media.rs
++++ b/crates/wechat-profile/src/media.rs
+@@ -1332,7 +1332,7 @@
+             Ok(Event::Text(e)) => {
+                 let path = stack.join("/");
+                 if let Some(value) = out.leaves.get_mut(&path) {
+-                    let text = e.xml_content().map_err(|_| ProfileError::InvalidMetadata)?;
++                    let text = e.xml_content(quick_xml::XmlVersion::Implicit1_0).map_err(|_| ProfileError::InvalidMetadata)?;
+                     value.push_str(
+                         &quick_xml::escape::unescape(&text)
+                             .map_err(|_| ProfileError::InvalidMetadata)?,
+--- a/crates/wechat-profile/src/owned_reader.rs
++++ b/crates/wechat-profile/src/owned_reader.rs
+@@ -85,17 +85,17 @@
+                 .connections
+                 .insert(entry.relative_path.clone(), pair.clone());
+             for connection in pair {
+-                let connection = connection.lock().map_err(|_| ProfileError::Database)?;
++                let mut connection = connection.lock().map_err(|_| ProfileError::Database)?;
+                 let mode: String = connection.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+                 if !mode.eq_ignore_ascii_case("wal") {
+                     return Err(ProfileError::ParallelSnapshotUnavailable);
+                 }
+                 connection
+-                    .progress_handler(1000, Some(move || std::time::Instant::now() > deadline));
++                    .progress_handler(1000, Some(move || std::time::Instant::now() > deadline))?;
+                 connection.set_limit(
+                     rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+                     reader.snapshot.options.max_blob_bytes as i32,
+-                );
++                )?;
+                 connection.execute_batch("BEGIN DEFERRED")?;
+                 connection.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
+                     r.get::<_, i64>(0)
+@@ -267,18 +267,18 @@
+             }
+             let retained = uncached.is_none();
+             if let Some(cached) = self.databases.get_mut(&relative).or(uncached.as_mut()) {
+-                let connection = cached
++                let mut connection = cached
+                     .connection
+                     .lock()
+                     .map_err(|_| ProfileError::Database)?;
+                 // Idle time must not consume the next query's budget.
+                 let deadline = std::time::Instant::now() + snapshot.options.query_timeout;
+                 connection
+-                    .progress_handler(1000, Some(move || std::time::Instant::now() > deadline));
++                    .progress_handler(1000, Some(move || std::time::Instant::now() > deadline))?;
+                 connection.set_limit(
+                     rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+                     snapshot.options.max_blob_bytes as i32,
+-                );
++                )?;
+                 let schema_version =
+                     connection.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
+                 if schema_version != cached.schema_version {
+--- a/crates/wechat-profile/src/reader.rs
++++ b/crates/wechat-profile/src/reader.rs
+@@ -151,7 +151,7 @@
+ }
+ pub(crate) fn raw(row: &Row<'_>) -> rusqlite::Result<RawFields> {
+     let mut out = BTreeMap::new();
+-    for (i, name) in row.as_ref().column_names().iter().enumerate() {
++    for (i, name) in row.as_ref().column_names().enumerate() {
+         let value = match row.get_ref(i)? {
+             ValueRef::Null => SqlValue::Null,
+             ValueRef::Integer(n) => SqlValue::Integer(n.to_string()),
+@@ -162,7 +162,7 @@
+                 Err(_) => SqlValue::TextBytes(STANDARD.encode(b)),
+             },
+         };
+-        out.insert((*name).into(), value);
++        out.insert(name.into(), value);
+     }
+     Ok(out)
+ }
+--- a/crates/wechat-profile/src/recall_search.rs
++++ b/crates/wechat-profile/src/recall_search.rs
+@@ -276,7 +276,7 @@
+     drop(main);
+     let mut connection = open_write(location, &database, keys, options.allow_plaintext)?;
+     let start = Instant::now();
+-    connection.progress_handler(1000, Some(move || start.elapsed().as_secs() >= 10));
++    connection.progress_handler(1000, Some(move || start.elapsed().as_secs() >= 10))?;
+     let gate = tokenizer::register(&connection)?;
+     let partitions = schema(&connection)?;
+     if partitions.is_empty() {
+--- a/crates/wechat-profile/src/snapshot.rs
++++ b/crates/wechat-profile/src/snapshot.rs
+@@ -104,8 +104,8 @@
+     fn drop(&mut self) {
+         for connections in self.connections.values() {
+             for connection in connections {
+-                if let Ok(connection) = connection.lock() {
+-                    connection.progress_handler(0, None::<fn() -> bool>);
++                if let Ok(mut connection) = connection.lock() {
++                    let _ = connection.progress_handler(0, None::<fn() -> bool>);
+                     let _ = connection.execute_batch("ROLLBACK");
+                 }
+             }
+@@ -130,7 +130,7 @@
+ impl Drop for ReadConnection<'_> {
+     fn drop(&mut self) {
+         if let Self::Owned(connection) = self {
+-            connection.progress_handler(0, None::<fn() -> bool>);
++            let _ = connection.progress_handler(0, None::<fn() -> bool>);
+             let _ = connection.execute_batch("ROLLBACK");
+         }
+     }
+@@ -369,7 +369,7 @@
+             return Err(ProfileError::ResourceLimit);
+         }
+         if let Some(connection) = self.owned.get(rel) {
+-            let connection = match connection.try_lock() {
++            let mut connection = match connection.try_lock() {
+                 Ok(connection) => connection,
+                 Err(TryLockError::WouldBlock) => {
+                     // Some compound readers nest a second query of the same
+@@ -379,7 +379,7 @@
+                 Err(TryLockError::Poisoned(_)) => return Err(ProfileError::Database),
+             };
+             let deadline = std::time::Instant::now() + self.options.query_timeout;
+-            connection.progress_handler(1000, Some(move || std::time::Instant::now() > deadline));
++            connection.progress_handler(1000, Some(move || std::time::Instant::now() > deadline))?;
+             connection.execute_batch("BEGIN DEFERRED")?;
+             return Ok(ReadConnection::Owned(connection));
+         }
+@@ -394,7 +394,7 @@
+             .iter()
+             .find(|d| d.relative_path == rel)
+             .ok_or(ProfileError::InvalidQuery)?;
+-        let c = Connection::open_with_flags(
++        let mut c = Connection::open_with_flags(
+             path,
+             (if read_only {
+                 OpenFlags::SQLITE_OPEN_READ_ONLY
+@@ -433,14 +433,14 @@
+         c.set_limit(
+             rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+             self.options.max_blob_bytes as i32,
+-        );
++        )?;
+         c.set_limit(
+             rusqlite::limits::Limit::SQLITE_LIMIT_SQL_LENGTH,
+             1024 * 1024,
+-        );
+-        c.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
++        )?;
++        c.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+         let deadline = std::time::Instant::now() + self.options.query_timeout;
+-        c.progress_handler(1000, Some(move || std::time::Instant::now() > deadline));
++        c.progress_handler(1000, Some(move || std::time::Instant::now() > deadline))?;
+         Ok(c)
+     }
+ }
+@@ -569,7 +569,7 @@
+             return Err(ProfileError::SourceChanged);
+         }
+     }
+-    let c = Connection::open(&copied)?;
++    let mut c = Connection::open(&copied)?;
+     if c.query_row("PRAGMA cipher_version", [], |r| r.get::<_, String>(0))
+         .ok()
+         .is_none()
+@@ -579,9 +579,9 @@
+     let sql=Zeroizing::new(format!("PRAGMA key='{}'; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF;",pass.replace('\'',"''")));
+     c.execute_batch(&sql)
+         .map_err(|_| ProfileError::InvalidKeysFile)?;
+-    c.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1024 * 1024);
++    c.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1024 * 1024)?;
+     let deadline = std::time::Instant::now() + options.query_timeout;
+-    c.progress_handler(1000, Some(move || std::time::Instant::now() > deadline));
++    c.progress_handler(1000, Some(move || std::time::Instant::now() > deadline))?;
+     let mut s=c.prepare("SELECT DISTINCT session_id FROM wechat_keys WHERE account_dir=?1 ORDER BY session_id LIMIT 3").map_err(|_|ProfileError::InvalidKeysFile)?;
+     let sessions = s
+         .query_map([&location.account], |r| r.get::<_, String>(0))
+--- a/crates/wechat-protocol/Cargo.toml
++++ b/crates/wechat-protocol/Cargo.toml
+@@ -35,22 +35,22 @@
+ serde.workspace = true
+ serde_json.workspace = true
+ tokio = { version = "1", default-features = false, features = ["sync", "macros"] }
+-url = "2"
++url = "2.5.9"
+ aes = { version = "0.8", features = ["zeroize"] }
+ aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
+ cbc = { version = "0.1", default-features = false, features = ["alloc", "block-padding", "zeroize"] }
+ chacha20 = { version = "0.9", default-features = false, features = ["zeroize"] }
+ des = "0.8"
+ digest = "0.10"
+-getrandom = "0.4"
++getrandom = { version = "0.4", features = ["sys_rng"] }
+ hmac = "0.12"
+ md-5 = "0.10"
+-p224 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh"] }
+-p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "pem", "pkcs8"] }
+-pkcs8 = { version = "0.10", default-features = false, features = ["alloc", "pem"] }
++p224 = { version = "=0.14.0-rc.15", default-features = false, features = ["arithmetic", "ecdh"] }
++p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "pem", "pkcs8"] }
++pkcs8 = { version = "0.11", default-features = false, features = ["alloc", "pem"] }
+ poly1305 = { version = "0.8", default-features = false, features = ["zeroize"] }
+ rand_core = { version = "0.6", default-features = false }
+-rsa = { version = "0.9", default-features = false, features = ["pem", "u64_digit"] }
++rsa = { version = "0.10", features = ["pkcs1v15"] }
+ sha2.workspace = true
+ subtle = { version = "2", default-features = false }
+ flate2 = "1"
+--- a/crates/wechat-protocol/src/crypto/pure_rust_backend.rs
++++ b/crates/wechat-protocol/src/crypto/pure_rust_backend.rs
+@@ -23,37 +23,7 @@
+ type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
+ type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
+ 
+-struct OsGetRandom;
+-
+-impl rand_core::RngCore for OsGetRandom {
+-    fn next_u32(&mut self) -> u32 {
+-        let mut buf = [0u8; 4];
+-        self.fill_bytes(&mut buf);
+-        u32::from_le_bytes(buf)
+-    }
+-
+-    fn next_u64(&mut self) -> u64 {
+-        let mut buf = [0u8; 8];
+-        self.fill_bytes(&mut buf);
+-        u64::from_le_bytes(buf)
+-    }
+-
+-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+-        self.try_fill_bytes(dest)
+-            .expect("OS random source unavailable");
+-    }
+-
+-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rand_core::Error> {
+-        getrandom::fill(dest).map_err(|_| {
+-            // Non-zero custom error code reserved for OS RNG failures.
+-            rand_core::Error::from(
+-                std::num::NonZeroU32::new(rand_core::Error::CUSTOM_START).unwrap(),
+-            )
+-        })
+-    }
+-}
+-
+-impl rand_core::CryptoRng for OsGetRandom {}
++use p256::elliptic_curve::Generate;
+ 
+ pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
+     let mut b = [0u8; N];
+@@ -452,9 +422,9 @@
+ }
+ 
+ pub(crate) fn generate_rsa_1024_public_pem() -> Result<Vec<u8>> {
+-    let mut rng = OsGetRandom;
+-    let private = rsa::RsaPrivateKey::new(&mut rng, 1024).map_err(|_| CryptoBackendError)?;
+-    let public = rsa::RsaPublicKey::from(&private);
++    let mut rng = getrandom::SysRng;
++    let private = rsa::PrivateKey::new(&mut rng, 1024).map_err(|_| CryptoBackendError)?;
++    let public = rsa::PublicKey::from(&private);
+     let pem = public
+         .to_public_key_pem(LineEnding::LF)
+         .map_err(|_| CryptoBackendError)?;
+@@ -462,12 +432,12 @@
+ }
+ 
+ pub(crate) fn rsa_pkcs1v15_encrypt(modulus: &[u8], exponent: u32, plain: &[u8]) -> Result<Vec<u8>> {
+-    let key = rsa::RsaPublicKey::new(
+-        rsa::BigUint::from_bytes_be(modulus),
+-        rsa::BigUint::from(exponent),
++    let key = rsa::PublicKey::new(
++        rsa::BoxedUint::from_be_slice_vartime(modulus),
++        rsa::BoxedUint::from(exponent),
+     )
+     .map_err(|_| CryptoBackendError)?;
+-    let mut rng = OsGetRandom;
++    let mut rng = getrandom::SysRng;
+     let encrypted = key
+         .encrypt(&mut rng, rsa::Pkcs1v15Encrypt, plain)
+         .map_err(|_| CryptoBackendError)?;
+@@ -481,10 +451,10 @@
+ 
+ impl Ecdh {
+     pub(crate) fn generate(curve: Curve) -> Result<Self> {
+-        let mut rng = OsGetRandom;
++        let mut rng = getrandom::SysRng;
+         Ok(match curve {
+-            Curve::P224 => Self::P224(p224::SecretKey::random(&mut rng)),
+-            Curve::P256 => Self::P256(p256::SecretKey::random(&mut rng)),
++            Curve::P224 => Self::P224(p224::SecretKey::try_generate_from_rng(&mut rng).map_err(|_| CryptoBackendError)?),
++            Curve::P256 => Self::P256(p256::SecretKey::try_generate_from_rng(&mut rng).map_err(|_| CryptoBackendError)?),
+         })
+     }
+ 
+@@ -509,10 +479,10 @@
+     }
+ 
+     pub(crate) fn public(&self) -> Result<Vec<u8>> {
+-        use p256::elliptic_curve::sec1::ToEncodedPoint;
++        use p256::elliptic_curve::sec1::ToSec1Point;
+         Ok(match self {
+-            Self::P224(key) => key.public_key().to_encoded_point(false).as_bytes().to_vec(),
+-            Self::P256(key) => key.public_key().to_encoded_point(false).as_bytes().to_vec(),
++            Self::P224(key) => key.public_key().to_sec1_point(false).as_bytes().to_vec(),
++            Self::P256(key) => key.public_key().to_sec1_point(false).as_bytes().to_vec(),
+         })
+     }
+ 
+@@ -541,7 +511,7 @@
+     let sig = Signature::from_der(signature).map_err(|_| CryptoBackendError)?;
+     // Accept both low-S and high-S DER ECDSA signatures, matching OpenSSL's
+     // ECDSA_verify behavior against pinned server certificates.
+-    let normalized = sig.normalize_s().unwrap_or(sig);
++    let normalized = sig.normalize_s();
+     key.verify(data, &normalized)
+         .map_err(|_| anyhow::anyhow!("Pinned server signature verification failed"))?;
+     Ok(())
+@@ -555,15 +525,14 @@
+ #[cfg(test)]
+ impl TestP256Signer {
+     pub(crate) fn generate() -> Result<Self> {
+-        let mut rng = OsGetRandom;
++        let mut rng = getrandom::SysRng;
+         Ok(Self {
+-            key: p256::ecdsa::SigningKey::random(&mut rng),
++            key: p256::ecdsa::SigningKey::try_generate_from_rng(&mut rng).map_err(|_| CryptoBackendError)?,
+         })
+     }
+ 
+     pub(crate) fn public_pem(&self) -> Result<String> {
+-        self.key
+-            .verifying_key()
++        p256::PublicKey::from(self.key.verifying_key())
+             .to_public_key_pem(LineEnding::LF)
+             .map_err(|_| CryptoBackendError.into())
+     }
+@@ -1068,7 +1037,7 @@
+         use rsa::traits::PublicKeyParts;
+         let pem = String::from_utf8(generate_rsa_1024_public_pem().unwrap()).unwrap();
+         assert!(pem.starts_with("-----BEGIN PUBLIC KEY-----\n"));
+-        let key = rsa::RsaPublicKey::from_public_key_pem(&pem).unwrap();
++        let key = rsa::PublicKey::from_public_key_pem(&pem).unwrap();
+         assert_eq!(key.size() * 8, 1024);
+     }
+ }
+--- a/crates/wechat-store/src/lib.rs
++++ b/crates/wechat-store/src/lib.rs
+@@ -426,7 +426,21 @@
+         let _ = wechat_platform::use_current_user_default_owner();
+         private_dir(root)?;
+         let root = fs::canonicalize(root)?;
+-        let lease = lock(&root.join("owner.lock"))?;
++        let mut lease = lock(&root.join("owner.lock"))?;
++        // Exclude an independently restarted legacy daemon for the whole session.
++        let legacy = root.join("legacy-root");
++        if legacy.try_exists()? {
++            let old = PathBuf::from(fs::read_to_string(legacy)?);
++            if old.try_exists()? {
++                if !old.is_absolute() || fs::canonicalize(&old)? != old {
++                    bail!("legacy storage moved");
++                }
++                let file = wechat_platform::OpenOptions::new().read(true)
++                    .custom_flags(wechat_platform::NOFOLLOW).open(old.join("owner.lock"))?;
++                file.try_lock_exclusive().context("legacy storage is in use")?;
++                lease.0.push(file);
++            }
++        }
+         let db_path = root.join("registry.sqlite");
+         if !db_path.exists() {
+             wechat_platform::OpenOptions::new()

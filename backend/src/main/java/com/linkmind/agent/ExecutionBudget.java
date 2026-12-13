@@ -1,5 +1,6 @@
 package com.linkmind.agent;
 
+import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.model.ModelClient.Result;
 import com.linkmind.model.ModelFailure;
@@ -17,10 +18,13 @@ public final class ExecutionBudget {
     boolean effects;
     boolean uncertain;
 
-
     public ExecutionBudget(Turn turn) {
         this.turn = turn;
         this.deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(turn.settings().turnSeconds());
+    }
+
+    public String reserve(AgentTool tool, Turn.Proposal proposal) {
+        return feedback.reserve(tool, proposal);
     }
 
     public String stopped() {
@@ -44,7 +48,8 @@ public final class ExecutionBudget {
         return estimate;
     }
 
-    public void observed(com.linkmind.conversation.turn.Turn.ToolProgress result, boolean read) {
+    public void observed(Turn.Proposal proposal, Turn.ToolProgress result, boolean read) {
+        if ("FAILED".equals(result.state())) feedback.failed(proposal);
         if ("UNKNOWN".equals(result.state()) || "DISPATCHED".equals(result.state())
                 || (result.receipt()!=null && "UNKNOWN".equals(result.receipt().path("status").asString("")))) uncertain = true;
         if (!read && "SUCCEEDED".equals(result.state())) effects = true;

@@ -1,12 +1,22 @@
-import {createContext, useContext, useCallback, useEffect, useRef, useState} from 'react';
+import {createContext, useContext, useCallback, useEffect, useRef, useState, useSyncExternalStore} from 'react';
 import type {SetStateAction} from 'react';
 import {api, ApiError, errorMessage} from './api';
 
 // A hidden workspace keeps drafts and SSE alive, but does not poll for inactive panels.
 export const PollingEnabled = createContext(true);
 
-export function usePolling<T>(path: string, enabled = true, interval = 0) {
-    const active = useContext(PollingEnabled) && enabled;
+function subscribeVisibility(notify: () => void) {
+    document.addEventListener('visibilitychange', notify);
+    return () => document.removeEventListener('visibilitychange', notify);
+}
+
+export function usePollingVisible(once = false) {
+    const visible = useSyncExternalStore(subscribeVisibility, () => once || !document.hidden);
+    return useContext(PollingEnabled) && visible;
+}
+
+export function usePolling<T>(path: string, enabled = true, interval = 0, query = '') {
+    const active = usePollingVisible(interval === 0) && enabled;
     const [snapshot, setSnapshot] = useState<{path: string; data?: T; error?: string; status?: number}>();
     const [revision, setRevision] = useState(0);
     const changes = useRef(0);
@@ -28,7 +38,7 @@ export function usePolling<T>(path: string, enabled = true, interval = 0) {
         async function read() {
             const version = changes.current;
             try {
-                const data = await api<T>(path, {signal: controller.signal});
+                const data = await api<T>(path + query, {signal: controller.signal});
                 if (!controller.signal.aborted && version === changes.current) {
                     delay = interval;
                     // Idle lists and typing indicators repeat often. Still publish recovery after an error.
@@ -52,7 +62,7 @@ export function usePolling<T>(path: string, enabled = true, interval = 0) {
         }
         void read();
         return () => { controller.abort(); window.clearTimeout(timer); };
-    }, [path, active, interval, once, revision]);
+    }, [path, query, active, interval, once, revision]);
 
     function setData(update: SetStateAction<T | undefined>) {
         changes.current++;

@@ -18,7 +18,7 @@ import static com.linkmind.conversation.work.WorkView.workError;
 record WorkSchedule(int dayMask, String time, String zone) {
     enum Action { EDIT, MOVE, SKIP, RUN, PAUSE, RESUME, CANCEL }
     record Change(UUID operationId, long version, Action action, List<Integer> days, String time, String zone) {}
-    record Last(OffsetDateTime scheduledFor, OffsetDateTime at, String status) {}
+    record Last(UUID workId, OffsetDateTime scheduledFor, OffsetDateTime at, String status) {}
     record Saved(long revision, int dayMask, String time, String zone, OffsetDateTime nextAt) {
         WorkSchedule rule() { return new WorkSchedule(dayMask, time, zone); }
 

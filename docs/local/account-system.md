@@ -15,7 +15,7 @@
 1. 仅在首次创建管理员时执行。升级旧工作区前等在途任务结束，停止旧服务，备份数据库、连接器密钥和本机配置。保持原连接器密钥可用。
 2. 按[本机启动说明](../../README.md#本机启动)运行后端，在该次进程的环境中提供 `LINKMIND_INITIAL_ADMIN_PASSWORD`。不要将明文写入仓库或持久配置。未提供时不会创建管理员，首个注册用户始终是普通用户。
 3. [初始化程序](../../backend/src/main/java/com/linkmind/account/AdminSetup.java)在 Flyway 完成后，用同一数据库事务创建 `admin`、重新绑定加密凭据并转交旧 `local` 数据。原会话、消息和轮次 ID 保持不变。密钥错误、在途轮次或约束冲突会回滚这笔事务。已有管理员时，重复执行不会重设密码或再次迁移。
-4. 移除初始化变量。用 `SELECT id FROM user_account WHERE role='ADMIN'` 核对 UUID。若要延续原工作区已有的授权，分别配置 `LINKMIND_RELEASE_CREATOR`、`LINKMIND_WECHAT_OWNER`、`LINKMIND_DOUYIN_OWNER` 为对应的内部 UUID。它们各自独立，默认留空。重启后核对历史、记忆和连接，再改密并保存新恢复码。
+4. 移除初始化变量。用 `SELECT id FROM user_account WHERE role='ADMIN'` 核对 UUID。若要延续原工作区已有的授权，分别配置 `LINKMIND_RELEASE_CREATOR`、`LINKMIND_DOUYIN_OWNER` 为对应的内部 UUID。它们各自独立，默认留空。重启后核对历史、记忆和连接，再改密并保存新恢复码。
 5. 若需回退，先停止写入并保留迁移后的新数据，再用迁移前的数据库备份、密钥、配置和配套代码恢复。直接运行旧版会失去对已迁移数据的访问。
 
 ## 实现和检查

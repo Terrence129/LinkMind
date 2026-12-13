@@ -1,4 +1,4 @@
-架构记录 · 2026-12-12（新加坡时间） · 各节分别标明设计与实现范围
+架构记录 · 2026-12-13（新加坡时间） · 各节分别标明设计与实现范围
 
 **建议：前后端分离，后端先做一个 Spring Boot 模块化单体。** 对话、记忆、模型和外部应用分别有清晰边界，但先只运行一个后端进程。以同一份本地状态支持 DeepSeek 和 OpenAI 切换，记忆先设计生命周期，不让 ChatGPT 导入或微信未决接口卡住核心开发。产品背景见[讨论与决策台账](https://chatgpt.com/space/page_73d01d0b266481919188a95f2723a109)。
 
@@ -93,7 +93,9 @@ LinkMind/
 
 ## 连接器执行与历史校验
 
-[运行时调度](agent/README.md#按当轮输入调度工具)只接收提供方绑定的工具、执行约束和批处理器。服务端按连接版本构建有界索引和动态声明，连接器负责账号级限流及派发时的再次校验。静态协议配置、服务授权和单次动作确认分别管理。[工具调用与性能验收](connector/README.md#工具调用与性能验收)列出配置、回放方法和观测口径。
+[运行时调度](agent/README.md#按当轮输入调度工具)只接收提供方绑定的工具、执行约束和批处理器。服务端按连接版本构建有界索引和动态声明，连接器负责账号级限流及派发时的再次校验。静态协议配置、服务授权和单次动作确认分别管理。
+
+[应用操作确认](connector/README.md#风险与确认)由连接器提供方负责。通用调用和动态工具使用相同风险声明。后端按可信入口、已启用工具、连接版本和当前输入核验，模型不能授予权限。Channel 确认只关联原账号、本人、原会话内仍有效的待办。回复与 Web 卡片共用原提案参数、确认版本和派发状态迁移。派发前复核原请求和本次回复，取消与结果不明保留记录。[工具调用与性能验收](connector/README.md#工具调用与性能验收)列出配置、回放方法和观测口径。
 
 [V63](../backend/src/main/resources/db/migration/V63__point_check_connector_context.sql)保留原有证据、适用时间和撤销规则。在同一条 SQL 的快照内按引用收集需要验证的修订和来源，复用相同证据的核验结果。包含共享授权、时效或特殊材料的操作继续使用原判定函数。跨语句不缓存可见性结论。更新记忆证据规则时，需要同步核对批量路径和单项路径，尤其要覆盖更正来源撤销、日期选项、过期及 Worker 受众。
 
@@ -113,13 +115,13 @@ OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-ca
 
 会话事务裁定停止与完成的先后，按触发页面的已渲染游标截取正文并提交终态。后端通过数据库租约识别执行者失联，排队轮次仍可领取，运行中的失联轮次保留已保存进展。用户主动恢复使用原轮关联和唯一约束。已派发但缺回执的操作继续受原记录约束。短期 SSE 事件和权威正文分别保存，游标落在清理水位前时重读快照。默认通过 50 毫秒或 256 UTF‑8 字节合并后续分片，定期删除处于关闭状态。
 
-每次模型请求在当前授权、目标模型容量及当轮预算内组装。早期已闭合的对话可以生成有来源的会话摘要，近期原文和在途工具往返保持完整。摘要无工具权限，单独记录调用和费用，发布和派发时复核来源。原文回查工具只在用了摘要的请求中声明，访问范围限于本轮摘要的有效原文。正文与可用回执继续由对话表和操作表提供。上下文按提供方路由载荷估算 token，提供方实际超窗另走有界重组。详见[上下文组装与压缩](agent/README.md#长历史和模型切换)。
+每次模型请求在当前授权、目标模型容量及[当轮预算](agent/README.md#预算和思考强度)内组装。EXTERNAL 的当轮工具往返按渠道授权和版本核对，不受私人工具开关误过滤。仍有效的工具往返缺失时终止本轮，防止基于旧输入反复派发。历史请求保留取消状态，恢复需要新的指令。早期已闭合的对话可以生成有来源的会话摘要，近期原文和在途工具往返保持完整。摘要无工具权限，单独记录调用和费用，发布和派发时复核来源。原文回查工具只在用了摘要的请求中声明，访问范围限于本轮摘要的有效原文。正文与可用回执继续由对话表和操作表提供。上下文按提供方路由载荷估算 token，提供方实际超窗另走有界重组。详见[上下文组装与压缩](agent/README.md#长历史和模型切换)。
 
 ### 一次性读取和跨应用续办
 
 [V64](../backend/src/main/resources/db/migration/V64__history_work.sql) 在已有委托上附加一个授权窗口。范围位于 `channel_history_work`，批次、游标、工具操作引用和累计笔记位于 `channel_history_batch`。只允许一个未提交批次。失效检查沿原始本人入口、连接版本、来源变更和默认地址版本回查，审批和实际派发共用检查。读取和保存分别见 [ArchiveTools](../backend/src/main/java/com/linkmind/channel/archive/ArchiveTools.java) 与 [WorkService](../backend/src/main/java/com/linkmind/conversation/work/WorkService.java)。
 
-[ConnectorInbox](../backend/src/main/java/com/linkmind/conversation/connector/ConnectorInbox.java) 在原操作的所有权、会话和授权检查后，按会话与轮次读取源执行。公开 Web 查询仍只允许 MAIN 和 CHAT。Worker 的回执进入原事项，重复审批不重复派发。详见[跨应用用例](connector/external-interactions.md#一次性跨应用委托)。
+[ConnectorInbox](../backend/src/main/java/com/linkmind/conversation/connector/ConnectorInbox.java) 在原操作的所有权、会话和授权检查后，按会话与轮次读取源执行。公开 Web 查询由 [WebTools](../backend/src/main/java/com/linkmind/conversation/web/WebTools.java) 核对当前会话与渠道授权，Worker 不开放。Worker 的回执进入原事项，重复审批不重复派发。详见[跨应用用例](connector/external-interactions.md#一次性跨应用委托)。
 
 ## 持续助手与事项 Worker
 
@@ -185,6 +187,8 @@ V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analy
 
 ## 现有实现与迁移边界
 
+[V90](../backend/src/main/resources/db/migration/V90__channel_delivery_reports.sql) 复用 `channel_work_notice` 回传本人 Channel 文字直发的结果。适配器核验平台凭证，统一交给 [DeliveryReceipt](../backend/src/main/java/com/linkmind/channel/DeliveryReceipt.java) 和 `conversation_notice`。新请求由服务端登记 `reportToOrigin`。消费状态变化和登记回传在同一事务提交，按原操作与状态去重。入队和派发都通过 `channel_delivery_origin` 复核来源。迟到结果不覆盖已确定的结论，已过时的待核对通知不能再领取。原操作与回传各有独立的幂等标识。
+
 [V54](../backend/src/main/resources/db/migration/V54__conversation_instructions.sql) 增加 `conversation_notice`、`notice_attempt` 和 `work_alarm`。指令 ID 关联原操作、来源消息和获准目标，目标重排保留历次轮次。派发声明按版本提交，声明后只能回查。指令不占用微信入站 ID。模型可见历史只投影平台已接受的正文。定时唤醒将消费标记和输入登记放在同一事务。详见 [Agent Runtime](agent/README.md#跨会话指令如何执行) 和 [微信](channel/README.md#如何发起纠正和核对)。
 
 [V58](../backend/src/main/resources/db/migration/V58__channel_resources.sql) 将原连接、资源、事件、配对与指令迁移到连接 ID 下，外部对话入口为 `EXTERNAL`。每个本地用户当前选用一条通信连接。`channel_subscription` 允许多个事项关注同一会话，`channel_delivery` 对事件和事项分别去重。只观察的事件不用创建对话轮次。[ChannelInbox](../backend/src/main/java/com/linkmind/channel/ChannelInbox.java) 统一处理授权分发和回送。[V59](../backend/src/main/resources/db/migration/V59__channel_content_and_replies.sql) 记录上传来源、回复方式和消息变更位置。
@@ -203,13 +207,19 @@ V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analy
 
 **群内本人指令。** [V62](../backend/src/main/resources/db/migration/V62__channel_owner_identity.sql) 分开连接内主体与私聊地址。[V66](../backend/src/main/resources/db/migration/V66__owner_reply_origin.sql) 用 `channel_owner_origin` 关联执行轮次和不可替换的入站事件。[ChannelInbox](../backend/src/main/java/com/linkmind/channel/ChannelInbox.java) 核对配对、作者、真实点名、本群开关与接待资格后，在同一事务内记录观察事件和 MAIN 执行。普通参与者沿用 EXTERNAL。旧 PRIVATE 记录维持原投递地址。
 
-[ChannelContext](../backend/src/main/java/com/linkmind/conversation/channel/ChannelContext.java) 提供本轮受众和格式。会话历史按群与授权版本过滤。主答复写回原事件，连接器后续答复和 Worker 通知复用 `channel_work_notice`。发送前复查来源、原话、作者、目标和授权，原群失效时停止。适配器通过 [ChannelText](../backend/src/main/java/com/linkmind/channel/ChannelText.java) 声明显示能力。纯文本渠道交付生成稿时展开 Markdown，逐字发送不经排版。见[原群回复与撤销](channel/README.md#我在群里交代私事时会怎样)。
+[ChannelContext](../backend/src/main/java/com/linkmind/conversation/channel/ChannelContext.java) 按本轮受众或事项回送目标提供[移动端回复原则](channel/README.md#在手机上回复多少)。模型在生成时决定详略，纯 Web 对话不注入。适配器通过 [ChannelText](../backend/src/main/java/com/linkmind/channel/ChannelText.java) 声明显示能力。纯文本渠道交付生成稿时展开 Markdown，逐字发送不经排版。
+
+会话历史按群与授权版本过滤。主答复写回原事件，连接器后续答复和 Worker 通知复用 `channel_work_notice`。发送前复查来源、原话、作者、目标和授权，原群失效时停止。见[原群回复与撤销](channel/README.md#我在群里交代私事时会怎样)。
 
 [V65](../backend/src/main/resources/db/migration/V65__model_recovery.sql) 将一次决策与每次请求的计量分开。`conversation_model_call` 保存决策序号、前一次请求、等待时间及受限故障元数据。模型错误原文不入库。[恢复策略](../backend/src/main/java/com/linkmind/agent/RecoveryPolicy.java) 与时间、费用和工具效果共同约束重试。等待期间不持有数据库事务，停止或改向可中断。续办沿用既有唯一后继和有效证据检查。详见[模型中断](agent/README.md#模型调用中断时怎样继续)。
 
 微信按本机用户绑定已核验的 Agent 微信账号，以平台会话 ID 对应独立的 `EXTERNAL` 会话，复用 Runtime 和 token 窗口。会话列表按 Agent WeChat 的好友关系与群目录同步，保存稳定的本地会话 ID，目录同步不投递历史消息。入站去重、入队和游标更新同事务提交。微信使用常规对话的文本回复和工具往返。普通回复轮次完整结束后，最终文本进入原会话的发送队列。模型可通过 `decide_reply` 选择私下请示、略过或原生引用和提醒发件人。后端从可信事件确定目的地并在发送前复核当前开关、原消息、好友关系或本群触发依据。一般微信好友和群会话不进入普通聊天列表。通过本机登录与微信私聊一次性配对后，本人的微信私聊消息进入 Web 使用的同一个 `MAIN` 会话，沿用原有模型工具、记忆、事项和 Worker。每个轮次保留来源，普通回答只回发起该轮的入口。事项的请示和结果复用既有交付记录，以独立幂等键投递给已验证微信。群内真实点名登记为该群的协作来源，可由现有 Dreaming 处理。回复时复用记忆查找工具，实际账号和微信群确定受众，返回已授权给该群的字段。发送前复核使用过的记忆授权。
 
-[V71](../backend/src/main/resources/db/migration/V71__channel_group_replies.sql) 在会话资源保存自然接话开关，默认关闭。入站事件保留触发方式和所关联的公开发言标识。微信适配器核对直接引用，Channel 按当前连接和本群已接受的回执核验发言。自然接话只在本群授权范围内提供候选来信，模型判断是否继续，略过后等下一次公开发言。单独引用和自然接话沿用 EXTERNAL，不授予群内本人指令或新增协作记忆的权限。两种入口均须通过 `decide_reply` 明确选择发言、请示或略过。缺少决定时不发布自由文本，记为轮次失败。
+[V71](../backend/src/main/resources/db/migration/V71__channel_group_replies.sql) 在会话资源保存自然接话开关，默认关闭。入站事件保留触发方式和所关联的公开发言标识。微信适配器核对直接引用，Channel 按当前连接和本群已接受的回执核验发言。单独引用和自然接话先在 EXTERNAL 判断，复用普通文本回复，不新增协作记忆。`ACK` 仅对本条保持沉默。只有模型通过 `decide_reply` 选择 `IGNORE` 并成功完成轮次才结束接话。[接续查询](../backend/src/main/java/com/linkmind/channel/ChannelMapper.java)排除旧版误记为略过的失败轮次。
+
+[V89](../backend/src/main/resources/db/migration/V89__verified_group_follow_up.sql) 将收件时核实的本人身份与点名分开。自然追问转交 MAIN 需同时满足本人配对、逐群本人指令、自然接话、有效接待与原发言校验，不允许事项限定的回复转交。模型可通过 `decide_reply(OWNER)` 提议由 MAIN 处理。后端在连接锁内复核条件，沿用原事件和作者原话，绑定唯一原群回送。未点名的另发文字必须审核。
+
+[模型上下文](../backend/src/main/resources/com/linkmind/conversation/ConversationMapper.xml)在本次自然追问旁附上对应的公开答复。已撤回、授权过期或本人调用个人工具取得的内容不会通过这条路径复用。带引用的本人点名单列 `untrustedQuote`。两种补充都只在本轮生效，保留原始消息，引用不授予权限。
 
 群接待的私下请示复用 `channel_work_notice` 投递给已配对本人。[ChannelQuestions](../backend/src/main/java/com/linkmind/conversation/channel/ChannelQuestions.java) 只在有待答问题的私人 MAIN 请求中提供答复或接手能力。工具不接收目的地。后端锁定连接和原事件，复核轮次、授权及触发依据，核对模型选出的公开片段确实来自本人当轮原话。原群接待负责转述。接手或失效后不能复用旧问题。见[秘书行为与验收](channel/secretary.md)。
 

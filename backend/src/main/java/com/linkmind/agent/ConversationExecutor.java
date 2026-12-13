@@ -3,7 +3,7 @@ package com.linkmind.agent;
 import com.linkmind.agent.context.RequestContext;
 import com.linkmind.agent.tool.ToolCallParser;
 import com.linkmind.agent.tool.ToolDispatcher;
-import com.linkmind.conversation.turn.Turn.NativeUse;
+import com.linkmind.conversation.turn.Turn.Exchange;
 import com.linkmind.conversation.turn.Turn.Step;
 import com.linkmind.conversation.turn.Turn.ToolProgress;
 import com.linkmind.conversation.turn.Turn;
@@ -26,13 +26,12 @@ record ConversationExecutor(TurnQueue queue, TurnCompletion completion, ModelSte
                             List<ReplyCommand> commands) {
     void run(Turn turn, Executor workers) {
         var budget = new ExecutionBudget(turn);
-        var exchanges = new HashMap<UUID, Input>();
-        var uses = new HashMap<UUID, NativeUse>();
+        var exchanges = new HashMap<UUID, Exchange>();
         String purpose = "INITIAL";
         try {
             for (int decision = 1; decision <= turn.settings().maxSteps(); decision++) {
                 long preparing=System.nanoTime();
-                var attempt = steps.decide(turn, exchanges, uses, purpose, decision, budget);
+                var attempt = steps.decide(turn, exchanges, purpose, decision, budget);
                 if (attempt == null) return;
                 Step step = attempt.call();
                 org.slf4j.LoggerFactory.getLogger(ConversationExecutor.class).debug(
@@ -57,9 +56,8 @@ record ConversationExecutor(TurnQueue queue, TurnCompletion completion, ModelSte
                         var toolResults = batch.results();
                         budget.feedback.observe(step, batch);
                         var envelopes = requests.results(toolResults);
-                        exchanges.put(replyId, model.continuation(turn.settings(), result, envelopes));
-                        uses.put(replyId, new NativeUse(step.accessVersion(), true,
-                                toolResults.stream().map(ToolProgress::operationId).toList()));
+                        exchanges.put(replyId, new Exchange(model.continuation(turn.settings(), result, envelopes),
+                                step.accessVersion(), toolResults.stream().map(ToolProgress::operationId).toList()));
                         continue;
                     }
                     finishReason = "STOP";
@@ -71,8 +69,8 @@ record ConversationExecutor(TurnQueue queue, TurnCompletion completion, ModelSte
                 var finished = completion.finish(turn, step, finishReason, result.usage());
                 if (finished == Turn.StepFinish.STOP) return;
                 if (!tools && finished == Turn.StepFinish.FOLLOW_UP && !result.nativeOutput().isEmpty()) {
-                    exchanges.put(replyId, new Input(null, null, result.nativeOutput()));
-                    uses.put(replyId, new NativeUse(step.accessVersion(), false, List.of()));
+                    exchanges.put(replyId, new Exchange(new Input(null, null, result.nativeOutput()),
+                            step.accessVersion(), List.of()));
                 }
             }
             queue.fail(turn, "TURN_STEP_LIMIT");

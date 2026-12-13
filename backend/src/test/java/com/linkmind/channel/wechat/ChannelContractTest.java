@@ -52,7 +52,7 @@ class ChannelContractTest {
         var message=json.createObjectNode().put("id","msg").put("threadId","group")
                 .put("direction","incoming").put("type",1).put("senderId","owner").put("body","How long?");
         assertNull(WechatMessage.eligible("me","group","msg",thread,message,false));
-        var prior=Optional.of(new ChannelMapper.Speech("previous",java.time.OffsetDateTime.now(),"Tomorrow"));
+        var prior=Optional.of("previous");
         var candidate=WechatMessage.eligible("me","group","msg",thread,message,false,s -> false,() -> prior);
         assertEquals(ChannelMapper.Trigger.FOLLOW_UP,candidate.trigger());
         assertEquals("previous",candidate.referenceServerId());

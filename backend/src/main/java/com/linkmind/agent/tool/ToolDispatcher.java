@@ -30,11 +30,20 @@ public record ToolDispatcher(ToolExecution actions) {
         if (stop == null && step.decision() >= turn.settings().maxSteps()
                 && (calls.size() != 1 || bindings.getFirst() == null
                 || bindings.getFirst().policy().completion() == Completion.CONTINUE)) stop = "TURN_STEP_LIMIT";
+        // Reserve in proposal order before scheduling any parallel calls.
+        String[] denied = new String[calls.size()];
+        if (stop == null) {
+            for (int i = 0; i < calls.size(); i++) {
+                var binding = bindings.get(i);
+                if (binding != null) denied[i] = budget.reserve(binding, calls.get(i).proposal());
+            }
+        }
         var results = new ArrayList<ToolProgress>();
         int width = turn.settings().toolParallelism();
         for (int i = 0; i < calls.size();) {
             var tool = bindings.get(i);
             String reason = stop == null ? budget.stopped() : stop;
+            if (reason == null) reason = denied[i];
             if (reason == null && tool == null) reason = "TOOL_NOT_DECLARED";
             if (reason == null && tool.policy().exclusive() && calls.size() > 1) reason = "REQUIRES_SOLE_CALL";
             if (reason != null) {
@@ -42,24 +51,22 @@ public record ToolDispatcher(ToolExecution actions) {
                 continue;
             }
             if (tool.policy().parallel() && width > 1) {
-                // A provider may amortize admission and settlement of a bounded, read-only segment.
-                if (tool.group()!=null) {
-                    int end=i+1;
-                    while (end<calls.size() && end-i<width && bindings.get(end)!=null
-                            && bindings.get(end).policy().parallel() && bindings.get(end).group()==tool.group()) end++;
-                    results.addAll(tool.group().execute(turn,step,inputs.subList(i,end),budget));
-                    i=end;
-                    continue;
+                int end = i + 1;
+                while (end < calls.size() && end - i < width && denied[end] == null && bindings.get(end) != null
+                        && bindings.get(end).policy().parallel() && bindings.get(end).group() == tool.group()) end++;
+                if (tool.group() != null) {
+                    results.addAll(tool.group().execute(turn, step, inputs.subList(i, end), budget));
+                } else {
+                    var group = new ArrayList<CompletableFuture<ToolProgress>>();
+                    for (int j = i; j < end; j++) {
+                        var handler = bindings.get(j).handler();
+                        var next = inputs.get(j);
+                        group.add(CompletableFuture.supplyAsync(() -> handler.execute(next), workers));
+                    }
+                    CompletableFuture.allOf(group.toArray(CompletableFuture[]::new)).join();
+                    group.forEach(f -> results.add(f.join()));
                 }
-                var group = new ArrayList<CompletableFuture<ToolProgress>>();
-                do {
-                    var handler = bindings.get(i).handler();
-                    var next = inputs.get(i++);
-                    group.add(CompletableFuture.supplyAsync(() -> handler.execute(next), workers));
-                } while (i < calls.size() && group.size() < width && bindings.get(i) != null
-                        && bindings.get(i).policy().parallel() && bindings.get(i).group()==null);
-                CompletableFuture.allOf(group.toArray(CompletableFuture[]::new)).join();
-                group.forEach(f -> results.add(f.join()));
+                i = end;
                 continue;
             }
             if (tool.group() != null && !tool.policy().parallel() && tool.parallelRead()==null) {
@@ -76,7 +83,7 @@ public record ToolDispatcher(ToolExecution actions) {
         for (int index=0; index<results.size(); index++) {
             var binding = bindings.get(index);
             var result = results.get(index);
-            budget.observed(result, binding != null && binding.policy().read());
+            budget.observed(calls.get(index).proposal(), result, binding != null && binding.policy().read());
         }
         Completion completion = results.size() == 1 && bindings.getFirst() != null && "SUCCEEDED".equals(results.getFirst().state())
                 ? bindings.getFirst().policy().completion() : Completion.CONTINUE;

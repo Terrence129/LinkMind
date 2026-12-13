@@ -45,7 +45,7 @@ public class WorkTools {
                     + "the next date only. SKIP once. RUN now preserves the rule. PAUSE/RESUME/CANCEL apply to the whole "
                     + "assignment. Unused fields null.",
                     "workId", "version", "action", "days", "time", "zone"),
-            tool(json, HISTORY, "Delegate a long review of one authorized thread from find_conversations. ISO offsets, from inclusive, "
+            tool(json, HISTORY, "Delegate a long review of one authorized thread. Use target UUID from find_conversations as thread. ISO offsets, from inclusive, "
                     + "until exclusive. Include exact delivery audience and limits. No subscription.",
                     "title", "goal", "thread", "from", "until"),
             tool(json, MANAGE, "Control one assignment at its current version. reply steers, queue waits, interrupt_and_send replaces the "

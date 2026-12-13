@@ -14,6 +14,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -35,6 +36,7 @@ public record Turn(UUID turnId, UUID conversationId, String owner, Choice choice
         }
     }
     public record Event(long sequence, String kind, JsonNode payload) {}
+    public record Ending(UUID id, String state) {}
     public record Transition(String state, String reason) {}
     public record Progress(int step, List<UUID> messageIds) {}
     public record ReasoningPart(@com.fasterxml.jackson.annotation.JsonIgnore UUID conversationId, UUID turnId, int call, String block, String text, String outcome) {}
@@ -52,7 +54,7 @@ public record Turn(UUID turnId, UUID conversationId, String owner, Choice choice
 
     public record Step(int number, int decision, long cutoff, List<Message> context, Message assistant, Inputs inputs,
                        List<Definition> definitions, long accessVersion, List<ToolProgress> facts,
-                       Set<UUID> nativeReplies, Set<UUID> interruptedTurns, List<UUID> operations,
+                       Map<UUID, Input> nativeReplies, Map<UUID, Ending> interruptedTurns, List<UUID> operations,
                        ConversationContext.Snapshot audience) {
         public PersonalContext background() { return audience.background(); }
         public List<Input> instructions() { return audience.instructions(); }
@@ -79,5 +81,5 @@ public record Turn(UUID turnId, UUID conversationId, String owner, Choice choice
         }
     }
     public record Proposal(String id, String name, String fingerprint) {}
-    public record NativeUse(long accessVersion, boolean includesReceipt, List<UUID> operations) {}
+    public record Exchange(Input input, long accessVersion, List<UUID> operations) {}
 }

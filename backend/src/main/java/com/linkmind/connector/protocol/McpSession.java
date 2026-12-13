@@ -96,7 +96,7 @@ final class McpSession implements AutoCloseable {
                 if ("required".equals(entry.at("/execution/taskSupport").asString(""))) continue;
                 var hint = entry.path("annotations").path("readOnlyHint");
                 tools.add(new Tool(name, entry.path("description").asString(""), entry.path("inputSchema"),
-                        hint.isBoolean() && hint.asBoolean()));
+                        hint.isBoolean() && hint.asBoolean(),entry.at("/annotations/destructiveHint").asBoolean(false)));
             }
             if (page.hasNonNull("nextCursor") && !page.path("nextCursor").isString())
                 throw new IllegalArgumentException("工具目录游标无效");
@@ -124,7 +124,7 @@ final class McpSession implements AutoCloseable {
         if (result.has("resultType") && !"complete".equals(result.path("resultType").asString("")))
             throw new IllegalArgumentException("工具返回了暂不支持的交互");
         if (result.has("isError") && (!result.path("isError").isBoolean() || result.path("isError").asBoolean()))
-            throw new IllegalArgumentException("工具报告执行异常，请核对结果");
+            throw new ToolFailure(result);
         // Route the model-facing payload only. _meta and other extensions are not chat content.
         var visible = JSON.createObjectNode();
         if (result.path("content").isArray()) visible.set("content", result.path("content"));

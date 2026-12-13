@@ -1,5 +1,6 @@
 package com.linkmind.channel.wechat;
 
+import com.linkmind.channel.DeliveryReceipt;
 import com.linkmind.conversation.notice.NoticeMapper.Notice;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
@@ -201,16 +202,14 @@ record WechatDispatch(WechatClient client, ObjectMapper json) {
         return client.read(account,"/sends/by-idempotency-key?key="+task.id());
     }
 
-    record Receipt(String state,String sendId,String serverId,String evidence) {}
-
-    Receipt result(String account,Notice task,JsonNode response) {
+    DeliveryReceipt result(String account,Notice task,JsonNode response) {
         return result(account, task.threadId(), json.readTree(task.composition()), task.sendId(), response);
     }
 
-    Receipt result(String account, String target, JsonNode options, String priorSend, JsonNode response) {
+    DeliveryReceipt result(String account, String target, JsonNode options, String priorSend, JsonNode response) {
         String kind=options.path("kind").asString("TEXT");
         String state=field(response,"state"), id=field(response,"id");
-        var unknown=new Receipt("UNKNOWN",null,null,null);
+        var unknown=DeliveryReceipt.UNKNOWN;
         if ("VOICE".equals(kind)) return WechatVoiceReceipt.check(client,json,account,target,
                 field(options,"sourceId"),priorSend,response,options.path("evidence"));
         if (response.hasNonNull("accountId") && !account.equals(field(response,"accountId"))) return unknown;
@@ -221,7 +220,7 @@ record WechatDispatch(WechatClient client, ObjectMapper json) {
                 case "refused" -> "FAILED";
                 default -> "UNKNOWN";
             };
-            return new Receipt(result,null,null,json.createObjectNode().put("remoteOutcome",outcome).toString());
+            return new DeliveryReceipt(result,null,null,json.createObjectNode().put("remoteOutcome",outcome).toString());
         }
         if ("MARK_READ".equals(kind)) {
             // A successful local read projection and a receipt on the phone are separate facts.
@@ -229,12 +228,12 @@ record WechatDispatch(WechatClient client, ObjectMapper json) {
                     && !field(response,"version").isBlank()) {
                 var proof=json.createObjectNode().put("localRead",true)
                         .put("phoneReceipt",response.path("phoneReceiptSent").asBoolean(false));
-                return new Receipt("ACCEPTED",null,null,proof.toString());
+                return new DeliveryReceipt("ACCEPTED",null,null,proof.toString());
             }
             boolean confirmed=id.equals(target) && response.path("unreadCount").asInt(-1)==0
                     && !field(response,"readStateVersion").isBlank()
                     && !field(response,"readStateVersion").equals(field(options,"value"));
-            return confirmed ? new Receipt("ACCEPTED",null,null,"{\"localRead\":true}") : unknown;
+            return confirmed ? new DeliveryReceipt("ACCEPTED",null,null,"{\"localRead\":true}") : unknown;
         }
         if (id.isBlank() || (priorSend!=null && !priorSend.equals(id))) return unknown;
         if (Set.of("FORWARD","COMBINE","RECALL").contains(kind)) {
@@ -249,7 +248,7 @@ record WechatDispatch(WechatClient client, ObjectMapper json) {
                 default -> "UNKNOWN";
             };
             var data=response.path("result");
-            if (data.isMissingNode() || data.isEmpty()) return new Receipt(
+            if (data.isMissingNode() || data.isEmpty()) return new DeliveryReceipt(
                     status.equals("ACCEPTED") ? "UNKNOWN" : status,id,null,null);
             var proof=json.createObjectNode().put("remoteOutcome",field(data,"remoteOutcome"));
             if (recall) {
@@ -279,14 +278,13 @@ record WechatDispatch(WechatClient client, ObjectMapper json) {
                 if (partial || (status.equals("ACCEPTED") && (!accepted.equals(expectedIds)
                         || !"accepted".equals(field(data,"remoteOutcome"))))) status="UNKNOWN";
             }
-            return new Receipt(status,id,null,proof.toString());
+            return new DeliveryReceipt(status,id,null,proof.toString());
         }
         if (target.equals(field(response,"threadId"))) {
             response=json.createObjectNode().put("id",id).put("destination",target)
                     .put("accountId",field(response,"accountId")).put("state",state.equals("running") ? "submitting" : state).put("serverId",field(response,"serverMessageId"));
         }
-        var send=WechatChannel.receiptFor(account,target,priorSend,response);
-        return new Receipt(send.state(),send.sendId(),send.serverId(),null);
+        return WechatChannel.receiptFor(account,target,priorSend,response);
     }
 
     private static void require(boolean valid,String message) {

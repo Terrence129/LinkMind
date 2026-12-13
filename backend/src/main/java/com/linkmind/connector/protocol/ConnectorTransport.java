@@ -19,8 +19,14 @@ import java.util.Set;
 /** External descriptions are untrusted. A readOnly hint is for presentation only, never a grant. */
 @Component
 public class ConnectorTransport {
-    public record Tool(String name, String description, JsonNode inputSchema, boolean readOnly) {
+    public record Tool(String name, String description, JsonNode inputSchema, boolean readOnly,
+                       @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+                       Boolean destructive) {
+        public Tool(String name,String description,JsonNode inputSchema,boolean readOnly) {
+            this(name,description,inputSchema,readOnly,false);
+        }
         public Tool {
+            destructive=Boolean.TRUE.equals(destructive); // Legacy grants predate the destructive hint.
             if (name == null || !name.matches("[a-zA-Z0-9_.-]{1,128}") || description == null ||
                     description.length() > 16_384 || inputSchema == null || !inputSchema.isObject()
                     || !"object".equals(inputSchema.path("type").asString("")))
@@ -150,6 +156,29 @@ public class ConnectorTransport {
         headers.put("Accept", "application/json");
         if (token != null && !token.isBlank()) headers.put("Authorization", "Bearer " + token);
         return headers;
+    }
+
+    /** A tool-level failure does not invalidate the entire OAuth connection. Never forward vendor prose. */
+    public static final class ToolFailure extends IllegalArgumentException {
+        ToolFailure(JsonNode result) {
+            super(summary(result));
+        }
+
+        private static String summary(JsonNode result) {
+            var error=result.path("structuredContent");
+            var text=result.at("/content/0/text").asString("");
+            if (!error.isObject() && text.length()<=16384 && text.stripLeading().startsWith("{")) {
+                try { error=JSON.readTree(text); }
+                catch (RuntimeException ignored) { /* Unstructured service errors stay private. */ }
+            }
+            var code=error.path("statusCode");
+            if (!code.isIntegralNumber()) code=error.path("code");
+            int status=code.isIntegralNumber() && code.canConvertToInt() ? code.asInt() : 0;
+            if (status==401 || status==403)
+                return "工具报告 "+status+"，请核对账号和该操作的 OAuth 授权范围";
+            if (status>=400 && status<600) return "外部工具报告错误 "+status;
+            return "外部工具报告执行失败，请核对参数和权限";
+        }
     }
 
     public static final class Busy extends IllegalArgumentException {

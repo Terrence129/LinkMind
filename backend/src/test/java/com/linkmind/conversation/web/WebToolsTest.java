@@ -2,6 +2,7 @@ package com.linkmind.conversation.web;
 
 import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.channel.ChannelMapper;
+import com.linkmind.conversation.RuntimeSettings;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.Turn.WebSearch;
 import com.linkmind.model.ModelCatalog.Protocol;
@@ -25,8 +26,9 @@ class WebToolsTest {
     private final WebTools tools = new WebTools(web, null, null, json, channels);
 
     private AgentTool.Scope scope(String entry, WebSearch mode, boolean ownerChannel, boolean allowed, Protocol protocol) {
-        var turn = new Turn(UUID.randomUUID(), UUID.randomUUID(), "user", null,
-                new Settings("", 20, protocol, false, 5, 60), null, mode);
+        var settings = new Settings("", 20, protocol, false, 5, 60, 3, null, null, null, null, List.of(),
+                new RuntimeSettings.ReadLimits(4, 2));
+        var turn = new Turn(UUID.randomUUID(), UUID.randomUUID(), "user", null, settings, null, mode);
         return new AgentTool.Scope(turn, entry, 1, ownerChannel, allowed, false);
     }
 
@@ -60,6 +62,7 @@ class WebToolsTest {
             var scope = scope(owner ? "MAIN" : "EXTERNAL", WebSearch.AUTO, owner, owner, Protocol.OPENAI_RESPONSES);
             authorizedTurn = scope.turn().turnId();
             assertEquals(2, tools.tools(scope).size());
+            assertEquals(4, tools.tools(scope).getFirst().readPolicy().maxUses());
             assertTrue(tools.instructions(scope, Optional.empty()).contains("numbered titles"));
             authorizedTurn = null;
             assertTrue(tools.tools(scope).isEmpty());
@@ -85,6 +88,21 @@ class WebToolsTest {
         assertTrue(page.receipt().path("truncated").asBoolean());
         assertFalse(WebTools.forDisplay("web_fetch", page.receipt()).has("content"));
         assertTrue(page.receipt().has("content"));
+    }
+
+    @Test
+    void changedQueryAndOrderAloneAreNotNewEvidence() {
+        var data = json.readTree("""
+                {"sources":[{"url":"https://example.org","summary":"one"},{"url":"https://example.net"}]}
+                """);
+        var changed = json.readTree("""
+                {"query":"different","sources":[{"url":"https://example.net"},{"url":"https://example.org","summary":"one"}]}
+                """);
+        assertEquals(WebTools.evidence(data), WebTools.evidence(changed).reversed());
+        var updated = json.readTree("""
+                {"sources":[{"url":"https://example.org","summary":"two"}]}
+                """);
+        assertNotEquals(WebTools.evidence(data).getFirst(), WebTools.evidence(updated).getFirst());
     }
 
     @Test

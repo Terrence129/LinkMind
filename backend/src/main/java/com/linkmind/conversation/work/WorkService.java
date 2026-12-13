@@ -160,7 +160,7 @@ public class WorkService {
                         .put("from",args.path("from").asString()).put("until",args.path("until").asString()));
                 var target=range.resource();
                 if (target==null || range.query().from()==null || range.query().until()==null
-                        || channel.groupOrigin(main.turnId()).or(() -> channel.privateOrigin(main.turnId())).filter(id -> !id.equals(target)).isPresent())
+                        || channel.privateOrigin(main.turnId()).filter(id -> !id.equals(target)).isPresent())
                     throw new IllegalArgumentException();
             } catch (IllegalArgumentException | java.util.NoSuchElementException invalid) {
                 return journal.settle(row,new Outcome("SKIPPED","CHECK_HISTORY_SCOPE_AND_ARGUMENTS",null));

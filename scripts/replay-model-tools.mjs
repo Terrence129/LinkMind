@@ -1,4 +1,4 @@
-import {selectChatEffort, selectChatModel} from './replay-workspace-controls.mjs';
+import {sendChat, selectChatEffort, selectChatModel} from './replay-workspace-controls.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -93,11 +93,8 @@ async function choose(model) {
     if (effort) await selectChatEffort(page, effort);
 }
 
-async function send(text) {
-    await page.getByLabel('消息', {exact: true}).fill(text);
-    const pending = page.waitForResponse(response => response.url().endsWith('/turns') && response.request().method() === 'POST');
-    await page.getByRole('button', {name: '发送', exact: true}).click();
-    const response = await pending;
+async function send(text, delivery) {
+    const response = await sendChat(page, text, delivery);
     const receipt = await read(response, 202);
     return {receipt, input: response.request().postDataJSON()};
 }
@@ -215,8 +212,8 @@ async function correction(primary, secondary, seats, series) {
         await until(async () => (await fixtureRecords()).slice(before).find(record => record.kind === 'room_lookup'),
             'The initial request did not invoke the room tool');
         await page.getByText('正在查询会议室', {exact: true}).waitFor({timeout: 5000});
-        const correctionSend = await send(correctionText);
-        const constraintSend = await send(constrain);
+        const correctionSend = await send(correctionText, 'STEER');
+        const constraintSend = await send(constrain, 'STEER');
         assert.equal(correctionSend.receipt.turnId, turnId);
         assert.equal(constraintSend.receipt.turnId, turnId);
         const repeated = await read(await page.request.post(`${web}/api/conversations/${chat}/turns`,
@@ -313,7 +310,7 @@ async function revokedAfterQueue({chat, initial, roomName, secondary, operationI
     try {
         await choose(primary);
         await plan(primary, textReply(primary, '先前的查询结果已不可用。'));
-        const queued = (await send(after)).receipt;
+        const queued = (await send(after, 'QUEUE')).receipt;
         assert.equal((await turn(queued.turnId)).turn.state, 'QUEUED');
         changeGrant(chat);
         await release(block);
@@ -401,7 +398,7 @@ async function dispatchThenCorrect(model, dropped) {
         await until(async () => (await fixtureRecords()).slice(before).find(record => record.kind === 'room_reservation'),
             'The fixture never received the operation');
         await page.getByText('模拟预订已派发，等待回执', {exact: true}).waitFor();
-        const steering = (await send('先停一下，给我看目前状态。')).receipt;
+        const steering = (await send('先停一下，给我看目前状态。', 'STEER')).receipt;
         assert.equal(steering.turnId, turnId);
         if (dropped) {
             await page.getByRole('button', {name: '停止生成'}).click();
@@ -469,9 +466,11 @@ async function queueFencesOldTools(model, successor) {
     const active = (await send(initial)).receipt;
     await until(async () => (await allRequests()).find(request => hasText(request, initial)), 'Initial request was not sent');
     try {
-        await choose(successor);
+        // Omitted delivery fences the old action. Explicit QUEUE defers the message until the active turn ends.
         const follow = '换模型看看，不需要预订。';
-        const queued = (await send(follow)).receipt;
+        const queued = await read(await page.request.post(`${web}/api/conversations/${chat}/turns`, {
+            headers: origin, data: {clientMessageId: randomUUID(), text: follow, provider: successor.provider, model: successor.model},
+        }), 202);
         assert.notEqual(active.turnId, queued.turnId);
         assert.equal((await turn(queued.turnId)).turn.state, 'QUEUED');
         await release(pause);
@@ -485,7 +484,7 @@ async function queueFencesOldTools(model, successor) {
     } finally {
         await release(pause);
     }
-    console.log('PASS queued switch fences the old action without duplicating or moving the new message');
+    console.log('PASS implicit queued switch fences the old action without duplicating or moving the new message');
 }
 
 async function budgetCase(model) {

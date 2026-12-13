@@ -1,15 +1,16 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {api, errorMessage} from './api';
+import {useHandoff, WechatComposer} from './WechatComposer';
 import {ChannelTime, type ChannelThread} from './Channel';
 import {ChannelAvatar, type Face} from './ChannelAvatar';
-import {usePolling} from './usePolling';
+import {usePolling, usePollingVisible} from './usePolling';
 import {Icon} from './WorkspaceControls';
 import {useChannelActions, type Destination, type Message} from './ChannelActions';
 import {emojiText} from './channelEmoji';
 
-type Page = {messages: Message[]; sent: string[]; nextCursor: string | null; partial: boolean;
+type Page = {source?: 'platform' | 'fallback' | 'cache'; manual?:string[]; messages: Message[]; sent: string[]; nextCursor: string | null; partial: boolean;
     originalId: string | null; anchor: Message | null};
-type Thread = Pick<ChannelThread, 'title' | 'id' | 'kind'> & {faces?: Face[]};
+type Thread = Pick<ChannelThread, 'title' | 'id' | 'kind'> & {faces?: Face[]; agentUnreadIds?: string[]};
 
 function Sticker({id, thread}: {id: string; thread: string}) {
     const [failed, setFailed] = useState(false);
@@ -19,17 +20,18 @@ function Sticker({id, thread}: {id: string; thread: string}) {
             onError={() => setFailed(true)}/>;
 }
 
-function MessageRow({message, thread, sent, original, account, toolbar, quoted}: {
-    message: Message; thread: Thread; sent: boolean; original: boolean; account: Face;
+function MessageRow({message, thread, manual, sent, original, account, toolbar, quoted, unread}: {
+    message: Message; thread: Thread; manual:boolean; sent: boolean; original: boolean; account: Face;
     toolbar: ReturnType<typeof useChannelActions>['toolbar'];
     quoted?: Message;
+    unread: boolean;
 }) {
     const outgoing = message.direction === 'outgoing';
     const direct = message.direction === 'incoming' && thread.kind === 'direct';
-    const face = outgoing ? account : direct ? thread.faces?.[0] ?? {name: thread.title}
+    const face = outgoing ? account : direct ? {name: thread.title, avatar: thread.faces?.[0]?.avatar ?? message.avatar}
         : {name: message.sender, avatar: message.avatar};
-    const source = sent ? '助手发出' : '本账号发出';
-    const author = face.name || (outgoing ? source : message.avatar ? '群成员' : '未知发送者');
+    const source = manual ? '本人手动发送' : sent ? '助手发出' : '本账号发出，来源未确认';
+    const author = face.name || (outgoing ? '本账号' : '群成员');
     const quote = message.quote;
     const quotedAuthor = quote && ((quote.direction === 'outgoing' ? account.name : quoted?.sender || quote.sender)
         || (quote.direction === 'incoming' && thread.kind === 'direct' ? thread.title : '引用消息'));
@@ -44,6 +46,7 @@ function MessageRow({message, thread, sent, original, account, toolbar, quoted}:
                 <strong dir="auto">{author}</strong>
                 {outgoing && face.name && <span>{source}</span>}
                 <ChannelTime iso={message.createdAt} full/>
+                {unread && <small>Agent 未读</small>}
                 {toolbar(message, author)}
             </header>
             {message.share ? <div className="channel-share" aria-label="作品卡片">
@@ -52,6 +55,9 @@ function MessageRow({message, thread, sent, original, account, toolbar, quoted}:
                 <span>{message.share.author ? '作者 ID · ' + message.share.author : '未提供作者'}</span>
                 <small>作品 ID · {message.share.id}</small>
             </div> : message.sticker ? <Sticker thread={thread.id} id={message.id}/> : <p dir="auto">{emojiText(message.text)}</p>}
+            {message.actions?.includes('attachment') && message.revision && <a className="channel-action"
+                href={'/api/wechat/threads/'+thread.id+'/actions/attachment?'+new URLSearchParams({message:message.id,revision:message.revision})}
+                download="wechat-attachment.bin">下载已缓存附件（最多 25 MB）</a>}
             {quote && <blockquote className="channel-quote" dir="auto">
                 {quoted ? <button type="button" title="定位原消息" className="channel-jump" onClick={event => {
                     const target = event.currentTarget.closest('.channel-lines')?.querySelector<HTMLElement>(
@@ -64,22 +70,34 @@ function MessageRow({message, thread, sent, original, account, toolbar, quoted}:
     </article>;
 }
 
-export function ChannelMessages({thread, entry, active, account, destinations, refreshInbox}: {
-    thread: Thread; entry?: string; active: boolean; account: Face; destinations: Destination[]; refreshInbox: () => void;
+export function ChannelMessages({wechat, remoteHistory, thread, entry, active, account, destinations, refreshInbox}: {
+    wechat:boolean; remoteHistory:boolean; thread: Thread; entry?: string; active: boolean; account: Face; destinations: Destination[]; refreshInbox: () => void;
 }) {
     const base = '/channel/threads/' + encodeURIComponent(thread.id);
     const path = base + '/messages';
-    const {data, error, refresh} = usePolling<Page>(path + (entry ? '?entry=' + encodeURIComponent(entry) : ''), active, 5000);
+    const visible = usePollingVisible();
+    const params = new URLSearchParams();
+    if (remoteHistory) params.set('history','true');
+    if (entry) params.set('entry',entry);
+    // Only opening, refreshing or paging a group requests platform history. Poll the local feed for arrivals.
+    const {data, error, refresh} = usePolling<Page>(path + (params.size ? '?' + params : ''),
+        active && (!remoteHistory || visible), remoteHistory ? 0 : 5000);
+    const live = usePolling<Page>(path, active && remoteHistory && !!data && !error, 5000);
     const activity = usePolling<boolean>(base + '/typing', active, 1200);
     const typing = active && !activity.error && activity.data === true;
     const wasTyping = useRef(false);
-    const {toolbar, panel} = useChannelActions(thread, account.name, destinations, () => { refresh(); refreshInbox(); });
+    // Older servers lack both manual receipts and the handoff endpoint.
+    const supportsHandoff = Array.isArray(data?.manual);
+    const handoff=useHandoff(thread.id,active && wechat && supportsHandoff);
+    const {toolbar, panel, composing} = useChannelActions(thread, account.name, destinations, () => { refresh(); refreshInbox(); },handoff);
+    const [find,setFind]=useState('');
+    const [hit,setHit]=useState(0);
     useEffect(() => {
         if (typing !== wasTyping.current) {
             wasTyping.current = typing;
-            if (active) { refresh(); refreshInbox(); }
+            if (active) { if (!remoteHistory) refresh(); refreshInbox(); }
         }
-    }, [typing, active, refresh, refreshInbox]);
+    }, [typing, active, remoteHistory, refresh, refreshInbox]);
     const [older, setOlder] = useState<Page[]>([]);
     const [loading, setLoading] = useState(false);
     const [pageError, setPageError] = useState('');
@@ -93,13 +111,14 @@ export function ChannelMessages({thread, entry, active, account, destinations, r
 
     useEffect(() => () => request.current?.abort(), []);
     useEffect(() => {
-        if (!error) return;
+        if (!error && (!remoteHistory || data)) return;
         request.current?.abort();
         request.current = null;
         setLoading(false);
         setOlder([]);
+        setPageError('');
         initial.current = true;
-    }, [error]);
+    }, [error, remoteHistory, !!data]);
 
     async function earlier() {
         if (!next || request.current || !data) return;
@@ -108,9 +127,9 @@ export function ChannelMessages({thread, entry, active, account, destinations, r
         setLoading(true);
         setPageError('');
         try {
-            const page = await api<Page>(path + '?cursor=' + encodeURIComponent(next), {signal: controller.signal});
+            const page = await api<Page>(path + (remoteHistory ? '?history=true&cursor=' : '?cursor=') + encodeURIComponent(next), {signal: controller.signal});
             if (controller.signal.aborted) return;
-            if (page.nextCursor && older.some(item => item.nextCursor === page.nextCursor)) {
+            if (page.nextCursor && (page.nextCursor === next || older.some(item => item.nextCursor === page.nextCursor))) {
                 setPageError('无法继续翻页，请重新读取。');
                 return;
             }
@@ -139,7 +158,7 @@ export function ChannelMessages({thread, entry, active, account, destinations, r
         initial.current = false;
         following.current = box.scrollHeight - box.scrollTop - box.clientHeight < 32;
         setAway(!following.current);
-    }, [active, data, error, older, typing]);
+    }, [active, data, error, older, typing, live.data]);
 
     // A confirmation panel or a narrower viewport can change both heights without a new page.
     useLayoutEffect(() => {
@@ -161,18 +180,45 @@ export function ChannelMessages({thread, entry, active, account, destinations, r
 
     const seen = new Set<string>();
     const pages = [data, ...older];
+    if (remoteHistory && live.data && !live.error) {
+        const newest = data.messages[0]?.createdAt;
+        // Do not replace the platform cursor with a local message ID.
+        const arrivals = live.data.messages.filter(m => !newest || Date.parse(m.createdAt) > Date.parse(newest));
+        if (arrivals.length) pages.unshift({...live.data, messages: arrivals});
+    }
+    const manual = new Set(pages.flatMap(page=>page.manual??[]));
     const sent = new Set(pages.flatMap(page => page.sent));
     const rows = pages.flatMap(page => page.messages.filter(message => !seen.has(message.id) && seen.add(message.id))).reverse();
     const anchor = data.originalId && !seen.has(data.originalId) ? data.anchor : null;
     const messages = anchor ? [anchor, ...rows] : rows;
     const originals = new Map(messages.filter(message => message.serverId).map(message => [message.serverId, message]));
+    const unread = new Set(thread.agentUnreadIds);
     function row(message: Message) {
         const quoted = message.quote && originals.get(message.quote.serverId);
-        return <MessageRow key={message.id} message={message} thread={thread} account={account} toolbar={toolbar}
+        return <MessageRow key={message.id} message={message} thread={thread} account={account} toolbar={toolbar} manual={manual.has(message.serverId)} unread={unread.has(message.id)}
             quoted={quoted !== message ? quoted : undefined} original={message.id === data?.originalId} sent={sent.has(message.serverId)}/>;
     }
 
+    const matches=find.trim()?rows.filter(m=>m.text.toLowerCase().includes(find.trim().toLowerCase())).reverse():[];
     return <div className="channel-history">
+        {remoteHistory && <div className="channel-hint" role="status">
+            {data.source === 'platform' ? '已读取群聊历史，仅显示可解析的消息。'
+                : data.source === 'fallback' ? '历史暂不可用，仅显示本机缓存。' : '当前仅显示本机缓存。'}
+            <button type="button" className="channel-action" onClick={refresh}>刷新消息</button>
+        </div>}
+        <div className="wx-buttons wx-find">
+            <input type="search" className="wx-search" aria-label="查找聊天记录" placeholder="查找聊天记录"
+                value={find} onChange={e=>{setFind(e.target.value);setHit(0);}}/>
+            {find && <><small>已加载 {matches.length} 条匹配</small>
+                {!!matches.length && <button type="button" onClick={()=>{
+                    const id=matches[hit%matches.length].id;
+                    const node=scroll.current?.querySelector<HTMLElement>('[data-message="'+CSS.escape(id)+'"]');
+                    node?.focus({preventScroll:true});node?.scrollIntoView({block:'center'});
+                    following.current=false;setHit(hit+1);
+                }}>定位下一条</button>}
+                {next && <button type="button" disabled={loading} onClick={()=>void earlier()}>加载更早记录</button>}</>}
+        </div>
+        <div className="channel-viewport">
         <div className="channel-scroll" ref={scroll} role="region" aria-label="聊天记录" tabIndex={0}
             onScroll={event => {
                 const box = event.currentTarget;
@@ -184,11 +230,13 @@ export function ChannelMessages({thread, entry, active, account, destinations, r
                     {row(anchor)}
                     <div className="channel-divider">以下为最近的聊天记录</div>
                 </> : <p className="channel-hint" role="status">未找到对应原消息，以下为最近的聊天记录。</p>)}
-                {(data.partial || older.some(page => page.partial)) && <p className="channel-hint">当前账号只提供了部分记录</p>}
+                {!remoteHistory && (data.partial || older.some(page => page.partial)) && <p className="channel-hint">当前账号只提供了部分记录</p>}
                 {next && <button className="channel-action channel-earlier" type="button" disabled={loading}
                     onClick={() => void earlier()}>{loading ? '正在读取…' : '查看更早消息'}</button>}
                 {pageError && <p className="settings-error" role="alert">{pageError}</p>}
-                {rows.length ? rows.map(row) : !typing && <div className="activity-empty">暂无消息</div>}
+                {rows.length ? rows.map(row) : !typing && <div className="activity-empty">
+                    {remoteHistory ? data.source === 'platform' ? '已加载的记录中没有可显示的消息' : '本机暂无缓存消息' : '暂无消息'}
+                </div>}
                 {typing && <div className="channel-message outbound channel-typing" role="status">
                     <ChannelAvatar faces={[account]}/>
                     <p>Agent 正在输入<span aria-hidden="true"><i/><i/><i/></span></p>
@@ -198,6 +246,10 @@ export function ChannelMessages({thread, entry, active, account, destinations, r
         {away && <button type="button" className="channel-latest" onClick={() => {
             if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
         }}><Icon name="arrowDown"/>回到最新</button>}
+        </div>
         {panel(messages)}
+        {wechat && !supportsHandoff && <p className="channel-hint" role="status">接管和手动发送需要新版后端。</p>}
+        {wechat && supportsHandoff && <div hidden={composing}><WechatComposer account={account.name} thread={thread} handoff={handoff}
+            refresh={()=>{refresh();refreshInbox();}}/></div>}
     </div>;
 }

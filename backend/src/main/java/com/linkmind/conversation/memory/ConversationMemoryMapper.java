@@ -130,20 +130,19 @@ public interface ConversationMemoryMapper {
     void markTool(UUID operation, long version);
 
     @Select("""
-            WITH material AS MATERIALIZED (
-                SELECT op.operation_id FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)) requested
-                JOIN conversation_tool_call op ON op.operation_id=requested.value::uuid
+            WITH requested AS MATERIALIZED (
+                SELECT value::uuid AS operation_id FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb))
+            ), material AS MATERIALIZED (
+                SELECT op.operation_id FROM requested JOIN conversation_tool_call op USING (operation_id)
                 WHERE op.memory_version IS NOT NULL AND EXISTS (SELECT FROM conversation c WHERE c.id=#{conversation})
             )
-            SELECT NOT EXISTS (SELECT FROM connector_stale_read r WHERE r.operation_id IN
-                (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb))))
-              AND NOT EXISTS (SELECT FROM channel_stale_read r WHERE r.operation_id IN
-                (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb))))
-              AND NOT EXISTS (SELECT FROM stale_delivery_preference r WHERE r.operation_id IN
-                (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb))))
-              AND NOT EXISTS (SELECT FROM material WHERE NOT conversation_memory_operation_current(operation_id) OR NOT channel_group_memory_current(operation_id))
+            SELECT operation_id FROM material
+            WHERE NOT conversation_memory_operation_current(operation_id) OR NOT channel_group_memory_current(operation_id)
+            UNION SELECT operation_id FROM requested JOIN connector_stale_read USING (operation_id)
+            UNION SELECT operation_id FROM requested JOIN channel_stale_read USING (operation_id)
+            UNION SELECT operation_id FROM requested JOIN stale_delivery_preference USING (operation_id)
             """)
-    boolean currentOperations(UUID conversation, String operations);
+    java.util.Set<UUID> staleOperations(UUID conversation, String operations);
 
     // Resolve the requested operation IDs before evaluating the receipt validity function.
     // Evaluating it on the tool table before the join can revalidate other turns on every poll.

@@ -47,8 +47,12 @@ export function receipt(response) {
   const server = accountId(r.serverMessageId)
   const mismatch = r.echoedClientId != null && r.echoedClientId !== send
   if (!send || mismatch || r.clientMessageId !== send) return {state: 'UNKNOWN'}
-  if (r.statusCode === 3 || r.checkCode === 8610) return {state: 'FAILED', send}
+  // Keep only correlated protocol codes. Never journal checkMessage, tips or response bodies.
+  const codes = {}
+  for (const key of ['statusCode', 'checkCode']) if (Number.isSafeInteger(r[key])) codes[key] = r[key]
+  if (r.statusCode === 3) return {state: 'FAILED', send, ...codes, restricted: true}
+  if (r.checkCode === 8610) return {state: 'FAILED', send, ...codes, contentRejected: true}
   if (r.statusCode !== 0 || !server || r.echoedClientId !== send || (r.checkCode && r.checkCode !== 8101))
-    return {state: 'UNKNOWN', send, pendingReview: r.checkCode === 10502}
-  return {state: 'ACCEPTED', send, server}
+    return {state: 'UNKNOWN', send, ...codes, pendingReview: r.checkCode === 10502}
+  return {state: 'ACCEPTED', send, server, ...codes}
 }

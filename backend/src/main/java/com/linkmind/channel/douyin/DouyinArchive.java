@@ -1,0 +1,90 @@
+package com.linkmind.channel.douyin;
+
+import com.linkmind.channel.ChannelInbox;
+import com.linkmind.channel.ChannelMapper.Connection;
+import com.linkmind.channel.archive.ChannelArchive;
+import com.linkmind.channel.archive.HistoryWindow;
+import org.springframework.stereotype.Component;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
+
+import java.time.Instant;
+
+/** Ordinary context stays local. Only an authorized owner lookup can request a platform page. */
+@Component
+record DouyinArchive(DouyinProcess child, ObjectMapper json) implements ChannelArchive {
+    public String application() { return "douyin"; }
+
+    public JsonNode fetch(Connection c, Query q) {
+        return fetch(c,q,false);
+    }
+
+    public JsonNode fetchForOwner(Connection c, Query q) {
+        if (!q.privateAudience()) throw new IllegalArgumentException();
+        return fetch(c,q,true);
+    }
+
+    private JsonNode fetch(Connection c, Query q, boolean platform) {
+        return switch (q.kind()) {
+            case MESSAGES -> platform
+                    ? HistoryWindow.read(json,q,1,(cursor,limit)->page(q,read(c,q,cursor,true)))
+                    : HistoryWindow.read(json,q,(cursor,limit)->page(q,read(c,q,cursor,false)));
+            case MESSAGE -> {
+                var data=read(c,q,null,platform);
+                var anchor=data.path("anchor");
+                if (!q.message().equals(anchor.path("id").asString("")) || !visible(anchor,q))
+                    throw new IllegalArgumentException();
+                yield render(anchor,q.offset(),4000).put("partial",true).put("coverage",coverage(data));
+            }
+            default -> throw new IllegalArgumentException();
+        };
+    }
+
+    private JsonNode read(Connection c,Query q,String cursor,boolean platform) {
+        return child.messages(c,q.thread(),cursor,q.message(),platform,false);
+    }
+
+    private String coverage(JsonNode data) {
+        return switch (data.path("source").asString("")) {
+            case "platform" -> "one read-only platform page, supported messages only";
+            case "fallback" -> "platform history unavailable, local cache only";
+            default -> "local cache only, up to 500 recent records";
+        };
+    }
+
+    private ObjectNode page(Query q,JsonNode data) {
+        var rows=data.path("messages");
+        if (!rows.isArray()) throw new IllegalArgumentException();
+        var page=json.createObjectNode().put("partial",true).put("scanned",rows.size())
+                .put("coverage",coverage(data)).put("nextCursor",data.path("nextCursor").asString(null));
+        var items=page.putArray("items");
+        for (var row:rows) if (visible(row,q)) items.add(render(row,0,400));
+        return page;
+    }
+
+    private boolean visible(JsonNode row,Query q) {
+        if (!q.thread().equals(row.path("thread").asString("")) || !"group".equals(row.path("kind").asString("")))
+            throw new IllegalArgumentException();
+        String text=row.path("text").asString("");
+        if (text.isBlank() || row.path("incomplete").asBoolean(false) || ChannelInbox.linkCode(text.strip())) return false;
+        var time=Instant.parse(row.path("createdAt").asString());
+        return (q.from()==null || !time.isBefore(q.from())) && (q.until()==null || time.isBefore(q.until()))
+                && (q.search()==null || text.contains(q.search()))
+                && (q.author()==null || q.author().equals(row.path("sender").asString()));
+    }
+
+    private ObjectNode render(JsonNode row,int offset,int limit) {
+        String text=row.path("text").asString();
+        if (offset>=text.length() || Character.isLowSurrogate(text.charAt(offset))) throw new IllegalArgumentException();
+        int end=Math.min(text.length(),offset+limit);
+        if (end<text.length() && Character.isLowSurrogate(text.charAt(end))) end--;
+        var item=json.createObjectNode().put("threadId",row.path("thread").asString())
+                .put("id",row.path("id").asString()).put("senderId",row.path("sender").asString())
+                .put("direction",row.path("outgoing").asBoolean()?"outgoing":"incoming")
+                .put("createdAt",row.path("createdAt").asString()).put("body",text.substring(offset,end));
+        if (row.hasNonNull("senderName")) item.put("senderName",row.get("senderName").asString());
+        if (end<text.length()) item.put("truncated",true).put("nextOffset",end);
+        return item;
+    }
+}

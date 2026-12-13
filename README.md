@@ -36,14 +36,14 @@ export JAVA_HOME=$(/usr/libexec/java_home -v 21)
 | `LINKMIND_DB_USER` | 运行后端的系统账号，本机为 `chenyaqi` |
 | `LINKMIND_DB_PASSWORD` | 空。启用数据库密码认证时，在后端进程环境中设置 |
 | `LINKMIND_INITIAL_ADMIN_PASSWORD` | 默认空。仅在[初始化管理员并迁移旧数据](docs/local/account-system.md#初始化管理员与迁移)时设置一次。已存在的管理员不会重设密码 |
-| `LINKMIND_RELEASE_CREATOR` / `LINKMIND_WECHAT_OWNER` / `LINKMIND_DOUYIN_OWNER` | 分别指定创建者、微信和抖音所属账号的内部 UUID。默认留空，按需独立配置 |
+| `LINKMIND_RELEASE_CREATOR` / `LINKMIND_DOUYIN_OWNER` | 分别指定创建者和抖音所属账号的内部 UUID。[内置微信](docs/channel/wechat-client.md)由登录用户确认绑定。默认留空，按需独立配置。抖音首次[扫码后确认绑定](docs/channel/douyin.md#当前实现怎样复测)，无需预填抖音 UID |
 | `LINKMIND_WEB_ORIGIN` | `http://127.0.0.1:5173`，必须与浏览器地址匹配 |
 | `OPENAI_API_KEY` | 启用 OpenAI。对话页从该账号的官方目录加载全部可见的 GPT‑6 及以后型号，通过 Responses API 使用 |
 | `DEEPSEEK_API_KEY` | 启用 DeepSeek Pro（`deepseek-v4-pro`）与 Flash（`deepseek-flash`），在同一对话页选择 |
 | `LINKMIND_MODEL_URL` / `LINKMIND_MODEL_PROVIDER` / `LINKMIND_MODEL_ID` / `LINKMIND_MODEL_KEY` | 可选的显式端点、显示名、模型 ID 和后端凭据。第二组使用 `LINKMIND_ALT_MODEL_*` |
 | `LINKMIND_MODEL_PROTOCOL` / `LINKMIND_ALT_MODEL_PROTOCOL` | `compatible-text`（默认）、`openai-responses` 或 `deepseek-chat` |
 | `LINKMIND_STREAM_IDLE_SECONDS` | 默认 300 秒，上游连接的读取超时 |
-| `LINKMIND_MAX_STEPS` / `LINKMIND_TURN_TIMEOUT_SECONDS` | 默认 1000 步、1800 秒。模型调用与工具续接共同计入同一轮 |
+| `LINKMIND_MAX_STEPS` / `LINKMIND_TURN_TIMEOUT_SECONDS` | 本人预算默认 1000 步、1800 秒。还受[各类会话的单轮上限](docs/agent/README.md#预算和思考强度)约束 |
 
 后端 HTTP 和 JDBC 默认使用 `127.0.0.1`。后端配置位于 [application.properties](backend/src/main/resources/application.properties)。
 

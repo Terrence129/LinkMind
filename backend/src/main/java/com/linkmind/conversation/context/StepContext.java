@@ -8,7 +8,7 @@ import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.memory.MemoryTools;
 import com.linkmind.conversation.session.Session.Message;
 import com.linkmind.conversation.session.SessionAccess;
-import com.linkmind.conversation.turn.Turn.NativeUse;
+import com.linkmind.conversation.turn.Turn.Exchange;
 import com.linkmind.conversation.turn.Turn.Step;
 import com.linkmind.conversation.turn.Turn.ToolProgress;
 import com.linkmind.conversation.turn.Turn;
@@ -16,10 +16,12 @@ import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.memory.draft.AudienceDraft;
 import com.linkmind.model.ModelClient.Definition;
+import com.linkmind.model.ModelClient.Input;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.util.HashSet;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -58,7 +60,7 @@ public class StepContext {
     }
 
     @Transactional
-    public Optional<Step> prepare(Turn work, Map<UUID, NativeUse> nativeUses) {
+    public Optional<Step> prepare(Turn work, Map<UUID, Exchange> exchanges) {
         journal.lock(work.conversationId());
         if (!mapper.isRunning(work.turnId())) {
             return Optional.empty();
@@ -91,7 +93,7 @@ public class StepContext {
         boolean includeHistory = access.allowed() && !reusable.isEmpty();
         boolean needHistory = includeHistory || !required.isEmpty();
         var history = needHistory ? mapper.listTools(List.of(work.conversationId())) : List.<ToolRow>of();
-        var priorCalls = nativeUses.isEmpty() ? List.<ToolRow>of()
+        var priorCalls = exchanges.isEmpty() ? List.<ToolRow>of()
                 : needHistory ? history.stream().filter(row -> row.turnId().equals(work.turnId())).toList()
                 : mapper.listTurnTools(work.turnId());
         // A private receipt may be followed by more private reads or a reply to this audience only.
@@ -113,53 +115,61 @@ public class StepContext {
                     .filter(row -> row.state().equals("SUCCEEDED") || row.state().equals("UNKNOWN"))
                     .map(journal::progress).filter(fact -> sourceStillVisible(fact, context)).forEach(facts::add);
         }
-        // Only an explicit selection can bring a private receipt into a later turn.
-        if (!required.isEmpty()) {
-            history.stream()
-                    .filter(row -> required.contains(row.operationId()) && isMemoryOperation(row.tool()))
-                    .filter(row -> "SUCCEEDED".equals(row.state()) && guard.currentOperations(work, List.of(row.operationId())))
-                    .map(journal::progress).forEach(facts::add);
+        // Check candidate receipts together. Request admission and dispatch recheck the selected ones.
+        var recovered = work.resumedFrom() == null ? List.<ToolRow>of() : mapper.recoveryTools(work.turnId());
+        var referenced = new LinkedHashSet<>(required);
+        recovered.forEach(row -> referenced.add(row.operationId()));
+        priorCalls.stream().filter(this::memoryWrite).forEach(row -> referenced.add(row.operationId()));
+        for (var exchange : exchanges.values()) {
+            if (exchange.accessVersion() == access.version()) referenced.addAll(exchange.operations());
         }
-        if (work.resumedFrom() != null) {
-            int remaining = 24000;
-            for (UUID source : mapper.recoverySources(work.turnId())) {
-                var reads = Set.copyOf(mapper.recoverableReads(source));
-                for (var row : mapper.listTurnTools(source).reversed()) {
-                    if (row.accessVersion()!=access.version() || facts.stream().anyMatch(f -> f.operationId().equals(row.operationId()))) continue;
-                    if (!guard.currentOperations(work,List.of(row.operationId()))) continue;
-                    if (reads.contains(row.operationId()) && row.receipt().length()<=remaining) {
-                        facts.add(journal.progress(row));
-                        remaining-=row.receipt().length();
-                    } else if ("UNKNOWN".equals(row.state()) || "DISPATCHED".equals(row.state())
-                            || "SUCCEEDED".equals(row.state()) || "FAILED".equals(row.state())) {
-                        facts.add(new ToolProgress(row.operationId(),row.turnId(),row.step(),row.tool(),row.state(),row.reason(),null));
-                    }
-                }
-            }
-        }
+        var stale = guard.staleOperations(work, referenced);
         var usedOperations = new LinkedHashSet<UUID>();
         facts.forEach(fact -> usedOperations.add(fact.operationId()));
-        var nativeReplies = new HashSet<UUID>();
-        var referenced=context.stream().map(m->nativeUses.get(m.id())).filter(java.util.Objects::nonNull)
-                .filter(u->u.accessVersion()==access.version()).flatMap(u->u.operations().stream()).distinct().toList();
-        boolean allCurrent=guard.currentOperations(work,referenced);
-        for (Message message : context) {
-            NativeUse use = nativeUses.get(message.id());
-            if (use != null && use.accessVersion() == access.version()
-                    && (allCurrent || guard.currentOperations(work, use.operations()))) {
-                nativeReplies.add(message.id());
-                if (use.includesReceipt()) {
-                    usedOperations.addAll(use.operations());
-                }
+        // Only an explicit selection can bring a private receipt into a later turn.
+        if (!required.isEmpty()) {
+            for (var row : history) {
+                if (required.contains(row.operationId()) && isMemoryOperation(row.tool()) && "SUCCEEDED".equals(row.state())
+                        && !stale.contains(row.operationId()) && usedOperations.add(row.operationId()))
+                    facts.add(journal.progress(row));
             }
         }
-        // A successful mutation can invalidate the read that prompted it. In that case
-        // the native exchange is gone, but its independently valid commit receipt survives.
-        for (ToolRow row : priorCalls) {
-            if (!usedOperations.contains(row.operationId()) && currentMemoryWrite(work, row)) {
+        int remaining = 24_000;
+        for (var row : recovered) {
+            if (row.accessVersion() != access.version() || stale.contains(row.operationId()) || !usedOperations.add(row.operationId())) continue;
+            if (row.receipt() != null && row.receipt().length() <= remaining) {
                 facts.add(journal.progress(row));
-                usedOperations.add(row.operationId());
+                remaining -= row.receipt().length();
+            } else {
+                facts.add(new ToolProgress(row.operationId(), row.turnId(), row.step(), row.tool(), row.state(), row.reason(), null));
             }
+        }
+        // The channel grant can disappear without changing the private tool version.
+        if (external && priorCalls.stream().anyMatch(row -> "SUCCEEDED".equals(row.state())
+                && !available.tools().containsKey(row.tool()))) {
+            journal.endTurn(work.turnId(), "CANCELLED", "EXTERNAL_ACCESS_CHANGED");
+            return Optional.empty();
+        }
+        var nativeReplies = new HashMap<UUID, Input>();
+        var pending = new HashMap<>(exchanges);
+        pending.values().removeIf(exchange -> exchange.accessVersion() != access.version()
+                || !Collections.disjoint(stale, exchange.operations()));
+        for (Message message : context) {
+            var exchange = pending.remove(message.id());
+            if (exchange != null) {
+                nativeReplies.put(message.id(), exchange.input());
+                usedOperations.addAll(exchange.operations());
+            }
+        }
+        // Never ask for another decision from a prefix missing a valid tool exchange.
+        if (pending.values().stream().anyMatch(exchange -> !exchange.operations().isEmpty())) {
+            journal.endTurn(work.turnId(), "FAILED", "MATERIAL_UNAVAILABLE");
+            return Optional.empty();
+        }
+        // A mutation may outlive a revoked read in the same exchange.
+        for (var row : priorCalls) {
+            if (memoryWrite(row) && !stale.contains(row.operationId()) && usedOperations.add(row.operationId()))
+                facts.add(journal.progress(row));
         }
         if (!usedOperations.containsAll(required)) {
             journal.endTurn(work.turnId(), "FAILED", "MATERIAL_UNAVAILABLE");
@@ -170,7 +180,7 @@ public class StepContext {
         Message assistant = mapper.insertMessage(UUID.randomUUID(), work.conversationId(), work.turnId(),
                 replySequence, "assistant", null, "");
         return Optional.of(new Step(0, 0, cutoff, context, assistant, Turn.Inputs.EMPTY, definitions, access.version(), List.copyOf(facts),
-                Set.copyOf(nativeReplies), Set.copyOf(mapper.listInterruptedTurns(work.conversationId())), List.copyOf(usedOperations),
+                Map.copyOf(nativeReplies), Map.copyOf(mapper.listInterruptedTurns(work.conversationId())), List.copyOf(usedOperations),
                 conversationContext.capture(scope, worker, available)));
     }
 
@@ -178,9 +188,9 @@ public class StepContext {
         return step.declared("resume_turn").isPresent() ? mapper.recoveryCandidates(work.turnId()) : List.of();
     }
 
-    private boolean currentMemoryWrite(Turn work, ToolRow row) {
+    private boolean memoryWrite(ToolRow row) {
         return "SUCCEEDED".equals(row.state()) && memoryTools.handles(row.tool())
-                && !MemoryTools.READS.contains(row.tool()) && guard.currentOperations(work, List.of(row.operationId()));
+                && !MemoryTools.READS.contains(row.tool());
     }
 
     private boolean sourceStillVisible(ToolProgress fact, List<Message> context) {

@@ -150,6 +150,16 @@ try {
             const quoted = stream.locator('article').filter({has: page.locator('p').filter({hasText:'收到 🙂'})});
             const more = button('更多消息操作', today);
             const menu = name => page.getByRole('menuitem', {name, exact:true});
+            await today.getByText('Agent 未读').waitFor();
+            const beforeScroll = await stream.boundingBox();
+            await stream.evaluate(box => { box.scrollTop = 0; });
+            const latest = button('回到最新');
+            await latest.waitFor();
+            const bounds = await latest.boundingBox();
+            assert.deepEqual(await stream.boundingBox(), beforeScroll);
+            assert(bounds.y > beforeScroll.y && bounds.y + bounds.height < beforeScroll.y + beforeScroll.height);
+            await latest.click();
+            await latest.waitFor({state:'hidden'});
             await quoted.getByTitle('定位原消息').click();
             assert(await today.evaluate(row => row === document.activeElement));
             await today.hover();
@@ -190,11 +200,25 @@ try {
             assert.deepEqual(writes.map(r => r.kind), ['FAVORITE','REPLY','FORWARD']);
             assert(writes.every(r => r.confirmed));
             await button('关闭提示').click();
+            await button('交还助手').waitFor();
+            if (await button('回到最新').isVisible()) await button('回到最新').click();
             await page.waitForFunction(() => {
                 const box = document.querySelector('.channel-scroll');
                 return box.scrollHeight - box.scrollTop - box.clientHeight < 32 && !document.querySelector('.channel-latest');
             });
             await shot('typing');
+            const composer = page.getByRole('region', {name:'手动发言'});
+            await button('继续接管',composer).click();
+            await button('交还助手',composer).click();
+            await button('我来接管',composer).waitFor();
+            await composer.getByLabel('微信消息').fill('我确认后再发时间。');
+            assert.equal(writes.length,3);
+            await button('接管并发送',composer).click();
+            await composer.getByText('微信已接受，请在对端核对。').waitFor();
+            await button('交还助手',composer).waitFor();
+            assert.equal(writes[3].kind,'TEXT');
+            assert.equal(writes[3].target,writes[1].target);
+            await shot('takeover');
             assert.deepEqual(errors, []);
             console.log('Passed inline quotes, emoji, stickers, typing, copy, confirmed favorite, reply and ordered mobile forward');
         } else if (NOTICE_ID === 'owner') {

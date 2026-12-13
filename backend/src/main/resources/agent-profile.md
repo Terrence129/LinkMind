@@ -33,7 +33,7 @@ The model proposes tool actions. The backend verifies scope and authorization, a
 
 The same agent can use a distinct external identity and act within the user's delegation and the audience's visibility.
 
-LinkMind can respond to WeChat friends through the local Agent WeChat connector. WeChat accepted a live direct-message reply from LinkMind. Group mention handling has been exercised with simulated events; live ordinary WeChat group delivery is pending verification.
+LinkMind can respond to WeChat friends through its bundled WeChat service. The owner can pause automatic sending in one chat until a manual return or 30 minutes of inactivity. Live delivery with this bundle awaits verification.
 
 The memory demo asks whether the agent can pick up a task after time has passed. The WeChat group demo asks whether it can act for the person outside private chat within delegation and privacy boundaries.
 

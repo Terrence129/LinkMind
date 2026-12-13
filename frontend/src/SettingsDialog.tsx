@@ -1,3 +1,4 @@
+import {alternateShortcut, modifiedEnter, type ComposerPreferences} from './followUp';
 import {Fragment, lazy, Suspense, useLayoutEffect, useRef, useState} from 'react';
 import type {PointerEvent} from 'react';
 import type {AvailableModel, Choice} from './api';
@@ -26,7 +27,7 @@ export type SettingsSection = 'account' | 'general' | 'voice' | 'appearance' | '
 
 type SettingsPage = {id: SettingsSection; title: string; description: string; group?: string};
 const pages: SettingsPage[] = [
-    {id: 'general', title: '通用', description: '设置每轮对话可以使用的时间、步骤和费用。'},
+    {id: 'general', title: '通用', description: '设置消息发送方式和每轮对话的执行限制。'},
     {id: 'appearance', title: '外观', description: '调整主题、文字和间距。更改会立即生效并保存在此浏览器。'},
     {id: 'account', title: '账号与安全', description: '管理登录密码和恢复方式。'},
     {id: 'assistant', title: '私人助手', description: '自定义你在网页上使用的私人助手。这些设置不影响普通聊天或渠道身份。'},
@@ -154,7 +155,9 @@ function Models({models, choice, onSelectModel}: {
     </div>;
 }
 
-export function SettingsDialog({session, assistant, section, models, choice, onSelectModel, appearance, onAppearanceChange, onClose}: AppearanceProps & {
+export function SettingsDialog({composerPreferences, onComposerChange, session, assistant, section, models, choice, onSelectModel, appearance, onAppearanceChange, onClose}: AppearanceProps & {
+    composerPreferences: ComposerPreferences;
+    onComposerChange: (value: ComposerPreferences) => void;
     session: Session;
     assistant: AssistantState;
     section: SettingsSection | null;
@@ -248,6 +251,27 @@ export function SettingsDialog({session, assistant, section, models, choice, onS
                     <p>{active.description}</p>
                 </header>
                 <div className="settings-content">
+                    {current === 'general' && <div className="settings-card">
+                        <label className="settings-row">
+                            <span className="settings-label"><strong>生成时追加消息</strong>
+                                <small>当轮改向会沿用当前模型和思考强度。排队消息会等本轮结束后发送。按 {alternateShortcut(composerPreferences.enter)} 可临时切换一次。</small>
+                            </span>
+                            <select aria-label="生成时追加消息" value={composerPreferences.followUp}
+                                onChange={event => onComposerChange({...composerPreferences, followUp: event.target.value as ComposerPreferences['followUp']})}>
+                                <option value="STEER">当轮改向</option>
+                                <option value="QUEUE">排队发送</option>
+                            </select>
+                        </label>
+                        <label className="settings-row">
+                            <span className="settings-label"><strong>发送快捷键</strong><small>仅保存在此浏览器，Shift+Enter 始终换行。</small></span>
+                            <select aria-label="发送快捷键" value={composerPreferences.enter}
+                                onChange={event => onComposerChange({...composerPreferences, enter: event.target.value as ComposerPreferences['enter']})}>
+                                <option value="enter">Enter</option>
+                                <option value="multiline">多行时用 {modifiedEnter}</option>
+                                <option value="always">始终用 {modifiedEnter}</option>
+                            </select>
+                        </label>
+                    </div>}
                     <RuntimeSettings active={section !== null} section={current} choice={choice ?? models[0]}/>
                     {section !== null && <Suspense fallback={<p role="status">正在打开设置…</p>}>
                         {current === 'account' && <AccountSettings session={session}/>}

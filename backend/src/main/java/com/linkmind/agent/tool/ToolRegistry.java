@@ -23,6 +23,9 @@ public record ToolRegistry(List<AgentTool.Provider> providers) {
                 }
             }
         }
+        // A restricted ingress can require a single decision before exposing ordinary capabilities.
+        if (bound.values().stream().anyMatch(t -> t.policy()==Policy.GATE))
+            bound.values().removeIf(t -> t.policy()!=Policy.GATE);
         return new Snapshot(java.util.Collections.unmodifiableMap(bound));
     }
 

@@ -258,6 +258,17 @@ class ConnectorTransportTest {
         }
     }
 
+    @Test void chunkedStreamKeepsOnlyCompleteMatchingReplies() {
+        server.createContext("/events",this::mcp);
+        var args=JSON.createObjectNode().put("key",2);
+        var failure=assertThrows(ToolFailure.class,()->transport.call(base+"/events","secret-101",null,"find",args));
+        assertTrue(failure.getMessage().contains("401"));
+        assertFalse(failure.getMessage().contains("private"));
+        args.put("key",3);
+        assertThrows(ConnectorHttp.InterruptedRequest.class,()->transport.call(base+"/events","secret-101",null,"find",args));
+        assertEquals(2,calls.get());
+    }
+
     private void mcp(HttpExchange exchange) throws IOException {
         var headers = exchange.getRequestHeaders();
         if (!"Bearer secret-101".equals(headers.getFirst("Authorization"))) { reply(exchange, 403, ""); return; }
@@ -291,6 +302,19 @@ class ConnectorTransportTest {
                 calls.incrementAndGet();
                 observed.set(request.at("/params/name").asString() + ":" + request.at("/params/arguments/key").asInt());
                 exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
+                if (exchange.getRequestURI().getPath().equals("/events")) {
+                    try (exchange) {
+                        exchange.sendResponseHeaders(200,0);
+                        var result=JSON.createObjectNode().put("isError",true);
+                        result.putArray("content").addObject().put("type","text")
+                                .put("text",JSON.createObjectNode().put("statusCode",401).put("message","private").toString());
+                        boolean complete=request.at("/params/arguments/key").asInt()==2;
+                        String event="data: "+rpc(id,result.toString())+(complete?"\n\n":"");
+                        exchange.getResponseBody().write(event.getBytes(StandardCharsets.UTF_8));
+                        exchange.getResponseBody().flush();
+                    }
+                    return;
+                }
                 reply(exchange, 200, ":ping\r\nevent: message\r\ndata: " + rpc(id + 1, "{}") + "\r\n\r\n"
                         + "data: " + rpc(id, "{\"_meta\":{\"omit\":true},\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}") + "\n\n");
             }

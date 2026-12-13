@@ -1,5 +1,6 @@
 package com.linkmind.channel.wechat;
 
+import com.linkmind.channel.DeliveryReceipt;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -38,7 +39,7 @@ class WechatVoiceTest {
         return job;
     }
 
-    private WechatDispatch.Receipt check(JsonNode job) {
+    private DeliveryReceipt check(JsonNode job) {
         return WechatVoiceReceipt.verify(id->json.createObjectNode().put("id",id).put("accountId","account")
                 .put("threadId","room").put("direction","outgoing").put("type",34)
                 .put("serverId","one".equals(id)?"101":"102"),json,"account","room","source","job",job);

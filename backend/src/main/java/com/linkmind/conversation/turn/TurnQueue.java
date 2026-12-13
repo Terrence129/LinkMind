@@ -44,6 +44,10 @@ public class TurnQueue {
         if (leaseSeconds < 3) throw new IllegalArgumentException("Invalid runtime.lease-seconds");
     }
 
+    public boolean hasQueuedTurns() {
+        return mapper.hasQueuedTurns();
+    }
+
     @Transactional
     public Optional<Turn> claim(Set<String> owners, UUID worker) {
         // Serialize only admission. Read committed needs a fresh statement after acquiring the lock.
@@ -55,7 +59,8 @@ public class TurnQueue {
         UUID id = conversationId.get();
         // Recheck in a new statement after taking the same conversation lock used by submit and cancel.
         Optional<Turn> work = mapper.claimNextTurn(id, worker, leaseSeconds).map(turn -> new Turn(turn.id(), id,
-                turn.owner(), new Choice(turn.provider(), turn.model()), json.readValue(turn.configuration(), Settings.class), turn.resumedFrom(), turn.webSearch()));
+                turn.owner(), new Choice(turn.provider(), turn.model()),
+                runtime.bounded(turn.entry(), json.readValue(turn.configuration(), Settings.class)), turn.resumedFrom(), turn.webSearch()));
         work.ifPresent(item -> {
             mapper.setExecutionSequence(item.turnId(), mapper.nextMessageSequence(id));
             journal.appendEvent(item.turnId(), "state", new Transition("RUNNING", null));
@@ -100,8 +105,8 @@ public class TurnQueue {
                 .orElse(work);
     }
 
-    public boolean renew(Turn work, UUID worker) {
-        return mapper.renewWorker(work.turnId(), worker, leaseSeconds).filter(turn -> !turn.terminal()).isPresent();
+    public Optional<Long> renew(Turn work, UUID worker) {
+        return mapper.renewWorker(work.turnId(), worker, leaseSeconds);
     }
 
     public void release(Turn work, UUID worker) {

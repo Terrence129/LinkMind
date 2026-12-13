@@ -1,6 +1,6 @@
 package com.linkmind.channel.wechat;
 
-import org.springframework.beans.factory.annotation.Value;
+
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -19,20 +19,17 @@ import java.util.function.BiConsumer;
 
 @Component
 final class WechatClient {
-    private final String base;
-    private final String key;
+    private final WechatHost host;
     private final ObjectMapper json;
 
-    WechatClient(@Value("${linkmind.wechat.port}") int port, @Value("${linkmind.wechat.key}") String key,
-                 ObjectMapper json) {
-        this.base = "http://127.0.0.1:" + port + "/v1/accounts";
-        this.key = key.strip();
-        this.json = json;
+    WechatClient(WechatHost host,ObjectMapper json) {
+        this.host=host;
+        this.json=json;
     }
 
-    boolean configured() {
-        return !key.isEmpty();
-    }
+    String owner() { return host.owner(); }
+    String account() { return host.account(); }
+    boolean configured() { return host.endpoint()!=null; }
 
     JsonNode accounts() {
         return request("", null, null);
@@ -53,18 +50,27 @@ final class WechatClient {
     private com.linkmind.channel.ChannelEndpoint.Picture image(String path, int limit) {
         var request = open(path, "image/*");
         try (var stream = response(request)) {
-            String type = request.getContentType().split(";", 2)[0].strip();
-            if (!java.util.Set.of("image/jpeg", "image/png", "image/webp", "image/gif").contains(type)) {
-                throw new Unavailable(415);
-            }
-            byte[] bytes = stream.readNBytes(limit + 1);
-            if (bytes.length == 0 || bytes.length > limit) throw new Unavailable(413);
-            return new com.linkmind.channel.ChannelEndpoint.Picture(type, bytes);
+            var image = com.linkmind.channel.ChannelEndpoint.Picture.read(request.getContentType(), stream, limit);
+            if (image == null) throw new Unavailable(415);
+            return image;
         } catch (IOException unavailable) {
             throw new Unavailable(0);
         } finally {
             request.disconnect();
         }
+    }
+
+    byte[] attachment(String account,JsonNode asset) {
+        int size=asset.path("byteLength").asInt(-1);
+        if (size<1 || size>25*1024*1024) throw new IllegalArgumentException();
+        var request=open("/"+segment(account)+"/media/"+segment(WechatMessage.field(asset,"id"))+"/content","*/*");
+        try (var stream=response(request)) {
+            byte[] bytes=stream.readNBytes(size+1);
+            String digest=java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+            if (bytes.length!=size || !digest.equals(WechatMessage.field(asset,"sha256"))) throw new IllegalArgumentException();
+            return bytes;
+        } catch (IOException | java.security.NoSuchAlgorithmException failure) { throw new Unavailable(0); }
+        finally { request.disconnect(); }
     }
 
     byte[] audio(String account,String id) {
@@ -223,12 +229,15 @@ final class WechatClient {
 
     private HttpURLConnection open(String path, String accept) {
         try {
-            var connection = (HttpURLConnection) URI.create(base + path).toURL().openConnection(Proxy.NO_PROXY);
+            var endpoint=host.endpoint();
+            if (endpoint==null || !(path.isEmpty() || path.equals("/"+segment(endpoint.account()))
+                    || path.startsWith("/"+segment(endpoint.account())+"/"))) throw new Unavailable(0);
+            var connection = (HttpURLConnection) URI.create(endpoint.base()+"/accounts"+path).toURL().openConnection(Proxy.NO_PROXY);
             connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(2500);
             connection.setReadTimeout(3500);
             connection.setRequestProperty("Accept", accept);
-            connection.setRequestProperty("Authorization", "Bearer " + key);
+            connection.setRequestProperty("Authorization", "Bearer " + endpoint.token());
             return connection;
         } catch (IOException failure) {
             throw new Unavailable(0);

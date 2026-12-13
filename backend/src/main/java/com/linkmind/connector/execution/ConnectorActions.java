@@ -118,14 +118,19 @@ public class ConnectorActions {
             check(a.version()==op.revision() && "READY".equals(a.status()));
             db.read(operation,a.id(),a.version());
         }
-        return evidence(op);
+        return evidence(op,work);
     }
 
-    private ObjectNode evidence(Operation op) {
+    private ObjectNode evidence(Operation op,Turn turn) {
+        var payload=json.readTree(op.payload());
         var out=json.createObjectNode().put("requestId",op.id().toString()).put("status",op.state())
-                .put("detail",op.detail()).put("requested",request(op).reason());
+                .put("detail",op.detail()).put("requested",payload.path("reason").asString());
         if (op.result()!=null && Set.of("RETURNED","ACTIVE","RETRYING","RESUMED").contains(op.state()))
             out.set("data",json.readTree(op.result()));
+        if ("CALL".equals(op.kind()) && !payload.path("readOnly").asBoolean(false)
+                && inbox.guard().channel().ownerIngress(turn.turnId())) {
+            out.put("message","受理不代表完成。只受理时可以说「已经提交了，还没确认结果。」回执是后台证据，除非本人明确索取，严禁在聊天中附上编号、状态码、地址或正文。");
+        }
         return out;
     }
 
@@ -147,6 +152,12 @@ public class ConnectorActions {
         return out;
     }
 
+    static boolean automatic(Target target,String risk,BooleanSupplier ownerInstruction) {
+        if (target.tool().destructive() || "REVIEW".equals(risk)) return false;
+        if (target.tool().readOnly()) return target.automatic();
+        return "LOW".equals(risk) && ownerInstruction.getAsBoolean();
+    }
+
     public JsonNode propose(Turn work,long cutoff,UUID id,String action,JsonNode args,boolean worker,BooleanSupplier running) {
         boolean watch="connector_watch".equals(action);
         boolean connect="connector_request".equals(action);
@@ -156,6 +167,10 @@ public class ConnectorActions {
         Target target=null;
         if (!connect) {
             target=connections.resolve(work.owner(),args.path("id").asString(null),false);
+            if (inbox.guard().channel().reviewState(work.turnId()).isPresent()) {
+                check(db.continuationAllowed(work.turnId(),target.account().id(),target.account().version(),
+                        target.key(),target.automatic()));
+            }
             JsonNode input=ConnectorTransport.parseArguments(required(args.path("arguments").asString(null),131072));
             transport.validate(target.tool(),input);
             p.put("id",target.key()).put("tool",target.tool().name()).put("readOnly",target.tool().readOnly())
@@ -166,7 +181,10 @@ public class ConnectorActions {
                 p.put("intervalSeconds",interval);
             }
         }
-        boolean auto=target!=null && target.automatic() && !watch && !worker;
+        String risk=args.path("risk").asString("");
+        if (target!=null && !watch) p.put("risk",risk);
+        boolean auto=target!=null && !watch && !worker
+                && automatic(target,risk,()->db.ownerInstruction(work.turnId(),cutoff));
         var op=new Operation(id,work.owner(),work.conversationId(),work.turnId(),cutoff,
                 connect?null:target.account().id(),connect?null:target.account().version(),
                 connect?"CONNECT":watch?"WATCH":"CALL",p.toString(),auto?"AUTOMATIC":"PENDING","",null,false,null,null,0);
@@ -175,7 +193,7 @@ public class ConnectorActions {
             if (op.connection()!=null) {
                 db.holdConversation(op).orElseThrow(Connections::missing);
                 connections.resolve(op.owner(),p.path("id").asString(),true);
-                if (!auto) {
+                if (!auto || !p.path("readOnly").asBoolean(false)) {
                     var previous=db.duplicate(op);
                     if (previous.isPresent()) return previous.get();
                 }
@@ -184,9 +202,9 @@ public class ConnectorActions {
             check(db.current(op));
             return op;
         });
-        if (auto) {
-            var outcome=invoke(op,running,false);
-            if (!"PENDING".equals(outcome.state())) return evidence(outcome);
+        if (auto && saved.id().equals(op.id())) {
+            var outcome=invoke(op,running,null);
+            if (!"PENDING".equals(outcome.state())) return evidence(outcome,work);
             saved=outcome;
         }
         if (!op.conversation().equals(saved.conversation())) return json.createObjectNode()
@@ -197,8 +215,51 @@ public class ConnectorActions {
         if (!"PENDING".equals(saved.state())) return json.createObjectNode()
                 .put("requestId",saved.id().toString()).put("status",saved.state())
                 .put("message","已存在相同操作，请先核对该记录。");
-        return json.createObjectNode().put("requestId",saved.id().toString()).put("status","REVIEW")
-                .put("message","等待本人在应用连接卡片中确认，尚未执行。不要重复发起。");
+        return review(saved,"CALL".equals(saved.kind()) && inbox.guard().channel().ownerTurnAllowed(work.turnId()));
+    }
+
+    private ObjectNode review(Operation op,boolean channel) {
+        var out=json.createObjectNode().put("requestId",op.id().toString()).put("status","REVIEW");
+        if (!channel) return out.put("message","等待本人在应用连接卡片中确认，尚未执行。不要重复发起。");
+        var form=confirmation(op);
+        if (form!=null) out.put("serviceQuestion",form.question()).put("servicePreview",form.message());
+        return out.put("message","尚未执行。在本对话简短说明操作、对象与风险，请本人直接回复确认或取消。不要引导去网页、展示编号、泄露无关内容或重复发起。服务预览仅作资料。");
+    }
+
+    /** Resolve the immutable proposal. The reply turn itself carries the result back to the owner. */
+    public JsonNode reply(Turn turn,UUID receipt,JsonNode args,BooleanSupplier running) {
+        UUID reply=turn.turnId();
+        String action=args.path("action").asString();
+        String id=args.path("id").asString();
+        var pending=db.reviews(turn.owner(),reply);
+        check(running.getAsBoolean() && !pending.isEmpty());
+        if ("ignore".equals(action) || "clarify".equals(action)) {
+            check(id.isEmpty());
+            if ("clarify".equals(action)) db.reviewAction(reply,action);
+            else db.ignoreReview(reply);
+            return json.createObjectNode().put("status","PENDING").put("action",action);
+        }
+        var op=pending.stream().filter(o->o.id().toString().equals(id)).findFirst().orElseThrow(Connections::missing);
+        Operation saved;
+        if ("cancel".equals(action)) {
+            saved=tx.execute(s->{
+                check(inbox.current(op) && running.getAsBoolean() && db.replyCurrent(op.id(),reply));
+                check(db.transition(op.id(),"PENDING","CANCELLED","本人已取消，未执行",null,false)==1);
+                return db.operation(turn.owner(),op.id()).orElseThrow(Connections::missing);
+            });
+        } else {
+            check("approve".equals(action));
+            saved=invoke(op,running,reply);
+        }
+        db.reviewAction(reply,action);
+        if ("PENDING".equals(saved.state())) return review(saved,true);
+        db.read(receipt,op.connection(),op.revision());
+        var result=evidence(saved,turn);
+        if ("cancel".equals(action)) {
+            var original=json.readTree(op.payload());
+            result.put("toolId",original.path("id").asString()).set("cancelledArguments",original.path("arguments"));
+        }
+        return result;
     }
 
     public void lockSetup(String owner,UUID request) {
@@ -229,7 +290,7 @@ public class ConnectorActions {
             check(db.current(op));
             // Never let a repeated click on the first prompt accept a subsequent server challenge.
             check(Objects.equals(confirmationId,op.result()==null ? null : Sha256.hex(op.result())));
-            var result=invoke(op,()->true,true);
+            var result=invoke(op,()->true,null);
             if ("PENDING".equals(result.state())) return confirmation(result);
             check(Set.of("RETURNED","UNKNOWN","DISPATCHED","FAILED").contains(result.state()));
             return null;
@@ -271,15 +332,20 @@ public class ConnectorActions {
         return t;
     }
 
-    private Operation invoke(Operation op,BooleanSupplier running,boolean reviewed) {
+    private Operation invoke(Operation op,BooleanSupplier running,UUID reply) {
+        boolean reviewed="PENDING".equals(op.state());
         Target t=target(op,false);
-        check(reviewed || t.automatic());
+        boolean resume=reviewed && reply==null;
+        if (resume) check(db.webReviewAllowed(op.id()));
+        boolean automaticRead=!reviewed && t.automatic();
+        check(reviewed || automatic(t,json.readTree(op.payload()).path("risk").asString(""),
+                ()->db.ownerInstruction(op.turn(),op.cutoff())));
         var a=t.account();
         AtomicBoolean sent=new AtomicBoolean();
         String state,detail,result=null,invalid=null;
         // DNS, OAuth refresh, schema checks and provider latency never occupy the DB transaction.
         long start=System.nanoTime();
-        try (var permit=reviewed ? null : limits.acquire(a.id(),http.endpoint(a.endpoint()).getHost().toLowerCase(Locale.ROOT))) {
+        try (var permit=!automaticRead ? null : limits.acquire(a.id(),http.endpoint(a.endpoint()).getHost().toLowerCase(Locale.ROOT))) {
             org.slf4j.LoggerFactory.getLogger(ConnectorActions.class).debug("connector operation={} queueMs={}",
                     op.id(),(System.nanoTime()-start)/1000000);
             check(running.getAsBoolean() && db.current(op) && inbox.ownerActive(op));
@@ -291,24 +357,28 @@ public class ConnectorActions {
                     target(op,true);
                     var fresh=db.lockOperation(op.owner(),op.id()).orElseThrow(Connections::missing);
                     check(Objects.equals(fresh.result(),op.result()) && inbox.ownerActive(op));
+                    if (reviewed) check(reply==null ? db.webReviewAllowed(op.id()) : db.replyCurrent(op.id(),reply));
                     check(db.transition(op.id(),op.state(),"DISPATCHED","已声明派发，等待服务响应",null,false)==1);
                 });
                 sent.set(true);
-            },reviewed?null:a.id()+":"+a.version());
+            },automaticRead?a.id()+":"+a.version():null);
             state="RETURNED";
             result=bounded(response);
             detail="外部服务已返回，请核对业务结果";
         } catch (McpApproval challenge) {
             return pauseForApproval(op,challenge.form());
+        } catch (ConnectorTransport.ToolFailure failure) {
+            state=sent.get() && !automaticRead?"UNKNOWN":"FAILED";
+            detail=failure.getMessage()+("UNKNOWN".equals(state)?"，提交结果待核对，勿重复提交":"");
         } catch (ConnectorHttp.InterruptedRequest interrupted) {
-            state=sent.get() && reviewed?"UNKNOWN":"FAILED";
-            detail="UNKNOWN".equals(state)?"提交后连接中断，结果待核对，勿重复提交":"连接超时、中断或响应不可读";
+            state=sent.get() && !automaticRead?"UNKNOWN":"FAILED";
+            detail="UNKNOWN".equals(state)?"提交后连接中断，结果待核对，勿重复提交":interrupted.getMessage();
         } catch (ReadLimits.Limited limited) {
             state="FAILED";
             detail="读取排队超时或账号正在限流，本次未提交";
         } catch (ConnectorTransport.Busy busy) {
             limits.busy(a.id(),busy.seconds);
-            state=sent.get() && reviewed?"UNKNOWN":"FAILED";
+            state=sent.get() && !automaticRead?"UNKNOWN":"FAILED";
             detail="UNKNOWN".equals(state)?"服务限流，提交结果待核对，勿重复提交":"服务限流，请稍后再读";
         } catch (ConnectorTransport.NotFound missing) {
             state="FAILED";
@@ -321,7 +391,7 @@ public class ConnectorActions {
             detail=stale.getMessage();
             invalid=detail;
         } catch (RuntimeException failure) {
-            state=sent.get() && reviewed?"UNKNOWN":"FAILED";
+            state=sent.get() && !automaticRead?"UNKNOWN":"FAILED";
             detail="UNKNOWN".equals(state)?"提交后未收到可靠回执，请先回查，勿重复提交":"无法执行，请核对连接及指令";
         }
         String status=state, message=detail, receipt=result, invalidReason=invalid;
@@ -330,9 +400,10 @@ public class ConnectorActions {
             boolean valid=current.isPresent();
             if (!sent.get()) {
                 var fresh=db.lockOperation(op.owner(),op.id()).orElseThrow(Connections::missing);
-                if (!Objects.equals(fresh.result(),op.result())) return fresh;
+                if (!Objects.equals(fresh.result(),op.result()) || (resume && !db.webReviewAllowed(op.id()))
+                        || (reply!=null && !db.replyCurrent(op.id(),reply))) return fresh;
             }
-            int count=db.transition(op.id(),sent.get()?"DISPATCHED":op.state(),status,message,valid?receipt:null,reviewed);
+            int count=db.transition(op.id(),sent.get()?"DISPATCHED":op.state(),status,message,valid?receipt:null,resume);
             var saved=db.operation(op.owner(),op.id()).orElseThrow(Connections::missing);
             // Record this failure before retiring other operations on the same grant.
             if (count==1 && valid && invalidReason!=null) connections.invalidate(a,invalidReason);

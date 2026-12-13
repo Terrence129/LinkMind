@@ -1,5 +1,6 @@
 package com.linkmind.conversation.web;
 
+import com.linkmind.Sha256;
 import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.agent.tool.AgentTool.Scope;
@@ -43,6 +44,7 @@ public record WebTools(DeepSeekWeb web, ToolExecution actions, ConversationMappe
 
     private boolean enabled(Scope scope) {
         return (scope.allowed() || "EXTERNAL".equals(scope.entry())) && web.configured()
+                && scope.turn().settings().readLimits() != null
                 && scope.turn().settings().protocol() != Protocol.COMPATIBLE_TEXT
                 && scope.turn().webSearch() != null && scope.turn().webSearch() != WebSearch.OFF
                 && authorized(scope, false);
@@ -68,8 +70,19 @@ public record WebTools(DeepSeekWeb web, ToolExecution actions, ConversationMappe
     @Override
     public List<AgentTool> tools(Scope scope) {
         if (!enabled(scope)) return List.of();
-        return List.of(new AgentTool(SEARCH_TOOL, AgentTool.Policy.PARALLEL, call -> run(call, SEARCH_TOOL)),
-                new AgentTool(FETCH_TOOL, AgentTool.Policy.PARALLEL, call -> run(call, FETCH_TOOL)));
+        var limits = scope.turn().settings().readLimits();
+        var policy = new AgentTool.ReadPolicy(limits.searches(), limits.stalledBatches(), WebTools::evidence);
+        return List.of(AgentTool.boundedRead(SEARCH_TOOL, call -> run(call, SEARCH_TOOL), policy),
+                AgentTool.boundedRead(FETCH_TOOL, call -> run(call, FETCH_TOOL), policy));
+    }
+
+    static List<String> evidence(JsonNode receipt) {
+        var keys = new java.util.ArrayList<String>();
+        for (var source : receipt.path("sources")) {
+            keys.add(Sha256.hex(source.path("url").asString("") + "\n" + source.path("summary").asString(
+                    source.path("snippet").asString("")) + "\n" + receipt.path("content").asString("")));
+        }
+        return keys;
     }
 
     private ToolProgress run(AgentTool.Call call, Definition definition) {

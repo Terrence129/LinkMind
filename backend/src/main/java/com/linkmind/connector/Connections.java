@@ -18,7 +18,7 @@ public class Connections {
     public record View(UUID id,String name,String account,String endpoint,String auth,String kind,String status,
                        long version,List<Tool> tools,List<String> allowed,List<String> automatic,String error) {}
     public record Setup(String appId,String name,String account,String endpoint,String auth,String token,String spec,UUID requestId) {}
-    public record Change(long version,List<String> allowed,List<String> automatic,UUID requestId,String token) {}
+    public record Change(long version,List<String> allowed,List<String> automatic,UUID requestId,String token,Boolean enableAll) {}
     public record Result(View connection,String authorizationUrl) {}
     public record Target(Account account,Tool tool,String key,boolean automatic) {}
 
@@ -220,7 +220,7 @@ public class Connections {
                 var tools=current.tools();
                 check(!allowed.isEmpty() && allowed.containsAll(automatic));
                 check(tools.stream().map(Tool::name).toList().containsAll(allowed));
-                check(tools.stream().filter(Tool::readOnly).map(Tool::name).toList().containsAll(automatic));
+                check(tools.stream().filter(t -> t.readOnly() && !t.destructive()).map(Tool::name).toList().containsAll(automatic));
                 if ("READY".equals(a.status()) && allowed.equals(current.allowed()) && automatic.equals(current.automatic()))
                     return new Result(view(a),null);
                 var saved=save(a,"READY",a.tools(),json.writeValueAsString(allowed),json.writeValueAsString(automatic),a.secret(),null);
@@ -238,7 +238,9 @@ public class Connections {
                 boolean remove=action.equals("disconnect");
                 check(remove || !a.auth().equals("NONE"));
                 String ref=remove?null:secret(owner,id,a.auth(),change.token());
-                var next=save(a,remove?"DISCONNECTED":"DRAFT","[]","[]","[]",ref,null);
+                // Only an explicit new consent can turn automatic discovery back on.
+                var next=save(a,remove?"DISCONNECTED":"DRAFT","[]","[]","[]",ref,null,
+                        !remove && Boolean.TRUE.equals(change.enableAll()));
                 if (a.auth().equals("OAUTH")) oauth.revoke(owner,a.secret());
                 return remove?null:start(next);
             }
@@ -269,7 +271,7 @@ public class Connections {
         }
         if (a.initialDiscovery()) {
             var allowed=found.stream().map(Tool::name).sorted().toList();
-            var automatic=found.stream().filter(Tool::readOnly).map(Tool::name).sorted().toList();
+            var automatic=found.stream().filter(t -> t.readOnly() && !t.destructive()).map(Tool::name).sorted().toList();
             return new Result(view(save(a,"READY",tools,json.writeValueAsString(allowed),
                     json.writeValueAsString(automatic),a.secret(),null)),null);
         }
@@ -286,10 +288,15 @@ public class Connections {
     }
 
     private Account save(Account a,String status,String tools,String allowed,String automatic,String secret,String error) {
+        return save(a,status,tools,allowed,automatic,secret,error,a.initialDiscovery() && "INVALID".equals(status));
+    }
+
+    private Account save(Account a,String status,String tools,String allowed,String automatic,String secret,String error,
+                         boolean initialDiscovery) {
         return tx.execute(s -> {
             var next=new Account(a.id(),a.owner(),a.name(),a.account(),a.endpoint(),a.auth(),secret,
                     a.spec(),status,a.version(),tools,allowed,automatic,error,
-                    a.initialDiscovery() && ("DRAFT".equals(status) || "INVALID".equals(status)));
+                    initialDiscovery);
             check(db.change(next)==1);
             db.retire(a.id());
             return db.lock(a.owner(),a.id()).orElse(next);

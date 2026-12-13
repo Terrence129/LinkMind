@@ -2,7 +2,6 @@ package com.linkmind.agent;
 
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.turn.Turn;
-import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.turn.TurnQueue;
 import com.linkmind.account.AccountAccess;
 import com.linkmind.model.ModelClient;
@@ -32,13 +31,12 @@ public class ConversationScheduler {
     private final UUID cleanupScope;
     private final Semaphore slots = new Semaphore(TurnQueue.CAPACITY);
     private final ConversationSchema schema;
-    private final TurnJournal journal;
     private final TurnQueue queue;
     private final ModelClient model;
     private final ConversationExecutor loop;
     private final AccountAccess access;
 
-    public ConversationScheduler(ConversationSchema schema, TurnJournal journal, TurnQueue queue, ModelClient model,
+    public ConversationScheduler(ConversationSchema schema, TurnQueue queue, ModelClient model,
                                 ConversationExecutor loop, AccountAccess access,
                                 @Value("${linkmind.events.cleanup}") boolean cleanup,
                                 @Value("${linkmind.events.cleanup-scope}") String cleanupScope) {
@@ -46,7 +44,6 @@ public class ConversationScheduler {
         this.cleanup = cleanup;
         this.cleanupScope = cleanupScope.isBlank() ? null : UUID.fromString(cleanupScope);
         this.schema = schema;
-        this.journal = journal;
         this.queue = queue;
         this.model = model;
         this.access = access;
@@ -54,7 +51,7 @@ public class ConversationScheduler {
 
     @Scheduled(fixedDelay = 150)
     void poll() {
-        if (!schema.isReady()) return;
+        if (!schema.isReady() || slots.availablePermits() == 0 || !queue.hasQueuedTurns()) return;
         Set<String> owners = access.owners();
         if (owners.isEmpty()) return;
         while (slots.tryAcquire()) {
@@ -101,8 +98,8 @@ public class ConversationScheduler {
         if (!schema.isReady()) return;
         Set<String> owners = access.owners();
         for (Turn turn : active.values()) {
-            if (!owners.contains(turn.owner()) || !queue.renew(turn, worker)) model.cancel(turn.turnId());
-            else model.steer(turn.turnId(), journal.steerThrough(turn.turnId()));
+            var through = owners.contains(turn.owner()) ? queue.renew(turn, worker) : Optional.<Long>empty();
+            through.ifPresentOrElse(cursor -> model.steer(turn.turnId(), cursor), () -> model.cancel(turn.turnId()));
         }
         if (owners.isEmpty()) return;
         for (int batch = 0; batch < 10 && queue.interruptOrphan(owners); batch++) {

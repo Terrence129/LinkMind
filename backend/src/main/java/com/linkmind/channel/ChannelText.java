@@ -17,10 +17,9 @@ public enum ChannelText {
 
     public String instructions() {
         return this == PLAIN_TEXT ? """
-                This chat displays plain text on a phone. Lead with the answer. Use short paragraphs separated by
-                a blank line. For several items, number them and put details on short lines under each item.
-                Prefer a compact entry per item over tables. Use plain section names, no Markdown emphasis, headings,
-                code fences or link syntax. Put URLs on their own lines. Preserve literal material and exact sends.
+                This chat displays plain text on a phone. Use line breaks or numbering only when they help
+                scanning. Avoid tables, Markdown styling, headings and code fences. Write URLs directly.
+                Preserve literal material and exact sends.
                 """ : "";
     }
 

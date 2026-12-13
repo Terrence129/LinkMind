@@ -1,5 +1,6 @@
 package com.linkmind.channel.wechat;
 
+import com.linkmind.channel.DeliveryReceipt;
 import com.linkmind.channel.ChannelInbox;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.ChannelMapper.Connection;
@@ -138,7 +139,7 @@ record WechatVoiceDelivery(VoiceService voices, WechatClient client, ChannelMapp
         return true;
     }
 
-    private WechatDispatch.Receipt exchange(String account,Part part,boolean submit) {
+    private DeliveryReceipt exchange(String account,Part part,boolean submit) {
         String key=UUID.nameUUIDFromBytes((part.operation()+"/"+part.part()).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
         try {
             var body=json.createObjectNode().put("threadId",part.thread());
@@ -149,12 +150,11 @@ record WechatVoiceDelivery(VoiceService voices, WechatClient client, ChannelMapp
                     : "/sends/by-idempotency-key?key="+key);
             if (part.source()!=null) return WechatVoiceReceipt.check(client,json,account,part.thread(),part.source(),
                     part.job(),response,part.evidence()==null ? null : json.readTree(part.evidence()));
-            var receipt=WechatChannel.receiptFor(account,part.thread(),part.job(),response);
-            return new WechatDispatch.Receipt(receipt.state(),receipt.sendId(),receipt.serverId(),null);
+            return WechatChannel.receiptFor(account,part.thread(),part.job(),response);
         } catch (WechatClient.Unavailable uncertain) {
             // The durable claim remains. Only GET is allowed on recovery.
         }
-        return new WechatDispatch.Receipt("UNKNOWN",part.job(),null,null);
+        return new DeliveryReceipt("UNKNOWN",part.job(),null,null);
     }
 
     private void stopQueued(Reply r,String state) {

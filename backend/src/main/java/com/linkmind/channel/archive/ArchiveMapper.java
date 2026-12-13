@@ -1,12 +1,19 @@
 package com.linkmind.channel.archive;
 
 import org.apache.ibatis.annotations.*;
+import com.linkmind.channel.ChannelMapper;
 
 import java.util.List;
 import java.util.UUID;
 
 @Mapper
 public interface ArchiveMapper {
+    @Select(ChannelMapper.THREADS + " AND (conversation_id::text=#{thread} OR thread_id=#{thread})")
+    List<ChannelMapper.Thread> targets(String owner,String thread);
+
+    @Select("SELECT h.resource_id FROM channel_history_work h JOIN delegated_work w ON w.id=h.work_id WHERE w.worker_id=#{worker}")
+    UUID historyTarget(UUID worker);
+
     @Select("""
         SELECT tc.receipt::text FROM channel_read r JOIN channel_route c ON c.id=r.connection_id
         JOIN conversation_tool_call tc ON tc.operation_id=r.operation_id AND tc.turn_id=r.turn_id

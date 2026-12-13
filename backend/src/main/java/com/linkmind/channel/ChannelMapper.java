@@ -3,15 +3,82 @@ package com.linkmind.channel;
 import org.apache.ibatis.annotations.*;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
 @Mapper
 public interface ChannelMapper {
+    record Control(long revision,String action,OffsetDateTime effectiveAt,OffsetDateTime expiresAt) {}
+
+    @Select("SELECT revision,action,effective_at,expires_at FROM channel_control WHERE resource=#{resource} ORDER BY revision DESC LIMIT 1")
+    Optional<Control> control(UUID resource);
+
+    @Select("SELECT revision,action,effective_at,expires_at FROM channel_control WHERE resource=#{resource} ORDER BY revision DESC LIMIT 20")
+    List<Control> handoffs(UUID resource);
+
+    @Insert("""
+        INSERT INTO channel_control(resource,revision,actor,action,effective_at,expires_at)
+        VALUES(#{resource},#{change.revision},#{owner},#{change.action},#{change.effectiveAt},#{change.expiresAt})
+        """)
+    void controlChange(UUID resource,String owner,Control change);
+
+    record Due(String owner,UUID resource) {}
+    @Select("""
+        SELECT h.owner_id,h.conversation_id FROM channel_control x JOIN channel_thread h ON h.conversation_id=x.resource
+        WHERE x.expires_at<=now() AND NOT EXISTS(SELECT FROM channel_control y WHERE y.resource=x.resource AND y.revision>x.revision)
+        LIMIT 64
+        """)
+    List<Due> dueControls();
+
+    @Select("""
+        SELECT NOT EXISTS(SELECT FROM channel_dispatch_origin d
+          JOIN channel_resource h USING(connection_id,thread_id)
+          JOIN LATERAL (SELECT * FROM channel_control WHERE resource=h.conversation_id ORDER BY revision DESC LIMIT 1) x ON true
+          WHERE d.id=#{operation} AND d.connection_id=#{connection}
+            AND (x.expires_at IS NOT NULL AND x.expires_at>clock_timestamp()
+                OR d.started<coalesce(x.expires_at,x.effective_at)))
+        """)
+    boolean automatic(UUID connection,UUID operation);
+
+    record PendingSend(UUID id,String state,String text) {}
+    @Select("""
+        SELECT d.id,d.state,coalesce(e.decision_text,n.output,r.delivery_text,m.text,w.title || E'\\n' || a.text) AS text
+        FROM channel_dispatch_origin d
+        LEFT JOIN channel_event e ON e.id=d.id AND e.private_thread_id IS NULL
+        LEFT JOIN conversation_notice n ON n.id=d.id
+        LEFT JOIN channel_work_notice r ON r.id=d.id
+        LEFT JOIN conversation_message m ON m.id=r.reply_id AND m.turn_id=r.source_turn_id
+        LEFT JOIN delegated_work_message a ON a.id=r.work_message_id
+        LEFT JOIN delegated_work w ON w.id=a.work_id
+        WHERE d.connection_id=#{connection} AND d.thread_id=#{thread} AND d.state IN ('DISPATCHED','UNKNOWN')
+        ORDER BY d.started DESC,d.id
+        """)
+    List<PendingSend> uncertain(UUID connection,String thread);
+
+    @Update("""
+        UPDATE conversation_notice SET state='CANCELLED',version=version+1 WHERE connection_id=#{connection}
+          AND target=#{resource} AND state IN ('REVIEW','RUNNING','QUESTION','READY')
+        """)
+    void pauseNotices(UUID connection,UUID resource);
+
+    @Update("""
+        UPDATE channel_work_notice SET state='CANCELLED' WHERE connection_id=#{connection}
+        AND state='QUEUED' AND (thread_id=#{thread} OR question_event IN
+          (SELECT id FROM channel_event WHERE connection_id=#{connection} AND thread_id=#{thread}))
+        """)
+    void pauseWork(UUID connection,String thread);
+
+    @Update("""
+        UPDATE channel_event SET send_state='CANCELLED',recent_messages=NULL,quoted_text=NULL
+        WHERE connection_id=#{connection} AND private_thread_id=#{thread} AND send_state='QUEUED'
+        """)
+    void pausePrivate(UUID connection,String thread);
+
     String INBOUND = """
             SELECT id, owner_id, thread_id, message_id, sender_id, turn_id, grant_version, text, decision,
                    decision_text, decision_at, send_state, send_id, server_id, checked_at, owner_turn, reply_work_id, reply_subscription_id, owner_addressed, private_turn_id, private_thread_id,
-                   trigger_kind,reference_server_id,quoted_text,connection_id
+                   trigger_kind,reference_server_id,quoted_text,connection_id,verified_owner
             FROM channel_event WHERE connection_id IN (SELECT id FROM channel_route)
             """;
 
@@ -54,6 +121,15 @@ public interface ChannelMapper {
 
     @Select(ROUTES + TURN_ROUTE + " FOR UPDATE")
     Optional<Connection> lockTurn(String owner, UUID turn);
+
+    // Hold both grants through the dispatch claim. Opposite directions use the same lock order.
+    @Select(ROUTES + " " + """
+            AND (id=#{target} OR id IN (
+                SELECT e.connection_id FROM channel_owner_origin o JOIN channel_event e ON e.id=o.event_id
+                WHERE o.turn_id=#{turn}))
+            ORDER BY id FOR UPDATE
+            """)
+    List<Connection> lockNoticeRoutes(String owner, UUID target, UUID turn);
 
     default Connection lockThread(String owner, UUID thread) {
         return lockThreadRoute(owner,thread).orElseThrow(ChannelInbox::missing);
@@ -352,7 +428,7 @@ public interface ChannelMapper {
             )
             SELECT e.thread_id, unnest(array_prepend(e.message_id, e.recent_message_ids)) AS message_id
             FROM events e LEFT JOIN channel_owner_origin o ON o.event_id=e.id AND o.initial
-            JOIN conversation_message m ON m.turn_id=coalesce(o.turn_id,e.private_turn_id,e.turn_id)
+            JOIN conversation_message m ON m.turn_id IN (e.turn_id,e.private_turn_id,o.turn_id)
                 AND m.client_message_id=e.id AND m.role='user' AND m.model_step IS NOT NULL
             UNION
             SELECT e.thread_id,e.message_id FROM events e JOIN channel_delivery d ON d.event_id=e.id
@@ -384,13 +460,24 @@ public interface ChannelMapper {
     boolean typing(String owner, UUID thread);
 
     @Select("""
-            SELECT jsonb_strip_nulls(jsonb_build_object('quote', i.quoted_text, 'recent', i.recent_messages))::text
+            SELECT jsonb_strip_nulls(jsonb_build_object('mentionsYou', i.trigger_kind='MENTION',
+                'quote', i.quoted_text, 'recent', i.recent_messages))::text
             FROM channel_event i JOIN channel_route c ON c.id=i.connection_id
             JOIN channel_activity a ON a.id=i.id
             WHERE a.reply_allowed AND (i.quoted_text IS NOT NULL OR i.recent_messages IS NOT NULL)
               AND (i.turn_id=#{turn} OR i.id=(SELECT event_id FROM channel_owner_origin WHERE turn_id=#{turn}))
             """)
     Optional<String> background(UUID turn);
+
+    // Incoming IDs are local to the thread. Reply receipts carry the platform server ID.
+    @Select("""
+            SELECT r.key FROM jsonb_each_text(CAST(#{references} AS jsonb)) r
+            WHERE EXISTS (
+                SELECT FROM channel_event e JOIN channel_owner_origin o ON o.event_id=e.id
+                WHERE e.connection_id=#{connection} AND e.thread_id=#{thread}
+                  AND (e.message_id=r.key OR e.server_id=r.value))
+            """)
+    List<String> ownerExchangeMessages(UUID connection, String thread, String references);
 
     @Select("SELECT EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=#{turn})")
     boolean ownerIngress(UUID turn);
@@ -410,6 +497,29 @@ public interface ChannelMapper {
     @Select("SELECT EXISTS(SELECT FROM channel_owner_request WHERE turn_id=#{turn} AND private_turn_id IS NULL)")
     boolean ownerRequestAllowed(UUID turn);
 
+    default boolean ownerFollowUp(Inbound event) {
+        return event.verifiedOwner() && !event.ownerAddressed() && event.trigger()==Trigger.FOLLOW_UP
+                && event.decision()==null && ownerRequestAllowed(event.turnId());
+    }
+
+    // An ordinary follow-up can see progress, never the target, submitted text or personal tool output.
+    @Select("""
+            SELECT t.state AS request_state,prev.send_state AS reply_state,n.state AS delivery_state
+            FROM channel_event current_event JOIN channel_owner_request allowed ON allowed.id=current_event.id
+            JOIN channel_event prev ON prev.connection_id=current_event.connection_id
+              AND prev.thread_id=current_event.thread_id AND prev.sender_id=current_event.sender_id
+              AND prev.grant_version=current_event.grant_version AND prev.received_at<current_event.received_at
+            JOIN channel_owner_request earlier ON earlier.id=prev.id
+            JOIN channel_owner_origin o ON o.event_id=prev.id AND o.initial
+            JOIN conversation_turn t ON t.id=o.turn_id
+            LEFT JOIN conversation_notice n ON n.source_turn=t.id AND n.composition->>'reportToOrigin'='true'
+            WHERE current_event.id=#{event} AND current_event.verified_owner AND current_event.trigger_kind='FOLLOW_UP'
+              AND channel_reply_memory_current(t.id)
+            ORDER BY prev.received_at DESC,n.created_at DESC LIMIT 1
+            """)
+    Optional<OwnerProgress> priorOwnerProgress(UUID event);
+    record OwnerProgress(String requestState,String replyState,String deliveryState) {}
+
     String OWNER_EXECUTION = "SELECT turn_id FROM channel_owner_origin WHERE event_id=#{event} AND initial";
 
     @Select(OWNER_EXECUTION)
@@ -427,8 +537,15 @@ public interface ChannelMapper {
             """)
     Optional<UUID> groupOrigin(UUID turn);
 
-    @Select("SELECT EXISTS (SELECT FROM channel_work_origin WHERE work_id=#{work})")
-    boolean groupWork(UUID work);
+    enum WorkAudience { GROUP, PRIVATE }
+
+    @Select("""
+            SELECT CASE
+                WHEN EXISTS (SELECT FROM channel_work_origin WHERE work_id=#{work}) THEN 'GROUP'
+                WHEN EXISTS (SELECT FROM channel_current_work_destination WHERE work_id=#{work}) THEN 'PRIVATE'
+            END
+            """)
+    Optional<WorkAudience> workAudience(UUID work);
 
     @Select("""
             SELECT earlier.decision_text FROM channel_owner_origin o JOIN channel_event i ON i.id=o.event_id
@@ -531,13 +648,18 @@ public interface ChannelMapper {
     Optional<Inbound> lockInbound(String owner, UUID id);
 
     @Select("""
-            SELECT log.id, log.thread_id, log.thread_title FROM delegated_work_input input
+            <script>
+            SELECT input.work_id, log.id, log.thread_id, log.thread_title FROM (VALUES
+                <foreach collection="turns" index="work" item="turn" separator=",">(#{work},#{turn})</foreach>
+            ) requested(work_id,turn_id)
+            JOIN delegated_work_input input USING (work_id,turn_id)
             JOIN channel_activity log ON log.id=CASE WHEN input.source='channel' THEN input.source_id::uuid END
             JOIN channel_delivery d ON d.event_id=log.id AND d.work_id=input.work_id
-            WHERE input.source='channel' AND input.work_id=#{work} AND input.turn_id=#{turn}
-            ORDER BY log.received_at DESC, log.id DESC
+            WHERE input.source='channel'
+            ORDER BY input.work_id, log.received_at DESC, log.id DESC
+            </script>
             """)
-    List<WatchEvent> watchEvents(UUID work, UUID turn);
+    List<WatchEvent> watchEvents(@Param("turns") Map<UUID, UUID> turns);
 
     @Select("SELECT count(*) FROM channel_activity WHERE owner_id=#{owner} AND decision='ASK' AND reply_allowed")
     long actionableQuestions(String owner);
@@ -601,26 +723,70 @@ public interface ChannelMapper {
         return event.referenceServerId()==null || sentToGroup(event.ownerId(),event.connectionId(),event.threadId(),event.referenceServerId());
     }
 
+    // Cheap prefilter only. The actual prompt query verifies the live grant, delivery and actor.
+    @Select("""
+            SELECT EXISTS (SELECT FROM connector_operation o
+              LEFT JOIN channel_owner_origin g ON g.turn_id=o.source_turn AND g.initial
+              JOIN channel_event e ON e.id=g.event_id OR (e.owner_turn AND e.turn_id=o.source_turn)
+              WHERE o.owner_id=#{owner} AND o.kind='CALL' AND o.state='PENDING'
+                AND e.connection_id=#{connection} AND e.thread_id=#{thread} AND e.sender_id=#{sender})
+            """)
+    boolean hasPrompt(String owner,UUID connection,String thread,String sender);
+
+    record Prompt(UUID id,OffsetDateTime version) {}
+
+    @Select("""
+            SELECT id,changed_at FROM connector_channel_prompt
+            WHERE owner_id=#{owner} AND connection_id=#{connection} AND thread_id=#{thread} AND sender_id=#{sender}
+              AND (CAST(#{reference} AS text) IS NULL OR server_id=#{reference})
+              AND checked_at<=#{sent}
+            """)
+    List<Prompt> prompts(String owner,UUID connection,String thread,String sender,String reference,OffsetDateTime sent);
+
+    // Advance only across this exact inbound message. Never absorb an intervening Web or other channel instruction.
+    @Update("""
+            UPDATE connector_operation o SET review_turn=#{turn},review_version=o.changed_at,cutoff=m.sequence
+            FROM conversation_message m JOIN channel_owner_entry u ON u.turn_id=m.turn_id AND u.allowed
+            WHERE o.id=#{prompt.id} AND o.state='PENDING' AND o.changed_at=#{prompt.version}
+              AND m.turn_id=#{turn} AND m.role='user' AND m.conversation_id=o.conversation_id
+              AND NOT EXISTS (SELECT FROM conversation_message x WHERE x.conversation_id=o.conversation_id
+                AND x.role='user' AND x.sequence>o.cutoff AND x.sequence<>m.sequence
+                AND NOT EXISTS (SELECT FROM connector_operation r WHERE r.receipt_turn=x.turn_id AND r.id=x.client_message_id))
+            """)
+    int bindReview(Prompt prompt,UUID turn);
+
+    @Select("""
+            SELECT coalesce(g.review_action,'pending') FROM channel_owner_origin g JOIN channel_event e ON e.id=g.event_id
+              WHERE g.turn_id=#{turn} AND g.initial AND e.review_only
+            """)
+    Optional<String> reviewState(UUID turn);
+
+    @Select("""
+            SELECT EXISTS(SELECT FROM channel_event WHERE connection_id=#{connection} AND thread_id=#{thread}
+                    AND message_id=#{message} AND review_only)
+            """)
+    boolean reviewEvent(UUID connection,String thread,String message);
+
     @Insert("""
             INSERT INTO channel_event(id, owner_id, thread_id, message_id, sender_id, turn_id, grant_version, text,
-                owner_turn, reply_work_id, reply_subscription_id, owner_addressed, connection_id,trigger_kind,reference_server_id)
+                owner_turn, reply_work_id, reply_subscription_id, owner_addressed, connection_id,trigger_kind,reference_server_id,review_only,verified_owner)
             VALUES (#{id}, #{ownerId}, #{threadId}, #{messageId}, #{senderId}, #{turnId}, #{grantVersion}, #{text},
                 #{ownerTurn}, #{workId}, #{watchId}, #{ownerAddressed}, #{connectionId},
-                #{trigger},#{referenceServerId})
+                #{trigger},#{referenceServerId},#{ownerAddressed} AND #{trigger}<>'MENTION',#{verifiedOwner})
             """)
     void admit(Inbound inbound);
 
     @Update("""
             UPDATE channel_event SET decision=#{decision}, decision_text=#{text}, decision_at=now(),
-                recent_messages=CASE WHEN #{decision}<>'IGNORE' THEN recent_messages END,
-                quoted_text=CASE WHEN #{decision}<>'IGNORE' THEN quoted_text END,
+                recent_messages=CASE WHEN #{decision} NOT IN ('IGNORE','ACK','FAILURE') THEN recent_messages END,
+                quoted_text=CASE WHEN #{decision} NOT IN ('IGNORE','ACK','FAILURE') THEN quoted_text END,
                 send_state=CASE WHEN #{decision}='REPLY' THEN 'QUEUED' ELSE NULL END
             WHERE id=#{id} AND decision IS NULL
             """)
     int decide(UUID id, String decision, String text);
 
     @Update("""
-            UPDATE channel_event SET turn_id=#{turn}, decision=NULL, decision_text=NULL,owner_addressed=false
+            UPDATE channel_event SET turn_id=#{turn}, decision=NULL, decision_text=NULL,owner_addressed=false,verified_owner=false
             WHERE id=#{id} AND decision='ASK'
             """)
     void continueQuestion(UUID id, UUID turn);
@@ -687,8 +853,18 @@ public interface ChannelMapper {
             """)
     void queueWorkNotice(UUID id, UUID turn);
 
+    // The event supplies both the source binding and audience. No model-supplied route.
+    @Insert("""
+            INSERT INTO channel_work_notice(id,owner_id,thread_id,grant_version,source_turn_id,connection_id,
+                origin_event,delivery_id,delivery_state,delivery_text)
+            SELECT gen_random_uuid(),owner_id,thread_id,grant_version,source_turn,connection_id,
+                event_id,id,state,#{text} FROM channel_delivery_origin WHERE id=#{id}
+            ON CONFLICT (delivery_id,delivery_state) DO NOTHING
+            """)
+    int queueDeliveryReport(UUID id,String text);
+
     @Select("""
-            SELECT n.id,n.thread_id,coalesce(m.text,w.title || E'\\n' || d.text,
+            SELECT n.id,n.thread_id,coalesce(n.delivery_text,m.text,w.title || E'\\n' || d.text,
                      '「' || q.thread_title || '」' || q.decision_text) AS text,n.state,
                    e.message_id,e.sender_id,e.text AS original,n.question_event,n.connection_id,n.send_id
             FROM channel_work_notice n LEFT JOIN delegated_work_message d ON d.id=n.work_message_id
@@ -723,6 +899,10 @@ public interface ChannelMapper {
                       AND w.state<>'WITHDRAWN' AND (d.kind<>'QUESTION' OR (w.state='WAITING' AND w.version=d.version)))
                 OR EXISTS (SELECT FROM conversation_message m JOIN channel_owner_origin o ON o.turn_id=m.turn_id
                     WHERE m.id=n.reply_id AND m.turn_id=n.source_turn_id AND o.event_id=n.origin_event AND m.role='assistant')
+                OR EXISTS (SELECT FROM channel_delivery_origin d
+                    WHERE d.id=n.delivery_id AND d.state=n.delivery_state AND d.source_turn=n.source_turn_id
+                      AND d.owner_id=n.owner_id AND d.connection_id=n.connection_id AND d.thread_id=n.thread_id
+                      AND d.grant_version=n.grant_version AND d.event_id IS NOT DISTINCT FROM n.origin_event)
                 OR EXISTS (SELECT FROM channel_activity q JOIN channel_thread d ON d.connection_id=c.id
                     AND d.thread_id=l.thread_id AND d.available AND d.kind='direct'
                     WHERE q.id=n.question_event AND q.owner_id=n.owner_id AND q.turn=n.source_turn_id
@@ -843,12 +1023,10 @@ public interface ChannelMapper {
             """)
     boolean sentToGroup(String owner, UUID connection, String thread, String server);
 
-    record Speech(String serverId, OffsetDateTime sentAt, String text) {}
-
-    // New arrivals use only the latest speech until IGNORE. An admitted event
-    // (including a pending owner decision) stays bound to its own original.
+    // Only a completed decision ends the exchange. Older failed turns also recorded IGNORE.
+    // Admitted events, including pending owner questions, stay bound to their original speech.
     @Select("""
-            SELECT s.server_id,s.accepted_at,left(s.body,4000)
+            SELECT s.server_id
             FROM channel_thread h JOIN channel_route c ON c.id=h.connection_id
             CROSS JOIN LATERAL (
                 SELECT p.* FROM channel_group_speech p WHERE p.connection_id=h.connection_id AND p.thread_id=h.thread_id
@@ -859,13 +1037,15 @@ public interface ChannelMapper {
               AND c.enabled AND c.receive_replies AND c.version=s.grant_version AND s.server_id IS NOT NULL
               AND (h.observe_all OR NOT EXISTS (SELECT FROM channel_subscription w WHERE w.conversation_id=h.conversation_id))
               AND (CAST(#{reference} AS text) IS NOT NULL OR NOT EXISTS (
-                  SELECT FROM channel_event e WHERE e.connection_id=h.connection_id
-                    AND e.thread_id=h.thread_id AND e.decision='IGNORE' AND e.decision_at>=s.accepted_at))
+                  SELECT FROM channel_event e JOIN conversation_turn t ON t.id=e.turn_id
+                  WHERE e.connection_id=h.connection_id AND e.thread_id=h.thread_id
+                    AND e.decision='IGNORE' AND e.decision_at>=s.accepted_at
+                    AND t.state='COMPLETED' AND t.reason='EXTERNAL_DECIDED'))
               AND NOT EXISTS (SELECT FROM channel_source_change x WHERE x.connection_id=h.connection_id
                   AND x.thread_id=h.thread_id AND x.message_id=s.server_id)
               AND channel_reply_memory_current(s.source_turn)
             """)
-    Optional<Speech> continuation(String owner, UUID connection, String thread, String reference);
+    Optional<String> continuation(String owner, UUID connection, String thread, String reference);
 
     record WorkNotice(UUID id, String threadId, String text, String state, String messageId, String senderId, String original,
                       UUID questionEvent, UUID connectionId, String sendId) {}
@@ -884,12 +1064,11 @@ public interface ChannelMapper {
                    long grantVersion, String text, String decision, String decisionText, OffsetDateTime decisionAt,
                    String sendState, String sendId, String serverId, OffsetDateTime checkedAt, boolean ownerTurn,
                    UUID workId, UUID watchId, boolean ownerAddressed, UUID privateTurnId, String privateThreadId,
-                   Trigger trigger, String referenceServerId, String quotedText, UUID connectionId) {
+                   Trigger trigger, String referenceServerId, String quotedText, UUID connectionId, boolean verifiedOwner) {
         public String destination() { return privateThreadId == null ? threadId : privateThreadId; }
-        public boolean requiresDecision() { return trigger==Trigger.QUOTE || trigger==Trigger.FOLLOW_UP; }
     }
     record Watch(UUID id, UUID workId, UUID conversationId, String accountId, String replyScope) {}
     record WatchSource(@com.fasterxml.jackson.annotation.JsonIgnore UUID workId, UUID id, String application,String label,boolean observeAll, UUID threadId, String title, String kind, String replyScope,
                        boolean available) {}
-    record WatchEvent(UUID id, UUID threadId, String threadTitle) {}
+    record WatchEvent(@com.fasterxml.jackson.annotation.JsonIgnore UUID workId, UUID id, UUID threadId, String threadTitle) {}
 }

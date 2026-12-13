@@ -10,22 +10,53 @@ export function createClient(options) {
   const log = row => appendFileSync('../observed.jsonl', JSON.stringify(row)+'\n')
   const contact = fields => {
     const rows=[]
-    return {...fields, rows, getCachedHistory:n=>rows.slice(-n),
+    return {...fields, rows, getCachedHistory:n=>fields.groupId && existsSync('../remote-only') ? [] : rows.slice(-n),
       async sendMsg(text) {
         const id=randomUUID()
         log({thread:fields.threadId, text, sent:id})
         if (text.includes('timeout-answer')) throw Error('lost response')
+        if (existsSync('../send-response.json')) {
+          const reply=JSON.parse(readFileSync('../send-response.json','utf8'))
+          throw Object.assign(Error('synthetic send response'),{response:{...reply,clientMessageId:id,
+            requestClientId:id,echoedClientId:id,statusMsg:'never store raw status text'}})
+        }
         const serverMessageId=String(Date.now())
         rows.push({msgId:serverMessageId,threadId:fields.threadId,senderUid:a.imUid,createTime:Date.now(),
           content:JSON.stringify({text}),status:0,msgType:7,clientMessageId:id})
         return {statusCode:0,clientMessageId:id,requestClientId:id,echoedClientId:id,serverMessageId}
       }}
   }
-  const friend=contact({threadId:'0:1:10001:20002',uid:'20002',conversationShortId:'213',nickname:'本人'})
-  const group=contact({threadId:'70001',groupId:'70001',conversationShortId:'70001',name:'聚餐群',isParticipant:true})
-  const a={uid:'10001',imUid:'10009',state:'offline',fl:new Map([[friend.uid,friend]]),gl:new Map([[group.groupId,group]]),
-    async getGroupList() {return [group]},async getFriendList(){return [friend]},
-    async continueLogin() { setTimeout(online,750) }}
+  const friend=contact({threadId:'0:1:10001:20002',uid:'20002',conversationShortId:'213',nickname:'本人',avatar:'https://image.invalid/friend'})
+  const group=contact({memberList:new Map([['30003',{nickname:'小林',avatar:'https://image.invalid/member'}]]),threadId:'70001',groupId:'70001',conversationShortId:'70001',name:'聚餐群',isParticipant:true})
+  const roster=async (map,id,contact)=>{
+    if (existsSync('../directory-down')) throw Error('temporary directory failure')
+    map.set(id,contact)
+    return [contact]
+  }
+  const a={nickname:'回放助手',profile:{avatarThumb:'https://image.invalid/self'},uid:existsSync('../other')?'10002':'10001',imUid:'10009',state:'offline',fl:new Map(),gl:new Map(),
+    im:{async getMessages(q) {
+      log({history:q.threadId})
+      const until=Date.now()+15000
+      while (existsSync('../pause-history') && Date.now()<until)
+        await new Promise(resolve=>setTimeout(resolve,40))
+      if (q.threadId!==group.threadId || q.conversationShortId!==group.conversationShortId || q.conversationType!==2)
+        throw Error('Unexpected history scope')
+      if (existsSync('../history-down')) throw Error('platform unavailable')
+      const source=existsSync('../history.json') ? JSON.parse(readFileSync('../history.json','utf8')) : group.rows
+      const end=q.cursor ? source.findIndex(m=>m.msgId===q.cursor) : source.length
+      const messages=source.slice(Math.max(0,end-q.count),end).reverse()
+      return {statusCode:0,messages,hasMore:end>q.count,cursor:messages.at(-1)?.msgId}
+    }},
+    getGroupList() {return roster(a.gl,group.groupId,group)},
+    getFriendList(){return roster(a.fl,friend.uid,friend)},
+    async continueLogin() {
+      setTimeout(() => client.emit('system.login.verification',{account:a,verification:{
+        async open() {
+          await new Promise(resolve => setTimeout(resolve,700))
+          setTimeout(online,350)
+        }
+      }}),500)
+    }}
   function online(){
     a.state='online'
     client.emit('system.online',{account:a})
@@ -48,7 +79,7 @@ export function createClient(options) {
     if (!item.id || item.id===client.last) return
     client.last=item.id
     const c=item.group ? group : friend
-    const senderUid=item.own ? a.imUid : '20002'
+    const senderUid=item.own ? a.imUid : item.sender || '20002'
     const type=item.type ?? 7
     const row={msgId:item.id,threadId:c.threadId,senderUid,content:item.body,
       createTime:Date.now(),status:0,msgType:type,clientMessageId:randomUUID()}

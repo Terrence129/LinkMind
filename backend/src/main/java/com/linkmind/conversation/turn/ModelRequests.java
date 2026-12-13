@@ -1,6 +1,7 @@
 package com.linkmind.conversation.turn;
 
 import com.linkmind.conversation.ConversationMapper.SummaryRow;
+import com.linkmind.conversation.ConversationMapper.ModelCall;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.context.InputGuard;
 import com.linkmind.conversation.session.Session.Message;
@@ -46,20 +47,15 @@ public class ModelRequests {
 
     @Transactional
     public Optional<Step> startRequest(Turn work, Step step, String purpose, List<UUID> ids, List<UUID> sourceIds,
-                                       UUID summary, int tokens, List<Definition> definitions, int decision) {
-        return startRequest(work,step,purpose,ids,sourceIds,summary,tokens,definitions,decision,null,null);
-    }
-
-    @Transactional
-    public Optional<Step> startRequest(Turn work, Step step, String purpose, List<UUID> ids, List<UUID> sourceIds,
                                       UUID summary, int tokens, List<Definition> definitions, int decision, Integer prior, Integer delay) {
         var worker = works.worker(work.conversationId());
         worker.ifPresent(item -> journal.lock(item.mainId()));
         journal.lock(work.conversationId());
-        if (!mapper.isRunning(work.turnId()) || !chats.available(work.conversationId())
+        var cursor = mapper.runningSteerThrough(work.turnId());
+        if (cursor.isEmpty() || !chats.available(work.conversationId())
                 || worker.filter(item -> !item.state().equals("ACTIVE") || !guard.validGrant(item)).isPresent()) return Optional.empty();
         if (mapper.toolAccess(work.conversationId()).version() != step.accessVersion()) return Optional.empty();
-        if (prior!=null && (mapper.hasPendingNativeSteer(work.turnId()) || journal.steerThrough(work.turnId())>step.cutoff()))
+        if (prior != null && (mapper.hasPendingNativeSteer(work.turnId()) || cursor.get() > step.cutoff()))
             return Optional.empty();
         var covered = new HashSet<>(sourceIds);
         covered.addAll(ids);
@@ -68,14 +64,11 @@ public class ModelRequests {
         if (inputs.size() != covered.size()) return Optional.empty();
         String versions = guard.versions(inputs);
         if (!guard.current(work, step.cutoff(), versions, false)) return Optional.empty();
-        int number = mapper.nextCallSequence(work.turnId());
-        String savedIds = json.writeValueAsString(ids);
         boolean summarizing = purpose.equals("SUMMARY");
-        mapper.insertModelCall(work.turnId(), number, purpose, step.cutoff(), savedIds,
+        int number = mapper.insertModelCall(new ModelCall(work.turnId(), purpose, step.cutoff(), json.writeValueAsString(ids),
                 summarizing ? null : step.assistant().id(), json.writeValueAsString(definitions),
-                json.writeValueAsString(summarizing ? List.of() : step.operations()));
-        mapper.recordAttempt(work.turnId(),number,decision,prior,delay);
-        mapper.recordCallInput(work.turnId(), number, savedIds, json.writeValueAsString(sourceIds), summary, tokens);
+                json.writeValueAsString(summarizing ? List.of() : step.operations()), json.writeValueAsString(sourceIds),
+                summary, tokens, decision, prior, delay));
         if (!summarizing) guard.recordReplyDependencies(step.assistant().id(), covered, step);
         return Optional.of(new Step(number, decision, step.cutoff(), step.context(), step.assistant(),
                 new Turn.Inputs(Set.copyOf(ids), Set.copyOf(sourceIds), versions),
@@ -86,10 +79,8 @@ public class ModelRequests {
     @Transactional
     public void account(Turn work, Step call, Result result, BigDecimal cost) {
         journal.lock(work.conversationId());
-        mapper.recordCost(work.turnId(), call.number(), cost);
-        if (result.fault()!=null)
-            mapper.recordFailure(work.turnId(),call.number(),json.writeValueAsString(result.fault()));
-        mapper.recordUsage(work.turnId(), call.number(), journal.usage(result));
+        mapper.recordAccounting(work.turnId(), call.number(), cost, journal.usage(result),
+                result.fault() == null ? null : json.writeValueAsString(result.fault()));
     }
 
     @Transactional
@@ -105,11 +96,6 @@ public class ModelRequests {
     private boolean lockAccess(Turn work, Step step) {
         journal.lock(work.conversationId());
         return mapper.isRunning(work.turnId()) && mapper.toolAccess(work.conversationId()).version() == step.accessVersion();
-    }
-
-    private boolean lockUnsteered(Turn work, Step step) {
-        journal.lock(work.conversationId());
-        return mapper.isRunning(work.turnId()) && journal.steerThrough(work.turnId()) <= step.cutoff();
     }
 
     @Transactional
@@ -129,7 +115,8 @@ public class ModelRequests {
 
     @Transactional
     public boolean accepted(Turn work, Step step) {
-        if (!lockUnsteered(work, step)) return false;
+        journal.lock(work.conversationId());
+        if (mapper.runningSteerThrough(work.turnId()).filter(cursor -> cursor <= step.cutoff()).isEmpty()) return false;
         acceptInput(work.turnId(), step.number(), step.decision(), json.writeValueAsString(step.inputs().messages()));
         return true;
     }
@@ -181,17 +168,15 @@ public class ModelRequests {
         long sequence = mapper.nextMessageSequence(work.conversationId());
         Message reply = mapper.insertMessage(UUID.randomUUID(), work.conversationId(), work.turnId(),
                 sequence, "assistant", null, "");
-        int number = mapper.nextCallSequence(work.turnId());
         int decision = step.decision() + 1;
         String messageIds = json.writeValueAsString(ids);
         var sourceIds = new LinkedHashSet<>(step.inputs().sources());
         sourceIds.addAll(step.inputs().messages());
         sourceIds.addAll(ids);
-        mapper.insertModelCall(work.turnId(), number, "FOLLOW_UP", through, messageIds, reply.id(),
-                json.writeValueAsString(step.definitions()), json.writeValueAsString(step.operations()));
-        mapper.recordAttempt(work.turnId(),number,decision,null,null);
         // The provider owns the continuation context, so a local size estimate is unavailable.
-        mapper.recordCallInput(work.turnId(), number, messageIds, json.writeValueAsString(sourceIds), null, null);
+        int number = mapper.insertModelCall(new ModelCall(work.turnId(), "FOLLOW_UP", through, messageIds, reply.id(),
+                json.writeValueAsString(step.definitions()), json.writeValueAsString(step.operations()),
+                json.writeValueAsString(sourceIds), null, null, decision, null, null));
         var priorInputs = new HashSet<>(sourceIds);
         priorInputs.add(step.assistant().id());
         guard.recordReplyDependencies(reply.id(), priorInputs, step);
@@ -217,17 +202,17 @@ public class ModelRequests {
 
     @Transactional
     public boolean delta(Turn work, Step step, String text) {
-        if (!lockUnsteered(work, step)) return false;
+        journal.lock(work.conversationId());
         Message assistant = step.assistant();
-        mapper.appendMessageText(assistant.id(), text);
+        if (!mapper.appendMessageText(work.turnId(), step.cutoff(), assistant.id(), text)) return false;
         journal.appendEvent(work.turnId(), "delta", new Delta(assistant.id(), assistant.sequence(), text));
         return true;
     }
 
     @Transactional
     public boolean reasoning(Turn work, Step step, String block, String text) {
-        if (!lockUnsteered(work, step)) return false;
-        mapper.appendReasoning(work.turnId(), step.number(), block, text);
+        journal.lock(work.conversationId());
+        if (!mapper.appendReasoning(work.turnId(), step.cutoff(), step.number(), block, text)) return false;
         journal.appendEvent(work.turnId(), "reasoning", new ReasoningPart(work.conversationId(), work.turnId(), step.number(), block, text, null));
         return true;
     }
@@ -235,8 +220,9 @@ public class ModelRequests {
     @Transactional
     public void settleReasoning(Turn work, Step step, String outcome) {
         journal.lock(work.conversationId());
-        if (!mapper.isRunning(work.turnId())) return;
-        String settled = !"MODEL_STEER_UNCERTAIN".equals(outcome) && journal.steerThrough(work.turnId()) > step.cutoff()
+        var cursor = mapper.runningSteerThrough(work.turnId());
+        if (cursor.isEmpty()) return;
+        String settled = !"MODEL_STEER_UNCERTAIN".equals(outcome) && cursor.get() > step.cutoff()
                 ? "STEERED" : outcome;
         if (mapper.settleReasoning(work.turnId(), step.number(), settled) > 0) {
             journal.appendEvent(work.turnId(), "reasoningEnd", new ReasoningEnd(step.number(), settled));

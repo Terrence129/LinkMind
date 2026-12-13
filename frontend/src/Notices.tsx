@@ -13,7 +13,7 @@ const operations: Record<string,string> = {FORWARD: '逐条转发', COMBINE: '�
     MARK_READ: '标记微信已读', FAVORITE: '收藏到微信', SHARE: '分享链接', CONTACT: '分享联系人', IMAGE: '发送图片', FILE: '发送文件',
     VIDEO: '发送视频', VOICE: '发送语音', STICKER: '发送表情'};
 type Source = {id: string; author: string; preview: string};
-type Evidence = {localRead?: boolean; phoneReceipt?: boolean; partial?: boolean; remoteOutcome?: string;
+type Evidence = {detail?: string; statusCode?: number; checkCode?: number; httpStatus?: number; localRead?: boolean; phoneReceipt?: boolean; partial?: boolean; remoteOutcome?: string;
     items?: {index: number; state: string; serverId?: string; sourceMessageIds: string[]; errorCode?: string}[]};
 type Composition = Partial<Source> & {auto?: boolean; evidence?: Evidence; kind?: string; replyTo?: string; mentions?: string[]; sources?: Source[];
     sourceThread?: string; title?: string; value?: string; fileName?: string; byteLength?: number; sha256?: string};
@@ -68,7 +68,14 @@ function NoticeCard({item, refresh}: {item: Notice; refresh: () => void}) {
             {details.kind==='VOICE' ? '第 '+(step.index+1)+' 段 · '+(step.serverId?'平台已接受':'待核对')
                 : step.sourceMessageIds?.join('、')+' · '+step.state} {step.serverId} {step.errorCode}
         </div>)}
-        {item.sendId && <details><summary>平台回执</summary><div className="message-text">{item.sendId} {item.serverId}</div></details>}
+        {evidence?.detail && <p role="status">{evidence.detail}</p>}
+        {evidence?.statusCode != null && <div className="muted">平台状态码 {evidence.statusCode}</div>}
+        {evidence?.checkCode != null && <div className="muted">平台检查码 {evidence.checkCode}</div>}
+        {evidence?.httpStatus != null && <div className="muted">接口状态码 {evidence.httpStatus}</div>}
+        {item.sendId && <details><summary>发送凭证</summary>
+            <div className="message-text">发送编号 {item.sendId}</div>
+            {item.serverId && <div className="message-text">平台消息编号 {item.serverId}</div>}
+        </details>}
         {(review || automatic || question || item.state === 'READY' || item.state === 'RUNNING') && <div className="work-actions">
             {(review || question) && <button disabled={saving || (question && !answer.trim())}
                 onClick={() => act(question ? 'ANSWER' : 'APPROVE')}>{operation ? '确认本次操作' : canSend ? '授权本次发送' : '交给目标会话处理'}</button>}

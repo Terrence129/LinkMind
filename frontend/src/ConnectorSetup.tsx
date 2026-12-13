@@ -174,7 +174,7 @@ export function Setup({app, request, connect}: SetupProps) {
         </div>
         <label className="cx-check" key={endpoint + auth}>
             <input required type="checkbox"/>
-            <span>我信任上述服务地址，允许 LinkMind 向它{auth === 'TOKEN' ? '提交此令牌并' : ''}查询可用能力。连接后默认启用全部工具。服务声明为只读的工具可自动读取，无需逐次确认，查询参数不限，数据可能返回给模型。可写或权限未知的工具仍需逐次确认。</span>
+            <span>我信任上述服务地址，允许 LinkMind 向它{auth === 'TOKEN' ? '提交此令牌并' : ''}查询可用能力。{auth === 'OAUTH' && '默认申请该服务公布的全部权限，请在授权页核对。'}连接后默认启用全部工具。服务声明为只读的工具可自动读取，无需逐次确认，查询参数不限，数据可能返回给模型。本人明确委托的低风险写入可直接执行，高风险或风险不明时先确认。</span>
         </label>
         <div className="settings-actions">
             <button className="settings-button ink">{auth === 'OAUTH' ? '开始登录' : '连接并启用全部工具'}</button>
@@ -215,10 +215,15 @@ export function Manage({connection, authorizationUrl, forRequest, change}: Manag
             </div>
         </div> : confirm === 'authorize' ? <form className="cx-stack" onSubmit={e => {
             e.preventDefault();
-            change('authorize', Object.fromEntries(new FormData(e.currentTarget)));
+            const data = new FormData(e.currentTarget);
+            change('authorize', {...Object.fromEntries(data), enableAll: data.has('enableAll')});
             e.currentTarget.reset();
         }}>
-            <p>重新认证会清除原有工具权限，完成后请重新选择。</p>
+            <p>重新认证会清除原有工具权限。{connection.auth === 'OAUTH' && '默认申请该服务公布的全部权限，请在授权页核对。'}</p>
+            <label className="cx-check">
+                <input type="checkbox" name="enableAll" defaultChecked/>
+                <span>重新认证后启用全部工具，只读工具可自动读取并将结果返回给模型。低风险写入可按本人指示直接执行，其他操作先确认。取消勾选可在认证后自行选择工具。</span>
+            </label>
             {connection.auth === 'TOKEN' && <div className="settings-card"><Secret/></div>}
             <div className="cx-row">
                 <button className="settings-button ink">确认重新认证</button>
@@ -237,9 +242,11 @@ export function Manage({connection, authorizationUrl, forRequest, change}: Manag
             {review || edit || (ready && forRequest) ? <Permissions connection={connection} change={change} forRequest={forRequest}/> :
                 (ready || paused) && <details className="settings-disclosure">
                     <summary>已授权 {connection.allowed.length} 项工具</summary>
-                    {connection.allowed.map(name => <div className="settings-row" key={name}>
-                        <bdi>{name}</bdi><small>{connection.automatic.includes(name) ? '允许自动读取' : '逐次确认'}</small>
-                    </div>)}
+                    {connection.tools.filter(tool => connection.allowed.includes(tool.name)).map(tool =>
+                        <div className="settings-row" key={tool.name}>
+                            <bdi>{tool.name}</bdi><small>{connection.automatic.includes(tool.name) ? '允许自动读取'
+                                : tool.readOnly || tool.destructive ? '逐次确认' : '按风险确认'}</small>
+                        </div>)}
                 </details>}
         </>}
     </>;
@@ -337,7 +344,7 @@ function Permissions({connection, change, forRequest}: Omit<ManageProps, 'author
         change('activate', {allowed: Array.from(allowed), automatic: Array.from(automatic)});
     }}>
         <div><strong>选择助手可使用的工具</strong>
-            <p>首次连接成功后，全部工具默认开启。服务声明为只读的工具默认允许自动读取。你可以逐项关闭自动读取或停用工具。</p></div>
+            <p>首次连接成功后，全部工具默认开启。服务声明为只读的工具默认允许自动读取。本人委托的低风险写入可以直接执行。你可以逐项关闭自动读取或停用工具。</p></div>
         <div className="cx-row">
             <Search label="搜索工具" value={query} change={value => {setLimit(20); setQuery(value);}}/>
             <select value={facet} aria-label="筛选工具" onChange={e => {setLimit(20); setFacet(e.target.value as typeof facet);}}>
@@ -349,7 +356,7 @@ function Permissions({connection, change, forRequest}: Omit<ManageProps, 'author
             {visible.slice(0,limit).map(tool => <div className="cx-tool" key={tool.name}>
                 <label className="settings-row">
                     <span className="settings-label"><strong><bdi>{tool.name}</bdi></strong>
-                        <small>{tool.readOnly ? '声明只读' : '可写或未知 · 逐次确认'} · {tool.description}</small>
+                        <small>{tool.destructive ? '破坏性操作 · 逐次确认' : tool.readOnly ? '声明只读' : '可写或未知 · 按风险确认'} · {tool.description}</small>
                     </span>
                     <input className="settings-switch" type="checkbox" checked={allowed.has(tool.name)} onChange={e => {
                         setIssue('');
@@ -357,7 +364,7 @@ function Permissions({connection, change, forRequest}: Omit<ManageProps, 'author
                         if (!e.target.checked) setAutomatic(toggle(automatic, tool.name, false));
                     }}/>
                 </label>
-                {tool.readOnly && allowed.has(tool.name) && <label className="settings-row">
+                {tool.readOnly && !tool.destructive && allowed.has(tool.name) && <label className="settings-row">
                     <span className="settings-label"><strong>允许此工具自动读取</strong>
                         <small>按工具授权，不限制不同查询参数。读取的数据可能返回给模型。</small>
                     </span>

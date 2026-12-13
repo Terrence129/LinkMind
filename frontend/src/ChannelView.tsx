@@ -6,6 +6,7 @@ import {emojiText} from './channelEmoji';
 import {ChannelAvatar, type Face} from './ChannelAvatar';
 import {Icon} from './WorkspaceControls';
 import {usePolling} from './usePolling';
+import {WechatDevice} from './WechatDevice';
 import './channel.css';
 
 const ChannelSettings = lazy(() => import('./Wechat').then(m => ({default: m.ChannelSettings})));
@@ -18,6 +19,7 @@ type Thread = Pick<ChannelThread, 'id' | 'kind' | 'title' | 'ownerLinked'> & {
     faces?: Face[];
     preview: {text: string; createdAt: string} | null;
     agentUnread: number | null;
+    agentUnreadIds?: string[];
 };
 type Inbox = Pick<ChannelStatus, 'status' | 'directoryStatus' | 'account'> & {
     apps: {id: string; label: string}[];
@@ -31,7 +33,7 @@ const filters = [{label: '全部', kind: undefined}, {label: '私聊', kind: 'di
 const states: Record<string, string> = {
     STARTING: '正在启动', VERIFY: '待验证', SCAN: '待扫码', EXPIRED: '登录已过期', ACCOUNT_MISMATCH: '账号不符',
     ONLINE: '账号在线', RECONNECTING: '正在重连', UNAVAILABLE: '服务暂不可用', LOGIN_REQUIRED: '请重新登录',
-    LISTENING: '正在接收', CONNECTING: '连接中', OFF: '收发已关闭', DISCONNECTED: '正在重连',
+    LISTENING: '正在接收', CONNECTING: '连接中', OFF: '自动接待已关闭', DISCONNECTED: '正在重连',
     CURSOR_EXPIRED: '需重新开启收发', MODEL_UNAVAILABLE: '回复模型不可用', UNCONFIGURED: '未连接',
 };
 
@@ -84,11 +86,15 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
     const list = useRef<HTMLDivElement>(null);
     const [compact, setCompact] = useState<boolean>();
     const path = '/channel/inbox' + (app ? '?app=' + encodeURIComponent(app) : '');
-    const {data, error, refresh} = usePolling<Inbox>(path, true, settings ? 30000 : 8000);
+    const {data, error, refresh} = usePolling<Inbox>(path, true, settings ? 30000 : 5000,
+        thread ? (app ? '&' : '?') + 'thread=' + encodeURIComponent(thread) : '');
     const application = data?.application ?? app;
     const wechat = !application || application === 'wechat';
     const douyin = application === 'douyin';
-    const label = data?.apps.find(item => item.id === application)?.label ?? (wechat ? '微信' : douyin ? '抖音' : application);
+    const label = data?.apps.find(item => item.id === application)?.label ?? '';
+    const configurable = application === 'wechat' || application === 'douyin' ? application : undefined;
+    const [search,setSearch]=useState('');
+    useEffect(()=>setSearch(''),[application]);
     const threads = (data?.threads ?? []).filter(t => !kind || t.kind === kind)
         .sort((a, b) => (Date.parse(b.preview?.createdAt || '') || 0) - (Date.parse(a.preview?.createdAt || '') || 0));
     const selected = threads.find(t => t.id === thread);
@@ -147,9 +153,10 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
             <div className="channel-bar">{backButton}</div>
             <div className="channel-settings settings-page" role="region" aria-label={label + '设置'}>
                 <div className="settings-content">
+                    {wechat && <WechatDevice refresh={refresh}/>}
                     <Suspense fallback={<p role="status">正在打开设置…</p>}>
                         {wechat ? <ChannelSettings application="wechat" models={models} account={account} directory={data?.threads}/>
-                            : douyin ? <DouyinSettings models={models}/> : <p>此应用暂无可用的设置。</p>}
+                            : douyin ? <DouyinSettings models={models} account={account} refresh={refresh}/> : <p>此应用暂无可用的设置。</p>}
                     </Suspense>
                 </div>
             </div>
@@ -160,7 +167,7 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
                     {data?.apps.map(item => <button key={item.id} type="button" aria-current={application === item.id ? 'page' : undefined}
                         onClick={() => { if (application !== item.id) open({app: item.id}); }}>{item.label}</button>)}
                 </nav>
-                {(wechat || douyin) && <button type="button" className="channel-action" onClick={configure}><Icon name="gear"/>{label}设置</button>}
+                {configurable && <button type="button" className="channel-action" onClick={configure}><Icon name="gear"/>{label}设置</button>}
             </div>
             {error ? <div className="activity-empty"><p role="alert">{error}</p><div className="activity-actions">
                 <button type="button" onClick={refresh}>重新读取</button>
@@ -168,14 +175,14 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
             </div></div>
             : !data ? <p className="channel-hint" role="status">正在读取会话…</p>
             : unconfigured ? <div className="activity-empty">
-                <p>尚未连接{label}。{wechat && '请先在本机登录 Agent WeChat 并配置连接。'}</p>
-                {(wechat || douyin) && <button type="button" onClick={configure}>打开{label}设置</button>}
+                {wechat && !settings ? <WechatDevice refresh={refresh}/> : <p>尚未连接{label}。</p>}
+                {configurable && <button type="button" onClick={configure}>打开{label}设置</button>}
             </div> : <>
                 {directory === 'LOADING' && <p className="channel-hint" role="status">正在同步会话…</p>}
-                {directory === 'PARTIAL' && <p className="channel-hint" role="status">{douyin ? '仅显示已缓存的聊天记录，离线期间的消息可能不完整。' : '目录同步不完整，已保留上次的会话。'}</p>}
+                {directory === 'PARTIAL' && <p className="channel-hint" role="status">目录同步不完整，已保留可用会话。</p>}
                 {(directory === 'UNAVAILABLE' || (data.account !== null && !data.previewsAvailable)) &&
-                    <div className="channel-hint" role="status">同步暂不可用，请检查应用登录状态。
-                        <button type="button" className="channel-action" onClick={refresh}>重试</button>
+                    <div className="channel-hint" role="status">{data.status === 'LISTENING' ? '会话目录同步失败，正在自动重试。' : '同步暂不可用，请检查应用登录状态。'}
+                        <button type="button" className="channel-action" onClick={refresh}>刷新</button>
                     </div>}
                 <div className="channel-split">
                     <section className="channel-index" aria-label="渠道会话" hidden={!!compact && !!thread}>
@@ -184,13 +191,15 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
                                 onClick={() => open({app, kind: option.kind,
                                     thread: !option.kind || option.kind === selected?.kind ? thread : undefined})}>{option.label}</button>)}
                         </div>
-                        {data.previewsAvailable && data.unreadStatus !== 'READY' &&
+                        {!empty && data.previewsAvailable && data.unreadStatus !== 'READY' &&
                             <p className="channel-hint" role="status">{data.unreadStatus === 'PARTIAL'
                                 ? 'Agent 未读数仅统计已同步的来信。' : 'Agent 未读数暂不可用。'}</p>}
+                        <input className="wx-search" type="search" placeholder="查找会话" aria-label="查找会话"
+                            value={search} onChange={e=>setSearch(e.target.value)}/>
                         <div className="channel-rows" ref={list}>
-                            {threads.map(item => <ThreadRow key={item.id} thread={item} selected={item.id === thread}
+                            {threads.filter(t=>t.title.toLowerCase().includes(search.trim().toLowerCase())).map(item => <ThreadRow key={item.id} thread={item} selected={item.id === thread}
                                 choose={() => open({app, kind, thread: item.id})}/>)}
-                            {!threads.length && directory !== 'LOADING' && <p className="channel-hint">
+                            {!threads.length && directory === 'READY' && <p className="channel-hint">
                                 {empty ? '当前账号暂无可用会话' : kind === 'group' ? '暂无群聊' : '暂无私聊'}</p>}
                         </div>
                     </section>
@@ -203,21 +212,21 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
                                     <h2 id="channel-thread-title" tabIndex={-1} dir="auto">{selected.title}</h2>
                                     <small>{selected.kind === 'group' ? '群聊' : '私聊'}{selected.ownerLinked && ' · 已验证本人'}</small>
                                 </div>
-                                {(wechat || douyin) && <button type="button" className="channel-action"
+                                {configurable && <button type="button" className="channel-action"
                                     onClick={configuring ? back : () => open({...selection, settings: 'thread'})}>
                                     <Icon name={configuring ? 'back' : 'sliders'}/>{configuring ? '返回消息' : '会话配置'}
                                 </button>}
                             </header>
-                            {configuring && (wechat || douyin) && <div className="channel-settings settings-page" role="region" aria-label="会话配置">
+                            {configuring && configurable && <div className="channel-settings settings-page" role="region" aria-label="会话配置">
                                 <div className="settings-content">
                                     <Suspense fallback={<p role="status">正在打开设置…</p>}>
-                                        <ChannelSettings application={douyin ? 'douyin' : 'wechat'} key={selected.id} models={models} threadId={selected.id}/>
+                                        <ChannelSettings application={configurable} key={selected.id} models={models} threadId={selected.id}/>
                                     </Suspense>
                                 </div>
                             </div>}
-                            <div className="channel-feed" hidden={configuring && (wechat || douyin)}>
+                            <div className="channel-feed" hidden={configuring && !!configurable}>
                                 <Suspense fallback={<p role="status">正在打开会话…</p>}>
-                                    <ChannelMessages key={selected.id + (entry ?? '')} thread={selected} entry={entry}
+                                    <ChannelMessages wechat={wechat} remoteHistory={douyin && selected.kind === 'group'} key={selected.id + (entry ?? '')} thread={selected} entry={entry}
                                         active={!settings && !configuring} account={account} destinations={data.threads} refreshInbox={refresh}/>
                                 </Suspense>
                             </div>

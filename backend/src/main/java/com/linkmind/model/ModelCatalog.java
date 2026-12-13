@@ -2,6 +2,7 @@ package com.linkmind.model;
 
 import com.linkmind.conversation.RuntimeSettings.Capacity;
 import com.linkmind.conversation.RuntimeSettings.Context;
+import com.linkmind.conversation.RuntimeSettings.ReadLimits;
 import java.math.BigDecimal;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -259,24 +260,25 @@ public class ModelCatalog {
     public enum Protocol { COMPATIBLE_TEXT, OPENAI_RESPONSES, DEEPSEEK_CHAT }
 
     public record Settings(String url, int idleSeconds, Protocol protocol, Boolean thinking, Integer maxSteps, Integer turnSeconds,
-                           Integer toolParallelism, BigDecimal costUsd, Context context, Capacity capacity, String reasoningEffort, List<String> reasoningEfforts) {
+                           Integer toolParallelism, BigDecimal costUsd, Context context, Capacity capacity, String reasoningEffort,
+                           List<String> reasoningEfforts, ReadLimits readLimits) {
         public Settings(String url, int idleSeconds, Protocol protocol, boolean thinking, int maxSteps, int turnSeconds) {
-            this(url, idleSeconds, protocol, thinking, maxSteps, turnSeconds, 10, BigDecimal.ZERO, null, null, null, List.of());
+            this(url, idleSeconds, protocol, thinking, maxSteps, turnSeconds, 10, BigDecimal.ZERO, null, null, null, List.of(), null);
         }
 
         public Settings withReasoningEffort(String effort) {
             return new Settings(url, idleSeconds, protocol, effort == null ? thinking : !"none".equals(effort),
-                    maxSteps, turnSeconds, toolParallelism, costUsd, context, capacity, effort, reasoningEfforts);
+                    maxSteps, turnSeconds, toolParallelism, costUsd, context, capacity, effort, reasoningEfforts, readLimits);
         }
 
         Settings withReasoningEfforts(List<String> efforts) {
             return new Settings(url, idleSeconds, protocol, thinking, maxSteps, turnSeconds,
-                    toolParallelism, costUsd, context, capacity, reasoningEffort, efforts);
+                    toolParallelism, costUsd, context, capacity, reasoningEffort, efforts, readLimits);
         }
 
         public Settings forSummary() {
             return new Settings(url, idleSeconds, protocol, false, maxSteps, turnSeconds,
-                    toolParallelism, costUsd, context, capacity, null, reasoningEfforts);
+                    toolParallelism, costUsd, context, capacity, null, reasoningEfforts, readLimits);
         }
 
         public Settings forBoundedReview(Choice choice) {

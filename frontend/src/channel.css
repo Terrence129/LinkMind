@@ -139,8 +139,8 @@
     .channel-action { margin-right: -8px; }
     h2 { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
 }
-.channel-history { position: relative; }
-.channel-scroll { flex: 1; overflow-anchor: none; }
+.channel-viewport { position: relative; display: flex; flex: 1; min-height: 0; }
+.channel-scroll { flex: 1; min-width: 0; overflow-anchor: none; }
 .channel-lines {
     display: flex;
     flex-direction: column;
@@ -229,9 +229,11 @@
 .channel-lines .channel-hint { padding: 0; font-size: 12px; }
 .channel-latest {
     position: absolute;
+    z-index: 2;
     bottom: 12px;
     left: 50%;
     transform: translateX(-50%);
+    white-space: nowrap;
     border-radius: 20px;
     border: var(--line);
     background: var(--raised);
@@ -279,3 +281,21 @@
     .channel-settings .settings-row :is(select:not(.settings-select), input[type="text"]) { width: 100%; max-width: 100%; }
     .channel-split { font-size: 16px; }
 }
+
+.wx-device, .wx-compose { display: grid; min-width: 0; gap: 10px; padding: 14px; font-size: 13px; }
+.wx-device { justify-items: center; text-align: center; margin: 0 auto 18px; }
+.wx-device img { padding: 10px; background: white; border-radius: 12px; }
+.wx-compose { border-top: 1px solid var(--border, #8883); gap: 7px; max-height: 42dvh; overflow: auto; }
+.wx-buttons { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px; min-width: 0; }
+.wx-buttons > * { max-width: 100%; overflow-wrap: anywhere; }
+.wx-buttons button:not(.channel-confirm), .wx-buttons summary { color: inherit; cursor: pointer; background: transparent; border: 0; padding: 4px; }
+.wx-buttons button:not(.channel-confirm):hover { text-decoration: underline; }
+.wx-buttons .channel-confirm { margin-left: auto; }
+.wx-buttons button:disabled { opacity: .48; cursor: default; }
+.wx-buttons details p { margin: 3px 0; }
+.wx-buttons select, .wx-search, .wx-compose textarea { min-width: 0; font: inherit; color: inherit; padding: 8px 10px; background: transparent; border: 1px solid #8885; border-radius: 10px; }
+.wx-compose textarea { resize: vertical; min-height: 46px; max-height: 128px; }
+.wx-search { font-size: 13px; margin: 6px 12px; }
+.wx-find { padding: 0 12px; }
+.wx-find .wx-search { margin: 6px 0; flex: 1; }
+.channel-message:focus { outline: 2px solid currentColor; outline-offset: -2px; border-radius: 10px; }

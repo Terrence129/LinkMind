@@ -17,7 +17,7 @@ if (process.argv[2] === '--check') {
   for await (const line of input) {
     try {
       const r=JSON.parse(line)
-      if (r.op==='start' && !bridge && r.protocol===1 && accountId(r.expected) && (!r.account || r.account===r.expected)) {
+      if (r.op==='start' && !bridge && r.protocol===1 && (r.expected==='' || accountId(r.expected)) && (!r.account || r.account===r.expected)) {
         const client=createClient({autoLoad:false, dataDir:process.cwd()})
         bridge=new Bridge(client, r.expected, uid => new Journal(uid+'.sqlite'), Boolean(r.account))
         write({protocol:1})

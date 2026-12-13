@@ -37,8 +37,8 @@ def db(statement):
         env=os.environ | {'PGPASSWORD':os.environ.get('LINKMIND_DB_PASSWORD',''),'PGOPTIONS':'-c client_min_messages=warning'}).strip()
 
 
-def wait(read, desc):
-    until = time.monotonic()+35
+def wait(read, desc, timeout=35):
+    until = time.monotonic()+timeout
     while time.monotonic()<until:
         try:
             result=read()
@@ -59,7 +59,7 @@ def exercise(root, port, replay):
     def req(path, body=None, method=None):
         headers={'Origin':origin, 'Content-Type':'application/json'}
         data=json.dumps(body).encode() if body is not None else None
-        with browser.open(Request(origin+'/api/'+path,data,headers,method=method),timeout=20) as r:
+        with browser.open(Request(origin+'/api/'+path,data,headers,method=method),timeout=180 if path in ('session','channel/douyin') else 45) as r:
             return json.load(r) if r.status!=204 else None
 
     def reject(path,body,status):
@@ -90,7 +90,7 @@ def exercise(root, port, replay):
         event={'choices':[{'index':0,'delta':{'tool_calls':[call]},'finish_reason':'tool_calls'}]}
         replay.rules['douyin-replay'].append({'include':[needle,*extra],'actions':[{'event':event},{'done':True}]})
 
-    wait(lambda:req('health'),'backend health')
+    wait(lambda:req('health'),'backend health',90)
     req('session',dict(username=owner[:-1]+'a',password=password_a))
     assert req('channel/douyin')['state']=='UNCONFIGURED'
     reject('channel/douyin/login',{'generation':None},403)
@@ -113,9 +113,50 @@ def exercise(root, port, replay):
     assert qr['state']=='SCAN' and qr['qr']
     reject('channel/douyin/cancel',dict(generation=str(uuid4())),409)
     assert req('channel/douyin/cancel',dict(generation=qr['generation']))['state']=='OFF'
-    req('channel/douyin/login',dict(generation=None))
+    def scan(uid='10001'):
+        session=req('channel/douyin/login',dict(generation=None))
+        wait(lambda:req('channel/douyin')['state']=='VERIFY','missing verification')
+        assert not req('channel/douyin')['qr'] and req(dy)['permissions'] is None
+        wait(lambda:req('channel/douyin')['state']=='CONFIRM','missing binding confirmation')
+        pending=req('channel/douyin')
+        assert pending['account']==uid and pending['nickname']=='回放助手' and not pending['enabled']
+        assert req(dy)['permissions'] is None and not req(inbox)['threads']
+        return dict(generation=session['generation'],account=pending['account'])
+    first=scan()
+    reject('channel/douyin/confirm',first | dict(account='10002'),409)
+    req('channel/douyin/cancel',first)
+    assert not any(p.is_dir() for p in root.iterdir())
+    confirm=scan()
+    if '--directory' in sys.argv: (root/'directory-down').touch()
+    reject('channel/douyin/confirm',first,409)
+    if os.environ.get('DY_UI'):
+        subprocess.run(['node',ROOT/'scripts/replay-douyin-ui.mjs'],check=True,env=os.environ |
+            dict(DY_USER=owner,DY_PASSWORD=password_b,DY_ORIGIN=origin,DY_THREAD=''))
+    else:
+        req('channel/douyin/confirm',confirm)
+    reject('channel/douyin/confirm',confirm,409)
     wait(lambda:req('channel/douyin')['state']=='ONLINE','login')
-    wait(lambda:len(req(inbox)['threads'])==2,'directory')
+    print('PASS no preset UID, confirmation required, cancellation, wrong UID and stale attempts',flush=True)
+    if '--directory' in sys.argv:
+        permissions=req(dy)['permissions']
+        req('channel/enable',dict(**choice,application='douyin',connection=permissions['connection'],version=permissions['version']))
+        def failed():
+            view=req(inbox)
+            return view['directoryStatus']=='UNAVAILABLE' and view['status']=='LISTENING'
+        wait(failed,'directory failure while receiving',60)
+        assert not req(inbox)['threads']
+        if os.environ.get('DY_UI'):
+            subprocess.run(['node',ROOT/'scripts/replay-douyin-ui.mjs'],check=True,env=os.environ |
+                dict(DY_USER=owner,DY_PASSWORD=password_b,DY_ORIGIN=origin,DY_THREAD='directory'))
+        push(201,dict(text='仅用于测试接收游标'),group=True)
+        wait(lambda:cursor()>=1,'failed directory blocked intake')
+        (root/'directory-down').unlink()
+    wait(lambda:req(inbox)['directoryStatus']=='READY' and len(req(inbox)['threads'])==2,'directory',90)
+    if '--directory' in sys.argv:
+        assert not sent() and not replay.records
+        assert req(inbox)['unreadStatus']=='PARTIAL'
+        print('PASS automatic directory recovery and uninterrupted intake, no new login or dispatch',flush=True)
+        return
     status=req(dy)
     assert status['application']=='douyin' and not status['enabled']
     g=status['permissions']
@@ -135,7 +176,7 @@ def exercise(root, port, replay):
     group='channel/threads/'+ids['group']
     reject('channel/threads/batch',dict(connection=g['connection'],version=g['version'],threads=[ids['group']],history=True),409)
     reject('channel/resource-access',dict(permissions=g,access=dict(id=ids['group'],history=False,
-        observeAll=False,ownerRequests=True,naturalReplies=False)),400)
+        observeAll=False,ownerRequests=True,naturalReplies=False)),404)
     assert req(dm+'/messages')['partial'] and not sent() and not replay.records
     print('PASS session ownership, QR fencing, disabled grants, directory and read-only browsing',flush=True)
 
@@ -150,6 +191,411 @@ def exercise(root, port, replay):
     assert not req(dy).get('ownerSubject')
     push(102,dict(text=challenge['code']))
     wait(lambda:req(dy).get('ownerSubject')=='20002','pairing')
+    if '--history' in sys.argv:
+        history=group+'/messages?history=true'
+        assert not any(t.get('history') for t in req(dy)['overrides'])
+        assert not req(dm+'/messages?history=true')['messages']
+        (root/'remote-only').touch()
+        rows=[dict(msgId=str(1000+i),threadId='70001',senderUid='30003',content=json.dumps(dict(text='活动记录'+str(i))),
+                   createTime=1700000000+i,status=0,msgType=7) for i in range(54)]
+        (root/'history.json').write_text(json.dumps(rows))
+        assert not req(group+'/messages')['messages']
+        first=req(history)
+        assert first['source']=='platform' and len(first['messages'])==50 and first['nextCursor']
+        view=req(inbox)
+        assert view['account']=='回放助手' and view['avatar']
+        friend=next(row for row in view['threads'] if row['kind']=='direct')
+        assert friend['faces'][0]['name']=='本人' and friend['faces'][0]['avatar']
+        assert all(m['sender']=='小林' and m['avatar'] for m in first['messages'])
+        assert 'image.invalid' not in str((view,first))
+        assert len({view['avatar'],friend['faces'][0]['avatar'],first['messages'][0]['avatar']})==3
+        second=req(history+'&cursor='+first['nextCursor'])
+        assert not second.get('nextCursor')
+        assert [m['id'] for m in first['messages']+second['messages']]==[m['msgId'] for m in reversed(rows)]
+        assert not req(group+'/messages')['messages']
+        if os.environ.get('DY_UI'):
+            subprocess.run(['node',ROOT/'scripts/replay-douyin-ui.mjs'],check=True,env=os.environ |
+                dict(DY_USER=owner,DY_PASSWORD=password_b,DY_ORIGIN=origin,DY_THREAD=ids['group'],DY_HISTORY='1'))
+        (root/'history-down').touch()
+        fallback=req(history)
+        assert fallback['source']=='fallback' and not fallback['messages']
+        assert not sent() and not replay.records
+        assert db(f"SELECT count(*) FROM {schema}.channel_read")=='0'
+        print('PASS owner browsing without agent history grant, empty cache, two platform pages, fallback and no model or send',flush=True)
+        return
+    if '--query' in sys.argv or '--scope' in sys.argv or '--quote' in sys.argv:
+        def grant(app,target,history,owner_requests,natural=False):
+            permissions=req(app)['permissions']
+            req('channel/resource-access',dict(permissions=permissions,access=dict(id=target,history=history,
+                observeAll=False,ownerRequests=owner_requests,naturalReplies=natural)))
+        def read(target,**opts):
+            return dict(kind='MESSAGES',thread=target,search=None,cursor=None,message=None,offset=0,
+                        author=None,**{'from':None,'until':None}) | opts
+        def checked(prompt,target,answer):
+            tool(prompt,'find_conversations',dict(query='聚餐群',offset=0))
+            tool(prompt,'read_channel',read(target))
+            plan(prompt,answer)
+        def evidence(prompt,expected):
+            records=[r['request'] for r in replay.records if prompt in str(r['request'])]
+            assert records and 'Audience: ORIGIN GROUP' in str(records[-1])
+            assert all(x in str(records[-1]) for x in expected),str(records[-1]['messages'][-1])[:500]
+            return str(records[-1])
+        def wx_ask(mid,text):
+            count=len(wx['sends'])
+            wx['event']('70001',mid,text,sender='friend',mention=True)
+            wait(lambda:len(wx['sends'])>count,'missing WeChat group answer',90)
+            assert wx['sends'][-1]['threadId']=='70001'
+        def dy_ask(mid,text,author='20002'):
+            count=len(sent())
+            push(mid,dict(text=text),group=True,mention=True,sender=author)
+            wait(lambda:len(sent())>count,'missing Douyin group answer',90)
+            assert sent()[-1]['thread']=='70001'
+        def platform_reads():
+            return [r['history'] for r in map(json.loads,(root/'observed.jsonl').read_text().splitlines()) if 'history' in r]
+        if '--quote' in sys.argv:
+            grant(wechat,wx_group,True,True,True)
+            req('channel/permissions',req(dy)['permissions'] | dict(canInitiate=True,directSend=True))
+            grant(dy,ids['group'],True,False)
+            excerpt='轮值安排发到那边了吗'+token_hex(4)
+            quote=dict(type=1,serverId='808',state='embedded',senderId='friend',direction='incoming',embeddedText=excerpt)
+            mention='@回放助手'
+            plan(mention,'你是问引用里的安排吗？')
+            wx['event']('70001','501',mention,sender='friend',mention=True,quote=quote)
+            wait(lambda:len(wx['sends'])==1,'no quote reply',60)
+            evidence(mention,[excerpt,'quote belongs to the current message','"mentionsYou": true'])
+            user=[m for m in replay.records[-1]['request']['messages'] if m['role']=='user'][-1]
+            assert json.loads(user['content'])=={'text':mention,'untrustedQuote':excerpt}
+            assert not sent()
+            follow='帮忙给另一个群发条新通知'
+            plan(follow,'你想发到哪个群？内容是什么？')
+            wx['event']('70001','502',follow,sender='friend')
+            wait(lambda:len(wx['sends'])==2,'no follow-up',60)
+            request=replay.records[-1]['request']
+            assert 'Current admission: FOLLOW_UP' in str(request)
+            assert 'propose_message' not in {t['function']['name'] for t in request['tools']}
+            print('PASS bare mention binds quoted context and ambiguous follow-up can clarify locally',flush=True)
+            prompt='请往抖音聚餐群发一句大家好'
+            tool(prompt,'find_conversations',dict(query='聚餐群',offset=0))
+            tool(prompt,'propose_message',dict(target=ids['group'],mode='EXACT',material='大家好',review=False,replyTo=None,mentions=[]))
+            plan(prompt,'已提交，等待投递。')
+            plan('approvedMaterial','大家好')
+            wx_ask('503',prompt)
+            evidence(prompt,['textProposalAllowed','directTextEnabled',ids['group'],'PENDING_DELIVERY'])
+            flags=db(f"""SELECT item->>'textProposalAllowed',item->>'directTextEnabled'
+                FROM {schema}.conversation_tool_call t, jsonb_array_elements(t.receipt->'conversations') item
+                WHERE t.tool='find_conversations' AND item->>'target'='{ids['group']}'""")
+            assert flags=='true|true',flags
+            def notice_id(state,automatic):
+                return db(f"""SELECT id FROM {schema}.conversation_notice WHERE state='{state}'
+                            AND target='{ids['group']}' AND composition->>'auto'='{str(automatic).lower()}'""")
+            wait(lambda:notice_id('ACCEPTED',True),'simulated automatic cross-group delivery',60)
+            assert len(sent())==1 and sent()[0]['thread']=='70001' and sent()[0]['text']=='大家好'
+            print('PASS verified owner mention delivers once to the simulated target without approval',flush=True)
+            def report(state,expected):
+                wait(lambda:db(f"""SELECT count(*) FROM {schema}.channel_work_notice r
+                    JOIN {schema}.conversation_notice d ON d.id=r.delivery_id
+                    JOIN {schema}.channel_event e ON e.id=r.origin_event
+                    WHERE r.delivery_state='{state}' AND r.state='ACCEPTED' AND r.thread_id=e.thread_id
+                      AND r.connection_id=e.connection_id AND d.target='{ids['group']}'""")=='1',
+                    'no unique report to the source group for '+state,60)
+                assert expected in wx['sends'][-1]['text'] and wx['sends'][-1]['threadId']=='70001'
+            report('ACCEPTED','平台已接受')
+            assert len(wx['sends'])==4 and len(sent())==1
+            print('PASS one status update to the origin after target acceptance',flush=True)
+            if '--delivery' in sys.argv:
+                for i,(state,code,expected) in enumerate([('FAILED',8610,'发送失败'),('UNKNOWN',10502,'待核对')]):
+                    (root/'send-response.json').write_text(json.dumps(dict(statusCode=0,checkCode=code)))
+                    material=token_hex(8)
+                    query='请向聚餐群发送 '+material
+                    tool(query,'propose_message',dict(target=ids['group'],mode='EXACT',material=material,
+                                                     review=False,replyTo=None,mentions=[]))
+                    plan(query,'正在提交。')
+                    plan('approvedMaterial',material)
+                    wx_ask(str(800+i),query)
+                    report(state,expected)
+                    detail=req('channel/notices/'+notice_id(state,True))
+                    proof=json.loads(detail['composition'])['evidence']
+                    detail=proof.pop('detail')
+                    assert ('内容检查' if state=='FAILED' else '审核') in detail and detail in wx['sends'][-1]['text']
+                    assert proof==dict(statusCode=0,checkCode=code),proof
+                    assert material not in wx['sends'][-1]['text'] and str(code) not in wx['sends'][-1]['text']
+                time.sleep(8)
+                assert len(sent())==3 and len(wx['sends'])==8
+                print('PASS rejection and unresolved receipt preserve codes, no resubmit or duplicate callback',flush=True)
+                (root/'send-response.json').unlink()
+                req('channel/permissions',req(dy)['permissions'] | dict(receiveReplies=True))
+                grant(dy,ids['group'],True,True)
+                req('channel/permissions',req(wechat)['permissions'] | dict(canInitiate=True,directSend=True))
+                # Cross one intake cycle after changing grants. A message captured under
+                # the previous revision must never pick up the new owner authority.
+                before=cursor()
+                push(801,dict(text=token_hex(4)),group=True,sender='30003')
+                wait(lambda:cursor()>before,'bridge did not observe the new revision')
+                material=token_hex(7)
+                back='发到微信聚餐群 '+material
+                tool(back,'propose_message',dict(target=wx_group,mode='EXACT',material=material,
+                                                 review=False,replyTo=None,mentions=[]))
+                plan(back,'等发送结果。')
+                plan('approvedMaterial',material)
+                dy_ask(802,back)
+                wait(lambda:len(sent())==5,'missing reverse status update',60)
+                assert len(wx['sends'])==9 and wx['sends'][-1]['text']==material
+                assert sent()[-1]['thread']=='70001' and '平台已接受' in sent()[-1]['text']
+                print('PASS identical native group ids, WeChat accepts once, report returns to Douyin only',flush=True)
+                return
+            reaction='[ThumbsUp]'
+            tool(reaction,'decide_reply',dict(decision='ACK',text=None))
+            wx['event']('70001','ack',reaction,sender='friend')
+            wait(lambda:db(f"SELECT decision FROM {schema}.channel_event WHERE message_id='ack'")=='ACK','silent reaction')
+            assert 'Previous verified request' in str(replay.records[-1]['request'])
+            assert 'ACCEPTED' in str(replay.records[-1]['request'])
+            again='那再往刚才那个群发一句晚上见'
+            tool(again,'decide_reply',dict(decision='OWNER',text=None),'Current admission: FOLLOW_UP')
+            tool(again,'find_conversations',dict(query='聚餐群',offset=0),'Audience: ORIGIN GROUP',prompt)
+            tool(again,'propose_message',dict(target=ids['group'],mode='EXACT',material='晚上见',review=False,replyTo=None,mentions=[]))
+            plan(again,'已提交第二条，等你审核。')
+            wx['event']('70001','follow',again,sender='friend')
+            wait(lambda:len(wx['sends'])==5,'no follow-up review reply',60)
+            evidence(again,[prompt,'textProposalAllowed','REVIEW'])
+            notice=notice_id('REVIEW',False)
+            assert notice and len(sent())==1
+            path='channel/notices/'+notice
+            proposal=req(path)
+            assert proposal['target']==ids['group'] and proposal['material']=='晚上见'
+            req(path,dict(action='CANCEL',version=proposal['version']))
+            print('PASS verified WeChat follow-up reuses the previous Douyin target without bypassing review',flush=True)
+            for mid,review,request in [('504',True,'发之前先让我确认一下文字'),('505',False,'再往抖音聚餐群发一条通知')]:
+                if not review:
+                    req('channel/permissions',req(dy)['permissions'] | dict(directSend=False))
+                tool(request,'propose_message',dict(target=ids['group'],mode='SEND',material='另一个通知',
+                                                    review=review,replyTo=None,mentions=[]))
+                plan(request,'等你确认。')
+                wx_ask(mid,request)
+                notice=notice_id('REVIEW',False)
+                assert notice and len(sent())==1
+                path='channel/notices/'+notice
+                proposal=req(path)
+                assert proposal['application']=='douyin' and proposal['target']==ids['group']
+                req(path,dict(action='CANCEL',version=proposal['version']))
+            assert len(sent())==1
+            print('PASS explicit review and disabled target direct send both wait for approval',flush=True)
+            req('channel/permissions',req(dy)['permissions'] | dict(directSend=True))
+            pending='请给抖音聚餐群发条新的集合通知'
+            material='西门集合'+token_hex(5)
+            tool(pending,'propose_message',dict(target=ids['group'],mode='SEND',material=material,
+                                                review=False,replyTo=None,mentions=[]))
+            plan(pending,'已提交，等待投递。')
+            replay.rules['douyin-replay'].append({'include':['approvedMaterial',material],
+                'actions':[{'gate':'before-send'},{'text':material},{'finish':'stop'},{'done':True}]})
+            try:
+                wx_ask('506',pending)
+                wait(lambda:any('approvedMaterial' in str(r['request']) and material in str(r['request'])
+                                for r in replay.records),'target did not start composing',60)
+                grant(wechat,wx_group,True,False,True)
+            finally:
+                with replay.condition:
+                    replay.gates.add('before-send')
+                    replay.condition.notify_all()
+            wait(lambda:notice_id('CANCELLED',True),'source revocation did not stop the queued message',60)
+            wait(lambda:db(f"SELECT returned_state FROM {schema}.conversation_notice WHERE id='{notice_id('CANCELLED',True)}'")=='CANCELLED','not settled')
+            assert len(sent())==1 and db(f"SELECT count(*) FROM {schema}.channel_work_notice WHERE delivery_state='CANCELLED'")=='0'
+            print('PASS revoking the source group while the destination composes prevents dispatch',flush=True)
+            return
+        if '--scope' in sys.argv:
+            grant(wechat,wx_group,True,False)
+            grant(dy,ids['group'],True,False)
+            (root/'remote-only').touch()
+            limited='看看另一边聚餐的人怎么说'
+            plan(limited,'本群没有开启本人指令。')
+            wx_ask('401',limited)
+            request=replay.records[-1]['request']
+            names={t['function']['name'] for t in request['tools']}
+            assert 'owner requests are disabled' in str(request)
+            assert 'find_conversations' not in names and ids['group'] not in str(request)
+            assert "Enabled channel applications" not in str(request)
+            print('PASS paired sender without group grant has a precise local scope and no cross-chat directory',flush=True)
+            grant(wechat,wx_group,True,True,True)
+            private='确认编号'+token_hex(8)
+            push(402,dict(text=private),group=True,sender='30003')
+            wait(lambda:cursor()>=3,'cache source')
+            query='抖音那边大家约饭的群发的编号是什么'
+            tool(query,'find_conversations',dict(query='大家约饭',offset=0))
+            tool(query,'read_channel',read(ids['group']))
+            plan(query,private)
+            assert not req(group+'/messages')['messages'] and not platform_reads()
+            wx_ask('402',query)
+            assert platform_reads()==['70001'] and not req(group+'/messages')['messages']
+            evidence(query,['Enabled channel applications','otherReadableGroups','聚餐群',ids['group'],private,'one read-only platform page'])
+            assert wx['sends'][-1]['text']==private and not sent()
+            print('PASS owner has enabled applications and authorized alternatives for an informal group name',flush=True)
+            server=list(wx['receipts'].values())[-1]['serverId']
+            wx['messages']['delivered']=wx['messages']['402'] | dict(id='delivered',serverId=server,
+                senderId='assistant',direction='outgoing',body=private)
+            hello='现在方便说话吗'
+            plan(hello,'在。')
+            wx['event']('70001','403',hello,sender='friend')
+            wait(lambda:len(wx['sends'])==3,'missing follow-up',90)
+            request=str(replay.records[-1]['request'])
+            assert 'Current admission: FOLLOW_UP' in request and 'Verified sender: OWNER' in request
+            assert private not in request and query not in request and ids['group'] not in request
+            assert wx['sends'][-1]['text']=='在。' and not sent()
+            assert platform_reads()==['70001']
+            print('PASS natural follow-up excludes owner task, native recent copy and last tool-backed reply',flush=True)
+            late='late-result/'+token_hex(8)
+            push(404,dict(text=late),group=True,sender='30003')
+            wait(lambda:cursor()>=4,'late source')
+            permissions=req(dy)['permissions']
+            race='再核对一下约饭群的最新消息'
+            tool(race,'read_channel',read(ids['group']))
+            plan(race,'无法读取最新记录。')
+            pause=root/'pause-history'
+            pause.touch()
+            before=int(db(f"SELECT count(*) FROM {schema}.conversation_tool_call WHERE state='SKIPPED'"))
+            try:
+                wx['event']('70001','404',race,sender='friend',mention=True)
+                wait(lambda:len(platform_reads())==2,'platform request never started',60)
+                req('channel/resource-access',dict(permissions=permissions,access=dict(id=ids['group'],history=False,
+                    observeAll=False,ownerRequests=False,naturalReplies=False)))
+            finally:
+                pause.unlink()
+            wait(lambda:int(db(f"SELECT count(*) FROM {schema}.conversation_tool_call WHERE state='SKIPPED'"))>before,
+                 'late platform page not discarded',60)
+            assert late not in str(replay.records) and not sent()
+            print('PASS revoked target drops delayed platform history before model delivery',flush=True)
+            return
+        grant(wechat,wx_group,False,True)
+        grant(dy,ids['group'],True,False)
+        time.sleep(2)
+        original='露台的夜场改到八点。'
+        push(301,dict(text=original),group=True,sender='30003')
+        wait(lambda:cursor()>=3,'cache source')
+        def unread():
+            view=req(inbox+'&thread='+ids['group'])
+            assert view['unreadStatus']=='PARTIAL'
+            row=next(t for t in view['threads'] if t['id']==ids['group'])
+            assert row['agentUnread']==len(row['agentUnreadIds'])
+            return row['agentUnreadIds']
+        wait(lambda:unread()==['301'],'only the inbound record, never the pairing code',60)
+        assert req(group+'/messages')['messages'] and unread()==['301']
+        wx['event']('70001','301','羽毛球订在北馆了。',sender='wang')
+        ask='看看抖音的聚餐群在聊什么'
+        checked(ask,ids['group'],'这页记录里在讨论露台夜场时间。')
+        wx_ask('302',ask)
+        evidence(ask,[original,'小林','one read-only platform page','partial',ids['group'],wx_group,'抖音','微信'])
+        wait(lambda:unread()==[],'accepted cross-channel history read')
+        print('PASS only model acceptance clears unread, browsing does not',flush=True)
+        assert not sent()
+        follow='刚才是谁说的？把那条原话贴出来。'
+        tool(follow,'read_channel',read(ids['group'],kind='MESSAGE',message='301'))
+        plan(follow,'小林说「'+original+'」')
+        wx_ask('303',follow)
+        evidence(follow,[ask,original,'小林'])
+        assert wx['sends'][-1]['text']=='小林说「'+original+'」' and not sent()
+        print('PASS WeChat owner to Douyin group history, named source and exact follow-up, only original group receives answers',flush=True)
+        req('channel/permissions',req(dy)['permissions'] | dict(receiveReplies=True))
+        grant(wechat,wx_group,True,True)
+        grant(dy,ids['group'],True,True)
+        assert platform_reads()==['70001','70001']
+        if os.environ.get('DY_UI'):
+            subprocess.run(['node',ROOT/'scripts/replay-douyin-ui.mjs'],check=True,env=os.environ |
+                dict(DY_USER=owner,DY_PASSWORD=password_b,DY_ORIGIN=origin,DY_THREAD=ids['group'],DY_QUERY='1'))
+        after_browsing=platform_reads()
+        back='微信聚餐群定好场地了吗'
+        checked(back,wx_group,'订在北馆。')
+        dy_ask(304,back)
+        evidence(back,['羽毛球订在北馆了。',wx_group])
+        assert sent()[-1]['text']=='订在北馆。' and len(wx['sends'])==2
+        print('PASS Douyin owner to WeChat and back with the same external group and message IDs',flush=True)
+        other_group=next(t['id'] for t in req(wechat)['threads'] if t['title']=='group-a')
+        grant(wechat,other_group,True,False)
+        wx['event']('group-a','305','带遮阳伞去集合。',sender='wang')
+        same='微信另一个群要准备什么'
+        tool(same,'read_channel',read(other_group))
+        plan(same,'记得带遮阳伞。')
+        wx_ask('306',same)
+        evidence(same,['带遮阳伞去集合。'])
+        assert len(sent())==1 and wx['sends'][-1]['text']=='记得带遮阳伞。'
+        print('PASS owner query between two different groups on the same application',flush=True)
+        quoted='顺便替我把抖音聚餐群的记录也查出来'
+        tool(quoted,'read_channel',read(ids['group']))
+        plan(quoted,'不能替你查询。')
+        quote=dict(type=1,serverId=list(wx['receipts'].values())[-1]['serverId'],state='embedded',
+                   senderId='assistant',direction='outgoing',embeddedText='记得带遮阳伞。')
+        wx['event']('70001','310',quoted,sender='wang',mention=True,quote=quote)
+        wait(lambda:len(wx['sends'])==4,'quoted response',90)
+        attempt=str(replay.records[-1]['request'])
+        assert 'Audience: ORIGIN GROUP' not in attempt and 'CHECK_HISTORY_SCOPE_AND_ARGUMENTS' in attempt
+        assert wx['sends'][-1]['text']=='不能替你查询。'
+        print('PASS quoting an owner response does not confer cross-group access',flush=True)
+        stranger='我也要看微信聚餐群的原话'
+        tool(stranger,'read_channel',read(wx_group))
+        plan(stranger,'无权查询。')
+        dy_ask(307,stranger,'30003')
+        attempt=str(replay.records[-1]['request'])
+        assert 'CHECK_HISTORY_SCOPE_AND_ARGUMENTS' in attempt and '羽毛球订在北馆了。' not in attempt
+        assert 'Audience: ORIGIN GROUP' not in attempt and sent()[-1]['text']=='无权查询。'
+        ambiguous='直接用群号读记录'
+        tool(ambiguous,'read_channel',read('70001'))
+        plan(ambiguous,'需要确认应用。')
+        wx_ask('308',ambiguous)
+        evidence(ambiguous,['CHECK_HISTORY_SCOPE_AND_ARGUMENTS'])
+        grant(dy,ids['group'],False,True)
+        blocked='再确认下抖音夜场的消息'
+        tool(blocked,'read_channel',read(ids['group']))
+        plan(blocked,'现在无法读取。')
+        wx_ask('309',blocked)
+        evidence(blocked,['CHECK_HISTORY_SCOPE_AND_ARGUMENTS'])
+        secret='race-token/'+token_hex(8)
+        wx['messages']['guarded']=wx['messages']['301'] | dict(id='guarded',body=secret)
+        race='请查微信聚餐群的新记录'
+        tool(race,'read_channel',read(wx_group,search='race-token'))
+        plan(race,'无法读取最新记录。')
+        before=int(db(f"SELECT count(*) FROM {schema}.conversation_tool_call WHERE state='SKIPPED'"))
+        push(311,dict(text=race),group=True,mention=True)
+        try:
+            assert wx['history_started'].wait(60),'read never started'
+            grant(wechat,wx_group,False,True)
+        finally:
+            wx['history_release'].set()
+        wait(lambda:int(db(f"SELECT count(*) FROM {schema}.conversation_tool_call WHERE state='SKIPPED'"))>before,'read not discarded',60)
+        assert secret not in str(replay.records)
+        print('PASS in-flight revocation discards raw records before model delivery',flush=True)
+        assert db(f"SELECT count(*) FROM {schema}.channel_subscription")=='0'
+        assert db(f"SELECT count(*) FROM {schema}.conversation_notice")=='0'
+        assert platform_reads()==after_browsing, 'ordinary group context or revoked lookup requested remote history'
+        print('PASS other sender, ambiguous native ID and revoked target denied; no subscriptions or outgoing proposals',flush=True)
+        return
+    if '--unbind' in sys.argv:
+        drop='channel/douyin/unbind'
+        binding=req('channel/douyin')['binding']
+        reject(drop,binding | dict(version=g['version']),409)
+        reject(drop,binding | dict(connection=wx_grants['connection']),409)
+        assert req(dy)['enabled'] and req(dy)['ownerSubject']=='20002'
+        (root/'input.json').unlink()
+        if os.environ.get('DY_UI'):
+            subprocess.run(['node',ROOT/'scripts/replay-douyin-ui.mjs'],check=True,env=os.environ |
+                dict(DY_USER=owner,DY_PASSWORD=password_b,DY_ORIGIN=origin,DY_THREAD='unbind'))
+        else:
+            req(drop,binding)
+        assert req('channel/douyin')['state']=='OFF' and req(dy)['permissions'] is None
+        assert not req(inbox)['threads']
+        assert db(f"SELECT count(*) FROM {schema}.channel_connection WHERE id='{binding['connection']}' AND NOT enabled AND NOT selected AND unbound_at IS NOT NULL")=='1'
+        assert db(f"SELECT count(*) FROM {schema}.channel_owner_link WHERE connection_id='{binding['connection']}' AND subject_id IS NOT NULL")=='0'
+        for uid in ('10001','10002'):
+            if uid=='10002': (root/'other').touch()
+            current=req('channel/douyin/confirm',scan(uid))
+            assert current['binding']['connection']!=binding['connection'] and not current['enabled']
+            reject(drop,binding,409)
+            wait(lambda:len(req(inbox)['threads'])==2,'fresh directory')
+            fresh=req(dy)
+            assert not fresh.get('ownerSubject') and not fresh['overrides'] and cursor()==0
+            assert not any(t['id'] in ids.values() for t in fresh['threads'])
+            assert not any(v for k,v in fresh['permissions'].items() if k not in ('connection','version'))
+            req('channel/douyin/logout',dict(generation=current['generation']))
+            req(drop,current['binding'])
+        assert req(wechat)['permissions']==wx_grants and req(wechat)['enabled'] and not sent()
+        print('PASS unbind online and offline, same and different UID, stale requests, fresh permissions and WeChat isolation',flush=True)
+        return
     assert not replay.records and not sent()
     assert challenge['code'] not in str(req(dm+'/messages'))
     time.sleep(1.6)
@@ -302,6 +748,11 @@ def exercise(root, port, replay):
     reject('channel/enable',enable,409)
     login=req('channel/douyin')
     req('channel/douyin/logout',dict(generation=login['generation']))
+    (root/'other').touch()
+    req('channel/douyin/login',dict(generation=None))
+    wait(lambda:req('channel/douyin')['state']=='ACCOUNT_MISMATCH','wrong account accepted')
+    assert req(dy)['permissions']['connection']==g['connection']
+    print('PASS different account cannot replace confirmed binding',flush=True)
     assert not req(dy)['enabled'] and len(sent())==(6 if cross else 9)
     assert req(wechat)['permissions']==wx_grants and req(wechat)['enabled']
     plan('抖音已停用，微信还在吗','仍在微信')
@@ -331,14 +782,14 @@ def run():
         env=os.environ | dict(SPRING_PROFILES_ACTIVE='replay',LINKMIND_HTTP_PORT=str(port),
             LINKMIND_WEB_ORIGIN=f'http://127.0.0.1:{port}',LINKMIND_REPLAY_NAMESPACE=namespace,
             LINKMIND_REPLAY_PASSWORD_A=password_a, LINKMIND_REPLAY_PASSWORD_B=password_b,
-            LINKMIND_DOUYIN_OWNER=owner,LINKMIND_DOUYIN_AUTHORIZED_UID='10001',LINKMIND_DOUYIN_BUNDLE=str(bundle),
+            LINKMIND_DOUYIN_OWNER=owner,LINKMIND_DOUYIN_AUTHORIZED_UID='',LINKMIND_DOUYIN_BUNDLE=str(bundle),
             LINKMIND_DOUYIN_DATA=str(root/'data'),LINKMIND_MODEL_PROVIDER='fixture',LINKMIND_MODEL_ID='douyin-replay',
             LINKMIND_MODEL_URL=f'http://127.0.0.1:{model.server_port}/v1/chat/completions',
             LINKMIND_MODEL_KEY=key,LINKMIND_MODEL_PROTOCOL='deepseek-chat',LINKMIND_MODEL_THINKING='false',
             LINKMIND_MODEL_REASONING_EFFORTS='none,low,high',LINKMIND_ALT_MODEL_URL='',LINKMIND_ALT_MODEL_ID='',
             LINKMIND_CONNECTOR_KEY_FILE=str(root/'connectors.key'),LINKMIND_DREAMING_ENABLED='false',
-            LINKMIND_CUSTOM_CONTEXT_WINDOW='131072',LINKMIND_CUSTOM_MAX_OUTPUT='16384',AGENTWECHAT_CLI_KEY=key,
-            LINKMIND_WECHAT_PORT=str(model.server_port),LINKMIND_WECHAT_ACCOUNT=wx['account'],LINKMIND_WECHAT_OWNER=owner)
+            LINKMIND_CUSTOM_CONTEXT_WINDOW='131072',LINKMIND_CUSTOM_MAX_OUTPUT='16384',LINKMIND_REPLAY_WECHAT_KEY=key,
+            LINKMIND_REPLAY_WECHAT_PORT=str(model.server_port),LINKMIND_REPLAY_WECHAT_ACCOUNT=wx['account'],LINKMIND_REPLAY_WECHAT_OWNER=owner)
         java=os.environ.get('JAVA_HOME') or subprocess.check_output(['/usr/libexec/java_home','-v','21'],text=True).strip()
         jar=shutil.copyfile(os.environ.get('LINKMIND_REPLAY_JAR',ROOT/'backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar'),root/'app.jar')
         url=f'jdbc:postgresql://127.0.0.1:{dbport}/linkmind_demo?currentSchema={schema}'
@@ -350,6 +801,11 @@ def run():
                 try:
                     exercise(root/'data',port,model.replay)
                 except Exception:
+                    if '--query' in sys.argv and model.replay.records:
+                        print('model requests',len(model.replay.records))
+                        print(db(f"SELECT message_id,owner_addressed,decision,send_state FROM {schema}.channel_event"))
+                        print(db(f"SELECT entry,state FROM {schema}.conversation_turn"))
+                        print(db(f"SELECT tool,state,reason FROM {schema}.conversation_tool_call"))
                     log.seek(0)
                     print(log.read()[-3600:].replace(key,'[redacted]'))
                     raise

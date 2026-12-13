@@ -72,6 +72,7 @@ class ConnectorOAuthDiscovery {
         URI uri = http.endpoint(endpoint);
         var preset = configured(endpoint);
         String challenge = "";
+        String resourceScopes = "";
         String issuer;
         JsonNode server;
         if (preset != null && "oidc".equals(preset.path("discovery").asString(""))) {
@@ -85,6 +86,7 @@ class ConnectorOAuthDiscovery {
             challenge = probe.status()==401 ? probe.headers().getOrDefault("www-authenticate","").strip() : "";
             challenge = challenge.regionMatches(true,0,"Bearer ",0,7) ? challenge.substring(7) : "";
             var resource = resourceMetadata(uri, challenge);
+            resourceScopes = scopes(resource.path("scopes_supported"));
             issuer = resource.path("authorization_servers").path(0).asString("");
             if (issuer.isBlank() || preset!=null && !issuer.equals(preset.path("issuer").asString(""))) throw invalid();
             server = serverMetadata(http.endpoint(issuer));
@@ -96,14 +98,26 @@ class ConnectorOAuthDiscovery {
             throw new IllegalArgumentException("服务未声明支持 PKCE S256，请改用服务提供的访问令牌");
         String authorize = http.endpoint(server.path("authorization_endpoint").asString("")).toString();
         String token = http.endpoint(server.path("token_endpoint").asString("")).toString();
-        // Advertised scopes are a capability inventory. Do not turn that list into an access request.
-        // A pinned client can explicitly override a challenge, including choosing the provider's default.
-        var scope = preset != null && preset.hasNonNull("scope")
-                ? preset.path("scope").asString("") : capture("scope", challenge);
+        // Only the protected resource describes this app. Issuer-wide scopes can cover unrelated services.
+        var scope = preset != null && preset.hasNonNull("scope") ? preset.path("scope").asString("")
+                : resourceScopes.isEmpty() ? capture("scope", challenge) : resourceScopes;
         if (scope.length() > 2048 || scope.chars().anyMatch(c -> c<32 || c>=127 || c=='"' || c=='\\')) throw invalid();
         var client = preset == null ? register(server, redirect) : client(preset);
         return new Server(endpoint, issuer, authorize, token,
                 server.path("authorization_response_iss_parameter_supported").asBoolean(false), scope,client);
+    }
+
+    private static String scopes(JsonNode advertised) {
+        if (advertised.isMissingNode() || advertised.isNull()) return "";
+        if (!advertised.isArray()) throw invalid();
+        var names = new LinkedHashSet<String>();
+        for (var value : advertised) {
+            var name = value.asString("");
+            if (!value.isString() || name.isEmpty() || name.chars().anyMatch(c -> c<=32 || c>=127 || c=='"' || c=='\\'))
+                throw invalid();
+            names.add(name);
+        }
+        return String.join(" ", names);
     }
 
     private static String capture(String key, String challenge) {

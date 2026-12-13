@@ -30,8 +30,12 @@ class ChannelBrowser {
     private final AccountAccess access;
     private final ChannelMapper mapper;
     private final List<ChannelEndpoint> endpoints;
+    private final ManualActionMapper manual;
+    private final tools.jackson.databind.ObjectMapper json;
 
-    ChannelBrowser(AccountAccess access, ChannelMapper mapper, List<ChannelEndpoint> endpoints) {
+    ChannelBrowser(AccountAccess access, ChannelMapper mapper, List<ChannelEndpoint> endpoints,ManualActionMapper manual,tools.jackson.databind.ObjectMapper json) {
+        this.manual=manual;
+        this.json=json;
         this.access = access;
         this.mapper = mapper;
         this.endpoints = List.copyOf(endpoints);
@@ -40,12 +44,13 @@ class ChannelBrowser {
     record App(String id, String label) {}
     record Summary(String text, String createdAt) {}
     record ThreadRow(UUID id, String title, String kind, boolean ownerLinked, Summary preview, List<Face> faces,
-                     Integer agentUnread) {}
+                     Integer agentUnread, Set<String> agentUnreadIds) {}
     record Inbox(List<App> apps, String application, String account, String avatar, String status, String directoryStatus,
                  boolean previewsAvailable, String unreadStatus, List<ThreadRow> threads) {}
 
     @GetMapping("/inbox")
-    Inbox inbox(HttpServletRequest request, @RequestParam(required = false) String app) {
+    Inbox inbox(HttpServletRequest request, @RequestParam(required = false) String app,
+                @RequestParam(required = false) UUID thread) {
         String owner = access.requireWorkspace(request);
         var apps = endpoints.stream().map(e -> new App(e.application(), e.label())).toList();
         var routes=mapper.connections(owner);
@@ -71,7 +76,10 @@ class ChannelBrowser {
                 .map(ChannelMapper.OwnerLink::threadId).orElse(null);
         var recent = previews == null ? Map.<String, Preview>of() : previews.threads();
         var incoming = previews == null ? null : previews.incoming();
-        var unread = incoming == null ? null : agentUnread(connection, incoming);
+        var selectedUnread = new java.util.HashSet<String>();
+        String selectedThread = available.stream().filter(t -> t.conversationId().equals(thread))
+                .map(ChannelMapper.Thread::threadId).findFirst().orElse(null);
+        var unread = incoming == null ? null : agentUnread(connection, incoming, selectedThread, selectedUnread);
         var threads = available.stream().map(t -> {
             var preview = recent.get(t.threadId());
             String title = preview != null && !preview.title().isBlank() ? preview.title() : t.title();
@@ -79,32 +87,38 @@ class ChannelBrowser {
             return new ThreadRow(t.conversationId(), title, t.kind(), t.threadId().equals(linked),
                     preview == null ? null : new Summary(preview.text(), preview.createdAt()),
                     faces.stream().map(f -> new Face(f.name(), picture(connection, t.conversationId(), f.avatar()))).toList(),
-                    unread == null ? null : unread.getOrDefault(t.threadId(), 0));
+                    unread == null ? null : unread.getOrDefault(t.threadId(), 0),
+                    t.conversationId().equals(thread) ? selectedUnread : null);
         }).toList();
         checkBinding(connection);
-        return new Inbox(apps, selected, previews == null ? "" : previews.accountName(),
-                picture(connection, null, connection.ownUsername()), status, directory, previews != null,
+        Face account = previews == null ? new Face("", null) : previews.account();
+        return new Inbox(apps, selected, account.name().isBlank() ? "本账号" : account.name(),
+                picture(connection, null, account.avatar()), status, directory, previews != null,
                 incoming == null ? "UNAVAILABLE" : incoming.partial() ? "PARTIAL" : "READY", threads);
     }
 
-    private Map<String, Integer> agentUnread(Connection connection, ChannelEndpoint.Incoming incoming) {
+    private Map<String, Integer> agentUnread(Connection connection, ChannelEndpoint.Incoming incoming,
+                                             String selected, Set<String> selectedUnread) {
+        if (selected != null) selectedUnread.addAll(incoming.ids().getOrDefault(selected, Set.of()));
         var counts = new HashMap<String, Integer>();
         incoming.ids().forEach((thread, ids) -> counts.put(thread, ids.size()));
         // The model can accept input even when the application's message snapshot hasn't changed.
         for (var read : mapper.agentReads(connection.ownerId(), connection.id())) {
             if (incoming.ids().getOrDefault(read.threadId(), Set.of()).contains(read.messageId())) {
                 counts.merge(read.threadId(), -1, Integer::sum);
+                if (read.threadId().equals(selected)) selectedUnread.remove(read.messageId());
             }
         }
         return counts;
     }
 
     record Messages(List<Message> messages, String nextCursor, boolean partial, Set<String> sent,
-                    String originalId, Message anchor) {}
+                    String originalId, Message anchor,Set<String> manual, String source) {}
 
     @GetMapping("/threads/{id}/messages")
     Messages messages(HttpServletRequest request, @PathVariable UUID id, @RequestParam(required = false) String cursor,
-                      @RequestParam(required = false) UUID entry) {
+                      @RequestParam(required = false) UUID entry,
+                      @RequestParam(defaultValue = "false") boolean history) {
         String owner = access.requireWorkspace(request);
         if (cursor != null && (cursor.isBlank() || cursor.length() > 8192 || entry != null)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "消息分页位置无效");
@@ -116,7 +130,9 @@ class ChannelBrowser {
         String original = entry == null ? null : mapper.originalMessage(owner, id, entry).orElseThrow(ChannelInbox::missing);
         ChannelEndpoint.Page page;
         try {
-            page = endpoint.reader().messages(connection, thread, cursor, original);
+            var reader=endpoint.reader();
+            page = history ? reader.history(connection,thread,cursor,original)
+                           : reader.messages(connection,thread,cursor,original);
         } catch (RuntimeException unavailable) {
             throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "无法读取消息，请检查应用登录状态后重试");
         }
@@ -126,7 +142,8 @@ class ChannelBrowser {
                 .map(Message::serverId).filter(s -> !s.isBlank()).distinct().toList();
         Set<String> sent = ids.isEmpty() ? Set.of() : mapper.sentMessages(owner, id, ids);
         return new Messages(page.messages().stream().map(m -> display(connection, id, m)).toList(),
-                page.nextCursor(), page.partial(), sent, original, display(connection, id, page.anchor()));
+                page.nextCursor(), page.partial(), sent, original, display(connection, id, page.anchor()),
+                ids.isEmpty()?Set.of():manual.manual(owner,id,json.writeValueAsString(ids)),page.source());
     }
 
     private Message display(Connection connection, UUID thread, Message m) {

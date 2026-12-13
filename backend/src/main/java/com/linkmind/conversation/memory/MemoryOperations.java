@@ -144,7 +144,7 @@ public class MemoryOperations {
         if (args.hasNonNull("itemId") || args.hasNonNull("revision")) {
             memory.lockVersion(work.owner());
             var visible = new HashSet<>(step.inputs().messages());
-            visible.retainAll(step.nativeReplies());
+            visible.retainAll(step.nativeReplies().keySet());
             String value=args.path("passage").asString("");
             java.time.LocalDate asOf;
             try { asOf=java.time.LocalDate.parse(args.path("asOf").asString("")); }
@@ -240,13 +240,10 @@ public class MemoryOperations {
         if (denial != null) return journal.settle(row, new Outcome("SKIPPED", denial, null));
         if (work.resumedFrom() != null && !MemoryTools.READS.contains(row.tool())
                 && works.origin(work.turnId(), step.number()).isEmpty()) {
-            var prior = mapper.recoverySources(work.turnId()).stream()
-                    .flatMap(source -> mapper.listTurnTools(source).stream())
-                    .filter(old -> old.tool().equals(row.tool()) && old.argumentHash().equals(row.argumentHash())
-                            && old.state().equals("SUCCEEDED")).findFirst();
-            if (prior.isPresent() && guard.currentOperations(work, List.of(prior.get().operationId())))
+            var prior = mapper.originalWrite(work.turnId(), row);
+            if (prior.isPresent() && guard.currentOperations(work, List.of(prior.get())))
                 return journal.settle(row, new Outcome("SUCCEEDED", null, json.createObjectNode()
-                    .put("originalOperationId", prior.get().operationId().toString()).put("status", "ALREADY_COMMITTED")));
+                    .put("originalOperationId", prior.get().toString()).put("status", "ALREADY_COMMITTED")));
             return journal.settle(row, new Outcome("SKIPPED","RECOVERY_REQUIRES_ORIGINAL_OPERATION",null));
         }
         if (!MemoryTools.READS.contains(row.tool()) && !dependencies.hasUserInstruction(work.turnId(), json.writeValueAsString(step.inputs().messages()))) {
@@ -326,8 +323,8 @@ public class MemoryOperations {
                 .anyMatch(t->message.toString().equals(json.readTree(t.receipt()).path("selectedMessageId").asString("")))) return Optional.empty();
         String callId="selected-draft/"+UUID.randomUUID();
         int index=rows.stream().filter(t->t.step()==step.number()).mapToInt(ToolRow::batchIndex).max().orElse(-1)+1;
-        mapper.insertTool(new ToolRow(work.conversationId(), UUID.randomUUID(),work.turnId(),step.number(),index,callId,"compose_draft",
-                1,step.accessVersion(),message.toString(),"PROPOSED",null,null));
+        mapper.insertTools(List.of(new ToolRow(work.conversationId(), UUID.randomUUID(),work.turnId(),step.number(),index,callId,"compose_draft",
+                1,step.accessVersion(),message.toString(),"PROPOSED",null,null)));
         return Optional.of(callId);
     }
 
@@ -340,8 +337,7 @@ public class MemoryOperations {
                 ? journal.settle(row,new Outcome("SKIPPED",denial == null ? "WORK_ACCESS_CHANGED" : denial,null)) : redacted(row,"MATERIAL_UNAVAILABLE");
         if (!row.state().equals("PROPOSED")) return redacted(row,"ALREADY_PROCESSED");
         dependencies.markTool(row.operationId(), memory.version(work.owner()));
-        mapper.dispatchTool(row.operationId());
-        return journal.progress(mapper.findTool(work.turnId(),callId).orElseThrow());
+        return journal.progress(mapper.dispatchTool(row.operationId()).orElseThrow());
     }
 
     @Transactional

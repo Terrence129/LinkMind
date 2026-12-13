@@ -84,8 +84,7 @@ public class ToolExecution {
         if (denial == null && !validArguments) denial = "TOOL_ARGUMENTS";
         if (denial == null && write && mapper.hasPriorEffect(work.conversationId(), row)) denial = "TOOL_ALREADY_DISPATCHED";
         if (denial != null) return new Dispatch(journal.settle(row, new Outcome("SKIPPED", denial, null)), false);
-        mapper.dispatchTool(row.operationId());
-        ToolProgress progress = journal.progress(mapper.findTool(work.turnId(), callId).orElseThrow());
+        ToolProgress progress = journal.progress(mapper.dispatchTool(row.operationId()).orElseThrow());
         journal.appendEvent(work.turnId(), "tool", progress);
         return new Dispatch(progress, true);
     }

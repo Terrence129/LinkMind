@@ -104,11 +104,11 @@ public class NoticeService {
 
     @Transactional
     public boolean claim(ChannelMapper.Connection expected, NoticeMapper.Notice n,String payload) {
-        var connection = channel.lockConnection(expected.ownerId(),expected.id());
-        if (connection.filter(c -> c.enabled() && c.id().equals(expected.id()) && c.version()==expected.version()
-                && c.accountId().equals(expected.accountId())).isEmpty()
+        var routes = channel.lockNoticeRoutes(expected.ownerId(),expected.id(),n.sourceTurn());
+        if (routes.stream().noneMatch(c -> c.enabled() && c.id().equals(expected.id()) && c.version()==expected.version()
+                && c.accountId().equals(expected.accountId()))
                 || !channel.outboxHead(expected.id(),n.id())) return false;
-        if (!Set.of("EXACT","SEND").contains(n.mode()) || !valid(n)
+        if (!channel.automatic(expected.id(),n.id()) || !Set.of("EXACT","SEND").contains(n.mode()) || !valid(n)
                 || !Session.validText(n.output(),2000) || ("EXACT".equals(n.mode()) && !n.material().equals(n.output()))) {
             notices.cancel(n.id(),n.version());
             return false;

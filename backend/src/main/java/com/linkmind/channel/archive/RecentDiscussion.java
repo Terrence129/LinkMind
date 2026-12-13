@@ -38,8 +38,20 @@ public record RecentDiscussion(ChannelMapper channels, ArchiveTools archives, Ob
         try {
             var grant = archives.resolve(owner, resource.conversationId(), ownerOnly ? "MAIN" : "EXTERNAL", query);
             if (grant.connection().version() != connection.version() || !grant.binding().equals(grants.connection())) return null;
-            var page = archives.read(grant);
+            var page = archives.context(grant);
             var lines = before(page.path("items"), message, grants.mediaRead());
+            if (!ownerOnly && !lines.isEmpty()) {
+                // Do not put an owner task back into shared history via the native recent page.
+                var references=json.createObjectNode();
+                for (var line:lines) references.put(line.id(),line.id());
+                for (var row:page.path("items")) {
+                    String id=row.path("id").asString("");
+                    if (references.has(id) && row.hasNonNull("serverId"))
+                        references.put(id,row.path("serverId").asString());
+                }
+                var hidden=channels.ownerExchangeMessages(connection.id(),message.thread(),json.writeValueAsString(references));
+                lines=lines.stream().filter(line->!hidden.contains(line.id())).toList();
+            }
             return lines.isEmpty() ? null : new Window(resource.conversationId(), ownerOnly, lines);
         } catch (RuntimeException unavailable) {
             // Optional context must never block admission when the archive is unavailable.

@@ -45,6 +45,18 @@ class DouyinContractTest {
     }
 
     @Test
+    void onlyCorrelatedNumericReceiptFieldsCrossTheBridge() {
+        var id=UUID.randomUUID();
+        var row=json.createObjectNode().put("operation",id.toString()).put("state","FAILED")
+                .put("account","10001").put("thread","70001").put("send","client")
+                .put("statusCode",3).put("checkCode",10509).put("statusMsg","private");
+        var result=DouyinDelivery.result(row,id,"10001","70001");
+        assertEquals(json.createObjectNode().put("statusCode",3).put("checkCode",10509),json.readTree(result.evidence()));
+        assertNull(DouyinDelivery.result(row,id,"10001","70002").evidence());
+        assertNull(DouyinDelivery.result(row.put("statusCode","private").put("checkCode",1.1),id,"10001","70001").evidence());
+    }
+
+    @Test
     void receiptMustBelongToTheExactAccountOperationAndDestination() {
         var id=UUID.randomUUID();
         var row=json.createObjectNode().put("operation",id.toString()).put("state","ACCEPTED")

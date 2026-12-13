@@ -1,7 +1,6 @@
 package com.linkmind.channel.wechat;
 
 import com.linkmind.channel.ChannelInbox;
-import com.linkmind.channel.ChannelMapper.Speech;
 import com.linkmind.channel.ChannelMapper.Trigger;
 import tools.jackson.databind.JsonNode;
 
@@ -27,7 +26,7 @@ record WechatMessage(String thread, String kind, String title, String id, String
 
     static WechatMessage eligible(String ownUsername, String threadId, String messageId,
                                   JsonNode thread, JsonNode message, boolean observe,
-                                  Predicate<String> sentHere, Supplier<Optional<Speech>> continuation) {
+                                  Predicate<String> sentHere, Supplier<Optional<String>> continuation) {
         String kind = field(thread, "kind");
         String sender = field(message, "senderId");
         if (!threadId.equals(field(thread, "id")) || !threadId.equals(field(message, "threadId"))
@@ -62,7 +61,7 @@ record WechatMessage(String thread, String kind, String title, String id, String
                         ? continuation.get().orElse(null) : null;
                 if (prior == null && !observe) return null;
                 trigger = prior == null ? Trigger.OBSERVE : Trigger.FOLLOW_UP;
-                if (prior != null) reference = prior.serverId();
+                reference = prior;
             }
         } else {
             return null;

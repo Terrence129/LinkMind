@@ -30,7 +30,7 @@ function toolStatus(tool: ToolProgress) {
             if (operation) {
                 switch (tool.receipt?.status) {
                     case 'REVIEW': case 'PENDING': return '应用操作等待你确认';
-                    case 'FAILED': return '应用操作失败，请查看最近操作';
+                    case 'FAILED': return tool.receipt.detail ? '应用操作失败 · ' + tool.receipt.detail : '应用操作失败，请查看最近操作';
                     case 'CONFLICT': return '已有相同操作等待处理';
                     case 'UNKNOWN': return '应用操作结果待核对，请勿重复提交';
                     case 'RETURNED': return '应用已返回结果';

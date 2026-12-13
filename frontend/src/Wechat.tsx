@@ -12,7 +12,7 @@ const statuses: Record<string, string> = {
     OFF: '已关闭', CONNECTING: '正在连接', LISTENING: '正在接收新消息', DISCONNECTED: '连接中断，正在重连',
     CURSOR_EXPIRED: '续读位置已失效。重新开启后从新消息开始',
     MODEL_UNAVAILABLE: '回复模型不可用，请在下方更换模型或思考强度',
-    UNCONFIGURED: '未配置 Agent WeChat CLI 密钥',
+    UNCONFIGURED: '请先连接助手微信号',
 };
 function Permission({name, hint, checked, disabled, onChange}: {
     name: string; hint: string; checked: boolean; disabled: boolean; onChange: () => void;
@@ -94,19 +94,23 @@ export function ChannelSettings({models, threadId, account, directory, applicati
             <h3>会话配置</h3>
             {error && <p className="settings-error" role="alert">{error}</p>}
             {grants && access && !thread.ownerLinked && (wechat || thread.kind === 'group') && <div className="settings-card">
-                {wechat && <Permission name="授权此会话读取历史" checked={access.history} disabled={working}
-                    hint="允许私人助手及本会话回看记录。接待群消息时会带上最近的讨论。关闭后仍保留账号级授权。"
-                    onChange={() => updateAccess({history: !access.history})}/>}
+                <Permission name="授权此会话读取历史" checked={access.history} disabled={working}
+                    hint={wechat ? '允许私人助手及本会话回看记录。接待群消息时会带上最近的讨论。你在其他已授权群点名查询时，助手可在那里答复。关闭后仍保留账号级授权。'
+                        : '本群接待只读本机缓存。你主动查询时，私人助手可向抖音只读查询本群历史，并在你发起查询的已授权群回复。'}
+                    onChange={() => updateAccess({history: !access.history})}/>
                 {wechat && thread.kind === 'group' && <Permission name="允许本群自然接话"
                     checked={access.naturalReplies} disabled={working || (!grants.receiveReplies && !access.naturalReplies)}
                     hint={grants.receiveReplies
-                        ? '助手发言后，模型会读取本群后续的普通文字消息，包括其他成员的发言，判断是否在追问。对话结束后需重新 @ 或引用助手。'
+                        ? '助手发言后会判断群成员的后续文字在问谁。点赞可以不回复，仍可继续追问。群友接手后，需重新 @ 或引用助手。'
                         : '需先开启「接待新消息」。关闭接待期间不会自然接话。'}
                     onChange={() => updateAccess({naturalReplies: !access.naturalReplies})}/>}
-                {wechat && thread.kind === 'group' && <Permission name="本人 @ 助手时直接在本群回复"
+                {thread.kind === 'group' && <Permission name="本人 @ 助手时直接在本群回复"
                     checked={access.ownerRequests} disabled={working || !status.ownerSubject}
                     hint={!status.ownerSubject ? '先在与 Agent 的好友私聊里完成本人配对。' :
-                        '本群可接待时，你本人 @ 助手可使用已授权的个人工具。回答会直接发到本群，包括你要求查看的邮件等私人内容，所有群成员可见。解绑后关闭。'}
+                        (access.ownerRequests ? '' : '当前仅普通接待。查询其他群需开启此项，并授权目标群历史。') +
+                        '你 @ 助手时可使用已授权的个人工具，另发文字按发送账号的直发设置处理。' +
+                        (wechat ? '同时开启自然接话后，交谈中你不用再 @ 也能交代任务，这类追问要求另发消息时需审核。' : '') +
+                        '回答直接发到本群，包括你要求查看的邮件和其他群消息，所有成员可见。解绑后关闭。'}
                     onChange={() => updateAccess({ownerRequests: !access.ownerRequests})}/>}
                 {thread.kind === 'group' && <Permission name="让关注事项接收普通群消息" checked={access.observeAll} disabled={working}
                     hint="仅对已关注本群的事项生效。此开关只允许观察，回复还需单独授权。"
@@ -122,11 +126,9 @@ export function ChannelSettings({models, threadId, account, directory, applicati
             <div className="settings-row">
                 {account?.avatar && <ChannelAvatar faces={[account]}/>}
                 <div className="settings-label">
-                    <strong>{label}收发</strong>
-                    <small title={status?.account ?? undefined}>{wechat
-                        ? status?.account ? 'Agent 账号 · ' + (account?.name || status.account) : '使用 Agent WeChat 当前登录的账号。'
-                        : status?.account ? '消息身份 ID · ' + status.account : '扫码确认独立助手账号。'}</small>
-                    {status?.ownerSubject && <small title={status.ownerSubject}>已验证本人 · {paired?.title || status.ownerSubject}</small>}
+                    <strong>{label}{wechat?'自动接待':'收发'}</strong>
+                    <small>{status?.account ? 'Agent 账号 · ' + (account?.name || '本账号') : '扫码登录独立助手账号后可开启收发。'}</small>
+                    {status?.ownerSubject && <small title={status.ownerSubject}>已验证本人 · {paired?.title || '已关联私聊'}</small>}
                     <small role="status">{working ? '正在保存…' : status ? !wechat && status.status === 'UNCONFIGURED' ? '抖音服务不可用' : statuses[status.status] || '请检查账号状态' : loadError ? '暂时无法读取状态' : '正在读取账号状态…'}</small>
                     {status?.status !== 'UNCONFIGURED' && status && !status.enabled && !choice &&
                         <small>选择可用模型后即可开启连接。</small>}
@@ -186,7 +188,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
             {wechat && grant('mediaRead', '读取媒体和文章', '按已有授权读取附件和文章。启用云端语音后，接待、事项观察和获准回查的语音可送往百炼转写。')}
             {grant('receiveReplies', '接待新消息', wechat ? '接待好友私聊、群内 @ 和引用助手的消息。自然接话按群开启。本人配对和事项另按各自范围生效。' : '接待好友私信和群内原生 @。本人配对与事项另按各自权限处理。')}
             {grant('canInitiate', '主动联系好友和群', '允许助手提出对外操作，默认每次由你核对。')}
-            {grants.canInitiate && grant('directSend', '按本人指示直接执行', wechat ? '你在私人入口要求的文字回复、引用、点名、转发和收藏无需逐次确认。转发可将原消息发给其他好友或群。群内另行要求的主动发送、全体提醒、撤回和新发附件仍需审核。' : '仅限本人指示的纯文字消息。要求先看稿时仍会等待审核。')}
+            {grants.canInitiate && grant('directSend', '按本人指示直接执行', wechat ? '你可以私下交代，也可以在已授权群里 @ 助手，直接用本账号发文字。私下交代时还可直接转发和收藏。要求先看稿、全体提醒、撤回和新发附件仍需确认。' : '你可以私下交代，也可以在已授权群里 @ 助手，直接用本账号发纯文字。要求先看稿时仍会等待审核。')}
             {grant('recordMemory', '允许从群聊提炼记忆', '仅限符合记忆规则的群来信。单独查询历史不会触发提炼。')}
         </div>}
         {wechat && status?.enabled && grants?.canInitiate && <Upload key={grants.connection} connection={grants.connection}/>}

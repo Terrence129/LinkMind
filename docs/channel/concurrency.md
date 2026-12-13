@@ -26,9 +26,10 @@
 
 [V85](../../backend/src/main/resources/db/migration/V85__channel_application_routes.sql) 将选中连接的唯一约束改为每位用户每个应用一条，保留原连接、配对、权限和处理位置。同一应用内仍只选中一个账号。部署时先停旧进程，升级所有后端后再绑定第二个应用。不要将已选中两条连接的数据交给旧进程，回退前先执行[迁移检查](#怎样从单连接安全切换)。
 
-- 将 `LINKMIND_WECHAT_OWNER` 与 `LINKMIND_DOUYIN_OWNER` 指向同一个 LinkMind 用户。分别配置获准的助手账号，并在两个应用内各自配对、授权和启用。授权条件见[抖音接入说明](douyin.md#当前实现怎样复测)。
+- 用 `LINKMIND_DOUYIN_OWNER` 所属的 LinkMind 用户在 Channel 绑定微信。分别配置获准的助手账号，并在两个应用内各自配对、授权和启用。授权条件见[抖音接入说明](douyin.md#当前实现怎样复测)。
 - [设置接口](../../backend/src/main/java/com/linkmind/channel/ChannelController.java#L29)按 `GET /api/channel?app=wechat` 或 `?app=douyin` 读取。已有两条连接时省略应用返回 409。事项选择来源使用 `GET /api/channel/accounts`，写入时再按连接、资源和版本核权。
 - [连接查询](../../backend/src/main/java/com/linkmind/channel/ChannelMapper.java)从事件、轮次或资源确定来源。两个入口的本人私信共享 MAIN，按原会话顺序处理。不同外部会话复用既有调度。重名目标按应用和资源 ID 区分。接单时绑定原入口，微信委托可以发到已授权的抖音群，结果回原微信。Web 无来源且有多个可用地址时只保留站内结果。
+- [本人跨群查询](README.md#本人跨群查询和原群回送)用目录里的唯一会话标识定位目标连接，回答仍绑定提问的群。用 [双应用回放](../../scripts/replay-douyin.py) 的 `--query` 让两边群名、原生群号和消息号相同，核对实际读取与回送方向。仅读取历史的群无需开启接待。读取期间撤销授权，已返回的内容也不得交给模型。
 
 ### 执行容量和用户隔离
 

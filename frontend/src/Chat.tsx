@@ -1,4 +1,6 @@
+import {alternateShortcut, followUpLabels, modifiedEnter, type ComposerPreferences} from './followUp';
 import {Brand} from './Brand';
+import {usePollingVisible} from './usePolling';
 import {Welcome, type AssistantState} from './AssistantSettings';
 import {Player, ReadAloud, VoiceComposer, useVoice} from './Voice';
 import type {Transcript} from './Voice';
@@ -185,8 +187,9 @@ function useHistory(owner: string, conversationId: string) {
         };
     }, [conversationId, revision]);
 
+    const pollingVisible = usePollingVisible();
     useEffect(() => {
-        if (!settlingTurns) return;
+        if (!pollingVisible || !settlingTurns) return;
         const controller = new AbortController();
         let interval: number | undefined;
         async function readReceipts() {
@@ -204,7 +207,7 @@ function useHistory(owner: string, conversationId: string) {
             controller.abort();
             window.clearTimeout(interval);
         };
-    }, [conversationId, settlingTurns]);
+    }, [conversationId, settlingTurns, pollingVisible]);
 
     function replaceTurn(view: TurnView) {
         setHistory(previous => previous && ({
@@ -238,8 +241,9 @@ function messageStatus(message: Message, turn?: Turn) {
 
 export type ChatModelContext = {conversationId: string; choice?: AvailableModel; locked: boolean};
 
-export function Chat({assistant, releaseIntro, releasePrompt, clearPrompt, conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, sidebarButton,
+export function Chat({composerPreferences, assistant, releaseIntro, releasePrompt, clearPrompt, conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, sidebarButton,
     openSettings, selectedModel, onSelectModel, onModelContext, organize, organizationVersion, openWorkActivity}: {
+    composerPreferences: ComposerPreferences;
     assistant: AssistantState;
     releaseIntro: ReactNode; releasePrompt?: string; clearPrompt: () => void;
     conversationId: string; owner: string; models: AvailableModel[]; onActivity: () => void;
@@ -288,7 +292,6 @@ export function Chat({assistant, releaseIntro, releasePrompt, clearPrompt, conve
         clearPrompt();
         editor.current?.focus();
     }, [releasePrompt, pending, draft]);
-    const composer = useRef<HTMLFormElement>(null);
     const followTail = useRef(true);
     const [showLatest, setShowLatest] = useState(false);
     const receipts = useConnectorReceipts(conversationId, reload);
@@ -332,9 +335,15 @@ export function Chat({assistant, releaseIntro, releasePrompt, clearPrompt, conve
     const steerChoice = models.find(model => model.provider === running?.provider && model.model === running.model);
     const externalRunning = running && history?.externalRunningTurn === running.id;
     const canChooseDelivery = Boolean(draft.trim() && choice && !pending && !pendingStop && !sending);
+    const {followUp, enter} = composerPreferences;
+    const canSteer = running && !externalRunning && steerChoice && running.webSearch === webMode;
+    const primary = canSteer ? followUp : active.length ? 'QUEUE' : undefined;
+    const alternate = canSteer ? (followUp === 'STEER' ? 'QUEUE' : 'STEER') : undefined;
+    const requiresModifier = enter === 'always' || (enter === 'multiline' && draft.includes('\n'));
+    const sendKey = requiresModifier ? modifiedEnter : 'Enter';
     const stoppingToSend = pending?.delivery === 'INTERRUPT_AND_SEND';
     const sendLabel = stoppingToSend ? (sending ? '正在确认停止并发送…' : '重试打断后发送')
-        : sending ? '发送中…' : pending ? '重试发送' : '发送';
+        : sending ? '发送中…' : pending ? '重试发送' : primary ? followUpLabels[primary] : '发送';
     const stopMode = Boolean(running && !draft.trim() && !pending && !pendingStop);
     const canSend = !sending && !pendingStop && Boolean(pending || (choice && draft.trim()));
     const isChoiceLocked = pending !== null;
@@ -402,11 +411,19 @@ export function Chat({assistant, releaseIntro, releasePrompt, clearPrompt, conve
     }
 
     function composerShortcut(event: KeyboardEvent<HTMLTextAreaElement>) {
-        if (event.key !== 'Enter' || event.shiftKey || event.altKey) return;
+        if (pending || event.nativeEvent.isComposing || event.keyCode === 229 || event.altKey) return;
+        if (event.key === 'Escape' && running && !recording && !event.repeat
+            && !document.querySelector(':popover-open, dialog[open]')) {
+            event.preventDefault();
+            stop(running);
+            return;
+        }
+        if (event.key !== 'Enter') return;
+        const modified = event.ctrlKey || event.metaKey;
+        const invert = modified && event.shiftKey === (enter !== 'enter');
+        if (!invert && (event.shiftKey || (requiresModifier && !modified))) return;
         event.preventDefault();
-        if (event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat) return;
-        if (event.ctrlKey || event.metaKey) void send(active.length ? 'QUEUE' : undefined);
-        else composer.current?.requestSubmit();
+        if (!event.repeat) void send(invert && alternate ? alternate : primary);
     }
 
     async function branch(message: Message, text?: string) {
@@ -448,7 +465,7 @@ export function Chat({assistant, releaseIntro, releasePrompt, clearPrompt, conve
 
     function handleSend(event: FormEvent) {
         event.preventDefault();
-        void send();
+        void send(primary);
     }
 
     async function send(delivery?: Delivery,note?: Transcript) {
@@ -766,7 +783,7 @@ export function Chat({assistant, releaseIntro, releasePrompt, clearPrompt, conve
                     <button type="button" className="icon-button" disabled={pending !== null} title="移除引用" aria-label="移除引用"
                         onClick={() => {setQuote(null); focusComposer();}}><Icon name="close"/></button>
                 </div>}
-                <form className="composer" ref={composer} onSubmit={handleSend}>
+                <form className="composer" onSubmit={handleSend}>
                     <label htmlFor="message" className="sr-only">消息</label>
                     <textarea id="message" ref={editor} placeholder={quote?.feedback ? '这次怎么改？以后也要这样吗？' : '输入消息…'} value={draft} maxLength={20000} rows={1} enterKeyHint="send"
                         onKeyDown={composerShortcut}
@@ -778,7 +795,7 @@ export function Chat({assistant, releaseIntro, releasePrompt, clearPrompt, conve
                             setDraft(event.target.value);
                             setSelectedRange(undefined);
                             setDraftReader('');
-                        }} disabled={pending !== null}/>
+                        }} readOnly={pending !== null}/>
                     {selectedRange && !pending && <details className="draft-selection">
                         <summary>用选中文字生成对外草稿</summary>
                         <blockquote>{draft.slice(selectedRange.start, selectedRange.end)}</blockquote>
@@ -801,22 +818,24 @@ export function Chat({assistant, releaseIntro, releasePrompt, clearPrompt, conve
                             settings={()=>openSettings('voice')} report={setFeedback} busy={setRecording}
                             insert={text=>{setDraft(text);setSelectedRange(undefined);setDraftReader('');}}
                             send={note=>void send('QUEUE',note)}/>
+                        {running && canChooseDelivery && !recording && <ActionMenu label="更多发送方式" actions={[
+                            ...(alternate ? [{label: followUpLabels[alternate], icon: 'send' as const, run: () => void send(alternate)}] : []),
+                            {label: '打断后发送', icon: 'stop', danger: true, run: () => void send('INTERRUPT_AND_SEND')},
+                        ]}/>}
                         {stopMode && running ? <button type="button" className="send-round stop" title="停止生成" aria-label="停止生成"
                             onClick={event => {if (event.detail <= 1) stop(running);}}><Icon name="stop"/></button>
-                            : <button className="send-round" type="submit" title={sendLabel} aria-label={sendLabel} disabled={!canSend}>
+                            : <button className="send-round" type="submit" title={primary === 'STEER' && !pending ? `${sendLabel} · ${running?.model} · ${effortLabel(running?.reasoningEffort)}` : sendLabel}
+                                aria-label={sendLabel} disabled={!canSend}>
                                 <Icon name="send"/>
                             </button>}
                     </div>
-                    {active.length > 0 && !pending && <div role="group" aria-label="在途消息发送方式" className="delivery-actions">
-                        {running && !externalRunning && <button type="button" disabled={!canChooseDelivery || !steerChoice || running.webSearch !== webMode}
-                            title={running.webSearch !== webMode ? '联网设置不同，请排队或打断后发送' : `沿用当前轮的 ${running.model} · ${effortLabel(running.reasoningEffort)}`} onClick={() => void send('STEER')}>当轮改向</button>}
-                        <button type="button" disabled={!canChooseDelivery} onClick={() => void send('QUEUE')}>排队发送</button>
-                        {running && <button type="button" disabled={!canChooseDelivery}
-                            onClick={() => void send('INTERRUPT_AND_SEND')}>打断后发送</button>}
-                    </div>}
                 </form>
                 <div className="composer-hint">
-                    <span className="composer-keys">Enter 发送 · Shift+Enter 换行</span>
+                    <span className="composer-keys">
+                        {sendKey} {sendLabel}
+                        {alternate && !pending && ` · ${alternateShortcut(enter)} ${followUpLabels[alternate]}`}
+                        {' · Shift+Enter 换行'}
+                    </span>
                     <span>{!models.length ? '请在后端配置至少一个文本模型。' : sendingChoice?.cloud
                         ? <span id="model-disclosure">本轮会将允许使用的对话内容发送给所选云模型。</span> : null}</span>
                 </div>

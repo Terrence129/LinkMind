@@ -6,13 +6,14 @@ import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 import java.util.Optional;
+import java.util.List;
 import java.util.UUID;
 
 @Mapper
 public interface ManualActionMapper {
     @Insert("""
-            INSERT INTO channel_manual_action(id,connection_id,source,target,composition,state)
-            SELECT #{id},c.id,#{source},#{target},CAST(#{composition} AS jsonb),'DISPATCHED'
+            INSERT INTO channel_manual_action(id,connection_id,source,target,composition,state,payload_hash)
+            SELECT #{id},c.id,#{source},#{target},CAST(#{composition} AS jsonb),'DISPATCHED',#{hash}
             FROM channel_route c
             JOIN channel_thread s ON s.connection_id=c.id AND s.conversation_id=#{source} AND s.available
             JOIN channel_thread t ON t.connection_id=c.id AND t.conversation_id=#{target} AND t.available
@@ -20,7 +21,25 @@ public interface ManualActionMapper {
               AND c.account_id=#{account.accountId} AND c.own_username=#{account.ownUsername} AND c.version=#{account.version}
             ON CONFLICT DO NOTHING
             """)
-    int claim(UUID id, ChannelMapper.Connection account, UUID source, UUID target, String composition);
+    int claim(UUID id, ChannelMapper.Connection account, UUID source, UUID target, String composition,String hash);
+
+    @Select("""
+        SELECT DISTINCT m.server FROM channel_manual_action a JOIN channel_route c ON c.id=a.connection_id
+        CROSS JOIN LATERAL (
+           SELECT a.server_id AS server
+           UNION ALL SELECT item->>'serverId' FROM jsonb_array_elements(a.evidence->'items') item WHERE item->>'state'='accepted'
+        ) m WHERE c.owner_id=#{owner} AND a.target=#{target} AND m.server IS NOT NULL AND m.server<>''
+           AND a.state IN ('ACCEPTED','UNKNOWN')
+           AND m.server IN (SELECT jsonb_array_elements_text(CAST(#{ids} AS jsonb)))
+        """)
+    java.util.Set<String> manual(String owner,UUID target,String ids);
+
+    @Select("""
+        SELECT a.id FROM channel_manual_action a JOIN channel_route c ON c.id=a.connection_id
+        WHERE c.owner_id=#{owner} AND a.source=#{source} AND a.state IN ('DISPATCHED','UNKNOWN')
+        ORDER BY a.created_at DESC LIMIT 10
+        """)
+    List<UUID> unresolved(String owner,UUID source);
 
     record Action(String target, String composition, String state, String sendId, String serverId, String evidence) {}
 

@@ -5,6 +5,7 @@ import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /** One work item reads one immutable interval. The adapter cursor never belongs to the model. */
@@ -25,6 +26,13 @@ public interface HistoryWork {
         WHERE b.work_id=#{work} AND b.note IS NULL AND t.state='SUCCEEDED'
         """)
     String pending(UUID work);
+
+    // Keep the validity check scoped to each requested worker, even for large lists.
+    @Select("""
+        SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{workers} AS jsonb)) requested
+        WHERE (SELECT true FROM channel_history_invalid WHERE worker_id=requested.value::uuid LIMIT 1) IS TRUE
+        """)
+    Set<UUID> invalidWorkers(String workers);
 
     @Select("SELECT NOT EXISTS(SELECT FROM channel_history_invalid WHERE worker_id=#{worker})")
     boolean current(UUID worker);

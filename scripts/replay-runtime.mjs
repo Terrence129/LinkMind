@@ -1,4 +1,4 @@
-import {conversationActions, modelControl, selectChatModel} from './replay-workspace-controls.mjs';
+import {sendChat, conversationActions, modelControl, selectChatModel} from './replay-workspace-controls.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -80,12 +80,9 @@ async function openChat() {
     return new URL(page.url()).searchParams.get('chat');
 }
 
-async function send(text, model = models[0]) {
+async function send(text, model = models[0], delivery) {
     await takeChoice(model);
-    await page.getByLabel('消息', {exact: true}).fill(text);
-    const receipt = page.waitForResponse(response => response.url().endsWith('/turns') && response.request().method() === 'POST');
-    await page.getByRole('button', {name: '发送', exact: true}).click();
-    return read(await receipt, 202);
+    return read(await sendChat(page, text, delivery), 202);
 }
 
 async function settings(model, update) {
@@ -156,6 +153,8 @@ async function stopAcrossPages() {
     const follow = await send(followUp, models[1]);
     assert.equal((await terminal(follow.turnId)).turn.state, 'COMPLETED');
     const loaded = (await modelRequests()).find(request => request.messages?.some(message => message.content === followUp));
+    const cancellation = loaded.messages.findIndex(message => message.role === 'system' && message.content.includes('was cancelled'));
+    assert(cancellation > 0 && cancellation < loaded.messages.findIndex(message => message.content === followUp));
     const partial = loaded.messages.find(message => message.role === 'assistant' && message.content.startsWith(first));
     assert(partial.content.includes('ended without a completed reply'));
     assert(!partial.content.includes(second));
@@ -497,7 +496,7 @@ async function crashRecovery() {
     const running = await send(`记住：${fact}。继续检查会议室。`);
     await reply(partial).waitFor();
     await until(async () => (await turn(running.turnId)).tools.some(tool => tool.state === 'DISPATCHED'), 'tool not dispatched');
-    const queued = await send(`排队请求 ${tag}`, models[1]);
+    const queued = await send(`排队请求 ${tag}`, models[1], 'QUEUE');
     process.kill(Number(process.env.LINKMIND_REPLAY_BACKEND_PID), 'SIGKILL');
     restarted = spawn(`${process.env.JAVA_HOME}/bin/java`, ['-jar', process.env.LINKMIND_REPLAY_BACKEND_JAR], {
         env: {...process.env, SPRING_PROFILES_ACTIVE: 'replay', LINKMIND_HTTP_PORT: process.env.LINKMIND_REPLAY_BACKEND_PORT,
@@ -560,6 +559,8 @@ async function budgetAndSettings() {
     await page.setViewportSize({width: 390, height: 844});
     const names = page.getByRole('dialog', {name: '设置', exact: true});
     await (await conversationActions(page)).getByRole('menuitem', {name: '执行设置'}).click();
+    const {ceilings} = await settings(models[0]);
+    await names.getByText('外部会话每轮最多 ' + ceilings.EXTERNAL.steps + ' 步', {exact: false}).waitFor();
     await names.getByLabel('最多决策步数').fill('2');
     assert(await names.evaluate(node => node.scrollWidth <= node.clientWidth));
     await names.getByRole('button', {name: '保存设置'}).click();
@@ -587,7 +588,7 @@ async function budgetAndSettings() {
         return reply(partial).isVisible();
     }, 'Show the first part of the reply while the settings snapshot is active');
     await settings(models[0], {budget: {...base, maxSteps: 1}});
-    const follow = await send('继续处理这条跟进');
+    const follow = await send('继续处理这条跟进', models[0], 'STEER');
     assert.equal(follow.turnId, active.turnId);
     await plan(models[0], [chunk('按当轮快照继续。'), stop('按当轮快照继续。')]);
     await release('settings-change');

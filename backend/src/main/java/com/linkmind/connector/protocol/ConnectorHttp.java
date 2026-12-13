@@ -168,6 +168,7 @@ public class ConnectorHttp {
 
     private Response execute(HttpUriRequestBase request, Reader reader) throws IOException {
         long started=System.nanoTime();
+        Response completedStream=null;
         try (ClassicHttpResponse response = client.executeOpen(null, request, null)) {
             var headers = new HashMap<String, String>();
             for (var header : response.getHeaders()) {
@@ -181,12 +182,19 @@ public class ConnectorHttp {
                     var stream = response.getEntity().getContent();
                     body = response.getCode() / 100 == 2 ? reader.read(stream, contentType) : readText(stream, contentType);
                     consumed=!contentType.toLowerCase(Locale.ROOT).startsWith("text/event-stream");
+                    // Closing a cancelled chunked stream can try to drain the already closed socket.
+                    // Preserve only a reply the reader has finished, never a partial event.
+                    if (!consumed) completedStream=new Response(response.getCode(),Map.copyOf(headers),body);
                 } finally {
                     // Avoid draining a still-open event stream or a body exceeding the limit.
                     if (!consumed) request.cancel();
                 }
             }
-            return new Response(response.getCode(), Map.copyOf(headers), body);
+            return completedStream!=null ? completedStream : new Response(response.getCode(), Map.copyOf(headers), body);
+        } catch (java.net.SocketException closed) {
+            if (completedStream!=null && request.isCancelled()) return completedStream;
+            request.cancel();
+            throw closed;
         } catch (IOException | RuntimeException error) {
             request.cancel();
             throw error;

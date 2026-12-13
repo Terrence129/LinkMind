@@ -31,10 +31,12 @@ public class ChannelOperations {
     private final NoticeMapper notices;
     private final ArchiveTools archives;
     private final ChannelTools channelTools;
+    private final ChannelTurns turns;
     private final ObjectMapper json;
 
     ChannelOperations(TurnJournal journal, InputGuard guard, ChannelMapper channel, ConversationMapper mapper, WorkAccess works,
-                      NoticeMapper notices, ArchiveTools archives, ChannelTools channelTools, ObjectMapper json) {
+                      NoticeMapper notices, ArchiveTools archives, ChannelTools channelTools, ObjectMapper json, ChannelTurns turns) {
+        this.turns = turns;
         this.journal = journal;
         this.guard = guard;
         this.channel=channel;
@@ -59,7 +61,7 @@ public class ChannelOperations {
         if (denied==null) {
             try {
                 var grant=archives.resolve(work.owner(),work.conversationId(),works.entry(work.conversationId()),args);
-                mapper.dispatchTool(row.operationId());
+                mapper.dispatchTool(row.operationId()).orElseThrow();
                 return new ArchiveRequest(grant,null);
             } catch (IllegalArgumentException | java.util.NoSuchElementException unavailable) {
                 denied="CHECK_HISTORY_SCOPE_AND_ARGUMENTS";
@@ -111,21 +113,27 @@ public class ChannelOperations {
         var inbound=internal ? null : channel.turn(work.turnId()).orElseThrow();
         boolean valid = args.isObject() && args.size() == 2 && switch (decision) {
             case "ASK" -> Session.validText(text, 2000);
-            case "REPLY" -> inbound!=null && inbound.requiresDecision() && Session.validText(text,2000);
             case "QUOTE","MENTION","QUOTE_AND_MENTION" -> !internal && Session.validText(text,2000)
                     && channelTools.nativeReply(connection.orElseThrow().application(),decision)
                     && ("QUOTE".equals(decision) || channel.ownedThread(work.owner(),work.conversationId())
                         .filter(t -> "group".equals(t.kind())).isPresent());
             case "IGNORE" -> args.path("text").isNull();
+            case "ACK" -> !internal && args.path("text").isNull();
+            case "OWNER" -> !internal && args.path("text").isNull() && channel.ownerFollowUp(inbound)
+                    && turns.channelReplyAllowed(work.owner(),inbound);
             default -> false;
         };
         if (!valid) return journal.settle(row, new Outcome("SKIPPED","TOOL_ARGUMENTS",null));
         boolean nativeReply=Set.of("QUOTE","MENTION","QUOTE_AND_MENTION").contains(decision);
         int changed;
-        if (internal) {
+        if ("OWNER".equals(decision)) {
+            // Only the original message can enter MAIN. The tool has no target or replacement text.
+            turns.startOwnerRequest(work.owner(),inbound.connectionId(),work.turnId(),inbound.id(),inbound.text());
+            changed = 1;
+        } else if (internal) {
             changed = notices.finish(work.turnId(),"ASK".equals(decision) ? "QUESTION" : "SKIPPED",text,null);
         } else {
-            if (nativeReply || "REPLY".equals(decision))
+            if (nativeReply)
                 text = channelTools.format(connection.orElseThrow().application()).render(text,2000);
             changed = channel.decide(inbound.id(),nativeReply ? "REPLY" : decision,text);
         }

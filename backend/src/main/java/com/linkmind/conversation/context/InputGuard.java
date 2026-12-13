@@ -15,14 +15,16 @@ import com.linkmind.conversation.work.WorkAccess;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
+import java.util.Collection;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
 public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAccess works, SessionAccess chats,
                          ConversationMemoryMapper dependencies, ChannelMapper channel, NoticeMapper notices, TurnJournal journal,
                          AccountAccess accounts) {
-    public void recordReplyDependencies(UUID reply, java.util.Collection<UUID> messages, Step step) {
+    public void recordReplyDependencies(UUID reply, Collection<UUID> messages, Step step) {
         String inputs = json.writeValueAsString(messages);
         String toolsUsed = json.writeValueAsString(step.operations());
         dependencies.recordBackground(reply, inputs, step.background().references(json));
@@ -30,8 +32,12 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
         dependencies.recordMaterial(reply, inputs, toolsUsed);
     }
 
-    public boolean currentOperations(Turn work, java.util.Collection<UUID> operations) {
-        return operations.isEmpty() || dependencies.currentOperations(work.conversationId(), json.writeValueAsString(operations));
+    public boolean currentOperations(Turn work, Collection<UUID> operations) {
+        return staleOperations(work, operations).isEmpty();
+    }
+
+    public Set<UUID> staleOperations(Turn work, Collection<UUID> operations) {
+        return operations.isEmpty() ? Set.of() : dependencies.staleOperations(work.conversationId(), json.writeValueAsString(operations));
     }
 
     public boolean backgroundCurrent(Turn work, Step step) {

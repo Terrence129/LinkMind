@@ -25,13 +25,23 @@ public interface ChannelEndpoint {
     interface Reader {
         Directory previews(ChannelMapper.Connection account, Set<String> threads);
         Page messages(ChannelMapper.Connection account, ChannelMapper.Thread thread, String cursor, String anchor);
+        default Page history(ChannelMapper.Connection account, ChannelMapper.Thread thread, String cursor, String anchor) {
+            return messages(account,thread,cursor,anchor);
+        }
         Picture avatar(ChannelMapper.Connection account, String subject);
         Picture sticker(ChannelMapper.Connection account, ChannelMapper.Thread thread, String message);
     }
 
-    record Picture(String contentType, byte[] bytes) {}
+    record Picture(String contentType, byte[] bytes) {
+        public static Picture read(String mime, java.io.InputStream stream, int limit) throws java.io.IOException {
+            String type = mime == null ? "" : mime.split(";", 2)[0].strip();
+            if (!Set.of("image/jpeg", "image/png", "image/webp", "image/gif").contains(type)) return null;
+            byte[] bytes = stream.readNBytes(limit + 1);
+            return bytes.length == 0 || bytes.length > limit ? null : new Picture(type, bytes);
+        }
+    }
     record Face(String name, String avatar) {}
-    record Directory(String accountName, Map<String, Preview> threads, Incoming incoming) {}
+    record Directory(Face account, Map<String, Preview> threads, Incoming incoming) {}
     record Incoming(Map<String, Set<String>> ids, boolean partial) {}
     record Preview(String text, String createdAt, String title, List<Face> members) {}
     record Quote(String serverId, String sender, String direction, String text) {}
@@ -43,5 +53,9 @@ public interface ChannelEndpoint {
             this(id,serverId,sender,avatar,direction,createdAt,text,quote,sticker,actions,revision,null);
         }
     }
-    record Page(List<Message> messages, String nextCursor, boolean partial, Message anchor) {}
+    record Page(List<Message> messages, String nextCursor, boolean partial, Message anchor, String source) {
+        public Page(List<Message> messages, String nextCursor, boolean partial, Message anchor) {
+            this(messages,nextCursor,partial,anchor,null);
+        }
+    }
 }

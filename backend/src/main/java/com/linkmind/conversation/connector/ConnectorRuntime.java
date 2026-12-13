@@ -49,14 +49,14 @@ public record ConnectorRuntime(TurnJournal journal, InputGuard guard, Conversati
         var progress=tx.execute(s->{
             guard.lockToolScope(work);
             boolean current=guard.callInputsCurrent(work,step);
-            boolean allCurrent=guard.currentOperations(work,admitted.stream()
+            var stale=guard.staleOperations(work,admitted.stream()
                     .map(p->p.progress().operationId()).toList());
             var ordered=new ArrayList<ToolProgress>();
             for (int i=0;i<admitted.size();i++) {
                 var item=admitted.get(i);
                 var row=calls.findTool(work.turnId(),item.input().id()).orElseThrow();
                 String denial=guard.toolDenial(work,step,row,stop.get(),false,()->current);
-                if (!allCurrent && !guard.currentOperations(work,List.of(row.operationId()))) denial="TOOL_ACCESS_CHANGED";
+                if (stale.contains(row.operationId())) denial="TOOL_ACCESS_CHANGED";
                 if (results.get(i)==null) {
                     ordered.add(denial==null?item.progress():TurnJournal.redacted(row,denial));
                 } else {
@@ -91,12 +91,12 @@ public record ConnectorRuntime(TurnJournal journal, InputGuard guard, Conversati
         if (denial==null) {
             var args=input.arguments();
             boolean valid=binding==null ? valid(def.get().definition().parameters().path("properties"),args)
-                    : args.isObject() && args.size()==2 && args.path("arguments").isObject() && args.path("reason").isString();
+                    : args.isObject() && args.size()==(args.has("risk")?3:2) && args.path("arguments").isObject() && args.path("reason").isString();
+            if (args.has("risk") && !Set.of("LOW","REVIEW").contains(args.path("risk").asString(""))) valid=false;
             if (!valid) denial="TOOL_ARGUMENTS";
         }
         if (denial!=null) return new Pending(input,journal.settle(row,new Outcome("SKIPPED",denial,null)),binding);
-        calls.dispatchTool(row.operationId());
-        return new Pending(input,journal.progress(calls.findTool(work.turnId(),call.id()).orElseThrow()),binding);
+        return new Pending(input,journal.progress(calls.dispatchTool(row.operationId()).orElseThrow()),binding);
     }
 
     private Outcome execute(Pending item,Supplier<String> stop) {
@@ -110,10 +110,12 @@ public record ConnectorRuntime(TurnJournal journal, InputGuard guard, Conversati
             if (item.binding()!=null) {
                 name="connector_call";
                 args=JsonNodeFactory.instance.objectNode().put("id",item.binding())
-                        .put("arguments",args.path("arguments").toString()).put("reason",args.path("reason").asString());
+                        .put("risk",args.path("risk").asString("")).put("arguments",args.path("arguments").toString()).put("reason",args.path("reason").asString());
             }
             JsonNode receipt=switch(name) {
                 case "connector_search" -> directory.search(work.owner(),args.path("query").asString(),args.path("offset").asInt());
+                case "connector_decide" -> actions.reply(work,op,args,
+                        ()->stop.get()==null && guard.callInputsCurrent(work,input.step()));
                 case "connector_describe" -> actions.describe(work,op,args.path("id").asString());
                 default -> actions.propose(work,input.step().cutoff(),op,name,args,
                         "WORKER".equals(workItems.entry(work.conversationId())),()->stop.get()==null && calls.isRunning(work.turnId()));
@@ -132,8 +134,9 @@ public record ConnectorRuntime(TurnJournal journal, InputGuard guard, Conversati
     }
 
     private boolean valid(JsonNode properties,JsonNode args) {
-        if (!args.isObject() || args.size()!=properties.size()) return false;
+        if (!args.isObject() || args.size()!=properties.size()-(properties.has("risk") && !args.has("risk")?1:0)) return false;
         for (var key:properties.propertyNames()) {
+            if ("risk".equals(key) && !args.has(key)) continue;
             var v=args.path(key);
             if ("integer".equals(properties.path(key).path("type").asString())) {
                 if (!v.isIntegralNumber() || !v.canConvertToInt()) return false;

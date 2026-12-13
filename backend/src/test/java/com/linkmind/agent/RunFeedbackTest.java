@@ -12,7 +12,8 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -41,8 +42,10 @@ class RunFeedbackTest {
     private Step step(int n, UUID input, UUID... visible) {
         var message = new Message(input, turn, 1, "user", "question", null, null);
         var assistant = new Message(UUID.randomUUID(), turn, n + 1, "assistant", "", n, null);
+        var replies = new HashMap<UUID, Input>();
+        for (UUID id : visible) replies.put(id, new Input("assistant", "prior"));
         return new Step(n, n, n, List.of(message), assistant, Turn.Inputs.EMPTY, List.of(), 1, List.of(),
-                Set.of(visible), Set.of(), List.of(), null);
+                replies, Map.of(), List.of(), null);
     }
 
     private void read(Step step, int count) {
@@ -55,6 +58,39 @@ class RunFeedbackTest {
         var inputs = new ArrayList<Input>();
         feedback.contribute(step, remaining, inputs);
         return inputs.size();
+    }
+
+    @Test void alternatingArgumentsCannotKeepAnUnchangedEvidenceSetAlive() {
+        var name = "lookup-" + UUID.randomUUID();
+        var tool = AgentTool.boundedRead(null, null, new AgentTool.ReadPolicy(20, 3,
+                receipt -> List.of(receipt.get("source").asString())));
+        for (int i = 1; i <= 6; i++) {
+            var request = new Turn.Proposal("id" + i, name, "args" + i);
+            assertNull(feedback.reserve(tool, request));
+            var result = new ToolProgress(UUID.randomUUID(), turn, i, name, "SUCCEEDED", null,
+                    new ObjectMapper().createObjectNode().put("source", i < 3 ? "a" : "b").put("query", i));
+            feedback.observe(step(i, user), new ToolDispatcher.Batch(List.of(result), null,
+                    AgentTool.Completion.CONTINUE, true));
+            assertEquals(i < 6, feedback.available(name));
+        }
+        var schema = new ObjectMapper().createObjectNode();
+        var closed = new com.linkmind.model.ModelClient.Definition(name, "", schema, 1);
+        var other = new com.linkmind.model.ModelClient.Definition("independent", "", schema, 1);
+        var next = step(7, user).forDecision(7, List.of(closed, other));
+        var hints = new ArrayList<Input>();
+        assertEquals(List.of(other), feedback.plan(next, 7, 10, hints).definitions());
+        assertTrue(hints.stream().anyMatch(input -> input.content().contains("closed for this turn")));
+        assertEquals("TOOL_READ_LIMIT", feedback.reserve(tool, new Turn.Proposal("x", name, "unseen")));
+        assertTrue(new RunFeedback().available(name));
+    }
+
+    @Test void failedCallsConsumeBudgetButMayRetryWithinIt() {
+        var request = new Turn.Proposal("a", "read", "x");
+        var tool = AgentTool.boundedRead(null, null, new AgentTool.ReadPolicy(2, 3, r -> List.of()));
+        assertNull(feedback.reserve(tool, request));
+        feedback.failed(request);
+        assertNull(feedback.reserve(tool, new Turn.Proposal("b", "read", "x")));
+        assertFalse(feedback.available("read"));
     }
 
     @Test void progressRequiresUnchangedEvidenceAndInputDespiteMovingMessageCutoff() {

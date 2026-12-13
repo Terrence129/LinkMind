@@ -26,7 +26,7 @@ public class ConnectorDirectory {
         this.remote=remote;
     }
 
-    private record Hit(int score,ObjectNode value) {}
+    private record Hit(boolean suppliesInput,int score,ObjectNode value) {}
 
     private record IndexKey(String owner,UUID id,long version) {}
     private record IndexedTool(int index,String name,String words,String text) {}
@@ -66,17 +66,34 @@ public class ConnectorDirectory {
             String label=a.name()+" "+a.account();
             if (!"READY".equals(a.status())) {
                 int score=score(query,label.toLowerCase(Locale.ROOT));
-                if (score>0) hits.add(new Hit(score,json.createObjectNode().put("account",label).put("status",a.status()).put("detail",a.error())));
+                if (score>0) hits.add(new Hit(false,score,json.createObjectNode().put("account",label).put("status",a.status()).put("detail",a.error())));
                 continue;
             }
             var grants=new HashSet<>(a.allowed());
-            for (var entry:index(owner,a)) {
+            var entries=index(owner,a);
+            // A search hit can require an identifier supplied by another read on the same grant.
+            var inputs=new LinkedHashSet<String>();
+            for (var entry:entries) {
+                var tool=a.tools().get(entry.index());
+                if (!grants.contains(tool.name()) || query.isEmpty() || score(query,entry.text())==0) continue;
+                for (var field:tool.inputSchema().path("required")) {
+                    String name=field.asString("").toLowerCase(Locale.ROOT);
+                    if (name.length()>=3 && inputs.size()<32) inputs.add(name);
+                }
+            }
+            for (var entry:entries) {
                 int i=entry.index();
                 var t=a.tools().get(i);
                 if (!grants.contains(t.name())) continue;
                 String description=Objects.toString(t.description(),"");
                 int score=score(query,entry.text());
-                if (score>0) hits.add(new Hit(score+score(query,entry.words())*2+score(query,entry.name())*3,
+                int rank=score+score(query,entry.words())*2+score(query,entry.name())*3;
+                boolean related=false;
+                if (!inputs.isEmpty() && t.readOnly() && t.inputSchema().path("required").isEmpty()) {
+                    String metadata=entry.name()+" "+description.toLowerCase(Locale.ROOT);
+                    related=inputs.stream().anyMatch(metadata::contains);
+                }
+                if (related || rank>0) hits.add(new Hit(related,rank,
                         json.createObjectNode().put("account",label)
                         .put("endpoint",a.endpoint()).put("name",t.name()).put("id",key(a,i))
                         .put("description",clip(description,180)).put("automaticRead",a.automatic().contains(t.name()))));
@@ -84,7 +101,7 @@ public class ConnectorDirectory {
         }
         var out=json.createObjectNode();
         var tools=out.putArray("tools");
-        hits.stream().sorted(Comparator.comparingInt(Hit::score).reversed()).skip(offset).limit(10)
+        hits.stream().sorted(Comparator.comparing(Hit::suppliesInput).thenComparingInt(Hit::score).reversed()).skip(offset).limit(10)
                 .forEach(h -> tools.add(h.value()));
         if (hits.size()>offset+10) out.put("nextOffset",offset+10);
         var apps=out.putArray("candidates");

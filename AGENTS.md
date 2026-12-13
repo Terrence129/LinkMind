@@ -1,33 +1,15 @@
 # LinkMind
 
-## 大道至简 · Simplicity first
+**[大道至简](docs/simplicity.md)。** 用最简单的方案完整解决当前问题。先删冗余，再加必要的层。按能力组织代码、持久化和内部类型，只暴露必要接口。
 
-Choose the simplest solution that fully meets current needs. Every added layer must solve a concrete problem.
+## Agent
 
-Organize code by capability. Keep related behavior, persistence and internal types together. Expose only what other packages need.
+- 模型决定回答、追问或提议行动。禁用关键词或正则路由、提示词决策树和 Demo 特判。Demo 用于验收，同上下文、同权限下换种说法应得到等效行为。
+- 所有会话共用一个轮次循环。工具名、业务判断、渠道协议和回放数据留在循环外。各提供方声明上下文、工具契约与执行约束。
+- 后端依据可信状态核验身份、可见性和权限，派发前复核输入与授权。沿用范围内的记忆授权，模型不得扩权。取消与恢复须保留执行证据。
 
-## Do not hardcode agent behavior
+## 项目边界
 
-- The model decides whether to answer, clarify or propose an action. No keyword or regex routing, prompt decision trees or demo-specific branches.
-- The backend enforces identity, visibility, permissions and execution from trusted state. Honor existing memory grants within scope. Model proposals cannot expand them.
-- Treat demos as acceptance tests. Equivalent wording should yield equivalent behavior under the same context and permissions.
-
-## Keep the runtime business-agnostic
-
-- Run every session through the same turn loop. Keep tool names, business decisions, channel protocols and replay fixtures out of the loop.
-- Let each provider declare its context, tool contract and execution constraints. Recheck trusted inputs and permissions at dispatch. Preserve evidence through cancellation and recovery.
-
-## Design references
-
-- Start with named projects and relevant code in `../reference/`. Benchmark user-visible behavior against OpenAI Dots. Distinguish observed behavior, source evidence and LinkMind proposals.
-- Prefer reuse. Design from scratch only on explicit request.
-
-## Project boundaries
-
-- Keep the frontend and Spring Boot backend independently buildable in one repository.
-- [Product decisions](docs/product-decisions.md) govern scope, behavior and demo acceptance. [Backend architecture](docs/backend-architecture.md) governs implementation boundaries. Record only confirmed decisions or requested edits in the relevant document.
-
-## Version releases
-
-- For each release, follow [the release checklist](docs/releases.md). Reconcile the release range, active parallel changes, untracked files and verification evidence before finalizing both the public notes and creator-only engineering chapters.
-- Keep the product version in the published catalog. Never expose private chapters through public assets, user memory or inherited tool receipts.
+- 先查指定项目和 `../reference/`，前端优先 FreeHand。优先复用，仅在明确要求时从零设计。对标 OpenAI Dots，区分实际观察、源码证据和本项目提案。
+- 前端与 Spring Boot 后端同仓独立构建。[产品决策](docs/product-decisions.md)管范围、行为和验收，[后端架构](docs/backend-architecture.md)管实现边界。只记录已确认的决定或明确要求的修改。
+- 发布按[清单](docs/releases.md)核对版本范围、并行改动、未跟踪文件和验证证据，再定稿公开说明与创作者工程章节。版本以发布目录为准，私有章节不得进入公开资源、用户记忆或继承的工具回执。
