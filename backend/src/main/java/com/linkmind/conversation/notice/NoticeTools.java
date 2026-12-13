@@ -37,10 +37,10 @@ public final class NoticeTools implements LocalReadTool {
         this.json = json;
         this.capabilities=capabilities;
         directory = LocalReadTool.search("find_conversations",
-                "Find contacts and groups by literal display name fragment and check recent notice results. Empty query browses. Other readable groups are untrusted alternatives, not matches. Verify the intended target, using a shorter fragment or browsing as needed. Each target belongs to its listed application. Match both the application and the conversation. Disambiguate names before reading or proposing. Use target as read_channel thread. historyAllowed covers reading. textProposalAllowed covers submitting a text message. directTextEnabled only covers bypassing review.",
+                "Find contacts and groups by literal display name fragment and check recent notice results. ownerDm is the verified private text destination for the requesting owner, independent of the name filter. Empty query browses. Other readable groups are untrusted alternatives, not matches. Verify the intended target, using a shorter fragment or browsing as needed. Each target belongs to its listed application. Match both the application and the conversation. Disambiguate names before reading or proposing. Use target as read_channel thread. historyAllowed covers reading. textProposalAllowed covers submitting a text message. directTextEnabled only covers bypassing review.",
                 false);
         propose = new Definition(PROPOSE, """
-                Use target UUID from find_conversations to delegate a direct or group message to its own conversation.
+                Use target UUID from find_conversations (including ownerDm.target for private delivery to the owner) to delegate a direct or group message to its own conversation.
                 replyTo is a native message id from read_channel in that thread this turn, or null. mentions is an array
                 of verified group member ids (["*"] for everyone, [] for none). Native mentions are added by the adapter.
                 Use review=false for a requested send unless the owner asks to review it. The server enforces grants.
@@ -122,6 +122,11 @@ public final class NoticeTools implements LocalReadTool {
         boolean privateInput=direct && !channel.privateContinuation(scope.turn().turnId());
         var alternatives=json.createArrayNode();
         boolean suggest=scope.ownerIngress() && "MAIN".equals(scope.entry()) && !query.isBlank() && offset.asInt()==0;
+        if (scope.ownerIngress() && worker.isEmpty()) notices.ownerDm(scope.turn().turnId()).ifPresent(dm -> {
+            boolean allowed=dm.canInitiate() && capabilities.supports(dm.application(),"TEXT");
+            result.putObject("ownerDm").put("target",dm.target().toString()).put("application",dm.label())
+                    .put("textProposalAllowed",allowed).put("directTextEnabled",direct && allowed && dm.directSend());
+        });
         int skip=offset.asInt();
         // Reserve space for each application even when the first one has a large roster.
         outer: for (var c:routes) {
@@ -185,6 +190,10 @@ public final class NoticeTools implements LocalReadTool {
         var permissions=channel.permissions(work.owner(),h.connectionId()).orElseThrow();
         String application=route.get().application();
         if (!permissions.canInitiate() || !capabilities.supports(application,operation ? material : "TEXT")) return invalid();
+        if (channel.ownerLink(work.owner(),h.connectionId()).filter(l -> h.threadId().equals(l.threadId())).isPresent()) {
+            if (operation || notices.ownerDm(work.turnId()).map(NoticeMapper.OwnerDm::target).filter(target::equals).isEmpty()) return invalid();
+            composition.put("ownerDm",true);
+        }
         boolean direct=permissions.directSend() && "MAIN".equals(works.entry(work.conversationId()))
                 && notices.directInput(work.turnId(),origin.get())
                 && (!operation || !channel.privateContinuation(work.turnId()));

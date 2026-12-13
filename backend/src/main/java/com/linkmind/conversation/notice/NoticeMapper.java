@@ -65,6 +65,38 @@ public interface NoticeMapper {
     @Select("SELECT EXISTS(SELECT FROM notice_attempt WHERE turn_id=#{turn})")
     boolean internal(UUID turn);
 
+    // The owner address comes from the same live group request, never from a display name.
+    String OWNER_DM = """
+            FROM channel_owner_origin o
+            JOIN channel_owner_request r ON r.id=o.event_id
+            JOIN channel_event e ON e.id=r.id
+            JOIN channel_thread d ON d.connection_id=e.connection_id AND d.thread_id=r.destination
+            JOIN channel_route route ON route.id=e.connection_id
+            WHERE o.turn_id=
+            """;
+
+    String OWNER_TARGET = "SELECT d.conversation_id " + OWNER_DM;
+
+    record OwnerDm(UUID target, String application, String label, boolean canInitiate, boolean directSend) {}
+
+    @Select("SELECT d.conversation_id,route.application,route.label,route.can_initiate,route.direct_send "
+            + OWNER_DM + "#{turn}")
+    Optional<OwnerDm> ownerDm(UUID turn);
+
+    record Delivery(UUID noticeId, String state) {}
+
+    // Follow-up status is scoped to the original channel audience. Never copy the payload.
+    @Select("""
+            SELECT n.id,n.state FROM conversation_notice n
+            JOIN channel_delivery_origin d ON d.id=n.id
+            JOIN channel_event e ON e.connection_id=d.connection_id AND e.thread_id=d.thread_id
+                AND e.grant_version=d.grant_version
+            LEFT JOIN channel_owner_origin o ON o.event_id=e.id AND o.turn_id=#{turn}
+            WHERE n.main_id=#{main} AND (o.turn_id IS NOT NULL OR (e.owner_turn AND e.turn_id=#{turn}))
+            ORDER BY n.created_at DESC LIMIT 3
+            """)
+    List<Delivery> deliveries(UUID main,UUID turn);
+
     // Only the initial input of a live, verified group mention can authorize a direct text send.
     String DIRECT_INPUT = """
             AND m.role='user'
@@ -91,7 +123,11 @@ public interface NoticeMapper {
                 c.account_id,c.version,m.fixture_tools_version,#{mode},#{material},'REVIEW',c.id,CAST(#{composition} AS jsonb)
             FROM channel_route c JOIN channel_thread h ON h.connection_id=c.id AND h.owner_id=c.owner_id
             JOIN conversation m ON m.owner_id=c.owner_id AND m.entry='MAIN'
-            WHERE c.owner_id=#{owner} AND c.enabled AND h.available AND c.can_initiate AND NOT EXISTS (SELECT FROM channel_owner_link l WHERE l.connection_id=c.id AND l.thread_id=h.thread_id)
+            WHERE c.owner_id=#{owner} AND c.enabled AND h.available AND c.can_initiate
+              AND (NOT EXISTS (SELECT FROM channel_owner_link l WHERE l.connection_id=c.id AND l.thread_id=h.thread_id)
+                OR (CAST(#{work} AS uuid) IS NULL AND CAST(#{composition} AS jsonb)->>'kind'='TEXT'
+                    AND h.conversation_id IN (""" + OWNER_TARGET + """
+                    #{turn})))
                 AND m.id=#{main} AND h.conversation_id=#{target}
                 AND NOT EXISTS (SELECT FROM conversation_notice old WHERE old.target=h.conversation_id
                     AND old.state IN ('UNKNOWN','DISPATCHED','RUNNING','READY','QUESTION','REVIEW'))
@@ -110,6 +146,9 @@ public interface NoticeMapper {
               LEFT JOIN delegated_work w ON w.id=n.work_id
               LEFT JOIN channel_subscription s ON s.id=n.watch_id
               WHERE n.id=#{id} AND n.version=#{version} AND t.state NOT IN ('CANCELLED','FAILED')
+                AND (n.composition->>'ownerDm' IS DISTINCT FROM 'true'
+                     OR n.target IN (""" + OWNER_TARGET + """
+                     n.source_turn))
                 AND channel_reply_memory_current(n.source_turn) AND (n.target_turn IS NULL OR channel_reply_memory_current(n.target_turn))
                 AND (n.work_id IS NULL OR (w.main_id=m.id AND w.grant_version=m.fixture_tools_version
                     AND w.state IN ('ACTIVE','WAITING') AND s.work_id=w.id AND s.conversation_id=n.target

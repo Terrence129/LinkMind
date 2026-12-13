@@ -187,6 +187,8 @@ public interface ConnectorMapper {
                 AND m.role='user' AND m.sequence<=#{cutoff}
                 AND NOT EXISTS (SELECT FROM conversation_message later WHERE later.conversation_id=t.conversation_id
                     AND later.role='user' AND later.sequence>m.sequence)
+                AND NOT EXISTS (SELECT FROM conversation_tool_call p WHERE p.turn_id=t.id
+                    AND p.tool='propose_message' AND p.state IN ('SKIPPED','FAILED','UNKNOWN'))
                 AND NOT EXISTS (SELECT FROM connector_operation WHERE review_turn=t.id)
                 AND NOT EXISTS (SELECT FROM connector_operation WHERE receipt_turn=t.id)
                 AND NOT EXISTS (SELECT FROM channel_owner_entry WHERE turn_id=t.id AND NOT allowed))

@@ -62,7 +62,11 @@ public class ConnectorDirectory {
         check(raw!=null && raw.length()<=160 && offset>=0 && offset<=100000);
         String query=raw.strip().toLowerCase(Locale.ROOT);
         var hits=new ArrayList<Hit>();
+        var out=json.createObjectNode();
+        var inventory=query.isEmpty() && offset==0 ? out.putArray("connections") : null;
         for (var a:connections.list(owner)) {
+            if (inventory!=null) inventory.addObject().put("name",a.name()).put("kind",a.kind())
+                    .put("status",a.status()).put("grantedTools",a.allowed().size());
             String label=a.name()+" "+a.account();
             if (!"READY".equals(a.status())) {
                 int score=score(query,label.toLowerCase(Locale.ROOT));
@@ -99,7 +103,6 @@ public class ConnectorDirectory {
                         .put("description",clip(description,180)).put("automaticRead",a.automatic().contains(t.name()))));
             }
         }
-        var out=json.createObjectNode();
         var tools=out.putArray("tools");
         hits.stream().sorted(Comparator.comparing(Hit::suppliesInput).thenComparingInt(Hit::score).reversed()).skip(offset).limit(10)
                 .forEach(h -> tools.add(h.value()));

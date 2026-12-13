@@ -211,6 +211,11 @@ def test():
         sources.append((account,('connector_call',dict(id=account['id']+':'+str(account['version'])+':0',
             arguments=json.dumps(source['args']),reason='只读核对已选日程和目录'))))
     assert not workspace_calls and not api(path)['watches']
+    submit('列出已配置的 MCP',('connector_search',dict(query='',offset=0)),'已列出')
+    result=next(json.loads(m['content'])['receipt'] for m in reversed(received[-1]['messages']) if m['role']=='tool')
+    assert all(dict(name=a['name'],kind='MCP',status='READY',grantedTools=len(a['allowed'])) in result['connections']
+               for a,_ in sources) and not workspace_calls
+    print('PASS: MCP inventory covers both grants without invoking either service')
     submit('核对会议与材料',[call for account,call in sources],'已查到')
     reply=json.dumps(received[-1])
     assert 'fixture-meeting-41' in reply and 'fixture-file-86' in reply and sorted(workspace_calls)==sorted(workspace)
