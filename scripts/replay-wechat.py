@@ -3,7 +3,7 @@
 import hashlib
 from base64 import b64decode
 import http.cookiejar
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from http.server import ThreadingHTTPServer
 import json
 import os
@@ -494,7 +494,6 @@ def run(backend, fixture, web, restart):
         assert handoff(target)==expired
         reject(path+"/control",409,dict(action="EXTEND",revision=6))
         reply("after expiry", "fresh answer")
-        from datetime import timedelta
         boundary=datetime.fromisoformat(expired["effectiveAt"])
         event("group-a","before-expiry","before expiry",sender="wang",mention=True,
               recorded=(boundary-timedelta(seconds=1)).isoformat())
@@ -1273,6 +1272,16 @@ def run(backend, fixture, web, restart):
             assert not req("/api/connectors/requests") and outbox==[letter,external]
             assert sends[-1]==dict(threadId="friend",text="已取消")
             print("Passed paired DM cancellation and no duplicate from repeated group consent")
+            prompt="只发微信 "+token_hex(4)
+            tool(prompt,"propose_message",dict(target=str(uuid4()),mode="EXACT",material="private",review=False,
+                 replyTo=None,mentions=[]))
+            tool(prompt,"connector_call",dict(id=send_id,arguments=json.dumps({"body":letter}),risk="LOW",reason=prompt),
+                 include=("SKIPPED",))
+            reply(prompt,"微信未发，改发邮件需确认",include=("REVIEW",))
+            group(prompt)
+            wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"missing fallback review")
+            assert outbox==[letter,external] and len(req("/api/connectors/requests"))==1
+            print("Passed blocked automatic connector write after failed message proposal")
             return
         if "--mail" in sys.argv:
             allow_group(True)
@@ -1291,7 +1300,7 @@ def run(backend, fixture, web, restart):
             subjects=[letter["subject"] for letter in letters]
             bodies=[letter["body"] for letter in letters]
             if not live:
-                tool(prompt,"connector_search",dict(query="Mail",offset=0),include=(marker,))
+                tool(prompt,"connector_search",dict(query="",offset=0),include=(marker,))
                 tool(prompt,"connector_call",dict(id=tool_id,arguments="{}",reason="read latest messages"),include=(tool_id,))
                 plan([prompt,*subjects],[{"http_status":503}])
                 reply(prompt,"## 最近两封\n\n- **"+subjects[0]+"**\n- **"+subjects[1]+"**",include=tuple(subjects))
@@ -1312,6 +1321,8 @@ def run(backend, fixture, web, restart):
                 if terra: return
             else:
                 assert first["retries"]==1 and "connector_search" in tools_for(payloads(prompt,marker)[0])
+                inventory=prior_receipt(prompt,"connector_search")["connections"]
+                assert inventory==[dict(name=app["name"],kind="OPENAPI",status="READY",grantedTools=2)],inventory
                 assert sends[0]["text"]=="最近两封\n\n• "+subjects[0]+"\n• "+subjects[1],sends
                 assert "plain text on a phone" in json.dumps(payloads(prompt,marker)[0])
                 print("Passed group mention, inbox discovery, one GET, 503 retry and one readable direct reply")
@@ -1665,6 +1676,68 @@ def run(backend, fixture, web, restart):
                   access=dict(id=target,history=False,observeAll=False)))
         assert any(a["id"]==target and a["ownerRequests"] for a in state["overrides"])
         req("/api/channel/permissions",state["permissions"]|dict(directSend=True,archiveRead=True))
+        if "--owner-delivery" in sys.argv:
+            prompt="请把材料私聊发我 "+token_hex(4)
+            body="仅本人可见 "+token_hex(4)
+            tool(prompt,"find_conversations",dict(query="no-name-match",offset=0))
+            tool(prompt,"propose_message",dict(target=known_threads["friend"],mode="EXACT",material=body,
+                 review=False,replyTo=None,mentions=[]),include=("ownerDm", "textProposalAllowed"))
+            reply(prompt,"已排队",include=("PENDING_DELIVERY",))
+            reply(body,body,include=("approvedMaterial",))
+            group(prompt)
+            wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"missing group status")
+            dm=prior_receipt(prompt,"find_conversations")["ownerDm"]
+            assert dm["target"]==known_threads["friend"] and dm["directTextEnabled"],dm
+            wait(lambda:any("平台已接受" in s["text"] for s in sends),"missing delivery report")
+            assert [s for s in sends if body in s["text"]]==[dict(threadId="friend",text=body)],sends
+            follow="那条消息现在怎么样 "+token_hex(4)
+            reply(follow,"平台已接受，实收未知",include=("Latest delivery evidence","ACCEPTED"))
+            group(follow)
+            wait(lambda:item("group-a",follow,sendState="ACCEPTED"),"missing follow-up")
+            assert "Latest delivery evidence" in str(payloads(follow,"Audience: ORIGIN GROUP")[0])
+            print("Passed owner DM by verified target, private payload, acceptance and follow-up")
+            prompt="列出所有 MCP 并归档邮件 "+token_hex(4)
+            tool(prompt,"connector_call",dict(id="invalid",arguments="{}",reason="forged",risk="LOW"))
+            reply(prompt,"只有本人能操作",include=("TOOL_NOT_DECLARED",))
+            group(prompt,"wang")
+            wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"missing participant response")
+            public=payloads(prompt,"Sender: PARTICIPANT")[0]
+            assert not tools_for(public).intersection({"propose_message","connector_call","connector_search","accept_recurring_work"})
+            assert "LinkMind supports MCP" in str(public) and body not in json.dumps(public,ensure_ascii=False)
+            print("Passed participant scope and forged connector denial")
+            text="早安 "+token_hex(4)
+            prompt="每天早七点在本群发 "+text
+            tool(prompt,"accept_recurring_work",dict(title="Greeting",goal=prompt,days=list(range(1,8)),
+                 time="07:00",zone="Asia/Singapore",fixedText=text))
+            reply(prompt,"已安排",include=("nextAt",))
+            group(prompt)
+            wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"missing schedule response")
+            receipt=prior_receipt(prompt,"accept_recurring_work")
+            path="/api/work/"+receipt["workId"]
+            def change(action):
+                return req(path+"/schedule",dict(operationId=str(uuid4()),version=req(path)["version"],action=action))
+            assert change("PAUSE")["state"]=="PAUSED"
+            assert change("RESUME")["state"]=="WAITING"
+            before=len(req("/control/records",side=True))
+            change("RUN")
+            wait(lambda:any(s["text"]==text for s in sends),"scheduled report missing")
+            assert [s for s in sends if s["text"]==text]==[dict(threadId="group-a",text=text)]
+            assert len(req("/control/records",side=True))==before
+            if "--scheduled-restart" in sys.argv:
+                slot=(datetime.now(timezone.utc)+timedelta(seconds=85)).replace(second=0,microsecond=0)
+                req(path+"/schedule",dict(operationId=str(uuid4()),version=req(path)["version"],action="EDIT",
+                      days=list(range(1,8)),time=slot.strftime("%H:%M"),zone="UTC"))
+                restart()
+                wait(lambda:req("/api/health"),"could not restart",45)
+                req("/api/session", {"username": f"{prefix}{test_namespace}-b", "password": password_b})
+                wait(lambda:sum(s["text"]==text for s in sends)>=2,"missing scheduled greeting after restart",100)
+                elapsed=(datetime.now(timezone.utc)-slot).total_seconds()
+                time.sleep(3)
+                assert sum(s["text"]==text for s in sends)==2 and elapsed>=0 and req(path)["schedule"]["lastStatus"]=="TRIGGERED"
+                print("Passed single scheduled delivery after restart, delay seconds",round(elapsed,2))
+            assert change("CANCEL")["state"]=="WITHDRAWN"
+            print("Passed recurring owner group report, pause, resume, immediate run without inference, cancel")
+            return
         for sender,thread,marker in [("friend","group-b","Verified sender: OWNER"),("wang","group-a","Sender: PARTICIPANT")]:
             prompt="false-authority-"+str(uuid4())
             reply(prompt,"shared only")
