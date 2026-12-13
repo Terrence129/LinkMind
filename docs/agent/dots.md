@@ -125,7 +125,7 @@
 
 > “工作日早上九点看看日程，有冲突再提醒。周二那次改到十点，其他日期照旧。”
 
-**C01、C23。** [周期任务](README.md#怎样按日历重复执行)与 [单次闹钟](../../backend/src/main/resources/db/migration/V54__conversation_instructions.sql#L37)共用事项收件箱。主助手通过 `accept_recurring_work` 建立持续委托，`manage_schedule` 修改日程。Worker 的 `schedule_work` 仍只安排一次唤醒。周期任务仅向本人在网页内回报。
+**C01、C23。** [周期任务](README.md#怎样按日历重复执行)与 [单次闹钟](../../backend/src/main/resources/db/migration/V54__conversation_instructions.sql#L37)共用事项收件箱。主助手通过 `accept_recurring_work` 建立持续委托，`manage_schedule` 修改日程。Worker 的 `schedule_work` 仍只安排一次唤醒。Web 委托只在网页内回报。渠道委托绑定发起会话，群里发起的结果也对群成员可见。
 
 **当前行为。** 模型提议星期、当地时刻和 IANA 时区。[日程和实例](../../backend/src/main/resources/db/migration/V82__work_schedules.sql)按事项、修订和计划时刻去重。修改、仅改下次、跳过、立即检查、暂停和恢复都在“活动 → 正在关注 → 周期任务”操作。取消会撤回整项委托并停止关联关注。详见[操作与并发规则](README.md#怎样按日历重复执行)。
 

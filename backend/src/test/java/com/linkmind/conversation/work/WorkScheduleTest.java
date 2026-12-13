@@ -80,6 +80,12 @@ class WorkScheduleTest {
                 """);
         assertTrue(tools.valid(WorkTools.RECURRING,args));
         assertFalse(tools.valid(WorkTools.ACCEPT,args));
+        var fixed = json.createObjectNode().setAll((tools.jackson.databind.node.ObjectNode) args);
+        assertTrue(tools.valid(WorkTools.RECURRING,fixed.put("fixedText","早上好")));
+        assertTrue(tools.valid(WorkTools.RECURRING,fixed.putNull("fixedText")));
+        assertFalse(tools.valid(WorkTools.RECURRING,fixed.put("fixedText"," ")));
+        assertFalse(tools.valid(WorkTools.RECURRING,fixed.put("fixedText","x".repeat(2001))));
+        assertFalse(tools.valid(WorkTools.RECURRING,fixed.putNull("fixedText").put("target","another group")));
         for (String name : List.of(WorkTools.RECURRING,WorkTools.CHANGE_SCHEDULE)) {
             assertTrue(tools.find("MAIN",name).isPresent());
             for (String entry : List.of("CHAT","WORKER","EXTERNAL")) assertTrue(tools.find(entry,name).isEmpty());

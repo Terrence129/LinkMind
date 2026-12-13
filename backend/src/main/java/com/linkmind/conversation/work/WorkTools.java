@@ -38,9 +38,9 @@ public class WorkTools {
         main = List.of(
             tool(json, ACCEPT, "Delegate non-recurring work across turns. Include goal, limits, dependencies and decisions.",
                     "title", "goal"),
-            tool(json, RECURRING, "Schedule from the next match. Specify goal and when to report privately in Web. ISO days 1–7 "
+            tool(json, RECURRING, "Schedule from the next match. Reports return to the originating chat (public in a group) or Web for Web requests. Use fixedText only for an explicitly requested constant message, otherwise null to run the goal. ISO days 1–7 "
                     + "(Mon–Sun), HH:mm, IANA zone. No date bounds or holiday exclusions. Confirm saved zone and next run.",
-                    "title", "goal", "days", "time", "zone"),
+                    "title", "goal", "days", "time", "zone", "fixedText"),
             tool(json, CHANGE_SCHEDULE, "Change a recurring assignment at its current version. EDIT replaces all timing fields. MOVE sets time for "
                     + "the next date only. SKIP once. RUN now preserves the rule. PAUSE/RESUME/CANCEL apply to the whole "
                     + "assignment. Unused fields null.",
@@ -84,7 +84,7 @@ public class WorkTools {
         return READ.equals(name);
     }
 
-    static boolean webOnly(String name) {
+    static boolean scheduleTool(String name) {
         return RECURRING.equals(name) || CHANGE_SCHEDULE.equals(name);
     }
 
@@ -94,7 +94,8 @@ public class WorkTools {
             case HISTORY -> args.size()==5 && validText(args,"title",90) && validText(args,"goal",6000)
                     && validText(args,"thread",1024) && validText(args,"from",64) && validText(args,"until",64);
             case CHECKPOINT -> args.size()==1 && validText(args,"note",6000);
-            case RECURRING -> args.size()==5 && validText(args,"title",90) && validText(args,"goal",6000)
+            case RECURRING -> (args.has("fixedText") ? args.size()==6 && nullableText(args,"fixedText",2000) : args.size()==5)
+                    && validText(args,"title",90) && validText(args,"goal",6000)
                     && WorkSchedule.from(args).isPresent();
             case CHANGE_SCHEDULE -> args.size()==6 && versioned(args)
                     && switch (args.path("action").asString("")) {
@@ -156,7 +157,7 @@ public class WorkTools {
                 case "days" -> "array";
                 default -> "string";
             };
-            if (WAIT.equals(name) || edit && Set.of("days", "time", "zone").contains(key))
+            if ("fixedText".equals(key) || WAIT.equals(name) || edit && Set.of("days", "time", "zone").contains(key))
                 field.putArray("type").add(type).add("null");
             else field.put("type", type);
             if ("days".equals(key)) field.putObject("items").put("type", "integer").put("minimum", 1).put("maximum", 7);
@@ -170,14 +171,17 @@ public class WorkTools {
     @Bean
     AgentTool.Provider workCapabilities(WorkService service, ArchiveTools archives,
                                        HistoryWork history) {
-        return scope -> forEntry(scope.entry()).stream()
-                .filter(def -> scope.webOwner() || !webOnly(def.name()))
+        return scope -> {
+            boolean schedules=!scope.ownerIngress() || service.scheduleAllowed(scope.turn(),null);
+            return forEntry(scope.entry()).stream()
+                .filter(def -> schedules || !scheduleTool(def.name()))
                 .filter(def -> !def.name().equals(HISTORY) || archives.available(scope.owner(),scope.conversationId(),scope.entry()))
                 .filter(def -> !def.name().equals(CHECKPOINT) || history.progress(scope.conversationId()).isPresent())
                 .map(def -> {
-            Policy policy = "WORKER".equals(scope.entry()) ? Policy.CLOSE : readOnly(def.name()) ? Policy.READ : Policy.WRITE;
-            return AgentTool.local(def, policy, (turn, step, call, args, stop) ->
-                    service.executeWorkTool(turn, step, def.name(), call, args, stop));
-        }).toList();
+                Policy policy = "WORKER".equals(scope.entry()) ? Policy.CLOSE : readOnly(def.name()) ? Policy.READ : Policy.WRITE;
+                return AgentTool.local(def, policy, (turn, step, call, args, stop) ->
+                        service.executeWorkTool(turn, step, def.name(), call, args, stop));
+            }).toList();
+        };
     }
 }

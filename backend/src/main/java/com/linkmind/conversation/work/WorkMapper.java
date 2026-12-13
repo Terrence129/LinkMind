@@ -279,10 +279,13 @@ interface WorkMapper extends WorkAccess {
     void clearAlarm(UUID work);
 
     @Insert("""
-            INSERT INTO work_schedule(work_id,day_mask,local_time,zone,next_at)
-            VALUES(#{work},#{rule.dayMask},#{rule.time},#{rule.zone},#{next})
+            INSERT INTO work_schedule(work_id,day_mask,local_time,zone,next_at,fixed_text)
+            VALUES(#{work},#{rule.dayMask},#{rule.time},#{rule.zone},#{next},#{fixedText})
             """)
-    void addSchedule(UUID work, WorkSchedule rule, OffsetDateTime next);
+    void addSchedule(UUID work, WorkSchedule rule, OffsetDateTime next, String fixedText);
+
+    @Select("SELECT fixed_text FROM work_schedule WHERE work_id=#{work}")
+    Optional<String> fixedText(UUID work);
 
     @MapKey("workId")
     @Select(DETAILS + """

@@ -843,7 +843,13 @@ public interface ChannelMapper {
             FROM (SELECT *, count(*) OVER () AS candidates FROM channel_work_target WHERE work_id=#{work}) target
             WHERE candidates=1
             """)
-    void bindWorkDestination(UUID work);
+    int bindWorkDestination(UUID work);
+
+    @Select("""
+            SELECT NOT EXISTS(SELECT FROM channel_work_destination WHERE work_id=#{work})
+                OR EXISTS(SELECT FROM channel_current_work_destination WHERE work_id=#{work})
+            """)
+    boolean workDestinationCurrent(UUID work);
 
     @Insert("""
             INSERT INTO channel_work_notice(id, owner_id, thread_id, grant_version, source_turn_id, connection_id,work_message_id,origin_event)
@@ -864,11 +870,13 @@ public interface ChannelMapper {
     int queueDeliveryReport(UUID id,String text);
 
     @Select("""
-            SELECT n.id,n.thread_id,coalesce(n.delivery_text,m.text,w.title || E'\\n' || d.text,
+            SELECT n.id,n.thread_id,coalesce(n.delivery_text,m.text,
+                   CASE WHEN s.work_id IS NOT NULL AND d.kind='RESULT' THEN d.text END,w.title || E'\\n' || d.text,
                      '「' || q.thread_title || '」' || q.decision_text) AS text,n.state,
                    e.message_id,e.sender_id,e.text AS original,n.question_event,n.connection_id,n.send_id
             FROM channel_work_notice n LEFT JOIN delegated_work_message d ON d.id=n.work_message_id
             LEFT JOIN delegated_work w ON w.id=d.work_id
+            LEFT JOIN work_schedule s ON s.work_id=w.id
             LEFT JOIN conversation_message m ON m.id=n.reply_id AND m.turn_id=n.source_turn_id
             LEFT JOIN channel_event e ON e.id=n.origin_event
             LEFT JOIN channel_activity q ON q.id=n.question_event AND q.turn=n.source_turn_id AND q.decision='ASK'
@@ -896,7 +904,10 @@ public interface ChannelMapper {
                     WHERE d.id=n.work_message_id AND b.owner_id=n.owner_id AND b.connection_id=n.connection_id
                       AND b.thread_id=n.thread_id AND b.grant_version=n.grant_version
                       AND b.origin_event IS NOT DISTINCT FROM n.origin_event
-                      AND w.state<>'WITHDRAWN' AND (d.kind<>'QUESTION' OR (w.state='WAITING' AND w.version=d.version)))
+                      AND w.state NOT IN ('WITHDRAWN','PAUSED')
+                      AND NOT EXISTS(SELECT FROM work_schedule_run r WHERE r.id=d.id
+                          AND (d.version<>w.version OR r.scheduled_for<=now()-interval '2 minutes'))
+                      AND (d.kind<>'QUESTION' OR (w.state='WAITING' AND w.version=d.version)))
                 OR EXISTS (SELECT FROM conversation_message m JOIN channel_owner_origin o ON o.turn_id=m.turn_id
                     WHERE m.id=n.reply_id AND m.turn_id=n.source_turn_id AND o.event_id=n.origin_event AND m.role='assistant')
                 OR EXISTS (SELECT FROM channel_delivery_origin d

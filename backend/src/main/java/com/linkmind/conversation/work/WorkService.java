@@ -123,7 +123,7 @@ public class WorkService {
     @Transactional
     public ToolProgress executeWorkTool(Turn work, Step step, String declared, String callId, JsonNode args, Supplier<String> stop) {
         // The frozen provider chooses the lock order. Verify the stored proposal under those locks.
-        if (WorkTools.HISTORY.equals(declared) || WorkTools.CHECKPOINT.equals(declared))
+        if (WorkTools.HISTORY.equals(declared) || WorkTools.CHECKPOINT.equals(declared) || WorkTools.scheduleTool(declared))
             channel.lockConnections(work.owner());
         guard.lockToolScope(work);
         ToolRow row = mapper.findTool(work.turnId(), callId).orElseThrow();
@@ -131,7 +131,9 @@ public class WorkService {
         String reason = guard.toolDenial(work, step, row, stop.get(), !workTools.readOnly(name));
         if (reason == null && (!declared.equals(name) || workTools.find(works.entry(work.conversationId()), name)
                 .filter(step.definitions()::contains).isEmpty())) reason = "TOOL_NOT_DECLARED";
-        if (reason == null && WorkTools.webOnly(name) && channel.ownerIngress(work.turnId())) reason = "TOOL_NOT_DECLARED";
+        if (reason == null && WorkTools.scheduleTool(name) && channel.ownerIngress(work.turnId())
+                && works.origin(work.turnId(),step.number()).filter(id -> scheduleAllowed(work,id)).isEmpty())
+            reason = "SCHEDULE_AUTHORITY_REQUIRED";
         if (reason == null && !workTools.valid(name, args)) reason = "TOOL_ARGUMENTS";
         if (!"PROPOSED".equals(row.state())) return reason == null ? journal.progress(row) : redacted(row, reason);
         if (reason != null) return journal.settle(row, new Outcome("SKIPPED", reason, null));
@@ -149,6 +151,13 @@ public class WorkService {
                     reportWork(work, works.worker(work.conversationId()).orElseThrow(), row, args);
             default -> throw new IllegalStateException("Unexpected work tool");
         };
+    }
+
+    boolean scheduleAllowed(Turn turn, UUID origin) {
+        return channel.ownerTurnAllowed(turn.turnId()) && notices.directInput(turn.turnId(),origin)
+                && (channel.groupOrigin(turn.turnId()).isEmpty() || channel.forTurn(turn.owner(),turn.turnId())
+                .flatMap(c -> channel.permissions(turn.owner(),c.id()))
+                .filter(p -> p.canInitiate() && p.directSend()).isPresent());
     }
 
     private ToolProgress acceptWork(Turn main, ToolRow row, JsonNode args, UUID origin, long grant) {
@@ -183,12 +192,12 @@ public class WorkService {
         }
         works.create(id, main.conversationId(), conversation.id(), row.operationId(), origin, title, goal, grant,
                 first, recurring ? "WAITING" : "ACTIVE", recurring ? main.settings().reasoningEffort() : null);
-        // Web schedules report in the owner's workspace, even when a channel is paired.
         if (recurring) {
             var rule = WorkSchedule.from(args).orElseThrow();
-            works.addSchedule(id, rule, rule.next(OffsetDateTime.now()));
-        } else {
-            channel.bindWorkDestination(id);
+            works.addSchedule(id, rule, rule.next(OffsetDateTime.now()), args.path("fixedText").asString(null));
+        }
+        if (!recurring || channel.ownerIngress(main.turnId())) {
+            if (channel.bindWorkDestination(id)==0 && recurring) throw workConflict("定时任务的回送会话已失效");
         }
         if (range!=null) history.bind(id,range);
         return journal.settle(row, workOutcome(works.worker(conversation.id()).orElseThrow()));

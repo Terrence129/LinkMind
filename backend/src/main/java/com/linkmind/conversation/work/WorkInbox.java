@@ -88,17 +88,30 @@ public class WorkInbox {
         var now = OffsetDateTime.now();
         if (schedule.revision() != due.revision() || !schedule.nextAt().isEqual(due.dueAt())
                 || schedule.nextAt().isAfter(now)) return;
+        if (!channel.workDestinationCurrent(item.id())) {
+            works.pause(item.id(),item.lastTurnId());
+            return;
+        }
         recordRun(owner, item, schedule, schedule.outcome(item, now), now);
     }
 
     // Caller holds both conversation locks. The slot, next time and worker input commit together.
     void recordRun(String owner, WorkAccess.Item item, WorkSchedule.Saved schedule, String outcome, OffsetDateTime now) {
         boolean manual = outcome.equals("MANUAL");
+        if (manual && !channel.workDestinationCurrent(item.id())) throw WorkView.workConflict("原定回送会话已失效");
         var slot = manual ? now : schedule.nextAt();
         UUID run = UUID.randomUUID();
         if (works.recordRun(run, item.id(), schedule.revision(), slot, outcome) != 1) throw WorkView.workConflict();
         if (!manual) works.advanceSchedule(item.id(), schedule.rule().afterSlot(slot, now));
         if (manual || outcome.equals("TRIGGERED")) {
+            // The persisted slot is the delivery key. Claim, advance and enqueue in this transaction.
+            var fixed = works.fixedText(item.id());
+            if (fixed.isPresent()) {
+                works.touch(item.id());
+                works.publish(run,item.id(),item.version()+1,"RESULT",fixed.get());
+                channel.queueWorkNotice(run,item.lastTurnId());
+                return;
+            }
             var data = Map.of("scheduledFor",slot.toString(), "zone",schedule.zone(),
                     "trigger",manual ? "owner_requested_check" : "recurring_schedule");
             receive(item, owner, "schedule", run.toString(), json.writeValueAsString(data), true);
