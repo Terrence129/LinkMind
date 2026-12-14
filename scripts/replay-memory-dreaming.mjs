@@ -41,6 +41,12 @@ const readerInputs=[];
 const groupConsent='允许时效回放群临时查看我习惯的阅读场所。';
 const fixtureCalls=new Map();
 const plannedSelection=new Map();
+const firstMeeting='读一下你自己的头像。';
+const introduction='这是我家养的狗，名字叫多福。';
+const dog='多福是主人家养的狗。';
+const meeting='主人告诉我，微信头像里的小狗是多福。';
+const described='下次交接请找白帆站的夜班站长。';
+const identified='我是前面说的白帆站的夜班站长，交接单由我签。';
 const dailyPreferences=['我喜欢用浅灰色纸写索引。','我喜欢用藏蓝色线装订。'];
 const retryPreferences=['排练前我通常先校音。','打样时我喜欢先做缩印。','制版时我习惯用红笔标页码。'];
 let releaseCoverage;
@@ -112,7 +118,17 @@ const model = createServer(async (req, res) => {
         content=JSON.stringify({checks:rows.map(row=>({id:row.id,supported:true,
             parts:[{detail:row.statement,quote:row.quotes[0]}]}))});
     } else if (request.messages[0]?.content?.startsWith('Organize these memory records')) {
-        content=JSON.stringify({itemId:null,sameTopic:[],topic:'Notes',cues:'',prominence:0});
+        const input=JSON.parse(last);
+        const workshop=s=>introductions.some(i=>s.includes(i)) || s==='阿宁经引荐后负责预约工作室。';
+        const matches=workshop(input.source) ? workshop : text=>text.includes('多福') && input.source.includes('多福');
+        const sameTopic=(input.members??[]).filter(m=>matches(m.statement)).map(m=>m.itemId);
+        const pet=input.source.includes('多福');
+        const entities=pet?[{kinds:input.source===meeting?['animal','dog']:['pet'],name:'多福',role:'宠物'},{self:'owner',role:'主人'},
+            ...(input.source===meeting?[{self:'assistant',role:'头像使用者'}]:[])]:[];
+        const reuse=(input.anchors??[]).filter(x=>pet && x.label==='多福').map(x=>({name:x.label,id:x.id}));
+        if (input.source.endsWith(described)) entities.push({name:'白帆站的夜班站长',role:'交接'});
+        const speakerEntity=input.source.endsWith(identified) ? input.anchors?.find(a=>a.label==='白帆站的夜班站长')?.id : undefined;
+        content=JSON.stringify({itemId:null,sameTopic,entities,reuse,speakerEntity,experience:input.source===meeting?meeting:null,topic:workshop(input.source)?'工作室预约':input.source.includes('多福')?'多福':'Notes',cues:'',prominence:workshop(input.source)?2:0});
     } else if (last.startsWith('{') && JSON.parse(last).sources) {
         const input = JSON.parse(last);
         reviews.push(input);
@@ -125,6 +141,14 @@ const model = createServer(async (req, res) => {
         const stage=input.existingMemories.find(m=>m.statement===premise);
         const bus=input.existingMemories.find(m=>m.statement===conclusion && m.superseded);
         const first=input.sources[0];
+        if (first.quote===introduction) {
+            proposals=[{statement:dog,evidence:[first.ref]}];
+            const previous=input.surroundingSources.find(s=>s.quote===firstMeeting);
+            if (previous?.observation?.application==='微信') {
+                assert.deepEqual(previous.observation,{application:'微信',kind:'avatar',viewer:'assistant',accountHolder:'assistant'});
+                proposals.push({statement:meeting,evidence:[first.ref,previous.ref]});
+            }
+        }
         if (first.quote===transport && stage)
             proposals=[{statement:conclusion,evidence:[first.ref,stage.ref]}];
         if (first.quote===relocated) {
@@ -223,6 +247,7 @@ const model = createServer(async (req, res) => {
                     {role:'出席',mention:named.name,actorId:named.actorId,basis:'direct'}];
             }
         }
+        if (first.quote==='收到，晚安。') proposals=[];
         if (first.quote==='我的邮件账号是 bridge-2025') proposals[0].otherAccount='bridge-2025';
         if (first.quote==='我的微信账号是 bridge-2024' || first.quote==='我的微信账号是 bridge-20240')
             proposals[0].otherAccount='bridge-2024';
@@ -286,6 +311,11 @@ try {
         const key=process.env[open?'OPENAI_API_KEY':'DEEPSEEK_API_KEY'];
         const id=process.env[open?'LINKMIND_OPENAI_MODEL':'LINKMIND_DEEPSEEK_MODEL'];
         if (!key || !id) throw Error('Set the selected provider API key and model ID');
+        if (['profile','portrait','discernment','judgment','attribution','progressive'].includes(process.env.LINKMIND_SOCIAL_CASE)) {
+            assert.equal(liveProvider,'DeepSeek');
+            assert.equal(id,'deepseek-flash');
+            Object.assign(env,{LINKMIND_MEMORY_USE_ROUTE_EFFORT:'true',LINKMIND_REPLAY_REQUEST_LIMIT:['judgment','progressive'].includes(process.env.LINKMIND_SOCIAL_CASE)?'12':'6',LINKMIND_MAX_STEPS:'2',LINKMIND_OUTPUT_TOKENS:'1600'});
+        }
         if (process.env.LINKMIND_SOCIAL_CASE==='extraction') {
             assert.equal(liveProvider,'DeepSeek');
             assert.equal(id,'deepseek-flash');
@@ -343,6 +373,140 @@ try {
             return {status:response.status,citations:response.ok?await response.json():[]};
         },sql,schema,until,dir,provider:liveProvider,model:env.LINKMIND_MODEL_ID,restart,
             secondary:{provider:env.LINKMIND_ALT_MODEL_PROVIDER,model:env.LINKMIND_ALT_MODEL_ID}});
+    } else if (process.env.LINKMIND_RESET_TEST==='1') {
+        const login=()=>post('session',{username:'replay-a',password});
+        await login();
+        const profile=async()=>(await fetch(base+'/api/assistant/profile',{headers:{cookie}})).json();
+        const count=table=>sql('select count(*) from '+table);
+        for (const action of ['reset','delete']) {
+            const main=await post('conversations/main');
+            const first=await turn(learned);
+            await until(()=>status(first.id)==='1','ordinary preference');
+            const second=await turn(dailyPreferences[0],main.id);
+            await until(()=>status(second.id)==='1','assistant preference');
+            const path='assistant/profile/'+action;
+            const {revision}=await profile();
+            const confirm={revision,confirmation:'CLEAR_SHARED_MEMORY'};
+            await assert.rejects(post(path,{revision}),/HTTP 400/);
+            assert.equal(count('memory_item'),'2');
+            if (action==='reset') {
+                await turn(revoked);
+                await until(()=>reviews.some(r=>r.sources.some(s=>s.quote===revoked)),'in-flight analysis');
+            }
+            await post(path,confirm);
+            release();
+            assert.equal((await profile()).deleted,action==='delete');
+            for (const table of ['memory_item','memory_job','memory_reference_source','memory_topic_member','memory_entity_ref','memory_current_background'])
+                assert.equal(count(table),'0',table);
+            assert.equal(sql("select count(*) from conversation_available where entry='MAIN'"),'0');
+            assert.equal(sql("select count(*) from conversation_message where role='user' and text='"+learned+"'")!=='0',true);
+            const stopped=once(processHandle,'exit');
+            processHandle.kill('SIGTERM');
+            await stopped;
+            await startBackend();
+            await login();
+            assert.equal(count('memory_fragment'),'0');
+            if (action==='delete') await post('assistant/profile',{...await profile(),introduced:true});
+            assert.notEqual((await post('conversations/main')).id,main.id);
+            const fresh=await turn(learned);
+            await until(()=>status(fresh.id)==='1','new preference');
+            await assert.rejects(post(path,confirm),/HTTP 409/);
+            assert.equal(count('memory_item'),'1');
+            if (action==='reset') await post(path,{...confirm,revision:(await profile()).revision});
+            console.log('PASS '+action+' confirmation, shared memory, fresh main, restart and stale retry');
+        }
+    } else if (process.env.LINKMIND_PROFILE_TEST==='1') {
+        await post('session',{username:'replay-a',password});
+        const seed=await turn('交接班');
+        await until(()=>status(seed.id)==='0','complete authorization turn');
+        const route='replay/memory/social/feeds';
+        const feed=app=>post(route,{application:app,account:'test',channel:'港口群',matter:'交接班',modelTurn:seed.id});
+        const first=await feed('wechat'),second=await feed('douyin');
+        const read=async()=> (await (await fetch(base+'/api/memory/overview',{headers:{cookie}})).json()).profiles;
+        async function say(f,speaker,name,text) {
+            const r=await post(route+'/'+f.id+'/events',{message:randomUUID(),speaker,name,text,occurredAt:new Date().toISOString()});
+            await until(()=>sql(`select bool_and(completed_at is not null) from memory_job where turn_id='${r.sourceId}'`)==='t','progressive review');
+            return r;
+        }
+        const description='白帆站的夜班站长';
+        await say(first,'lead','老何',described);
+        const partial=(await read()).find(p=>p.name===description);
+        assert.ok(partial && !partial.accounts.length && !partial.kinds.length);
+        const contact=await say(first,'watch','阿平',identified);
+        const named=p=>p.accounts.some(a=>a.id==='watch');
+        const joined=(await read()).find(named);
+        assert.ok(joined.aliases.includes(description) && joined.size===2);
+        const more=await say(second,'moon','月亮','收到，晚安。');
+        assert.ok(!(await read()).some(p=>p.accounts.some(a=>a.id==='moon')));
+        await post('memory/identities',{first:contact.actorId,second:more.actorId,name:'平师傅'});
+        await until(()=>sql(`select count(*) from memory_job where completed_at is null and failed_at is null`)==='0','re-index linked accounts');
+        assert.deepEqual(new Set((await read()).find(named).accounts.map(a=>a.id)),new Set(['watch','moon']));
+        await post('memory/identities/'+more.actorId+'/unlink');
+        await until(()=>sql(`select count(*) from memory_job where completed_at is null and failed_at is null`)==='0','re-index after unlink');
+        assert.equal((await read()).find(named).accounts.length,1);
+        await say(second,'wrong','另一人',identified);
+        assert.ok((await read()).some(p=>p.id===partial.id && !p.accounts.length),'conflicting claims stay apart');
+        await post(route+'/'+second.id+'/revoke');
+        assert.ok((await read()).find(named).aliases.includes(description));
+        fixtureCalls.set('撤回自我介绍',{name:'memory_revoke_source',args:{sourceId:contact.sourceId}});
+        const withdrawal=await turn('撤回自我介绍');
+        await until(()=>sql(`select state from conversation_tool_call where turn_id='${withdrawal.id}' and tool='memory_revoke_source'`)==='SUCCEEDED','withdraw self identification');
+        assert.ok((await read()).some(p=>p.id===partial.id && !p.accounts.length));
+        console.log('PASS partial profile, self identification, secondary account, unlink, conflicting claims and withdrawal');
+    } else if (process.env.LINKMIND_TOPIC_TEST==='1') {
+        await post('session',{username:'replay-a',password});
+        const question=await turn(firstMeeting);
+        await until(()=>status(question.id)==='0','unanswered question produced no claims');
+        // Model the evidence left by a successful image inspection, without transmitting a picture.
+        sql(`insert into conversation_tool_call(turn_id,step,batch_index,call_id,tool,access_version,argument_hash,operation_id,state,receipt)
+            values('${question.id}',1,0,'portrait','read_channel',1,'test',gen_random_uuid(),'SUCCEEDED',
+            '{"kind":"AVATAR","subject":"SELF","application":"微信","contentEvidence":{"imagesProvided":1}}')`);
+        const answer=await turn(introduction,question.chat);
+        await until(()=>status(answer.id)==='2','linked introduction');
+        await until(()=>sql('select count(*) from memory_topic_member')==='2','profile organized');
+        const topic=sql('select distinct topic_id from memory_topic_member');
+        assert.match(topic,/^[a-f0-9-]{36}$/);
+        const read=async id=>(await fetch(base+'/api/memory/overview?topic='+id,{headers:{cookie}})).json();
+        const view=await read(topic);
+        assert.deepEqual(new Set(view.revisions.map(r=>r.statement)),new Set([dog,meeting]));
+        assert.deepEqual(view.experiences.map(e=>e.quote),[introduction,firstMeeting]);
+        assert.equal(view.topics[0].size,2);
+        assert.ok(view.experiences.some(e=>e.experience===meeting));
+        const animal=view.profiles.find(e=>e.name==='多福');
+        assert.equal(animal.size,2);
+        assert.deepEqual(animal.kinds,['animal','dog','pet']);
+        const detail=await (await fetch(base+'/api/memory/overview?entity='+animal.id,{headers:{cookie}})).json();
+        assert.deepEqual(detail.profiles,[animal]);
+        assert.deepEqual(detail.topics,[]);
+        assert.equal(detail.revisions.length,2);
+        assert.equal(animal.episodes,1);
+        assert.equal(view.profiles.find(e=>e.kind==='owner').size,2);
+        const assistant=view.profiles.find(e=>e.kind==='assistant');
+        assert.equal(assistant.size,1);
+        const lookup='介绍一下多福';
+        fixtureCalls.set(lookup,{name:'memory_list',args:{entityId:animal.id}});
+        const recalled=await turn(lookup);
+        await until(()=>sql(`select jsonb_array_length(receipt->'revisions') from conversation_tool_call where turn_id='${recalled.id}' and tool='memory_list'`)==='2','new chat topic read');
+        assert.equal(sql(`select count(*) from conversation_tool_call c cross join lateral jsonb_array_elements(c.receipt->'revisions') r
+            where c.turn_id='${recalled.id}' and c.tool='memory_list' and r->>'experience'='${meeting}'`),'1');
+        const src=view.experiences.find(e=>e.quote===firstMeeting).sourceId;
+        const retract='撤回上次问头像的那条消息';
+        fixtureCalls.set(retract,{name:'memory_revoke_source',args:{sourceId:src}});
+        const removed=await turn(retract);
+        await until(()=>sql(`select state from conversation_tool_call where turn_id='${removed.id}' and tool='memory_revoke_source'`)==='SUCCEEDED','remove old context');
+        const surviving=await read(topic);
+        assert.deepEqual(surviving.revisions.map(r=>r.statement),[dog]);
+        assert.equal(surviving.profiles.find(e=>e.id===animal.id).size,1);
+        assert.deepEqual(surviving.profiles.find(e=>e.id===animal.id).kinds,['pet']);
+        assert.ok(!surviving.profiles.some(e=>e.id===assistant.id));
+        assert.deepEqual(surviving.experiences.map(e=>e.quote),[introduction]);
+        console.log('PASS two-turn pet introduction, cross-chat profile, revoked episode and independent fact');
+        sql('delete from memory_topic_member');
+        await post('memory/organization',{turn:answer.id,daily:1,total:1});
+        assert.equal(sql('select memory_schedule_reviews(array[(select owner_id from memory_owner limit 1)])'),'1');
+        await until(()=>sql('select count(*) from memory_topic_member')==='1','old completed job recovered');
+        assert.equal(sql('select remaining from memory_topic_review'),'0');
+        console.log('PASS historical repair within the selected total budget');
     } else if (process.env.LINKMIND_REVIEW_PASSAGE_TEST==='1') {
         await post('session',{username:'replay-a',password});
         const {verifyReviewPassages}=await import('./replay-memory-review-passages.mjs');
@@ -515,13 +679,34 @@ try {
         insert into memory_job(turn_id,owner_id)
         select e.id,f.owner_id from inserted e join memory_social_feed f on f.id=e.feed_id`);
     const both=batchIds.map(id=>"'"+id+"'").join(',');
-    await until(()=>sql(`select count(*) from memory_job where turn_id in (${both}) and completed_at is not null`)==='2','one multi-speaker review');
+    await until(()=>sql(`select count(*) from memory_job where kind='ANALYZE' and turn_id in (${both}) and completed_at is not null`)==='2','one multi-speaker review');
     assert.equal(reviews.filter(r=>r.sources.some(s=>introductions.includes(s.quote))).length,1);
     assert.equal(sql(`select count(*) from memory_revision b join memory_supported_revision s using(item_id,revision)
         where b.basis_source_id in (${both})`),'3');
     assert.equal(sql(`select count(*) from memory_operation where source_id in (${both}) and reason='INVALID_EVIDENCE'`),'1');
     assert.equal(sql(`select string_agg(p.mention,',') from memory_social_participant p join memory_revision r using(item_id,revision)
         where r.basis_source_id in (${both})`),'阿宁','unquoted name not bound, quoted participant retained');
+    const organized=()=>sql(`select count(*) from memory_topic_member t join memory_revision r using(item_id,revision)
+        where r.basis_source_id in (${both})`);
+    await until(()=>organized()==='3','social revisions read back from organizer');
+    assert.equal(sql(`select count(*) from memory_topic_member t join memory_revision r using(item_id,revision)
+        where r.basis_source_id in (${both}) and prominence<>0`),'0','social claims remain on demand');
+    const profileId=sql(`select distinct t.topic_id from memory_topic_member t join memory_revision r using(item_id,revision)
+        where r.basis_source_id in (${both})`);
+    assert.match(profileId,/^[a-f0-9-]{36}$/);
+    const organization=async()=> (await fetch(base+'/api/memory/organization',{headers:{cookie}})).json();
+    const org=await organization();
+    assert.ok(org.coverage.organized>=3 && org.enabled);
+    assert.ok(org.routes.some(r=>r.provider==='fixture'));
+    await post('memory/organization',{turn:org.routes[0].turn,daily:1,total:2});
+    assert.equal((await organization()).plan.daily,1);
+    await post('memory/organization/pause',{});
+    assert.equal((await organization()).plan.remaining,0);
+    const profile=async()=> (await fetch(base+'/api/memory/overview?topic='+profileId,{headers:{cookie}})).json();
+    const beforeRevoke=await profile();
+    assert.equal(beforeRevoke.revisions.length,3);
+    assert.deepEqual(new Set(beforeRevoke.experiences.map(e=>e.quote)),new Set(introductions));
+    assert.ok(beforeRevoke.experiences.every(e=>e.speaker && e.occurredAt));
     const overview=await fetch(base+'/api/memory/overview',{headers:{cookie}});
     const insight=(await overview.json()).revisions.find(r=>r.collaboration?.basis==='observed');
     assert.equal(insight.collaboration.speaker,'小林');
@@ -536,6 +721,10 @@ try {
     await until(()=>sql(`select state from conversation_tool_call where turn_id='${withdrawal.id}' and tool='memory_revoke_source'`)==='SUCCEEDED','withdraw one of two sources');
     assert.equal(sql(`select s.statement from memory_revision b join memory_supported_revision s using(item_id,revision)
         where b.basis_source_id in (${both})`),'小林：'+introductions[0]);
+    const afterWithdrawal=await profile();
+    assert.equal(afterWithdrawal.revisions.length,1);
+    assert.deepEqual(afterWithdrawal.experiences.map(e=>e.quote),[introductions[0]]);
+    console.log('PASS unified topic, dated speaker evidence and withdrawal across both views');
     console.log('PASS one batch, two speakers, only cited evidence used, selective withdrawal');
     assert.equal(sql(`select collaboration_basis from memory_revision where basis_source_id='${third.sourceId}'`),'note');
     const wrongActor=await event(firstFeed,'wrong-binding','a',contradictoryRole);
@@ -617,6 +806,9 @@ try {
     const reply=await event(studio,'studio-1','bridge-2025','我的微信账号是 bridge-2024',undefined,'映月');
     await until(()=>status(reply.sourceId)==='1','second account attribution');
     assert.equal(privateLinks(),'2','reciprocal accounts');
+    const profiles=async()=> (await (await fetch(base+'/api/memory/overview',{headers:{cookie}})).json()).profiles;
+    const paired=p=>p.accounts.some(a=>a.id==='bridge-2024') && p.accounts.some(a=>a.id==='bridge-2025');
+    assert.ok((await profiles()).some(paired),'two verified channels share a profile');
     const askAbout=async name=>{
         const q=name+randomUUID();
         fixtureCalls.set(q,{name:'memory_search',args:{query:name,namedSubject:name}});
@@ -630,6 +822,7 @@ try {
     assert.equal(automatic.linkedName,'映月');
     assert.equal(automatic.basis,'reciprocal');
     await post('memory/identities/'+alex.actorId+'/unlink');
+    assert.ok(!(await profiles()).some(paired),'unlink splits the profile');
     assert.equal(privateLinks(),'0');
     const hui=await event(circle,'wx-2','hui-a','我是这次的联络人',undefined,'禾舟');
     const hai=await event(studio,'studio-2','hai-b','由我来约时间',undefined,'海棠');

@@ -78,11 +78,15 @@ def event(thread, ident, text, *, sender=None, mention=False, every=False, origi
     return cursor
 
 class Sidecar(Handler):
+    avatar_ready=False
+    offline=False
     def model(self, body):
-        if "--observation" in sys.argv and "verifiedActors" in body["messages"][-1]["content"]:
+        if ("--observation" in sys.argv or "--snapshot-learning" in sys.argv) and "verifiedActors" in body["messages"][-1]["content"]:
             data=json.loads(body["messages"][-1]["content"])
             proposals=[]
             for s in data["sources"]:
+                if "--snapshot-learning" in sys.argv and not s.get("observation"):
+                    continue
                 people=[dict(role="被提及人",actorId=a["actorId"],mention="@小林") for a in data["verifiedActors"]
                         if a["name"]=="小林" and "@小林" in s["quote"]]
                 proposals.append(dict(operation="save",basis="direct",participants=people,
@@ -216,15 +220,20 @@ class Sidecar(Handler):
             if not member:
                 return self.send_json(page([person]))
             return self.send_json(dict(groupId=group,state="present" if member=="/wang" else "absent",member=person))
+        if "--media" in sys.argv and route=="avatars" and ident=="assistant" and not Sidecar.avatar_ready:
+            return self.send_json(dict(error="media_not_cached"),404)
+        if route=="account-operations" and ident=="portrait":
+            Sidecar.avatar_ready=True
+            return self.send_json(dict(id=ident,accountId=account,state="succeeded"))
         if "--media" in sys.argv and route=="moments" and not ident.endswith("/content"):
             posts={i:dict(id=i,author=a,text=a+" photo",kind="images",createdAt=1797102200,deleted=False,media=[{}])
-                   for i,a in (("801","friend"),("802","assistant"))}
+                   for i,a in (("801","friend"),("802","assistant"),("803","wang"))}
             if ident:
                 return self.send_json(posts[ident])
             return self.send_json(dict(items=[p for p in posts.values() if p["author"]==query["author"][0]]))
         if (("--inbox" in sys.argv and ident in ("pic-1/media","photo/content"))
                 or "--media" in sys.argv and ((route=="avatars" and ident in ("friend","wang","assistant"))
-                or ident in ("pic-1/media","photo/content","801/media/0/content","802/media/0/content"))):
+                or ident in ("pic-1/media","photo/content","801/media/0/content","802/media/0/content","803/media/0/content"))):
             import struct,zlib
             def chunk(tag,data):
                 return struct.pack(">I",len(data))+tag+data+struct.pack(">I",zlib.crc32(tag+data))
@@ -296,6 +305,10 @@ class Sidecar(Handler):
         return self.send_json({}, 404)
 
     def do_POST(self):
+        if self.path==path_prefix+"/avatars/assistant/refresh" and "--media" in sys.argv:
+            if not self.control_allowed(): return
+            assert json.loads(self.rfile.read(int(self.headers["Content-Length"])))=={}
+            return self.send_json(dict(id="portrait",accountId=account,state="failed" if Sidecar.offline else "running"),202)
         if self.path == path_prefix + "/favorites":
             if not self.control_allowed(): return
             item = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -555,10 +568,14 @@ def run(backend, fixture, web, restart):
         assert sql("SELECT count(*) FROM memory_social_context WHERE owner_speaker")=="1"
         assert sql("SELECT source_name FROM memory_social_presence WHERE mentioned")=="小林"
         assert {a["account"] for a in req("/api/memory/identities")}=={"lin","wang"}
+        people=req("/api/memory/identities/directory")["accounts"]
+        assert any(a["account"]=="wang" and a["name"]=="小王" and any(g["id"]==target for g in a["groups"]) for a in people),people
         assert sql("""SELECT count(*) FROM memory_job j JOIN memory_social_event e ON e.id=j.turn_id
             JOIN memory_social_feed f ON f.id=e.feed_id WHERE j.kind='ANALYZE' AND f.channel_key='group-a'""")=="2"
         wait(lambda:sql("SELECT count(*) FROM memory_supported_revision WHERE state='PUBLISHED'")=="2",
              "silent observations were not published")
+        wait(lambda:sql("SELECT count(*) FROM memory_topic_member t JOIN memory_supported_revision r USING(owner_id,item_id,revision) WHERE t.prominence=0")=="2",
+             "social subjects not organized without a conversation turn")
         assert sql("""SELECT e.external_message FROM memory_social_participant p
             JOIN memory_revision b USING(item_id,revision) JOIN memory_social_event e ON e.id=b.basis_source_id
             WHERE p.actor_id IS NOT NULL""")=="intro"
@@ -940,7 +957,7 @@ def run(backend, fixture, web, restart):
         reject(batch,409,batch_change(explore=True,threads=[person,known_threads["group-a"]]))
         enabled=req(batch,batch_change(explore=True,observeMemory=True))
         assert any(a["id"]==person and a["explore"] and a["observeMemory"] and not a["history"] for a in enabled["overrides"])
-        allow(True)
+        req(batch,batch_change(explore=True,observeMemory=False))
         def read(kind):
             message=kind+token_hex(6)
             tool(message,"read_channel",dict(kind=kind,thread=person,offset=0))
@@ -953,6 +970,25 @@ def run(backend, fixture, web, restart):
         album=read("POSTS")
         assert [p["id"] for p in album["items"]]==["111"] and album["nextCursor"]=="111" and "comments" not in album["items"][0],album
         assert sql("SELECT count(*) FROM social_visit")=="0"
+        assert sql("SELECT count(*) FROM memory_reference_source WHERE original LIKE '%映山摄影%'")=="0"
+        allow(True)
+        if "--snapshot-learning" in sys.argv:
+            assert not policy["learnSnapshots"]
+            enabled=req(path,policy|dict(learnSnapshots=True))
+            read("POSTS")
+            learned="""SELECT count(*) FROM memory_supported_revision r JOIN memory_revision v USING(item_id,revision)
+                       WHERE v.collaboration_basis='observed' AND r.statement LIKE '%展览短片第一集%'"""
+            wait(lambda:sql(learned)=="1","snapshot not published as observation",25)
+            read("POSTS")
+            assert sql("select count(*) from memory_social_event where channel_input->>'observation'='POSTS'")=="1"
+            req(path,enabled["preference"]|dict(learnSnapshots=False))
+            read("PROFILE")
+            assert sql("select count(*) from memory_social_event e join memory_job j on e.id=j.turn_id where e.channel_input->>'observation'='PROFILE'")=="0"
+            allow(False)
+            assert sql(learned)=="0"
+            assert not sends
+            print("PASS opt-in snapshot learning, no direct attribution, deduplication, opt-out and revocation")
+            return
         reject(path,400,policy|dict(mode="IDLE"))
         def status(name):
             wait(lambda:req(path)["usage"].get("status")==name,"no exploration status "+name,15)
@@ -1099,6 +1135,32 @@ def run(backend, fixture, web, restart):
             assert not any(secret in str(out) or fact in str(out) for out in sends)
             print("PASS audience-specific delegation, quoted evidence, limited contact, revocation and private reasons", flush=True)
             return
+        if "--media" in sys.argv and live:
+            req("/api/channel/resource-access",dict(permissions=req("/api/channel")["permissions"] | dict(mediaRead=True),
+                access=dict(id=target,history=True,observeAll=False,ownerRequests=True,naturalReplies=True)))
+            if "--moments" in sys.argv:
+                prompt="你试着看看群里其他几个人的微信朋友圈，能不能读到？"
+                group(prompt)
+                result=wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"member album check",180)
+                print("Group reply",result["decisionText"],flush=True)
+                assert sql("SELECT count(*) FROM conversation_tool_call WHERE receipt->>'details'='PRIVATE_ONLY' AND receipt->>'visiblePostsFound'='true'")!="0"
+                assert "wang photo" not in result["decisionText"]
+                print("PASS real model, synthetic member visibility")
+                return
+            Sidecar.offline=True
+            prompt="请看看你自己的微信头像，描述一下图里有什么。"
+            group(prompt)
+            wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"initial read",180)
+            def reads():
+                return sql("SELECT state FROM conversation_tool_call WHERE tool='read_channel' ORDER BY proposed_at")
+            assert "FAILED" in reads(),reads()
+            Sidecar.offline=False
+            event("group-a","again","重试",sender="friend")
+            result=wait(lambda:item("group-a","重试",sendState="ACCEPTED"),"retry",180)
+            assert result["decision"]=="OWNER",result["decisionText"]
+            assert sql("SELECT count(*) FROM conversation_tool_call WHERE receipt->>'subject'='SELF' AND receipt->'contentEvidence'->>'imagesProvided'='1'")=="1",reads()
+            print("PASS real model, synthetic failed portrait and short retry",result["decisionText"])
+            return
         if "--media" in sys.argv and not live:
             tool("计算示例","run_python",dict(attachment=None,code="print(127 * 19)"))
             reply("计算示例","2413",include=("2413",))
@@ -1128,6 +1190,14 @@ def run(backend, fixture, web, restart):
                 assert [x["state"] for x in result["tools"]]==["SUCCEEDED","SUCCEEDED"],result["tools"]
                 assert prior_receipt(label,"album")["items"][0]["text"]==author+" photo"
                 assert prior_receipt(label,"photo")["contentEvidence"]["imagesProvided"]==1
+            member=dict(thread=target,author="wang")
+            label="private member album"
+            tool(label,"read_channel",dict(kind="POSTS",**member),call="memberAlbum")
+            tool(label,"read_channel",dict(kind="POST_IMAGE",message="803",offset=0,**member),call="memberPhoto")
+            reply(label,"done")
+            web_turn(label,main)
+            assert prior_receipt(label,"memberAlbum")["items"][0]["text"]=="wang photo"
+            assert prior_receipt(label,"memberPhoto")["contentEvidence"]["imagesProvided"]==1
             lookup("guessed photo",dict(kind="POST_IMAGE",thread="owner:wechat",message="801"),"SKIPPED")
             label="mixed accounts"
             tool(label,"read_channel",dict(kind="POSTS",thread="owner:wechat"),call="list")
@@ -1135,6 +1205,15 @@ def run(backend, fixture, web, restart):
             reply(label,"done")
             assert web_turn(label,main)["tools"][-1]["state"]=="SKIPPED"
             allow_group(True)
+            label="group member album visibility"
+            tool(label,"read_channel",dict(kind="POSTS",**member),call="checkAlbum")
+            tool(label,"read_channel",dict(kind="POST_IMAGE",message="803",offset=0,**member),call="forbiddenImage")
+            reply(label,"private only")
+            group(label)
+            wait(lambda:item("group-a",label,sendState="ACCEPTED"),"missing group visibility reply",40)
+            assert prior_receipt(label,"checkAlbum")==dict(kind="POSTS",details="PRIVATE_ONLY",visiblePostsFound=True)
+            request=payloads(label,"Audience: ORIGIN GROUP")[-1]
+            assert "wang photo" not in str(request) and "SKIPPED" in str(request["messages"][-1])
             label="group visible album photo"
             tool(label,"read_channel",dict(kind="POSTS",thread="owner:wechat"),call="groupList")
             tool(label,"read_channel",dict(kind="POST_IMAGE",thread="owner:wechat",message="801"),call="groupPhoto")
@@ -1147,7 +1226,7 @@ def run(backend, fixture, web, restart):
             visual=req("/control/records",side=True)[-1]["request"]["messages"][-1]["content"][-1]
             assert visual["image_url"]["url"].startswith("data:image/jpeg;base64,")
             req("/api/channel/resource-access",dict(permissions=req("/api/channel")["permissions"] | dict(mediaRead=True),
-                access=dict(id=target,history=True,observeAll=False,ownerRequests=True)))
+                access=dict(id=target,history=True,observeAll=False,ownerRequests=True,naturalReplies=True)))
             for sender in ("friend","wang"):
                 for kind,thread in (("POSTS","owner:wechat"),("AVATAR","self:wechat"),("AVATAR",target)):
                     label="group "+sender+kind+thread
@@ -1180,6 +1259,20 @@ def run(backend, fixture, web, restart):
                     assert row["decision"]=="OWNER" and prior_receipt(label,"read_channel")["contentEvidence"]["imagesProvided"]==1
                 else:
                     assert row["decision"]=="REPLY" and not payloads(label,"Audience: ORIGIN GROUP")
+            follow="现在能看到你的头像了吗"
+            tool(follow,"decide_reply",dict(decision="OWNER",text=None),include=("Current admission: FOLLOW_UP",))
+            tool(follow,"read_channel",dict(kind="AVATAR",thread="self:wechat"),include=("Audience: ORIGIN GROUP",))
+            reply(follow,"seen",include=("Audience: ORIGIN GROUP",))
+            event("group-a","portrait-follow",follow,sender="friend")
+            wait(lambda:item("group-a",follow,sendState="ACCEPTED"),"missing portrait follow-up")
+            def kinds(marker):
+                request=payloads(follow,marker)[0]
+                read=next(t["function"] for t in request["tools"] if t["function"]["name"]=="read_channel")
+                return set(read["parameters"]["properties"]["kind"]["enum"])
+            local=kinds("Current admission: FOLLOW_UP")
+            assert "MEDIA" in local and not local.intersection({"AVATAR","POSTS","POST_IMAGE","PROFILE"})
+            assert "AVATAR" in kinds("Audience: ORIGIN GROUP")
+            assert prior_receipt(follow,"read_channel")["contentEvidence"]["imagesProvided"]==1
             req(peer+"/owner-unlink",{})
             lookup("unpaired owner",dict(kind="AVATAR",thread="owner:wechat"),"SKIPPED")
             print("PASS owner and self portraits, Moments text and images, photo binding, owner group vs participant, unlink")
@@ -3170,7 +3263,7 @@ def isolated_replay():
     if not isolated:
         yield
         return
-    if live: raise SystemExit("Observation replay requires the local fixture")
+    if live and {"--observation","--exploration"}.intersection(sys.argv): raise SystemExit("Observation replay requires the local fixture")
     sql("CREATE SCHEMA "+schema)
     try:
         yield
@@ -3180,7 +3273,7 @@ def isolated_replay():
 if __name__ == "__main__":
     test_namespace = str(uuid4())
     schema="wx_"+test_namespace.replace("-","")
-    isolated="--exploration" in sys.argv or "--observation" in sys.argv or "--isolated" in sys.argv
+    isolated=(live and {"--owner","--media"}.issubset(sys.argv)) or "--exploration" in sys.argv or "--observation" in sys.argv or "--isolated" in sys.argv
     key, password_a, password_b = (token_hex(20) for _ in range(3))
     backend = free_port()
     web = free_port()
@@ -3214,7 +3307,7 @@ if __name__ == "__main__":
             assert not live
             env["LINKMIND_MODEL_CAPABILITIES"]=json.dumps([dict(provider="fixture",model=choice["model"],
                 capacity=dict(window=131072,maxOutput=16384,inputPerMillion=.3,outputPerMillion=1.2))])
-        if "--observation" in sys.argv:
+        if "--observation" in sys.argv or "--snapshot-learning" in sys.argv:
             env["LINKMIND_DREAMING_ENABLED"]="true"
         if "--search" in sys.argv and not live:
             env.update(LINKMIND_ALT_MODEL_URL=env["LINKMIND_MODEL_URL"],LINKMIND_ALT_MODEL_PROVIDER="fixture",

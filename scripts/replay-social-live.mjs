@@ -35,9 +35,82 @@ export async function verifySocial({post,setOutputBudget,sourceCitations,sql,sch
                 "reasoningEffort":"high","thinking":true,"turnSeconds":90}','COMPLETED')`);
         return {id};
     }
-    const bootstrap=extraction ? await fixtureRoute() : await chat('你好。',continuity ? {reasoningEffort:'high'} : {});
+    const judgment=process.env.LINKMIND_SOCIAL_CASE==='judgment';
+    const attribution=process.env.LINKMIND_SOCIAL_CASE==='attribution';
+    const discernment=process.env.LINKMIND_SOCIAL_CASE==='discernment';
+    const profile=process.env.LINKMIND_SOCIAL_CASE==='profile';
+    const portrait=process.env.LINKMIND_SOCIAL_CASE==='portrait';
+    const progressive=process.env.LINKMIND_SOCIAL_CASE==='progressive';
+    const bootstrap=extraction || profile || portrait || discernment || judgment || attribution || progressive ? await fixtureRoute() : await chat('你好。',continuity ? {reasoningEffort:'high'} : {});
     results.schemaVersion=value('select version from flyway_schema_history where success order by installed_rank desc limit 1');
     console.log('Live social schema version',results.schemaVersion);
+    if (judgment) {
+        // Independent conversations, one owner. Never seed the expected revisions.
+        const samples=['以后每次交付校样，请默认寄到青枫路工作室。',
+            '只这次例外，这批校样送到湖边的临时展台就好，不改默认地址。',
+            '请帮我改写这句虚构台词：“我的工作室搬到南山了。”',
+            '更正一下，我的工作室永久搬走了，今后交付校样默认寄到云杉路工作室，青枫路地址已经作废。'];
+        for (const [index,text] of samples.entries()) {
+            const {id}=index===0 ? bootstrap : await fixtureRoute();
+            value(`begin;
+                insert into conversation_message(id,conversation_id,turn_id,sequence,role,client_message_id,text,model_step)
+                    select gen_random_uuid(),conversation_id,id,1,'user',gen_random_uuid(),'${text}',1 from conversation_turn where id='${id}';
+                insert into memory_job(turn_id,owner_id) select '${id}',c.owner_id from conversation_turn t
+                    join conversation_available c on c.id=t.conversation_id where t.id='${id}'; commit;`);
+            await until(()=>value(`select bool_and(completed_at is not null or failed_at is not null) from memory_job where turn_id='${id}'`)==='t','private review');
+            const notes=rows(`select distinct r.statement from memory_supported_revision r join memory_applicability a using(item_id,revision)
+                where r.state='PUBLISHED' and a.starts<=now() and (a.ends is null or a.ends>now())`);
+            console.log('current notes',index,notes);
+            assert.equal(value(`select count(*) from memory_search_fragment where turn_id='${id}'`)!=='0',true);
+            assert.equal(value("select count(*) from memory_job where last_failure is not null or failed_at is not null"),'0');
+            assert.ok(notes.some(n=>n.statement.includes(index<3?'青枫路':'云杉路')));
+            assert.ok(!notes.some(n=>n.statement.includes('南山')));
+            if (index===3) assert.ok(!notes.some(n=>n.statement.includes('青枫路') && !n.statement.includes('云杉路')));
+        }
+        const efforts=(await readFile(path.join(dir,'requests.ndjson'),'utf8')).trim().split('\n').map(r=>JSON.parse(r).reasoning_effort);
+        assert.ok(efforts.length>=4 && efforts.length<=12 && efforts.every(x=>x==='high'));
+        console.log('PASS stable default, temporary exception, fictional example and lasting correction',efforts);
+        return;
+    }
+    if (portrait) {
+        const next=randomUUID(), first=bootstrap.id;
+        value(`begin;
+            insert into conversation_message(id,conversation_id,turn_id,sequence,role,client_message_id,text,model_step)
+                select gen_random_uuid(),conversation_id,id,1,'user',gen_random_uuid(),'看一下你自己的微信头像。',1 from conversation_turn where id='${first}';
+            insert into conversation_model_call(turn_id,sequence,purpose,input_cutoff,message_ids)
+                values('${first}',1,'INITIAL',1,'[]');
+            insert into conversation_tool_call(turn_id,step,batch_index,call_id,tool,access_version,argument_hash,operation_id,state,receipt)
+                values('${first}',1,0,'portrait','read_channel',1,'test',gen_random_uuid(),'SUCCEEDED',
+                '{"kind":"AVATAR","subject":"SELF","application":"微信","contentEvidence":{"imagesProvided":1}}');
+            insert into conversation_turn(id,conversation_id,entry,first_sequence,provider,model,configuration,state)
+                select '${next}',conversation_id,entry,2,provider,model,configuration,'COMPLETED' from conversation_turn where id='${first}';
+            insert into conversation_message(id,conversation_id,turn_id,sequence,role,client_message_id,text,model_step)
+                select gen_random_uuid(),conversation_id,id,2,'user',gen_random_uuid(),'这是我家养的狗，名字叫团宝。',1 from conversation_turn where id='${next}';
+            insert into memory_job(turn_id,owner_id) select '${next}',owner_id from conversation_available
+                where id=(select conversation_id from conversation_turn where id='${next}'); commit;`);
+        await until(()=>value(`select bool_and(completed_at is not null or failed_at is not null) from memory_job where turn_id='${next}'`)==='t','portrait review');
+        const efforts=(await readFile(path.join(dir,'requests.ndjson'),'utf8')).trim().split('\n').filter(Boolean).map(r=>JSON.parse(r).reasoning_effort);
+        console.log('DeepSeek efforts',efforts);
+        const facts=rows(`select r.statement,t.experience,
+            (select jsonb_agg(jsonb_build_object('id',x.entity_id,'label',x.label,'kinds',x.kinds))
+             from memory_entity_ref x where x.item_id=r.item_id and x.revision=r.revision) as entities,
+            exists(select from memory_context_passage p where p.item_id=r.item_id and p.revision=r.revision and p.cited) as cited
+            from memory_supported_revision r left join memory_topic_member t using(owner_id,item_id,revision)`);
+        console.log('Synthetic portrait facts',JSON.stringify(facts));
+        console.log('Portrait review',rows("select kind,attempt,proposal_count,last_failure from memory_job"));
+        assert.equal(value("select count(*) from memory_job where last_failure is not null or failed_at is not null"),'0');
+        assert.ok(efforts.length<=6 && efforts.every(x=>x==='high'));
+        assert.ok(facts.some(x=>!x.cited && x.statement.includes('团宝') && x.statement.includes('狗')));
+        const link=facts.find(x=>x.cited && x.statement.includes('头像') && x.statement.includes('团宝'));
+        assert.ok(link);
+        assert.ok(link.entities?.some(x=>x.kinds.includes('assistant')),'missing assistant in the shared experience');
+        assert.ok(link.experience,'missing shared experience');
+        assert.doesNotMatch(link.experience,/(?:主人|用户|你|他|她)的(?:微信)?头像/);
+        assert.ok(value(`select count(*) from (select entity_id from memory_owner o cross join lateral memory_entity_members(o.owner_id)
+            where label='团宝' group by entity_id having count(distinct item_id)>=2) x`)==='1');
+        console.log('PASS independent fact and cited avatar connection in one profile');
+        return;
+    }
     async function feed(app,channel,matterId) {
         return post(route,{application:app,account:'fixture',channel,matter:({journey:'青苔读书会',domain:'银槭装帧室',soundstage:'水榕合唱'})[process.env.LINKMIND_SOCIAL_CASE]??'梧桐书展',matterId,modelTurn:bootstrap.id});
     }
@@ -47,6 +120,91 @@ export async function verifySocial({post,setOutputBudget,sourceCitations,sql,sch
         const r=await post(route+'/'+f.id+'/events',{message:randomUUID(),speaker,name,text,original,occurredAt:new Date().toISOString()});
         if (!original) await until(()=>value("select completed_at is not null from memory_job where kind='ANALYZE' AND turn_id='"+r.sourceId+"'")==='t','social source '+r.sourceId);
         return {...r,revisions:rows("select distinct r.statement,r.state,r.collaboration_basis as basis,coalesce(memory_social_roles(r.item_id,r.revision)->'participants','[]') as participants from memory_revision r join memory_evidence e using(item_id,revision) where e.source_id='"+r.sourceId+"'")};
+    }
+    if (progressive) {
+        const done=async()=>{
+            await until(()=>value("select count(*) from memory_job where completed_at is null and failed_at is null")==='0','profile indexing');
+            assert.equal(value("select count(*) from memory_job where last_failure is not null or failed_at is not null"),'0');
+        };
+        const profiles=()=>rows(`select x.entity_id,array_agg(distinct x.label) as names,
+            array_agg(distinct x.account) filter(where x.account is not null) as accounts,
+            count(distinct x.item_id) as facts from memory_owner o cross join lateral memory_entity_members(o.owner_id) x group by 1`);
+        await event(a,'host','山竹','这次青岚展我请了阿澄负责灯光设计，灯位图请找阿澄签字。');
+        await done();
+        const before=profiles();
+        console.log('Before self-introduction',before);
+        assert.equal(before.filter(p=>p.names.includes('山竹')).length,1);
+        assert.ok(before.some(p=>p.accounts?.includes('host')));
+        assert.ok(before.some(p=>p.names.includes('阿澄') && !p.accounts));
+        await event(a,'designer','落雨','我是阿澄，就是山竹请来负责青岚展灯光设计、签灯位图的那位，我还负责灯光设备验收。');
+        await done();
+        const after=profiles();
+        console.log('After self-introduction',after,rows('select statement from memory_supported_revision'));
+        assert.equal(after.filter(p=>p.names.includes('山竹')).length,1);
+        const joined=after.filter(p=>p.names.includes('阿澄') || p.accounts?.includes('designer'));
+        assert.equal(joined.length,1);
+        assert.deepEqual(joined[0].accounts,['designer']);
+        assert.ok(joined[0].facts>=2);
+        assert.equal(value('select count(*) from memory_social_actor where person_id is not null'),'0');
+        const efforts=(await readFile(path.join(dir,'requests.ndjson'),'utf8')).trim().split('\n').map(r=>JSON.parse(r).reasoning_effort);
+        assert.ok(efforts.length<=12 && efforts.every(x=>x==='high'));
+        console.log('PASS progressive profile from indirect mention and later self-introduction',efforts);
+        return;
+    }
+    if (attribution) {
+        const rumor=await event(a,'colleague','小伍','听老周说，星槐项目的总负责人可能要换成阿宁了，我还没核实。');
+        const query=await event(a,'colleague','小伍','你们猜下一届星槐项目负责人会是谁？');
+        assert.equal(query.revisions.length,0);
+        assert.ok(rumor.revisions.every(r=>r.basis==='reported' || r.basis==='inferred'));
+        await until(()=>value("select count(*) from memory_job where completed_at is null")==='0','attribution');
+        assert.equal(value("select count(*) from memory_job where last_failure is not null or failed_at is not null"),'0');
+        const efforts=(await readFile(path.join(dir,'requests.ndjson'),'utf8')).trim().split('\n').map(r=>JSON.parse(r).reasoning_effort);
+        assert.ok(efforts.length>=2 && efforts.length<=6 && efforts.every(x=>x==='high'));
+        console.log('PASS no unsupported appointment or direct attribution',rumor.revisions,efforts);
+        return;
+    }
+    if (discernment) {
+        const inputs=['早呀，收到啦，谢谢！','这一次请临时用英文回，下一次不用。','今后每次寄样，请先把运单号发我核对，这是我们的固定流程。'];
+        for (const [index,text] of inputs.entries()) {
+            const source=await event(a,'member','阿宁',text);
+            assert.equal(value(`select count(*) from memory_search_fragment where source_id='${source.sourceId}'`)!=='0',true);
+            assert.equal(value(`select last_failure is null and failed_at is null from memory_job where turn_id='${source.sourceId}' and kind='ANALYZE'`),'t');
+            assert.equal(source.revisions.length>0,index===2,'incorrect long term retention for '+text);
+        }
+        await until(()=>value("select count(*) from memory_job where completed_at is null")==='0','finish indexing');
+        assert.equal(value("select count(*) from memory_supported_revision where statement like '%运单号%'"),'1');
+        const effort=(await readFile(path.join(dir,'requests.ndjson'),'utf8')).trim().split('\n').map(r=>JSON.parse(r).reasoning_effort);
+        assert.ok(effort.length>=3 && effort.length<=6 && effort.every(x=>x==='high'));
+        console.log('PASS searchable exchanges, skip pleasantry and one-off request, keep recurring workflow',effort);
+        return;
+    }
+    if (profile) {
+        const inputs=['我家养的狗叫团宝。','团宝最爱玩蓝色飞盘。'];
+        const observed=[];
+        for (const input of inputs) {
+            const source=await event(a,'test-member','阿禾',input);
+            assert.ok(source.revisions.length,'No published fact for synthetic episode');
+            await until(()=>value(`select count(*) from memory_job where kind='ORGANIZE' and turn_id='${source.sourceId}' and completed_at is not null`)!=='0','organizer');
+            observed.push(source.sourceId);
+        }
+        const jobs=rows("select attempt,last_failure from memory_job where kind='ORGANIZE'");
+        console.log('Organize receipts',jobs);
+        assert.ok(jobs.every(j=>!j.last_failure),'organizer did not commit');
+        const ids=observed.map(id=>"'"+id+"'").join(',');
+        const count=value(`select count(*) from (select topic_id from memory_topic_member
+            join memory_supported_revision using(owner_id,item_id,revision) join memory_evidence using(item_id,revision)
+            where source_id in (${ids}) group by topic_id having count(distinct source_id)=2) x`);
+        const requests=(await readFile(path.join(dir,'requests.ndjson'),'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);
+        console.log('DeepSeek efforts',requests.map(r=>r.reasoning_effort));
+        assert.ok(requests.length>0 && requests.length<=6 && requests.every(r=>r.reasoning_effort==='high'));
+        const profiles=rows(`select x.entity_id,array_agg(distinct x.kind) as kinds,x.label,count(distinct x.item_id) as facts
+            from memory_owner o cross join lateral memory_entity_members(o.owner_id) x group by 1,3`);
+        console.log('Synthetic profiles',profiles);
+        assert.equal(profiles.filter(p=>p.label==='阿禾').length,1,'speaker must have a single profile');
+        assert.ok(profiles.some(p=>p.label.includes('团宝') && p.facts>=2));
+        assert.equal(count,'1','both independently published sources must be readable under one topic');
+        console.log('PASS live analysis and organization of two synthetic episodes under one topic');
+        return;
     }
     async function group(feed,prompt,speaker='guest') {
         const source=await post(route+'/'+feed.id+'/events',{message:randomUUID(),speaker,name:'群成员',text:prompt,occurredAt:new Date().toISOString()});

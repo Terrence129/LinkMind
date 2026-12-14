@@ -108,6 +108,9 @@ def exercise(root, port, replay):
     wx_link=req('channel/threads/'+wx_dm+'/owner-link',{})
     wx['event']('friend','102',wx_link['code'])
     wait(lambda:req(wechat).get('ownerSubject')=='friend','WeChat pairing')
+    if '--profile' in sys.argv:
+        wx['friends'].add('lin')
+        wx['direct_catalogue']['lin']='微信小林'
     wx_grants=req(wechat)['permissions']
     qr=req('channel/douyin/login',dict(generation=None))
     assert qr['state']=='SCAN' and qr['qr']
@@ -185,9 +188,26 @@ def exercise(root, port, replay):
     req('channel/enable',enable)
     time.sleep(1.8)
     if '--profile' in sys.argv:
-        def profile_access(value):
+        def profile_access(value,learn=False):
             return req('channel/resource-access',dict(permissions=req(dy)['permissions'],
-                access=dict(id=ids['direct'],history=False,observeAll=False,explore=value)))
+                access=dict(id=ids['direct'],history=False,observeAll=False,explore=value,observeMemory=learn)))
+        path='memory/identities'
+        def directory():
+            return {a['account']:a for a in req(path+'/directory')['accounts']}
+        people=wait(lambda: rows if 'lin' in (rows:=directory()) else None,'missing WeChat friend')
+        assert people['20002']['name']=='本人' and people['20002']['friend']
+        assert people['30003']['name']=='小林' and people['30003']['groups'][0]['id']==ids['group'],people
+        assert 'friend' not in people
+        pair=dict(firstContact=people['lin']['contact'],secondContact=people['30003']['contact'],name='小林')
+        reject(path,pair | dict(secondContact=pair['secondContact'] | dict(account='99999')),409)
+        assert db(f"select count(*) from {schema}.memory_social_actor where speaker_key in ('lin','30003')")=='0'
+        req(path,pair)
+        linked=directory()
+        for uid in ['30003','lin']:
+            assert linked[uid]['confirmedName']=='小林'
+            req(path+'/'+linked[uid]['id']+'/unlink',{})
+        assert not directory()['30003'].get('confirmedName')
+        print('PASS directory-only WeChat friend and Douyin group member, invalid UID rejection, link and unlink',flush=True)
         profile_access(True)
         main=req('conversations/main',{})['id']
         def read(kind):
@@ -200,9 +220,17 @@ def exercise(root, port, replay):
         profile=read('PROFILE')
         assert profile['state']=='SUCCEEDED',profile
         assert any('城市摄影' in json.dumps(r['request'],ensure_ascii=False) for r in replay.records)
+        def retained():
+            return int(db(f"set search_path to {schema}; select count(distinct source_id) from memory_search_fragment where quote like '%城市摄影%'").splitlines()[-1])
+        assert retained()==0, 'reading alone must not authorize remembering'
+        profile_access(True,True)
+        assert read('PROFILE')['state']=='SUCCEEDED'
+        assert read('PROFILE')['state']=='SUCCEEDED'
+        assert retained()==1, 'duplicate profile or missing memory'
         assert read('MESSAGES')['state']=='SKIPPED'
         assert read('POSTS')['state']=='SKIPPED'
         profile_access(False)
+        assert retained()==0, 'revocation must remove prior snapshot from recall'
         assert read('PROFILE')['state']=='SKIPPED'
         if os.environ.get('DY_UI'):
             subprocess.run(['node',ROOT/'scripts/replay-douyin-ui.mjs'],check=True,env=os.environ |

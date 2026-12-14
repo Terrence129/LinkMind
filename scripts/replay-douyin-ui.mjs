@@ -1,4 +1,4 @@
-// The backend supplies all API data. Replace only the synthetic avatar's image bytes.
+// The multi-group directory, shared episode UI and avatars use synthetic fixtures.
 import {createRequire} from 'node:module'
 import {fileURLToPath} from 'node:url'
 import assert from 'node:assert/strict'
@@ -33,6 +33,90 @@ try {
     await page.getByRole('button',{name:'会话列表',exact:true}).click()
     await page.getByRole('button',{name:'设置',exact:true}).first().click()
     await page.getByRole('combobox',{name:'设置栏目'}).selectOption('memory')
+    const review=page.getByText('整理进度与历史复查',{exact:true})
+    await review.click()
+    await page.getByText(/当前有效 .*已归入主题/).waitFor()
+    await page.getByRole('button',{name:'刷新进度和资料'}).click()
+    await page.getByText(/当前有效 .*已归入主题/).waitFor()
+    assert.equal(await page.getByLabel('选择记忆主题').inputValue(),'')
+    await review.click()
+    console.log('PASS memory coverage and topic selector')
+    const overview='**/api/memory/overview*'
+    await page.route(overview,async route=>{
+        const entity=new URL(route.request().url()).searchParams.get('entity')
+        const profiles=[{id:'pet',name:'团宝',size:1,episodes:1,accounts:[]},
+            {id:'friend',name:'阿禾',size:1,episodes:1,accounts:[{name:'禾',id:'100001',application:'douyin'}]}]
+        await route.fulfill({json:{profiles,topics:[],background:[],
+            revisions:[{itemId:'test',revision:1,statement:'阿禾介绍了团宝。',entities:profiles.map(p=>({...p,role:'参与',basis:'direct'}))}],
+            experiences:entity?[{sourceId:'synthetic',quote:'这是团宝。',speaker:'阿禾',occurredAt:'2026-12-14T12:00:00Z'}]:[]}})
+    })
+    await page.locator('.memory-overview').getByRole('button',{name:'刷新',exact:true}).click()
+    const dossier=page.getByLabel('选择对象档案')
+    await dossier.selectOption('pet')
+    await page.getByText('这是团宝。').waitFor()
+    await page.getByText('连续阅读本页').click()
+    await page.locator('.memory-reading').getByText('共同经历').waitFor()
+    assert.match(await page.locator('.memory-reading').innerText(),/阿禾介绍了团宝/)
+    await page.locator('.memory-overview').getByText('返回列表',{exact:true}).click()
+    await page.getByRole('button',{name:'阿禾 · 参与'}).click()
+    await page.getByText('抖音 · 禾 · 100001',{exact:true}).waitFor()
+    assert.equal(await dossier.inputValue(),'friend')
+    assert.ok(await page.locator('.memory-overview').evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    await page.unroute(overview)
+    await page.getByText('返回全部记忆',{exact:true}).click()
+    console.log('PASS synthetic shared episode and mobile profile navigation')
+    const identities=page.getByText('核对跨平台身份',{exact:true})
+    await identities.click()
+    await page.getByRole('button',{name:/抖音 2/}).click()
+    const picker=page.locator('.identity-picker')
+    await picker.getByText('UID · 20002').waitFor()
+    await picker.getByRole('button',{name:/聚餐群/}).click()
+    await picker.getByRole('checkbox',{name:/小林/}).check()
+    await picker.getByRole('button',{name:/微信 1/}).click()
+    await picker.getByRole('checkbox',{name:/微信小林/}).check()
+    await picker.getByLabel('统一称呼').fill('小林')
+    await picker.getByText('确认是同一个人').click()
+    await picker.getByText('已确认 · 小林').waitFor()
+    await picker.getByRole('button',{name:/抖音 2/}).click()
+    page.once('dialog',d=>d.accept())
+    await picker.getByText('解除关联').click()
+    await picker.getByText('已确认 · 小林').waitFor({state:'detached'})
+    await picker.getByRole('checkbox',{name:/小林/}).waitFor()
+    await picker.getByRole('checkbox',{name:/本人/}).check()
+    await picker.getByText('已选 1/2').waitFor()
+    await picker.getByLabel('移除 本人').click()
+    await picker.getByLabel('按好友或群聊筛选').selectOption('friends')
+    await picker.getByLabel('查找账号').fill('20002')
+    await picker.getByText('本人',{exact:true}).waitFor()
+    for(const width of [375,844,1280]) {
+      await page.setViewportSize({width,height:width===844?390:844})
+      assert.ok(await picker.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    }
+    await page.setViewportSize({width:390,height:844})
+    console.log('PASS identity directory on mobile, landscape and desktop')
+    const directory='**/api/memory/identities/directory'
+    const rooms=[{id:'r1',title:'项目群'},{id:'r2',title:'同学群'}]
+    await page.route(directory,r=>r.fulfill({json:{groups:rooms.map(g=>({...g,application:"wechat"})),accounts:[
+      {id:'a',application:'wechat',account:'wxid_a',name:'小王',groups:rooms},
+      {id:'b',application:'wechat',account:'wxid_b',name:'小林',groups:[rooms[1]]},
+      {id:'c',application:'douyin',account:'20002',name:'小王同学',groups:[]}
+    ]}}))
+    await picker.getByText('刷新列表').click()
+    await picker.getByRole('button',{name:/微信 2/}).click()
+    await picker.getByLabel('查找账号').clear()
+    const category=picker.getByLabel('按好友或群聊筛选')
+    await category.selectOption({label:'项目群（1）'})
+    await picker.getByRole('checkbox').check()
+    await category.selectOption({label:'同学群（2）'})
+    assert.equal(await picker.getByRole('checkbox').count(),2)
+    assert.ok(await picker.getByRole('checkbox',{name:/小王/}).isChecked())
+    await picker.getByRole('button',{name:/抖音 1/}).click()
+    await picker.getByRole('checkbox').check()
+    await picker.getByText('已选 2/2').waitFor()
+    assert.ok(await picker.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    await page.unroute(directory)
+    await identities.click()
+    console.log('PASS multi-group filters and cross-platform selection with synthetic directory')
     await page.getByText('主动探索与预算',{exact:true}).click()
     const mode=page.getByLabel('何时了解近况')
     const interest=page.getByLabel('独立兴趣')
@@ -54,6 +138,19 @@ try {
     assert.equal((await saved()).mode,'ASK')
     assert.deepEqual(errors,[])
     console.log('PASS mobile exploration preference, refusal, budget and pause')
+    await page.getByRole('combobox',{name:'设置栏目'}).selectOption('assistant')
+    const writes=[]
+    page.on('request',r=>{if (/assistant\/profile\/(reset|delete)$/.test(r.url())) writes.push(r.url())})
+    for (const name of ['重置私人助手','删除私人助手']) {
+      const dialog=page.waitForEvent('dialog')
+      const click=page.getByRole('button',{name,exact:true}).click()
+      const ask=await dialog
+      assert.ok(ask.message().includes('普通聊天也会失去'))
+      await ask.dismiss()
+      await click
+    }
+    assert.deepEqual(writes,[])
+    console.log('PASS mobile shared-memory warning and cancellation for reset and delete')
   } else if (thread==='unbind') {
     await page.setViewportSize({width:390,height:844})
     await page.goto(origin+'/?channel=settings&app=douyin')
