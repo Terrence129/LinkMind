@@ -90,6 +90,31 @@ class MemoryStoreTest {
         return UUID.fromString(result.path("itemId").asString());
     }
 
+    @Test void clearSharedMemoryKeepsOriginalsRejectsOldEvidenceAndAllowsNewLearning() {
+        String old="Please send written updates";
+        var message=say(old);
+        var id=saved(run("save",source(message,old).put("statement",old)));
+        jdbc.update("insert into memory_topic_member(owner_id,item_id,revision,topic,cues,prominence) values (?,?,1,'Updates','notes',2)",owner,id);
+        assertFalse(service.background(owner).facts().isEmpty());
+        var other=new MemoryStoreTest();
+        other.privateTurn();
+        var otherId=saved(other.run("save",source(other.say(old),old).put("statement",old)));
+        transaction.executeWithoutResult(tx->{
+            jdbc.queryForList("select memory_clear_shared(?)",owner);
+            tx.setRollbackOnly();
+        });
+        assertFalse(service.background(owner).facts().isEmpty());
+        jdbc.queryForList("select memory_clear_shared(?)",owner);
+        assertTrue(service.background(owner).facts().isEmpty());
+        assertEquals(old,jdbc.queryForObject("select text from conversation_message where id=?",String.class,message));
+        assertEquals(0,jdbc.queryForObject("select count(*) from memory_job where owner_id=?",Integer.class,owner));
+        assertEquals(0,jdbc.queryForObject("select count(*) from memory_revision where item_id=?",Integer.class,id));
+        assertEquals(1,jdbc.queryForObject("select count(*) from memory_revision where item_id=?",Integer.class,otherId));
+        assertNotEquals("SUCCEEDED",run("save",source(message,old).put("statement",old)).path("status").asString());
+        String fresh="Call me instead";
+        saved(run("save",source(say(fresh),fresh).put("statement",fresh)));
+    }
+
     @Test void onlyTheOwnersWordsCanSupportFeedbackMemory() {
         String suggestion = "Schedule an hour", correction = "Keep my meetings to 30 minutes";
         UUID reply = UUID.randomUUID();
@@ -137,6 +162,79 @@ class MemoryStoreTest {
         assertEquals(1,run("search",args).path("revisions").size());
     }
 
+    @Test void sharedEpisodeNamesakesAndWithdrawalStayScoped() {
+        UUID one=UUID.randomUUID(),two=UUID.randomUUID(),project=UUID.randomUUID();
+        String introduction="Lin introduced Lin to the garden project";
+        UUID message=say(introduction);
+        for (UUID id:List.of(one,two,project))
+            jdbc.update("insert into memory_entity values(?,?)",owner,id);
+        for (String statement:List.of("The first Lin hosted the introduction","The second Lin joined the project")) {
+            UUID item=saved(run("save",source(message,introduction).put("statement",statement)));
+            jdbc.update("""
+                insert into memory_topic_member(owner_id,item_id,revision,topic,cues,prominence,entities_reviewed,episode_id,experience)
+                values(?,?,1,'Introduction','',0,true,?,'I remember the introduction')
+                """,owner,item,message);
+            int mention=0;
+            for (UUID id:List.of(one,two,project))
+                jdbc.update("insert into memory_entity_ref values(?,?,1,?,?,?,ARRAY[?],?,'direct')",
+                        owner,item,++mention,id,id.equals(project)?"Garden":"Lin",id.equals(project)?"project":"person",
+                        id.equals(one)?"host":"guest");
+        }
+        var page=service.overview(owner,null,null,one,0);
+        assertEquals(3,service.overview(owner,null,null,0).path("profiles").size());
+        assertEquals(1,page.path("profiles").size());
+        for (var profile:page.path("profiles")) assertEquals(1,profile.path("episodes").asInt());
+        assertEquals(2,page.path("revisions").size());
+        assertEquals(1,page.path("experiences").size());
+        assertTrue(service.overview(owner+"-other",null,null,one,0).path("revisions").isEmpty());
+        assertEquals("SUCCEEDED",run("revoke_source",source(message,introduction)).path("status").asString());
+        assertTrue(service.overview(owner,null,null,project,0).path("profiles").isEmpty());
+    }
+
+    @Test void conflictRequiresTwoLiveAccountsInOneTopic() {
+        String a="A says the meeting starts at eight", b="B says the meeting starts at nine";
+        UUID first=saved(run("save",source(say(a),a).put("statement",a)));
+        UUID second=saved(run("save",source(say(b),b).put("statement",b)));
+        jdbc.update("""
+            INSERT INTO memory_topic_member(owner_id,item_id,revision,topic,cues,prominence,topic_id,related)
+            VALUES(?,?,1,'Meeting','',0,?,jsonb_build_array(jsonb_build_object('item',?::uuid,'revision',1,'conflict',true))),
+                  (?,?,1,'Meeting','',0,?,'[]')
+            """,owner,first,first,second,owner,second,first);
+        var args=json.createObjectNode().put("topicId",first.toString());
+        var facts=run("list",args).path("revisions");
+        assertEquals(2,facts.size());
+        for (var fact:facts) assertEquals(1,fact.path("conflictsWith").size());
+        say("Forget the first report"); // The last message is the instruction, excluded from future evidence.
+        assertEquals("SUCCEEDED",run("forget",item(first)).path("status").asString());
+        var surviving=run("list",args).path("revisions");
+        assertEquals(1,surviving.size());
+        assertFalse(surviving.get(0).has("conflictsWith"));
+    }
+
+    @Test void relatedPagesFollowLiveRevisionsAndEvidence() {
+        String first="We met at the garden", second="The garden is near the library";
+        UUID person=saved(run("save",source(say(first),first).put("statement",first)));
+        UUID garden=saved(run("save",source(say(second),second).put("statement",second)));
+        jdbc.update("""
+            INSERT INTO memory_topic_member(owner_id,item_id,revision,topic,cues,prominence,topic_id,related)
+            VALUES(?,?,1,'Meeting','',0,?,jsonb_build_array(jsonb_build_object('item',?::uuid,'revision',1))),
+                  (?,?,1,'Garden','',0,?,'[]')
+            """,owner,person,person,garden,owner,garden,garden);
+        var page=service.overview(owner,null,person,0);
+        assertEquals(2,page.path("topics").size());
+        for (var topic:page.path("topics")) assertEquals(1,topic.path("related").size());
+        assertEquals(1,page.path("revisions").size());
+        assertEquals(garden.toString(),page.path("revisions").get(0).path("relatedTopicIds").get(0).asString());
+        assertEquals(first,page.path("experiences").path(0).path("quote").asString());
+        assertTrue(service.overview(owner+"-other",null,person,0).path("experiences").isEmpty());
+        assertTrue(run("list",json.createObjectNode().put("topicId",UUID.randomUUID().toString())).path("revisions").isEmpty());
+        assertEquals("SUCCEEDED",run("forget",item(garden)).path("status").asString());
+        var remaining=service.overview(owner,null,garden,0);
+        assertEquals(1,remaining.path("topics").size());
+        assertTrue(remaining.path("topics").path(0).path("related").isEmpty());
+        assertTrue(remaining.path("experiences").isEmpty());
+    }
+
     @Test void historicalIndexingRequiresAnExplicitOwnerAndModelAndDoesNotRepeat() {
         String text="I host a weekly workshop";
         UUID id=saved(run("save",source(say(text),text).put("statement",text)));
@@ -154,6 +252,7 @@ class MemoryStoreTest {
         UUID id=saved(run("save",source(say(text),text).put("statement",text)));
         jdbc.update("update memory_job set completed_at=now() where item_id=?",id);
         jdbc.update("insert into memory_topic_member values (?,?,1,'Workshop','',0,now())",owner,id);
+        jdbc.update("update memory_topic_member set entities_reviewed=true where item_id=?",id);
         String poll="select memory_schedule_reviews(array[?]::text[])";
         assertEquals(0,jdbc.queryForObject(poll,Integer.class,owner));
         jdbc.update("insert into memory_topic_review values (?,?,'fixture','other',2,1,now())",owner,turn);
@@ -424,6 +523,56 @@ class MemoryStoreTest {
         assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM memory_operation WHERE operation_id=?",Integer.class,operation));
     }
 
+    @Test void migrateEntityArraysAndKeepUnknownDistinctFromEmpty() {
+        var data=(DriverManagerDataSource)context.getBean(DataSource.class);
+        String schema="mem_upgrade_"+UUID.randomUUID().toString().replace("-","");
+        var scoped=new DriverManagerDataSource(data.getUrl()+"?currentSchema="+schema,data.getUsername(),data.getPassword());
+        var legacy=new JdbcTemplate(scoped);
+        jdbc.execute("CREATE SCHEMA "+schema);
+        try {
+            Flyway.configure().dataSource(scoped).defaultSchema(schema).target("107").load().migrate();
+            var item=UUID.randomUUID();
+            var id=UUID.randomUUID();
+            legacy.update("INSERT INTO memory_item(id,owner_id,current_revision) VALUES(?,?,3)",item,owner);
+            legacy.update("""
+                    INSERT INTO memory_revision(item_id,revision,base_revision,state,statement,valid_from)
+                    SELECT ?,n,n-1,'PUBLISHED','多福是我家的狗',now() FROM generate_series(1,3) n
+                    """,item);
+            legacy.update("""
+                    INSERT INTO memory_topic_member(owner_id,item_id,revision,topic,cues,prominence,entities,episode_id)
+                    SELECT ?,?,n,'多福','',0,CASE n WHEN 1 THEN jsonb_build_array(
+                        jsonb_build_object('id',?::uuid,'label','多福','kind','pet','role','宠物','basis','direct'),
+                        jsonb_build_object('id',gen_random_uuid(),'label','本人','kind','owner','role','主人','basis','direct'))
+                        WHEN 2 THEN '[]'::jsonb END,? FROM generate_series(1,3) n
+                    """,owner,item,id,turn);
+            Flyway.configure().dataSource(scoped).defaultSchema(schema).load().migrate();
+            assertEquals(List.of(true,true,false),legacy.queryForList(
+                    "select entities_reviewed from memory_topic_member order by revision",Boolean.class));
+            assertEquals(2,legacy.queryForObject("select count(*) from memory_entity_ref",Integer.class));
+            assertEquals(id,legacy.queryForObject("""
+                    select entity_id from memory_entity_ref join memory_topic_member using(owner_id,item_id,revision)
+                    where mention=1 and revision=1 and kinds=ARRAY['pet'] and role='宠物' and basis='direct' and episode_id=?
+                    """,UUID.class,turn));
+            assertTrue(legacy.queryForObject("select entity_id=md5(owner_id||'/owner')::uuid from memory_entity_ref where mention=-1",Boolean.class));
+            assertEquals(0,legacy.queryForObject("""
+                    select count(*) from pg_constraint where conrelid='memory_entity_ref'::regclass and contype='f'
+                    """,Integer.class));
+            try (var upgraded=mapperContext(scoped)) {
+                var sql=new org.mybatis.spring.SqlSessionTemplate(upgraded.getBean(org.apache.ibatis.session.SqlSessionFactory.class));
+                var insert="com.linkmind.memory.dreaming.MemoryOrganizerMapper.insertMentions";
+                var rows="""
+                        [{"mention":1,"id":"%s","label":"多福","kinds":["dog"],"role":"宠物","basis":"direct"}]
+                        """.formatted(id);
+                assertEquals(0,sql.insert(insert,java.util.Map.of("owner","other","item",item,"revision",2,"entities",rows)));
+                assertEquals(0,sql.insert(insert,java.util.Map.of("owner",owner,"item",item,"revision",4,"entities",rows)));
+                assertEquals(1,sql.insert(insert,java.util.Map.of("owner",owner,"item",item,"revision",2,"entities",rows)));
+                assertEquals(0,legacy.queryForObject("select count(*) from memory_entity where owner_id='other'",Integer.class));
+            }
+        } finally {
+            jdbc.execute("DROP SCHEMA "+schema+" CASCADE");
+        }
+    }
+
     @Test void migrateLegacyMemoryWithEvidenceAndGrant() {
         var data=(DriverManagerDataSource)context.getBean(DataSource.class);
         String schema="mem_upgrade_"+UUID.randomUUID().toString().replace("-","");
@@ -635,8 +784,12 @@ class MemoryStoreTest {
 
             Flyway.configure().dataSource(scoped).defaultSchema(schema).load().migrate();
             assertEquals(0,legacy.queryForObject("SELECT count(*) FROM memory_identity_evidence",Integer.class));
+            assertEquals(List.of("memory_entity","memory_entity_ref"),legacy.queryForList("""
+                SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename LIKE 'memory_entity%' ORDER BY tablename
+                """,String.class));
             assertEquals(25,legacy.queryForObject("""
                 SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND left(tablename,7)='memory_'
+                  AND tablename NOT IN ('memory_entity','memory_entity_ref')
                 """,Integer.class));
             assertEquals(before,legacy.queryForList("SELECT source_id,ordinal,quote FROM memory_search_fragment WHERE owner_id=? ORDER BY source_id,ordinal",owner));
             assertTrue(legacy.queryForObject("SELECT conversation_memory_operation_current(?)",Boolean.class,oldRead));
@@ -958,6 +1111,8 @@ class MemoryStoreTest {
             tx.setRollbackOnly();
             jdbc.execute("SET LOCAL statement_timeout='20s'");
             jdbc.execute("CREATE TEMP TABLE mem_load(n integer, item uuid, src uuid, body text) ON COMMIT DROP");
+            UUID target=UUID.randomUUID();
+            jdbc.update("INSERT INTO memory_entity VALUES (?,?)",owner,target);
             int previous=0;
             for (int size:List.of(1_000,10_000,100_000)) {
                 jdbc.update("""
@@ -978,6 +1133,29 @@ class MemoryStoreTest {
                     INSERT INTO memory_evidence(item_id,revision,source_id,source_version,quote)
                     SELECT item,1,src,md5(body),body FROM mem_load WHERE n>?
                     """,previous);
+                // One profile with 60 independently supported notes, then unrelated profiles of the same name.
+                long writing=System.nanoTime();
+                jdbc.update("INSERT INTO memory_entity SELECT ?,item FROM mem_load WHERE n>greatest(60,?)",owner,previous);
+                jdbc.update("""
+                    INSERT INTO memory_entity_ref
+                    SELECT ?,item,1,1,CASE WHEN n<=60 THEN ? ELSE item END,'inventory',ARRAY['project'],'subject','note'
+                    FROM mem_load WHERE n>?
+                    """,owner,target,previous);
+                long writeMs=(System.nanoTime()-writing)/1_000_000;
+                // Autovacuum cannot see this uncommitted batch. Collect planner statistics in the isolated schema.
+                if (System.getenv("LINKMIND_MEMORY_TEST_SCHEMA")!=null)
+                    jdbc.execute("ANALYZE memory_entity_ref,memory_entity,memory_item,memory_revision,memory_evidence,memory_applicability,conversation_message");
+                var reads=new ArrayList<Long>();
+                for (int sample=0;sample<4;sample++) {
+                    long start=System.nanoTime();
+                    var detail=service.overview(owner,null,null,target,0);
+                    reads.add((System.nanoTime()-start)/1_000_000);
+                    assertEquals(60,detail.path("profiles").get(0).path("size").asInt());
+                    assertEquals(12,detail.path("revisions").size());
+                    assertEquals(50,detail.path("experiences").size());
+                }
+                System.out.printf("PROFILE_SCALE items=%d inserted=%d ref_write_ms=%d overview_ms=%s%n",
+                        size,size-previous,writeMs,reads);
                 previous=size;
                 boolean fallback="1".equals(System.getenv("LINKMIND_MEMORY_SCALE_FALLBACK"));
                 var query=json.createObjectNode().put("query",fallback ? "crocus" : "saffron").put("kind","revisions");
