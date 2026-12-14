@@ -38,6 +38,8 @@ export function envelope(a, contact, item) {
   const fields = content(item.msgType, item.content)
   return {thread, kind: group ? 'group' : 'direct', id, sender, outgoing,
     createdAt: new Date(time < 1e11 ? time * 1000 : time).toISOString(),
+    ...(group && item.referenceInfo ? {reference:item.referenceInfo.refMessageStatus===0
+      ? accountId(item.referenceInfo.refMessageId) : ''} : {}),
     ...(fields || {text: '[暂不支持的消息]', incomplete: true})}
 }
 

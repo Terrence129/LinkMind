@@ -2,7 +2,7 @@
 # Build on the target OS/CPU. The resulting dist folder is self-contained.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
-sdk=${DOUYIN_IM_SOURCE:-"$here/../../../reference/douyin-im"}
+sdk=${DOUYIN_IM_SOURCE:-"$here/../../../reference/channels/douyin-im"}
 revision=f6eee669c39094224e00c6b877e1964d9da4e393
 node=$(node -p 'process.execPath')
 node_license=${NODE_LICENSE:-"$(dirname "$node")/../LICENSE"}

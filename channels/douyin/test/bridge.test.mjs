@@ -105,12 +105,24 @@ test('cancelled verification reports failure without passing the challenge to th
   assert.ok(!JSON.stringify(await bridge.handle({op:'status'})).includes('private-challenge'))
 })
 
-function event(account,type,kind,raw=payload) {
+function event(account,type,kind,raw=payload,referenceInfo) {
   const push=inboundFromPush({cmd:500,conversationId:kind===1?'0:1:10001:20002':'70001',conversationType:kind,
     conversationShortId:'90001',content:raw,senderUid:'20002',serverMessageId:'1001',clientMessageId:'cc1',
-    createTime:'1797120000000',messageType:type,raw:{}})
+    createTime:'1797120000000',messageType:type,referenceInfo,raw:{}})
   return MessageEvent.fromInbound(push,account)
 }
+test('group reply carries only a live native reference and detects changes',async t=>{
+  const {account,client,bridge}=connected(t)
+  await bridge.handle({...who,op:'configure',revision:4,cursor:0})
+  const ref={refMessageId:'987',refMessageStatus:0,hint:'untrusted-hint'}
+  client.emit('message',event(account,7,2,JSON.stringify({text:'继续'}),ref))
+  const m=bridge.journal.next(0)
+  assert.equal(m.reference,'987')
+  assert.ok(!JSON.stringify(m).includes(ref.hint))
+  assert.equal(bridge.journal.changed(m.thread,m.id,m),false)
+  assert.equal(bridge.journal.changed(m.thread,m.id,{...m,reference:'988'}),true)
+})
+
 for (const type of [8,77]) for (const kind of [1,2]) {
   test('production SDK share '+type+' in '+(kind===1?'private':'group'),async t=>{
     const {account,client,bridge}=connected(t)
@@ -344,6 +356,36 @@ test('account, direct and group faces respect local remarks, room aliases and mi
   assert.equal(page.messages[0].text,'保留原文')
 })
 
+test('assistant avatar comes only from the verified login',async t=>{
+  const {bridge,account}=connected(t)
+  account.getProfile=async()=>({uid:who.account,avatarThumb:'own'})
+  const request={...who,op:'avatar',thread:'',author:''}
+  assert.deepEqual(await bridge.handle(request),{author:who.account,avatar:'own'})
+  await assert.rejects(bridge.handle({...request,identity:'2002'}))
+  account.getProfile=async()=>({uid:'2002',avatarThumb:'other'})
+  await assert.rejects(bridge.handle(request))
+})
+
+test('direct avatar uses the selected friend without exposing the profile',async t=>{
+  const {bridge,account}=connected(t)
+  const friend={threadId:'0:1:10001:3001',uid:'3001',conversationShortId:'802',avatar:'face',signature:'private'}
+  account.fl.set(friend.uid,friend)
+  const lookup={...who,op:'avatar',thread:friend.threadId,author:''}
+  assert.deepEqual(await bridge.handle(lookup),{author:'3001',avatar:'face'})
+  await assert.rejects(bridge.handle({...lookup,author:'3002'}))
+  friend.blocked=true
+  await assert.rejects(bridge.handle(lookup))
+})
+
+test('avatar is bound to the signed-in account and exact group member',async t=>{
+  const {bridge,group,request}=historyGroup(t,{})
+  group.getMemberList=async()=>new Map([['3001',{avatar:'portrait'}]])
+  const lookup={...request,op:'avatar',author:'3001'}
+  assert.deepEqual(await bridge.handle(lookup),{author:'3001',avatar:'portrait'})
+  await assert.rejects(bridge.handle({...lookup,author:'3002'}))
+  await assert.rejects(bridge.handle({...lookup,identity:'2002'}))
+})
+
 test('only display history resolves sparse member snapshots and rejects mismatched profiles',async t=>{
   const calls=[]
   const {bridge,group,request}=historyGroup(t,{
@@ -439,4 +481,22 @@ test('group history rejects a direct chat and omits recalled rows, pairing codes
   assert.deepEqual(page.messages.map(m=>m.id),['43'])
   assert.equal(page.messages[0].share.id,'7391234567890123456')
   assert.ok(!JSON.stringify(page).includes('not-for-model'))
+})
+
+test('a profile follows the bound direct contact and keeps private display metadata local',async t=>{
+  const {bridge,account}=connected(t)
+  const friend={threadId:'0:1:10001:3001',uid:'3001',conversationShortId:'802',secUid:'bound',
+    signature:'photography',nickname:'old',remark:'private',avatar:'private-url'}
+  account.fl.set(friend.uid,friend)
+  const request={...who,op:'profile',thread:friend.threadId}
+  assert.equal((await bridge.handle(request)).coverage,'cached friend directory')
+  friend.getProfile=async()=>({uid:'3001',secUid:'bound',nickname:'Alex',avatarThumb:'private-url'})
+  const profile=await bridge.handle(request)
+  assert.equal(profile.nickname,'Alex')
+  assert.equal(profile.signature,'photography')
+  assert.ok(!JSON.stringify(profile).includes('private'))
+  friend.getProfile=async()=>({uid:'3002',secUid:'bound',nickname:'mismatch'})
+  await assert.rejects(bridge.handle(request),/Contact changed/)
+  friend.blocked=true
+  await assert.rejects(bridge.handle(request),/Unavailable/)
 })

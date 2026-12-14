@@ -71,13 +71,14 @@ export class Bridge {
       if (!c || !eligible(c) || (event.chatType === 'group') !== Boolean(c.groupId)) return
       const m = envelope(a, c, {msgId:event.serverMessageId, threadId:event.threadId,
         senderUid:event.senderUid, content:event.rawContent, status:event.status,
-        createTime:event.createTime, msgType:event.messageType})
+        createTime:event.createTime, msgType:event.messageType, referenceInfo:event.referenceInfo})
       if (!m || m.incomplete) { this.gap = true; return }
       if (m.outgoing) return
       this.lastReceived = new Date().toISOString()
       this.journal.remember(m,event.clientMessageId)
       this.journal.append(this.revision, {op:'message', ...m, title:label(c),
-        mentioned:!m.share && event.isMentionMe === true})
+        mentioned:!m.share && event.isMentionMe === true,
+        mentionsOthers:event.mentions?.some(person=>person.uid!==a.uid && person.uid!==a.imUid) ?? false})
     })
     for (const type of ['notice.message.recall','notice.message.delete']) {
       client.on(type, event => this.invalidate(event.conversationId, event.serverMessageId))
@@ -202,7 +203,7 @@ export class Bridge {
     const original = this.contact(s.thread)
     if (!original) return false
     return this.snapshot(original).some(m => !m.outgoing && !m.incomplete && m.id===s.id &&
-      m.sender===s.sender && m.text===s.text)
+      m.sender===s.sender && m.text===s.text && !this.journal.changed(m.thread,m.id,m))
   }
 
   async handle(r) {
@@ -231,6 +232,44 @@ export class Bridge {
             incoming:rows.filter(m=>!m.outgoing && !m.incomplete).map(m=>m.id)}
         })
         return {self:this.profiles.self(),peers,status:d.status(peers.length),group:d.groups.complete,direct:d.friends.complete}
+      }
+      case 'avatar':
+      case 'profile': {
+        if (r.op === 'avatar' && r.thread === '' && !r.author) {
+          const account = this.account
+          const profile = account.profile || await account.getProfile()
+          if (!this.ready() || account !== this.account || this.uid !== r.account || this.imUid !== r.identity ||
+              (profile?.uid && profile.uid !== this.uid)) throw Error('Account changed')
+          return {author:this.uid,avatar:profile?.avatarThumb}
+        }
+        const c = this.contact(r.thread)
+        if (r.op === 'avatar' && c?.groupId) {
+          const uid = accountId(r.author)
+          if (!uid || !eligible(c)) throw Error('Unavailable member')
+          const members = c.getMemberList ? await c.getMemberList() : c.memberList
+          const member = members?.get(uid)
+          if (!member || (member.uid && member.uid !== uid)) throw Error('Unavailable member')
+          let avatar = member.avatar
+          if (!avatar && member.secUid) {
+            const profiles = await this.account.im.resolveUsers([member.secUid])
+            avatar = profiles.find(p=>p.uid===uid && p.secUid===member.secUid)?.avatarThumb
+          }
+          if (!this.ready() || c !== this.contact(r.thread) || !eligible(c)) throw Error('Group changed')
+          return {author:uid,avatar}
+        }
+        if (r.op === 'avatar' && r.author) throw Error('Unexpected member')
+        if (!c || c.groupId || !accountId(c.uid) || c.blocked || c.uid === this.uid || c.uid === this.imUid)
+          throw Error('Unavailable contact')
+        const uid = c.uid
+        const secUid = c.secUid
+        const profile = secUid && c.getProfile ? await c.getProfile() : null
+        if (!this.ready() || c !== this.contact(r.thread) || c.uid !== uid || c.blocked ||
+            (profile && (profile.uid !== uid || profile.secUid !== secUid || profile.blocked)))
+          throw Error('Contact changed')
+        if (r.op === 'avatar') return {author:uid,avatar:profile?.avatarThumb || c.avatar}
+        // A contact signature comes from the local friend directory, not from getProfile.
+        return {author:uid, nickname:profile?.nickname || c.nickname, signature:c.signature,
+          coverage:profile ? 'profile name, cached signature' : 'cached friend directory'}
       }
       case 'history':
       case 'messages': {

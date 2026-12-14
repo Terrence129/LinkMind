@@ -26,7 +26,7 @@ export function createClient(options) {
         return {statusCode:0,clientMessageId:id,requestClientId:id,echoedClientId:id,serverMessageId}
       }}
   }
-  const friend=contact({threadId:'0:1:10001:20002',uid:'20002',conversationShortId:'213',nickname:'本人',avatar:'https://image.invalid/friend'})
+  const friend=contact({threadId:'0:1:10001:20002',uid:'20002',conversationShortId:'213',nickname:'本人',signature:'城市摄影',avatar:'https://image.invalid/friend'})
   const group=contact({memberList:new Map([['30003',{nickname:'小林',avatar:'https://image.invalid/member'}]]),threadId:'70001',groupId:'70001',conversationShortId:'70001',name:'聚餐群',isParticipant:true})
   const roster=async (map,id,contact)=>{
     if (existsSync('../directory-down')) throw Error('temporary directory failure')
@@ -81,7 +81,7 @@ export function createClient(options) {
     const c=item.group ? group : friend
     const senderUid=item.own ? a.imUid : item.sender || '20002'
     const type=item.type ?? 7
-    const row={msgId:item.id,threadId:c.threadId,senderUid,content:item.body,
+    const row={msgId:item.id,threadId:c.threadId,senderUid,content:item.body,referenceInfo:item.referenceInfo,
       createTime:Date.now(),status:0,msgType:type,clientMessageId:randomUUID()}
     if (item.remove) {
       c.rows.forEach(x=>{if (x.msgId===item.remove) x.deleted=true})
@@ -89,7 +89,7 @@ export function createClient(options) {
     } else {
       c.rows.push(row)
       const e={account:a,friend,group,threadId:c.threadId,chatType:item.group?'group':'private',
-        isMentionMe:!!item.mention,senderUid,rawContent:row.content,messageType:type,
+        referenceInfo:item.referenceInfo, isMentionMe:!!item.mention,senderUid,rawContent:row.content,messageType:type,
         serverMessageId:item.id,createTime:String(row.createTime),status:0}
       client.emit('message',e)
       if (item.duplicate) client.emit('message',e)

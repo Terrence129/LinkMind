@@ -7,7 +7,7 @@
 从仓库根目录运行。构建机使用 Python 3.12、Rust 1.93.1、CMake、Xcode 命令行工具和 JDK 21。准备上游 Git 对象和已签名的 4.7.1 Apple Silicon 应用包。可直接把构建材料放在本地目录，不需要运行或登录该应用。
 
 ```sh
-python3 channels/wechat/build.py --repo ../reference/agent-wechat --media /Applications/AgentWechat.app
+python3 channels/wechat/build.py --repo ../reference/channels/agent-wechat --media /Applications/AgentWechat.app
 (cd backend && JAVA_HOME=$(/usr/libexec/java_home -v 21) ./mvnw package)
 python3 channels/wechat/verify.py
 (cd frontend && npm run build)

@@ -75,7 +75,7 @@ def build(args, work):
 
 if __name__ == "__main__":
     parser=argparse.ArgumentParser()
-    parser.add_argument("--repo",type=Path,default=HERE.parents[2]/"reference/agent-wechat")
+    parser.add_argument("--repo",type=Path,default=HERE.parents[2]/"reference/channels/agent-wechat")
     parser.add_argument("--media",type=Path,default=Path("/Applications/AgentWechat.app"))
     parser.add_argument("--check",action="store_true",help="only verify source and apply patches")
     (HERE/"target").mkdir(exist_ok=True)
