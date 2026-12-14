@@ -18,7 +18,7 @@
 | 主题 | 文档 | 核对重点 |
 | --- | --- | --- |
 | Agent | [执行与恢复](agent/README.md) · [Dots 能力与技术调研](agent/dots.md) | 模型如何选工具，持续事项怎样唤醒、暂停与交付 |
-| 记忆 | [记忆设计](memory/README.md) · [纠正与遗忘](memory/README.md#6-怎样忘记删源和撤回授权) | 谁说了什么，谁可以看到，如何更新和撤回 |
+| 记忆 | [记忆设计](memory/README.md) · [表结构](memory/schema.md) · [验收与缺口](memory/acceptance.md) | 谁说了什么，谁可以看到，如何更新和撤回 |
 | 本机与账号 | [本机骨架记录](local/README.md) · [账号与迁移](local/account-system.md) | 注册、密码恢复、身份边界与旧数据归属 |
 | 前端 | [Web 设计与验收](frontend/README.md) | 工作区、设置、记忆提示和活动体验 |
 | 后端 | [架构](backend-architecture.md) · [源码走读](backend-walkthrough/README.md) | 模块职责、事务、数据库与模型协议 |

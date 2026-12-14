@@ -2,9 +2,17 @@
 
 > “你为什么会想到老陈？又为什么说还不能确定那是他的账号？”
 
-[记忆首页](README.md) · [探索设计](exploration.md) · [身份设计](identity.md) · [开源对照](#开源实现能借什么) · [渠道核查](#渠道源码能证明什么)
+[记忆首页](README.md) · [探索设计](exploration.md) · [身份设计](identity.md) · [开源对照](#开源实现能借什么) · [渠道核查](#渠道源码能证明什么) · [全模块验收](acceptance.md)
 
 **核查于 2026-12-14。** 下列研究帮助选择可被反例推翻的设计假设。论文、模拟社会、产品说明、开源代码和本项目测试各自能支持的结论不同。这里没有对真人与模型进行同场实验，也没有引入新依赖。
+
+**怎样核对借鉴结果。** 研究用来提出可检验的问题。工作流、身份与分类、渠道观察分别见[整理实现](organization.md)、[档案迁移](entities.md#迁移与兼容)和[接入范围](exploration.md#完成度与证据)。来源公开了某种方法，不代表 LinkMind 已达到同等质量。
+
+## 只知道一点，怎样开始建档
+
+[Claude Cookbook Dreaming](https://platform.claude.com/cookbook/managed-agents-cma-dreaming-with-a-dynamic-workflow)展示从会话增量更新已有笔记、整理关联资料的工作流。它没有规定每位群成员一份档案。[Graphiti 提取](https://github.com/getzep/graphiti/blob/d34b01a4c3931ee320ced9ac72756075f970d3d1/graphiti_core/prompts/extract_nodes.py#L121-L142)区分说话人和内容中出现的对象，允许用关系指代没有正式姓名的对象。[去重](https://github.com/getzep/graphiti/blob/d34b01a4c3931ee320ced9ac72756075f970d3d1/graphiti_core/prompts/dedupe_nodes.py#L69-L96)要求判断现实中是否为同一对象。
+
+LinkMind 借鉴增量更新和逐个对象核对。平台提供说话人，不让模型从文本猜账号。选择哪些经历值得保留之后再整理其中的重要对象。检验这个选择的反例包括同名者、临时角色、两个认领者、只有寒暄的第二账号和撤回原话，见[渐进建档](entities.md#先认识再慢慢补全)。
 
 ## 先看真人在哪些地方容易出错
 
@@ -43,14 +51,40 @@
 | [Mastodon 验链源码](https://github.com/mastodon/mastodon/blob/12b199bb398f26998ee8938cbca18878294ac9ae/app/services/verify_link_service.rb)及[产品说明](https://docs.joinmastodon.org/user/profile/) | 核对外部网页是否链接回对应资料页，处理 rel=me 等情形 | 借鉴可复核的相互指向。回链只证明链接关系。微信、抖音是否有等价证据必须实测，不假定两者支持该协议 |
 | [Graphiti 关系维护](https://github.com/getzep/graphiti/blob/d34b01a4c3931ee320ced9ac72756075f970d3d1/graphiti_core/utils/maintenance/edge_operations.py) | 关系可携带来源事件，处理时间上的失效 | 复用 PostgreSQL 的来源与版本。区分“去年任职，今年离职”和“当初就认错了”。无需为了这项能力再部署图数据库 |
 
-**产品交互对照。** [Apple 通讯录的关联卡片](https://support.apple.com/en-ie/guide/contacts/adrb33f38d93/mac)提供跨账号联合查看的参照。建议在本人问“为什么认为是他”时展示对应称呼、出处、最近核实时间和纠正入口。日常聊天里直接说“这是另一位”也应生效。自动核实无需经过设置页。
+**产品交互对照。** [Apple 通讯录的关联卡片](https://support.apple.com/en-mide/guide/contacts/adrb33f38d93/mac)提供跨账号联合查看的参照。建议在本人问“为什么认为是他”时展示对应称呼、出处、最近核实时间和纠正入口。日常聊天里直接说“这是另一位”也应生效。自动核实无需经过设置页。
 
 ## 渠道源码能证明什么
 
 | 优先验证 | 已读的固定版本证据 | 实号实验及失败后的处理 |
 | --- | --- | --- |
 | 微信联系人与朋友圈 | agent-wechat 95a1232e [资料类型](https://github.com/thisnick/agent-wechat/blob/95a1232ed4e0a531cbe1a45596921816dfe2ba66/packages/shared/src/native.generated.ts#L2606-L2620)有可空签名。[客户端](https://github.com/thisnick/agent-wechat/blob/95a1232ed4e0a531cbe1a45596921816dfe2ba66/packages/shared/src/native-social.ts#L58-L84)有动态流、个人相册、单条刷新和媒体读取，涉及本地缓存 | 用[内置 wx](../channel/wechat-client.md)验证相同版本能否读取。对比朋友可见、部分可见、删除后强制刷新、空签名与旧缓存。核对读取是否留痕、原生缓存能否按授权清理。只有缓存时不称为最新。未获保存许可且不能避免落盘时，停用该读取 |
-| 抖音个人资料与作品归属 | [构建](../../channels/douyin/build.sh)固定 douyin-im f6eee669。[用户目录](https://github.com/zhinjs/douyin-im/blob/f6eee669c39094224e00c6b877e1964d9da4e393/src/services/im/user-directory.ts#L181-L211)核对 secUid，[映射](https://github.com/zhinjs/douyin-im/blob/f6eee669c39094224e00c6b877e1964d9da4e393/src/services/im/user-directory.ts#L263-L282)包含昵称、头像及部分关系字段。[好友对象](https://github.com/zhinjs/douyin-im/blob/f6eee669c39094224e00c6b877e1964d9da4e393/src/sdk/contacts/friend.ts#L52)另有签名字段。当前桥接按目录缓存处理，没有据此推断完整主页和作品流 | 先验证原生分享中作者 ID 与主页稳定 ID 的可核对关系。分开测私密作品、已删除、分享者与作者不同、是否有完整媒体及访客记录。没有可靠映射时保留作品来源，不把分享者当作者 |
+| 抖音个人资料与作品归属 | [构建](../../channels/douyin/build.sh)固定 douyin-im f6eee669。[用户目录](https://github.com/zhinjs/douyin-im/blob/f6eee669c39094224e00c6b877e1964d9da4e393/src/services/im/user-directory.ts#L181-L211)核对 secUid，[映射](https://github.com/zhinjs/douyin-im/blob/f6eee669c39094224e00c6b877e1964d9da4e393/src/services/im/user-directory.ts#L263-L279)包含昵称、头像及部分关系字段。[好友对象](https://github.com/zhinjs/douyin-im/blob/f6eee669c39094224e00c6b877e1964d9da4e393/src/sdk/contacts/friend.ts#L52)另有签名字段。当前桥接按目录缓存处理，没有据此推断完整主页和作品流 | 先验证原生分享中作者 ID 与主页稳定 ID 的可核对关系。分开测私密作品、已删除、分享者与作者不同、是否有完整媒体及访客记录。没有可靠映射时保留作品来源，不把分享者当作者 |
 | 两端连起来 | 目前没有证据表明两个渠道天然共用一个人物标识 | 用两名同名联系人和一个共用号，先盲测可得材料，再由参与者揭示正确答案。记录哪些账号只能得到单向自述、哪些能独立核实。无法取得时保留候选，用户不承担补录任务 |
 
 优先跑最后一行的跨平台小样本，找出真实渠道究竟能提供什么证据，再决定需要补哪些读取能力。若双向可核实资料极少，先提高自然介绍和有出处的接续覆盖，单独报告自动确认的覆盖率。不得为了提升数字用同名、相同头像或共现次数代替身份依据。
+
+## 直接对标三款产品
+
+| 对标对象 | 官方说明中用户能观察到的行为 | LinkMind 必须答好的问题 |
+| --- | --- | --- |
+| [ChatGPT Memory](https://help.openai.com/en/articles/8590148-memory-in-chatgpt) · [Dreaming](https://openai.com/index/chatgpt-memory-dreaming/) | 从多次自然交流综合偏好、项目和约束。改进版提供可纠正的记忆摘要，部分回答可查看来源。摘要和来源都可能只展示一部分。 | 我没有提醒“按我的习惯”，这次给出的方案为什么依然适合我？我改口后会怎样？ |
+| [Claude 记忆与历史搜索](https://support.claude.com/en/articles/11817273-use-claude-s-chat-search-and-memory-to-build-on-previous-context) | 聊天中按主题记录，新会话可以接上变更。可自动找相关记忆，也可搜索过去的聊天。后台复查会关联笔记、合并重复、把旧内容移入历史。自动查找和复查受套餐、场景与开放进度限制。 | 我换个会话问“现在怎么定的”和“当初为什么这么定”，能分别拿到当前结果和当时依据吗？ |
+| [OpenAI Dots](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot) · [Dot 自有记忆](https://help.openai.com/en/articles/8590148-memory-in-chatgpt) | Dot 能从 ChatGPT 记忆起步，继续积累自己的记忆。可以主动查看已连接应用、推进工作，在 Activity 展示进展并请用户做决定。每个任务有独立对话。 | 我离开以后发生了什么？哪些已处理、哪些需要我决定？秘书凭什么知道、凭什么代我做？ |
+
+公开说明只用于对照用户体验。三家内部如何组装请求、何时调度和实际延迟均需另行取证。
+
+| 参考对象 | 公开资料能确认什么 |
+| --- | --- |
+| [Claude 聊天产品](https://support.claude.com/en/articles/11817273-use-claude-s-chat-search-and-memory-to-build-on-previous-context) | 有跨对话摘要、项目记忆和历史搜索。无法据此确定底层文件格式或数据库。 |
+| [Claude API Memory Tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool) | 模型按目录和文件操作，应用自行决定如何持久化。 |
+| [Managed Agents Memory Store](https://platform.claude.com/docs/en/managed-agents/memory) | 托管文本以目录形式挂载给 Agent，每次变更保留不可变版本。[整理示例](organization.md#实现与-cookbook-对照) 借此组织 Markdown 笔记与索引。 |
+
+## 还有哪些公开案例
+
+| 案例 | 已公开的行为 | 值得借鉴和需要另验的地方 |
+| --- | --- | --- |
+| [Hindsight Pages](https://hindsight.ai/oss/1.2/developer/pages) 与[观察依据](https://hindsight.ai/oss/blog/2026/02/27/version-0-4-13-0-4-14) | 将整理后的记忆组织成持续更新的页面，可映射为 Markdown 文件。召回观察时可附上支撑它的事实。 | 最接近“事实可核验，主题易阅读”。对方维护后台页面，我们先比较按需生成的成本和准确性。不能据此认定跨读者撤权已经解决。 |
+| [Microsoft Dynamics 365 Relationship Intelligence](https://learn.microsoft.com/en-us/dynamics365/sales/insights-from-m365) | 根据邮件和活动分析业务关系，帮助寻找可以引荐某位联系人的同事。 | 验收“谁有过接触、谁可能牵线”。与对方有往来不保证愿意引荐，更不代表私交或允许代发。 |
+| [Microsoft 365 Copilot](https://support.microsoft.com/en-us/microsoft-365-copilot/catch-up-on-work-quickly-using-microsoft-365-copilot-chat) | 能围绕某位同事的消息、错过的会议和未读邮件生成回顾。 | 验收跨来源接续时能解释事情的变化。按需回顾能力本身不能证明后台完整补收或长期保存。 |
+
+以上只比较公开文档可核对的能力。没有对这些产品做同题实测，也没有证据表明它们都采用 PostgreSQL 或相同的内部架构。
