@@ -5,7 +5,7 @@ import {ApiError, errorMessage, post} from './api';
 import {Icon} from './WorkspaceControls';
 import './assistant.css';
 
-type Profile = {revision: number; displayName: string; avatar: string; style: string; instructions: string; introduced: boolean};
+type Profile = {deleted: boolean; revision: number; displayName: string; avatar: string; style: string; instructions: string; introduced: boolean};
 const path = '/assistant/profile';
 
 export function useAssistantProfile() {
@@ -70,6 +70,21 @@ export function AssistantSettings({assistant}: {assistant: AssistantState}) {
         finally { setBusy(false); }
     }
 
+    async function clear(action: 'reset' | 'delete') {
+        if (!profile || busy) return;
+        const title = action === 'reset' ? '重置私人助手' : '删除私人助手';
+        if (!window.confirm(title + '？\n\n普通聊天也会失去全部共享长期记忆，包括偏好、人物档案、账号关联和分享授权。助手设置与当前助手会话将被清除，无法撤销。\n\n普通聊天原文、外部文件及渠道连接保留。已授权的渠道仍可接收新消息。')) return;
+        setBusy(true);
+        setMessage('');
+        setFailed('');
+        try {
+            await post(path + '/' + action, {revision: profile.revision, confirmation: 'CLEAR_SHARED_MEMORY'});
+            window.location.replace(location.pathname);
+        } catch (failure) {
+            setFailed(errorMessage(failure));
+        } finally { setBusy(false); }
+    }
+
     async function submit() {
         if (!draft || busy) return;
         setBusy(true);
@@ -113,8 +128,12 @@ export function AssistantSettings({assistant}: {assistant: AssistantState}) {
             {failed && <span role="alert" className="settings-error">{failed}</span>}
             <button className="settings-button" type="button" disabled={busy}
                 onClick={() => {setFailed(''); setMessage(''); setDraft(undefined); refresh();}}>重新载入</button>
-            <button className="settings-button ink" disabled={!draft || busy}>保存</button>
+            <button className="settings-button ink" disabled={!draft || busy}>{profile?.deleted ? '保存并重新创建' : '保存'}</button>
         </div>
+        {!profile?.deleted && <div className="settings-actions">
+            <button type="button" className="settings-button" disabled={busy} onClick={() => void clear('reset')}>重置私人助手</button>
+            <button type="button" className="settings-button" disabled={busy} onClick={() => void clear('delete')}>删除私人助手</button>
+        </div>}
     </form>;
 }
 

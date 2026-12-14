@@ -178,12 +178,13 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
         const {signal} = controller;
         setConversationError('');
         const failed = (failure: unknown) => { if (!signal.aborted) setConversationError(errorMessage(failure)); };
-        if (!main) post<Conversation>('/conversations/main', undefined, signal)
+        if (assistant.profile?.deleted) setMain(null);
+        else if (assistant.profile && !main) post<Conversation>('/conversations/main', undefined, signal)
             .then(item => { if (!signal.aborted) setMain(item); }).catch(failed);
         api<Conversation[]>('/conversations', {signal})
             .then(items => { if (!signal.aborted) setConversations(items.filter(item => item.entry === 'CHAT')); }).catch(failed);
         return () => controller.abort();
-    }, [revision]);
+    }, [revision, assistant.profile?.deleted]);
 
     function navigate(id: string, message?: string | null, writing = false) {
         const url = new URL(location.href);
@@ -443,7 +444,10 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                     if (modelError) reloadModels();
                 }}>重试</button>
             </div>}
-            {!current && chatting && !conversationError && !modelError && <div className="workspace-loading" role="status">正在打开工作区…</div>}
+            {!current && chatting && !conversationError && !modelError && <div className="workspace-loading" role="status">
+                {assistant.profile?.deleted ? <>{sidebarButton}<button className="settings-button" onClick={() => setSettingsSection('assistant')}>重新创建私人助手</button></>
+                    : assistant.error ? <button onClick={assistant.refresh}>助手设置读取失败，重试</button> : '正在打开工作区…'}
+            </div>}
             {current && <PollingEnabled value={chatting}><div className="workspace-chat" hidden={!chatting}>
                 <Chat key={current} composerPreferences={composerPreferences} assistant={assistant} releaseIntro={chatting && !mobileSidebar ? releases.intro : null}
                     releasePrompt={main?.id === current ? releasePrompt : undefined} clearPrompt={() => setReleasePrompt(undefined)} conversationId={current} owner={owner} models={models}
