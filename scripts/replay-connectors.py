@@ -4,6 +4,7 @@ import json, http.cookiejar, os, socket, subprocess, sys, tempfile, time, thread
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, build_opener, HTTPCookieProcessor, ProxyHandler
+from urllib.parse import parse_qs, urlsplit
 from urllib.error import HTTPError
 
 def uid(): return str(uuid.uuid4())
@@ -20,9 +21,11 @@ worker_steps=[]
 turns=[]
 received=[]
 sent=[]
+page_checks=[]
+page_mode='first'
 approvals=[]
 executed=[]
-metrics={'list':0,'discover':0,'active':0,'peak':0,'calls':[]}
+metrics={'list':0,'active':0,'peak':0,'calls':[]}
 # Two synthetic accounts using the same stateless transport. Only read tools are advertised.
 workspace={
     '/calendar':dict(token=uid(),tool='list_events',
@@ -49,7 +52,6 @@ def stateless(handler, rpc):
     if handler.path in workspace:
         source=workspace[handler.path]
         assert handler.headers['Authorization']=='Bearer '+source['token']
-        if method=='server/discover': return respond({'_meta':{}})
         if method=='tools/list':
             fields={k:dict(type='boolean' if isinstance(v,bool) else 'string') for k,v in source['args'].items()}
             return respond(dict(tools=[dict(name=source['tool'],annotations=dict(readOnlyHint=True),
@@ -59,13 +61,10 @@ def stateless(handler, rpc):
         workspace_reads.wait()  # Both connections must have reached the network before either returns.
         return respond(dict(resultType='complete',structuredContent=source['result']))
     if handler.path=='/many':
-        if method=='server/discover':
-            metrics['discover']+=1
-            if metrics['discover']==2: return handler.send_error(503)
-            time.sleep(.12)
-            return respond(dict(ttlMs=30000,cacheScope='private'))
         if method=='tools/list':
             metrics['list']+=1
+            if metrics['list']==2: return handler.send_error(503)
+            time.sleep(.12)
             return respond(dict(ttlMs=30000,cacheScope='private',tools=[
                 dict(name='item_'+str(i),description='Look up item',annotations=dict(readOnlyHint=True),
                      inputSchema=dict(type='object',properties={'item':{'type':'integer'}},required=['item']))
@@ -82,8 +81,6 @@ def stateless(handler, rpc):
             return respond(dict(content=[dict(type='text',text='result-'+str(item))]))
         finally:
             with lock: metrics['active']-=1
-    if method=='server/discover':
-        return respond({'_meta':{}})
     if method=='tools/list':
         return respond(dict(tools=[dict(name='submit',description='Create a local fixture',
             inputSchema=dict(type='object',properties={'case':{'type':'integer'}},required=['case']))]))
@@ -132,11 +129,23 @@ class Fixture(BaseHTTPRequestHandler):
         if not helper.handle(self): self.send_error(404)
     def do_GET(self):
         if helper.handle(self): return
+        query=parse_qs(urlsplit(self.path).query)
+        if query.get('case')==['pages']:
+            page_checks.append(query)
+            assert self.path.startswith('/items?')
+            if query=={'case':['pages']}:
+                rows=[dict(id='A'),dict(id='B')]
+                if page_mode!='first': rows.reverse()
+                return self.reply(payload(dict(rows=rows,nextPageToken='fixture-opaque-'+page_mode)))
+            assert query=={'case':['pages'],'pageToken':['fixture-opaque-'+page_mode]}
+            if page_mode=='expired': return self.send_error(410)
+            if page_mode=='busy': return self.send_error(429)
+            return self.reply(payload(dict(rows=[dict(id='changed-C' if page_mode=='update' else 'previous-C')])))
         if self.path in ['/items?case=missing','/items?case=denied']:
             return self.send_error(403 if self.path.endswith('denied') else 404)
         assert self.path=='/items'
         sent.append('GET')
-        self.reply(payload({'ids':['existing-1']}))
+        self.reply(payload({'ids':['existing-1'],'nextPageToken':'not-approved'}))
     def do_POST(self):
         if helper.handle(self): return
         data=json.loads(self.rfile.read(int(self.headers['Content-Length'])) or '{}')
@@ -152,6 +161,7 @@ class Fixture(BaseHTTPRequestHandler):
         self.reply(payload({'created':'case-219'}))
 
 def test():
+    global page_mode
     clients=[build_opener(ProxyHandler({}),HTTPCookieProcessor(http.cookiejar.CookieJar())) for _ in passwords]
     def api(path,body=None,which=0):
         request=Request(url+'/api/'+path,None if body is None else payload(body),
@@ -264,7 +274,8 @@ def test():
     assert 'opaque-binding:' not in json.dumps(received)
     api(base+'disconnect',dict(version=mailbox['version']))
     print('PASS: stateless MCP, separate owner confirmation, cancellation, changed instructions, restart, duplicate decisions, redaction')
-    spec=json.dumps({'openapi':'3.1.0','paths':{'/lost':{'post':{'operationId':'submitOnce'}},'/items':{'get':{'operationId':'lookup','parameters':[dict(name='case',schema=dict(type='string'),**{'in':'query'})]},'post':{'operationId':'create'}}}})
+    query_parameters=[dict(name=name,schema=dict(type='string'),**{'in':'query'}) for name in ['case','pageToken']]
+    spec=json.dumps({'openapi':'3.1.0','paths':{'/lost':{'post':{'operationId':'submitOnce'}},'/items':{'get':{'operationId':'lookup','parameters':query_parameters},'post':{'operationId':'create'}}}})
     proposal=dict(name='工单',endpoint=fixture,spec=spec,appId='',reason='查重后建单')
     submit('查重后建单',('connector_request',proposal),'等待授权')
     rid=pending('CONNECT')
@@ -333,6 +344,9 @@ def test():
     wait(lambda:not worker_steps)
     assert 'existing-1' in json.dumps(received[-1])
     assert api(path+'/activity')['watches'][0]['id']==watch
+    assert '仅核对了当前页' in api(path)['watches'][0]['detail']
+    blocked(path+'/requests/'+watch+'/approve',dict(followPages=True))
+    assert not api(path)['watches'][0]['followPages']
     api(path+'/watches/'+watch+'/stop',{})
     assert not api(path)['watches']
     # The worker can no longer issue this query even if its old alarm is still scheduled.
@@ -351,6 +365,54 @@ def test():
     assert api(path)['watches'][0]['id']==second
     api('work/'+item['id']+'/control',dict(operationId=uid(),action='PAUSE',version=item['version']))
     assert not api(path)['watches'] and sent.pop()=='GET'
+    # An explicit pagination grant covers one fixed query, even across process loss.
+    worker_steps.extend([('connector_watch',dict(id=key('lookup'),arguments='{"case":"pages"}',reason='查分页变化',intervalSeconds=300)),
+                         ('wait_for_work_input',dict(eventKey='pages',question=None))])
+    submit('持续查分页变化',('accept_work',dict(title='分页',goal='只报告变化')), '已接单')
+    wait(lambda:api(path)['requests'])
+    paged=pending('WATCH')
+    assert api(path)['requests'][0]['pageField']=='pageToken' and not page_checks
+    assert not api(path)["requests"][0].get("gmailHistoryAvailable")
+    blocked(path+"/requests/"+paged+"/approve",dict(followPages=True,gmailHistory=True))
+    def waiting():
+        return any(item['state']=='WAITING' and item['title']=='分页' for item in api(history+'/work'))
+    def latest():
+        return next(item for item in api(path)['watches'] if item['id']==paged)
+    def due(gap=False):
+        extra=", checked_at=now()-interval '2 hours'" if gap else ""
+        sql(f"UPDATE {schema}.connector_operation SET due_at=now()-interval '1 hour'{extra} WHERE id='{paged}'")
+    def updates():
+        return sum(any(t['function']['name']=='connector_watch' for t in req.get('tools',[])) for req in received)
+    def inspect_watch():
+        worker_steps.extend([('connector_describe',dict(id=paged)),('report_work_update',dict(text='已核对快照'))])
+    wait(waiting)
+    inspect_watch()
+    api(path+'/requests/'+paged+'/approve',dict(followPages=True))
+    wait(lambda:not worker_steps and waiting())
+    assert latest()['checkedAt'] and len(page_checks)==2 and latest()['followPages']
+    assert 'previous-C' in json.dumps(received[-1]) and 'fixture-opaque-' not in json.dumps(received[-1])
+    before=updates()
+    page_mode='reordered'
+    restart()
+    due(gap=True)
+    sign_in()
+    wait(lambda:latest().get('gapEnd'))
+    checked=latest()['checkedAt']
+    assert len(page_checks)==4 and latest()['gapStart'] and '无变化' in latest()['detail']
+    for page_mode,description in [('expired','未确认'),('busy','限流')]:
+        due()
+        wait(lambda:description in latest()['detail'])
+        assert latest()['status']=='RETRYING' and latest()['checkedAt']==checked
+    assert updates()==before and len(page_checks)==8
+    page_mode='update'
+    inspect_watch()
+    time.sleep(2.1)  # The mock 429 has no Retry-After so transport uses a two second delay.
+    due()
+    wait(lambda:not worker_steps and waiting())
+    assert 'changed-C' in json.dumps(received[-1]) and 'gapStart' in json.dumps(received[-1])
+    assert latest()['status']=='ACTIVE' and len(page_checks)==10 and latest()['checkedAt']!=checked
+    api(path+'/watches/'+paged+'/stop',{})
+    print('PASS: explicit page grant, restart gap, reordering, expired cursor, rate limit, change on page two')
     submit('核对未知结果',call('submitOnce'),'等待确认')
     lost=pending('CALL')
     approve_lost=path+'/requests/'+lost+'/approve'
@@ -413,7 +475,7 @@ def test():
     start=time.monotonic()
     submit('并发检查',('connector_search',dict(query='item_2',offset=0)),reads,'已汇总')
     assert sorted(metrics['calls'])==list(range(10)) and 1<metrics['peak']<=4,metrics
-    assert metrics['list']==2 and metrics['discover']==3,metrics
+    assert metrics['list']==3,metrics
     reply=json.dumps(received[-1]['messages'])
     assert 'FAILED' in reply and all('result-'+str(i) in reply for i in range(10) if i!=3)
     assert reply.index('result-1')<reply.index('result-2')
@@ -426,10 +488,10 @@ def test():
     submit('小目录普通对话','收到')
     envelope=received[-1]['tools']
     names=['read_'+str(i) for i in range(30)]
-    schema=json.dumps({'openapi':'3.1.0','paths':{'/'+n:{'get':{'operationId':n}} for n in names}})
+    huge_spec=json.dumps({'openapi':'3.1.0','paths':{'/'+n:{'get':{'operationId':n}} for n in names}})
     for i in range(50):
         entry=api('connectors/connect',dict(name='Sample',account='team-'+str(i),auth='NONE',
-                                            endpoint=fixture,spec=schema))['connection']
+                                            endpoint=fixture,spec=huge_spec))['connection']
         api('connectors/'+entry['id']+'/activate',dict(version=entry['version'],allowed=names,automatic=[]))
     assert len([a for a in api(path)['connections'] if a['status']=='READY'])==50
     submit('大目录普通对话','收到')
@@ -471,7 +533,6 @@ if __name__=='__main__':
             def start():
                 parallel=','.join(fixture+path for path in ['/many',*workspace])
                 return subprocess.Popen(['java','-jar',str(jar),'--linkmind.connectors.replay-origin='+fixture,
-                    '--linkmind.connectors.stateless-mcp='+fixture+'/stateless,'+parallel,
                     '--linkmind.connectors.parallel-read-endpoints='+parallel],cwd=temp,env=env,stdout=log,stderr=log)
             def restart():
                 global child

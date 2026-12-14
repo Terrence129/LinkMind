@@ -660,13 +660,22 @@ try {
         await page.locator('.composer input[type=file]').setInputFiles({name:'pixel.png',mimeType:'image/png',
             buffer:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=','base64')});
         const file=await read(await uploaded);
+        async function previewImage(scope) {
+            await page.locator(scope+' .image-trigger').click();
+            const dialog=page.getByRole('dialog',{name:'图片预览'});
+            await dialog.locator('img').evaluate(img=>img.decode());
+            assert.equal(await dialog.locator('a').getAttribute('download'),'pixel.png');
+            await page.keyboard.press('Escape');
+            await dialog.waitFor({state:'hidden'});
+        }
+        await previewImage('.composer .media-file');
         await plan(model,textReply(model,'收到'));
         const first=await send('');
         await completed(first.receipt.turnId);
         const imageCount=r=>r.input?.flatMap(i=>Array.isArray(i.content)?i.content:[]).filter(p=>p.type==='input_image' && p.image_url.startsWith('data:image/jpeg;base64,')).length;
         assert.equal(imageCount((await allRequests()).at(-1)),1);
         assert.equal((await read(await page.request.get(path)))[0].id,file.id);
-        await page.locator('.message.user .media-file img').waitFor();
+        await previewImage('.message.user .media-file');
         for (const [name,args] of [
             ['read_material',{id:file.id,offset:0}],
             ['run_python',{attachment:file.id,code:'import io\nfrom PIL import Image\nprint(len(data))\nimage=Image.open(io.BytesIO(data))'}],

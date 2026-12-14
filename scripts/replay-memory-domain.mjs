@@ -126,9 +126,8 @@ export async function verifyDomain({post,sourceCitations,chat,group,a,b,record,d
         const inDay=(from,until)=>Number.isFinite(Date.parse(from)) && Date.parse(from)<dayStart(day)+86400000
             && (!until||Date.parse(until)>dayStart(day));
         const requested=result.queries.some(q=>{
-            const period=q.args.targetPeriod;
-            if(!period?.from) return false;
-            return String(period.from).slice(0,10)===day && (!period.until||Date.parse(period.until)>dayStart(day));
+            const {asOf,until}=q.args;
+            return asOf?.slice(0,10)===day && (!until||Date.parse(until)>dayStart(day));
         });
         const revisions=result.reads.flatMap(t=>t.receipt.revisions??[]);
         const selected=revisions.some(r=>r.statement.includes(wanted)&&inDay(r.validFrom,r.validUntil));

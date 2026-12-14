@@ -7,7 +7,7 @@ export async function namedRecovery({models,page,openChat,send,plan,textReply,to
         const fact = '小卓在' + room + '练琴。';
         const call = (name,args) => toolsReply(model,[{id:randomUUID(),name,args:JSON.stringify(args)}]);
         await openChat(model);
-        await plan(model,call('memory_save',{statement:fact,quote:fact,subject:'other',subjectMention:'小卓',relationship:'independent'}));
+        await plan(model,call('memory_save',{statement:fact,quote:fact,subject:'other',subjectMention:'小卓'}));
         await plan(model,textReply(model,'已记录。'));
         const saved = await terminal((await send('记住这条资料。' + fact)).receipt.turnId);
         assert.equal(saved.tools[0].state,'SUCCEEDED');
@@ -16,7 +16,7 @@ export async function namedRecovery({models,page,openChat,send,plan,textReply,to
         const original = (await send('小卓自己在哪个琴房练琴？')).receipt.turnId;
         const resume = page.getByRole('button',{name:'恢复本轮',exact:true});
         await resume.waitFor();
-        await plan(model,call('memory_search',{query:'练琴',subject:'other',namedSubject:'小卓',kind:'revisions'}));
+        await plan(model,call('memory_search',{query:'练琴',namedSubject:'小卓'}));
         await plan(model,textReply(model,room));
         const accepted = page.waitForResponse(response => response.url().endsWith('/turns/' + original + '/resume'));
         await resume.click();

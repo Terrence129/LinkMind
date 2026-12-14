@@ -224,8 +224,16 @@ class Handler(BaseHTTPRequestHandler):
             if rule:
                 rules.remove(rule)
                 actions = rule["actions"]
+                if "sourceIncludes" in rule:
+                    # Resolve fixture labels from this exact page, including after a split or retry.
+                    wire = json.dumps(actions, ensure_ascii=False)
+                    for row in payload["sources"]:
+                        wire = wire.replace("@source:" + row["quote"], row["ref"])
+                    for row in payload["existingMemories"]:
+                        wire = wire.replace("@note:" + row["statement"], row["ref"])
+                    actions = json.loads(wire)
             elif messages and any(label in str(m.get("content", "")) for m in messages[:1] for label in
-                                  ("Update the owner's useful cross-conversation memories", "Organize these memory records")):
+                                  ("Learn useful cross-conversation facts", "Organize these memory records")):
                 # Background calls cannot consume a foreground fixture plan.
                 system = str(messages[0].get("content", ""))
                 value = '{"itemId":null,"topic":"Notes","cues":"","prominence":0}' if "Organize these memory records" in system else '{"proposals":[]}'

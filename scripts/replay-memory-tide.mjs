@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {readFile,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 
-const sample=new URL('../../reference/claude-cookbooks/managed_agents/example_data/memory_distill/transcripts/04-off-by-an-hour.txt',import.meta.url);
+const sample=new URL('../../reference/cookbooks/claude-cookbooks/managed_agents/example_data/memory_distill/transcripts/04-off-by-an-hour.txt',import.meta.url);
 
 export async function tideExcerpts() {
     const transcript=await readFile(sample,'utf8');

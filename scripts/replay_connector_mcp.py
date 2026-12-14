@@ -21,6 +21,7 @@ class Provider:
         self.code, self.refresh, self.access = (str(uuid4()) for _ in range(3))
         self.grants = []
         self.sessions = {}
+        self.probes = 0
         self.calls = []
         self.prompts = []
         self.key = None
@@ -98,6 +99,11 @@ class Provider:
     def mcp(self, h, request):
         assert h.headers['Authorization'] == 'Bearer ' + self.access and request['jsonrpc'] == '2.0'
         method = request['method']
+        if h.headers['MCP-Protocol-Version'] == '2026-07-28':
+            assert method == 'tools/list' and not h.headers['MCP-Session-Id']
+            self.probes += 1
+            h.send_error(400, 'Initialize first')
+            return
         if method == 'initialize':
             session = str(uuid4())
             self.sessions[session] = 'new'
@@ -231,7 +237,7 @@ def replay(api, provider):
     visible = json.dumps([provider.prompts,current,api('connectors'),api('connectors/activity')])
     for secret in [provider.code,provider.refresh,provider.access,query['state']]:
         assert secret not in visible
-    assert not provider.sessions
+    assert not provider.sessions and provider.probes == 1
     api(path+'disconnect',dict(version=row['version']))
     assert all(a['id']!=draft['id'] for a in api('connectors')['connections'])
     print('PASS: loopback DCR, PKCE, callback owner and replay isolation, refresh, MCP discovery, scoped SSE call, redaction, disconnect')

@@ -54,7 +54,7 @@ export async function verifySoundstage({post,chat,a,record,dir,model,results}) {
             const stored=setup[index-1].tools.find(t=>t.tool===(index===1?'memory_save':'memory_revise')&&t.state==='SUCCEEDED')?.receipt;
             const original=setup[0].tools.find(t=>t.tool==='memory_save'&&t.state==='SUCCEEDED')?.receipt;
             passed=Boolean(stored && stored.itemId===original?.itemId)&&answer.includes(wanted)&&!answer.includes(other)
-                &&queries.some(q=>q.args.targetPeriod?.from?.slice(0,10)===day)
+                &&queries.some(q=>q.args.asOf?.slice(0,10)===day)
                 &&revisions.some(r=>r.itemId===stored.itemId&&r.revision===stored.revision&&r.statement.includes(wanted)&&Date.parse(r.validFrom)<=instant&&(!r.validUntil||Date.parse(r.validUntil)>instant))
                 &&revisions.every(r=>r.itemId!==stored.itemId?r.statement.includes(other)===false:r.revision===stored.revision);
         }

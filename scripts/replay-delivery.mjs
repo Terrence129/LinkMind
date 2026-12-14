@@ -222,7 +222,7 @@ async function runtimeImport(page, model, tag) {
     const marker = '交付记录-' + tag;
     const receipt = model.provider === 'OpenAI' ? 'function_call_output' : '"role": "tool"';
     await match(model, [marker], tool(model, 'memory_import', {sourceId: null}),
-        [receipt, 'Update the owner', 'Independently check']);
+        [receipt, 'Learn useful cross-conversation facts', 'Independently check']);
     const analysis = '导入正在处理。尚需确定负责人。';
     await match(model, [marker, receipt, 'PROCESSING'], text(model, analysis));
     const {view} = await sendComplete(page, '请记住以下记录，并分析还有哪些待决项。' + marker + '：周五交付，负责人待定。');

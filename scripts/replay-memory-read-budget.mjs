@@ -7,7 +7,7 @@ export async function memoryReadBudget({models, page, openChat, send, plan, text
     for (const model of models) {
         await openChat(model);
         await plan(model, toolsReply(model, [{id: randomUUID(), name: 'memory_save', args: JSON.stringify({
-            statement: fact, quote: fact, relationship: 'independent',
+            statement: fact, quote: fact
         })}]));
         await plan(model, textReply(model, '已记录。'));
         const saved = await terminal((await send('请记住：' + fact)).receipt.turnId);
@@ -20,7 +20,7 @@ export async function memoryReadBudget({models, page, openChat, send, plan, text
             const reply = scenario === 'available' ? fact : '目前没有这项记录。';
             for (let decision = 1; decision < 8; decision++) {
                 await plan(model, toolsReply(model, [{id: randomUUID(), name: 'memory_search',
-                    args: JSON.stringify({query, kind: 'revisions', subject: 'owner'})}]));
+                    args: JSON.stringify({query})}]));
             }
             const final = textReply(model, reply);
             const gate = 'stop-read-' + randomUUID();
@@ -41,6 +41,15 @@ export async function memoryReadBudget({models, page, openChat, send, plan, text
             const row = await terminal(turnId);
             const calls = await requests();
             assert.equal(calls.length, 8);
+            const declared = calls[0].tools.map(t => t.function ?? t);
+            const search = declared.find(t => t.name === 'memory_search');
+            assert.deepEqual(search.parameters.required, ['query']);
+            assert.deepEqual(Object.keys(search.parameters.properties).sort(), ['asOf', 'namedSubject', 'query', 'scopeBasis', 'until']);
+            assert.notEqual(search.strict, true);
+            const save=declared.find(t=>t.name==='memory_save').parameters;
+            assert(!('relationship' in save.properties));
+            assert.deepEqual(save.required, ['statement','quote']);
+            assert.deepEqual(declared.find(t=>t.name==='memory_revise').parameters.required, ['itemId','expectedRevision','statement','quote']);
             const declaresRead = request => request.tools?.some(t => ['memory_search', 'memory_get'].includes(t.name ?? t.function?.name));
             assert(calls.slice(0, -1).every(declaresRead));
             assert(!declaresRead(calls.at(-1)));

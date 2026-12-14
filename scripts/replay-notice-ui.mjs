@@ -64,7 +64,7 @@ try {
             await button('会话配置').click();
             await page.getByRole('switch', {name:'授权此会话读取历史'}).waitFor();
             assert.equal(await page.getByLabel('微信会话', {exact:true}).count(), 0);
-            assert(await page.getByRole('switch', {name:'本人 @ 助手时直接在本群回复'}).isDisabled());
+            assert(await page.getByRole('switch', {name:'允许本人在本群使用私人助手'}).isDisabled());
             assert.equal(await stream.isVisible(), false);
             assert.equal(await page.locator('dialog[open]').count(), 0);
             await shot('settings');
@@ -97,6 +97,14 @@ try {
             await button('返回消息').click();
             await button('微信设置').click();
             await page.getByText('批量配置会话', {exact:true}).click();
+            const batch=page.getByLabel('批量操作范围');
+            await batch.selectOption('direct');
+            await page.getByRole('checkbox', {name:'全选'}).check();
+            await page.getByLabel('允许查看个人资料',{exact:true}).selectOption('true');
+            await page.getByLabel('从私聊中学习',{exact:true}).selectOption('true');
+            assert.equal(await page.getByLabel('允许自然接话',{exact:true}).count(),0);
+            await batch.selectOption('group');
+            assert.equal(await page.getByLabel('允许查看个人资料',{exact:true}).count(),0);
             await page.getByRole('checkbox', {name:'group-a'}).waitFor();
             assert.equal(await page.getByRole('switch', {name:'允许本群自然接话'}).count(), 0);
             await page.getByRole('checkbox', {name:'全选'}).check();
@@ -146,6 +154,34 @@ try {
             await stream.getByText('收到 🙂', {exact:true}).waitFor();
             await stream.locator('blockquote').filter({hasText:'小林同学 · 下午三点 👍 🏸'}).waitFor();
             await stream.getByRole('img', {name:'微信表情包'}).evaluate(img => img.decode());
+            for (const trigger of [button('预览微信表情包',stream),
+                stream.locator('[data-message="today"] .channel-avatar .image-trigger')]) {
+                await trigger.click();
+                const overlay=page.getByRole('dialog',{name:'图片预览'});
+                await overlay.locator('img').evaluate(img=>img.decode());
+                await page.keyboard.press('Escape');
+                await overlay.waitFor({state:'hidden'});
+                assert(await stream.isVisible());
+            }
+            const preview=button('查看大图',stream);
+            await preview.scrollIntoViewIfNeeded();
+            await preview.locator('img').evaluate(img=>img.decode());
+            await preview.click();
+            const viewer=page.getByRole('dialog',{name:'图片预览'});
+            await viewer.locator('img').evaluate(img=>img.decode());
+            const fitted=await viewer.locator('img').boundingBox();
+            await button('放大',viewer).click();
+            assert((await viewer.locator('img').boundingBox()).width>fitted.width);
+            await button('适应窗口',viewer).click();
+            await page.setViewportSize({width:390,height:760});
+            await shot('photo-mobile');
+            assert((await viewer.locator('img').boundingBox()).width<=390);
+            await page.setViewportSize({width:1280,height:800});
+            await page.keyboard.press('Escape');
+            await viewer.waitFor({state:'hidden'});
+            await preview.click();
+            await button('关闭预览',viewer).click();
+            await viewer.waitFor({state:'hidden'});
             const today = stream.locator('article').filter({has: page.locator('p').filter({hasText:'下午三点 👍 🏸'})});
             const quoted = stream.locator('article').filter({has: page.locator('p').filter({hasText:'收到 🙂'})});
             const more = button('更多消息操作', today);
@@ -251,7 +287,7 @@ try {
                 await button('会话配置').click();
                 await page.getByRole('heading', {name:'会话配置'}).waitFor();
             }
-            const name = '本人 @ 助手时直接在本群回复';
+            const name = '允许本人在本群使用私人助手';
             await configure('group-a，群聊');
             const grant = page.getByRole('switch', {name, exact:true});
             assert.equal(await grant.getAttribute('aria-checked'), 'false');

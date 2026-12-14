@@ -23,7 +23,19 @@ export async function verifySocial({post,setOutputBudget,sourceCitations,sql,sch
             tools:rows("select operation_id as operation,tool,state,receipt from conversation_tool_call where turn_id='"+t+"' order by step,batch_index")};
     }
     const route='replay/memory/social/feeds';
-    const bootstrap=await chat('你好。');
+    const extraction=process.env.LINKMIND_SOCIAL_CASE==='extraction';
+    const continuity=extraction || process.env.LINKMIND_SOCIAL_CASE==='continuity';
+    // The isolated extraction check spends its single request on the real analyzer, never a greeting.
+    async function fixtureRoute() {
+        const conversation=(await post('conversations')).id;
+        const id=randomUUID();
+        sql(`insert into conversation_turn(id,conversation_id,entry,first_sequence,provider,model,configuration,state)
+             values('${id}','${conversation}','CHAT',1,'DeepSeek','deepseek-flash',
+             '{"url":"https://api.deepseek.com/chat/completions","idleSeconds":90,"protocol":"DEEPSEEK_CHAT",
+                "reasoningEffort":"high","thinking":true,"turnSeconds":90}','COMPLETED')`);
+        return {id};
+    }
+    const bootstrap=extraction ? await fixtureRoute() : await chat('你好。',continuity ? {reasoningEffort:'high'} : {});
     results.schemaVersion=value('select version from flyway_schema_history where success order by installed_rank desc limit 1');
     console.log('Live social schema version',results.schemaVersion);
     async function feed(app,channel,matterId) {
@@ -44,6 +56,69 @@ export async function verifySocial({post,setOutputBudget,sourceCitations,sql,sch
         return {source:source.sourceId,reply:reply.text,idempotent:reply.text===duplicate.text};
     }
     try {
+        if (continuity) {
+            if (!extraction) assert.equal(bootstrap.terminal.state,'COMPLETED',JSON.stringify(bootstrap.terminal));
+            const examples=[
+                ['min','阿敏','上次梧桐书展是我把小何介绍给大家的。'],
+                ['he','小何','这次梧桐书展我已确认木兰厅周五可用，但还没订下来。']
+            ];
+            const messages=extraction ? JSON.parse(sql(`with authors as (
+                insert into memory_social_actor(id,owner_id,application,account_key,speaker_key,source_name)
+                select gen_random_uuid(),owner_id,application,account_key,speaker,name from memory_social_feed
+                cross join (values ('min','阿敏'),('he','小何')) v(speaker,name) where id='${a.id}'
+                returning id,speaker_key,owner_id), events as (
+                insert into memory_social_event(id,feed_id,external_message,actor_id,occurred_at,body)
+                select gen_random_uuid(),'${a.id}',speaker_key,id,now(),
+                    case speaker_key when 'min' then '${examples[0][2]}' else '${examples[1][2]}' end from authors
+                returning id,actor_id)
+                 ,jobs as (insert into memory_job(turn_id,owner_id)
+                    select e.id,a.owner_id from events e join authors a on a.id=e.actor_id returning turn_id)
+                select json_agg(json_build_object('sourceId',turn_id)) from jobs`)) : await Promise.all(examples.map(([speaker,name,text]) => post(route+'/'+a.id+'/events',
+                {message:randomUUID(),speaker,name,text,occurredAt:new Date().toISOString()})));
+            const ask=async (choice,question)=>{
+                const answer=await chat(question,{...choice,reasoningEffort:'high'});
+                const hits=answer.tools.filter(t=>t.tool==='memory_search' && t.state==='SUCCEEDED');
+                console.log(choice.model,answer.terminal,answer.answer,hits.length);
+                record(choice.model+' attributed recall', hits.length>0 && answer.answer.includes('阿敏')
+                    && answer.answer.includes('小何') && answer.answer.includes('木兰厅'),answer);
+            };
+            if (!extraction) await ask({provider,model},'梧桐书展，上次是谁给我们介绍了谁？这次场地订好了吗？');
+            const ids=messages.map(m=>"'"+m.sourceId+"'").join(',');
+            await until(()=>{
+                const jobs=rows(`select completed_at,failed_at,first_failure,last_failure from memory_job where turn_id in (${ids})`);
+                const failed=jobs.find(j=>j.failed_at || extraction && j.last_failure);
+                if (failed) throw Error('Event review failed: '+(failed.first_failure??failed.last_failure)+' / '+failed.last_failure);
+                return jobs.length===2 && jobs.every(j=>j.completed_at);
+            },'authorized event reviews');
+            const learned=rows(`select r.collaboration_basis,r.statement,c.source_name from memory_revision r join memory_supported_revision v using(item_id,revision) join memory_social_context c on c.source_id=r.basis_source_id where v.state='PUBLISHED'`);
+            console.log('Social revisions',learned);
+            record('introduction and unbooked venue published with separate speakers',
+                learned.some(r=>r.source_name==='阿敏' && /介绍|引荐/.test(r.statement) && r.statement.includes('小何'))
+                && learned.some(r=>r.source_name==='小何' && r.statement.includes('木兰厅') && /未|没|待/.test(r.statement)),learned);
+            if (extraction) {
+                const requests=(await readFile(path.join(dir,'requests.ndjson'),'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);
+                console.log('DeepSeek efforts',requests.map(r=>r.reasoning_effort));
+                console.log('Decisions',rows('select outcome,reason from memory_operation'));
+                console.log('Reported usage',JSON.stringify(rows('select usage from memory_job union all select usage from conversation_model_call')));
+                assert.ok(requests.length===1 && requests.every(r=>r.reasoning_effort==='high'));
+                assert.deepEqual(checks,[]);
+                return;
+            }
+            record('social publication',learned.length>0,learned);
+            await restart();
+            await ask(secondary,'还记得梧桐书展那次引荐吗？给我捋一下引荐人、对接人和现在场地的进度。');
+            for (const [file,max] of [['requests-before-restart.ndjson',8],['requests.ndjson',3]]) {
+                const requests=(await readFile(path.join(dir,file),'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);
+                const efforts=requests.map(r=>r.reasoning_effort ?? r.reasoning?.effort);
+                console.log(file,requests.length,'requests',efforts);
+                assert.ok(requests.length<=max && requests.length>0);
+                assert.ok(requests.filter(r=>r.tools?.length).every(r=>(r.reasoning_effort ?? r.reasoning?.effort)==='high'));
+            }
+            console.log('Reported foreground usage',rows('select t.model, m.usage from conversation_model_call m join conversation_turn t on t.id=m.turn_id'));
+            console.log('Reported analysis usage',rows('select usage from memory_job where usage is not null'));
+            assert.deepEqual(checks,[]);
+            return;
+        }
         if (process.env.LINKMIND_SOCIAL_CASE==='soundstage') {
             const {verifySoundstage}=await import('./replay-memory-soundstage.mjs');
             await verifySoundstage({post,chat,a,record,dir,model,results});

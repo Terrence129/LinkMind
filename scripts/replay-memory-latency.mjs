@@ -19,7 +19,7 @@ export async function memoryLatency({live,models,page,send,openChat,plan,textRep
             await openChat(model);
             if (!live) {
                 if (!baseline && i%2) await plan(model,toolsReply(model,[{id:randomUUID(),name:'memory_search',
-                    args:JSON.stringify({query:'陶艺作品',kind:'revisions',targetPeriod:null})}]));
+                    args:JSON.stringify({query:'陶艺作品'})}]));
                 await plan(model,textReply(model,'陶土在掌心慢慢成形。'));
             }
             await page.evaluate(()=>{

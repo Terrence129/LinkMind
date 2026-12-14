@@ -200,7 +200,7 @@ export async function memoryPublication({page, web, models, owner, login, openCh
         if (process.env.LINKMIND_PUBLICATION_PROVIDER && model.provider!==process.env.LINKMIND_PUBLICATION_PROVIDER) continue;
         const effort=model.provider==='OpenAI' ? process.env.LINKMIND_OPENAI_REASONING : process.env.LINKMIND_DEEPSEEK_REASONING;
         const calls=(await allRequests()).filter(r=>r.model===model.model);
-        const analysisCalls=calls.filter(r=>JSON.stringify(r).includes("Update the owner's useful cross-conversation memories"));
+        const analysisCalls=calls.filter(r=>JSON.stringify(r).includes("Learn useful cross-conversation facts"));
         if (model.provider==='OpenAI' && effort) check(model.model+' 分析使用所选思考强度',
             analysisCalls.length>0 && analysisCalls.every(r=>r.reasoning?.effort===effort));
         check(model.model+' 无独立发布复核',!calls.some(r=>JSON.stringify(r).includes("Independently check each proposed memory")));
@@ -218,7 +218,7 @@ export async function publicationRecovery({page,web,model,openChat,send,terminal
     const saveAudit=()=>writeFile(join(directory,'publication-recovery.json'),JSON.stringify(audit,null,2));
     const match=(include,actions,exclude=[])=>control({action:'match',model:model.model,include,exclude,actions});
     const call=(name,args,gate)=>toolsReply(model,[{id:randomUUID(),name,args:JSON.stringify(args)}],{gate});
-    const analysis='Update the owner' + "'s useful cross-conversation memories";
+    const analysis='Learn useful cross-conversation facts';
     const analyze=(sourceIncludes,actions,sourceExcludes=[])=>control({
         action:'match',model:model.model,include:[analysis],sourceIncludes,sourceExcludes,actions
     });
@@ -235,7 +235,7 @@ export async function publicationRecovery({page,web,model,openChat,send,terminal
         await match([marker],call('memory_import',{sourceId:null},foregroundGate),[analysis,review,'function_call_output']);
         await match([marker,'function_call_output'],textReply(model,'正在处理导入。'),[analysis,review]);
         const {receipt:turn}=await send(text);
-        await prepare(turn.messageId);
+        await prepare();
         await release(foregroundGate);
         const turnView=await terminal(turn.turnId);
         assert.equal(turnView.turn.state,'COMPLETED');
@@ -253,11 +253,11 @@ export async function publicationRecovery({page,web,model,openChat,send,terminal
     const unsupportedQuote='旧笔记-'+tag+'没有标注保存地址。';
     const recovery='请把以下材料导入我的长期记忆。\n'+[recoverQuote,backupQuote,unsupportedQuote].join('\n');
     const narrowed='雾蓝练习-'+tag+'装订用亚麻棉线。';
-    const foreground=await begin(recovery,async sourceId=>{
+    const foreground=await begin(recovery,async ()=>{
         const extraction=JSON.stringify({proposals:[
-            {operation:'save',sourceId,quote:recoverQuote,statement:narrowed},
-            {operation:'save',sourceId,quote:backupQuote,statement:backupQuote},
-            {operation:'save',sourceId,quote:'这句不在原文里',statement:'旧笔记保存于岫玉楼。'}
+            {evidence:['@source:'+recoverQuote],statement:narrowed},
+            {evidence:['@source:'+backupQuote],statement:backupQuote},
+            {evidence:[{ref:'@source:'+unsupportedQuote,quote:'这句不在原文里'}],statement:'旧笔记保存于岫玉楼。'}
         ]});
         await analyze([recoverQuote],textReply(model,extraction));
     });
@@ -281,8 +281,8 @@ export async function publicationRecovery({page,web,model,openChat,send,terminal
     const splitLast='析墨档案-'+tag+'的寄送单号是 J761。';
     const splitSource=[splitFirst,...Array.from({length:4},(_,i)=>`空索引 ${i+1}。`),splitLast];
     const splitGate='split-extract-'+tag;
-    const interrupted=await begin('请导入以下材料，稍后我会查找。\n'+splitSource.join('\n'),async sourceId=>{
-        const one=quote=>textReply(model,JSON.stringify({proposals:[{operation:'save',sourceId,quote,statement:quote}]}));
+    const interrupted=await begin('请导入以下材料，稍后我会查找。\n'+splitSource.join('\n'),async ()=>{
+        const one=quote=>textReply(model,JSON.stringify({proposals:[{evidence:['@source:'+quote],statement:quote}]}));
         await analyze([splitFirst,splitLast],[{gate:splitGate,event:{type:'response.output_text.delta',delta:'{}'}}]);
         await analyze([splitFirst],one(splitFirst),[splitLast]);
         await analyze([splitLast],one(splitLast),[splitFirst]);
@@ -311,10 +311,10 @@ export async function publicationRecovery({page,web,model,openChat,send,terminal
     const goodQuote='井纹底册-'+tag+'的封底使用陶土色。';
     const retryText='请把这份底册导入长期记忆。\n'
         +[failedQuote,...Array.from({length:7},(_,i)=>`空白索引 ${i+1}。`),goodQuote].join('\n');
-    const resumeSeed=await begin(retryText,async sourceId=>{
+    const resumeSeed=await begin(retryText,async ()=>{
         for (let i=0;i<3;i++) await analyze([failedQuote],textReply(model,'{}'));
         await analyze([goodQuote],textReply(model,JSON.stringify({proposals:[
-            {operation:'save',sourceId,quote:goodQuote,statement:goodQuote}
+            {evidence:['@source:'+goodQuote],statement:goodQuote}
         ]})));
     });
     const partial=await until(async()=>{
@@ -326,7 +326,7 @@ export async function publicationRecovery({page,web,model,openChat,send,terminal
     assert.equal(partial.failedRanges,1);
     assert.equal(partial.resumable,true);
     await analyze([failedQuote],textReply(model,JSON.stringify({proposals:[
-        {operation:'save',sourceId:resumeSeed.source,quote:failedQuote,statement:failedQuote}
+        {evidence:['@source:'+failedQuote],statement:failedQuote}
     ]})));
     await page.getByRole('button',{name:'继续处理剩余内容',exact:true}).click();
     const resumed=await until(async()=>{
@@ -343,9 +343,8 @@ export async function publicationRecovery({page,web,model,openChat,send,terminal
 
     const existing=recovered.entries.find(e=>e.statement===narrowed);
     const duplicateQuote='雾蓝练习-'+tag+'装订用的还是亚麻棉线。';
-    const corroboration=await begin('请把这条补充笔记也导入长期记忆。\n'+duplicateQuote,async sourceId=>{
-        const same=JSON.stringify({proposals:[{operation:'support',sourceId,quote:duplicateQuote,
-            itemId:existing.itemId,expectedRevision:existing.revision}]});
+    const corroboration=await begin('请把这条补充笔记也导入长期记忆。\n'+duplicateQuote,async ()=>{
+        const same=JSON.stringify({proposals:[{operation:'support',evidence:['@source:'+duplicateQuote],memory:'@note:'+narrowed}]});
         await analyze([duplicateQuote],textReply(model,same));
     });
     const merged=await until(async()=>{
@@ -361,11 +360,11 @@ export async function publicationRecovery({page,web,model,openChat,send,terminal
     await saveAudit();
 
     const duplicateStatement='雾蓝练习-'+tag+'的装订采用亚麻棉线。';
-    const reorganized=await begin('另存这份装订记录，之后可查。\n'+duplicateStatement,async sourceId=>{
+    const reorganized=await begin('另存这份装订记录，之后可查。\n'+duplicateStatement,async ()=>{
         await analyze([duplicateStatement],textReply(model,JSON.stringify({proposals:[
-            {operation:'save',sourceId,quote:duplicateStatement,statement:duplicateStatement}
+            {evidence:['@source:'+duplicateStatement],statement:duplicateStatement}
         ]})));
-        await match(['Organize these memory records',duplicateStatement],textReply(model,'{}'));
+        await match(['Organize these memory records',duplicateStatement],textReply(model,'{bad json'));
         await match(['Organize these memory records',duplicateStatement],textReply(model,JSON.stringify({itemId:existing.itemId})));
     });
     const organized=await until(async()=>{
@@ -384,8 +383,8 @@ export async function publicationRecovery({page,web,model,openChat,send,terminal
     const lastQuote=project+'最后一条名称叫墨盒。';
     const stopText='请保留下面的材料以便跨会话使用。\n'+[firstQuote,...Array.from({length:7},(_,i)=>`这是空白标题 ${i+1}。`),lastQuote].join('\n');
     const stopGate='stop-publication-'+tag;
-    const stopping=await begin(stopText,async sourceId=>{
-        const proposal=quote=>JSON.stringify({proposals:[{operation:'save',sourceId,quote,statement:quote}]});
+    const stopping=await begin(stopText,async ()=>{
+        const proposal=quote=>JSON.stringify({proposals:[{evidence:['@source:'+quote],statement:quote}]});
         await analyze([firstQuote],textReply(model,proposal(firstQuote)),[lastQuote]);
         const finish=textReply(model,proposal(lastQuote));
         await analyze([lastQuote],[{...finish[0],gate:stopGate},...finish.slice(1)]);
@@ -412,7 +411,7 @@ export async function publicationRecovery({page,web,model,openChat,send,terminal
     await page.getByText('记忆导入已停止',{exact:true}).waitFor();
     await openChat(model);
     const probe='石榴封套的最后一条叫什么？';
-    await match([probe],call('memory_search',{query:project,kind:'revisions',includePending:true}),['function_call_output',analysis]);
+    await match([probe],call('memory_search',{query:project}),['function_call_output',analysis]);
     await match([probe,'function_call_output'],textReply(model,'正式记忆只有已经处理完的第一条。'),[analysis]);
     const queried=await send(probe);
     const newTurn=await terminal(queried.receipt.turnId);

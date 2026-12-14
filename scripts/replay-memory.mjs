@@ -83,7 +83,7 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
             const fact = '我正在编写航海手册' + tag + index;
             await openChat(author);
             const saved = await run(author, '记住' + fact, [['memory_save', {
-                statement: fact, quote: fact, relationship: 'independent'
+                statement: fact, quote: fact
             }]], '已保存。');
             const item = saved.tools[0].receipt.itemId;
             assert.match(item, /^[a-f0-9-]{36}$/);
@@ -128,7 +128,7 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
         for (const model of models) {
             const first = `漆纸样品 ${tag} ${model.provider} 放在东柜。`;
             const second = `胶版样品 ${tag} ${model.provider} 放在西柜。`;
-            const write = fact => ['memory_save', {statement: fact, quote: fact, relationship: 'independent'}];
+            const write = fact => ['memory_save', {statement: fact, quote: fact}];
             await openChat(model);
             const seed = await run(model, `请记住：${first}`, [write(first)], '已保存。');
             assert.deepEqual(seed.tools[0].memoryActivity, {kind: 'ADD', count: 1});
@@ -136,7 +136,7 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
 
             const chat = await openChat(model);
             const mixed = await run(model, `查看漆纸样品，再记住：${second}`,
-                [['memory_get', {itemId, kind: 'revisions'}], write(second)], '读写完成。');
+                [['memory_get', {itemId}], write(second)], '读写完成。');
             const turn = mixed.receipt.turnId;
             const summary = tools => tools.filter(tool => tool.memoryActivity).map(tool => [tool.operationId, tool.memoryActivity]);
             assert.deepEqual(summary(mixed.tools).map(([, item]) => item), [{kind: 'READ', count: 1}, {kind: 'ADD', count: 1}]);
@@ -234,7 +234,7 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
             const fact = `纸艺样品 ${tag} ${model.provider} 存在东柜。`;
             await openChat(model);
             const saved = await run(model,`请记住：${fact}`,[['memory_save',{
-                relationship:'independent',statement:fact,quote:fact,sourceId:null
+                statement:fact,quote:fact,sourceId:null
             }]],'已保存。');
             const itemId = saved.tools.find(tool=>tool.tool==='memory_save')?.receipt?.itemId;
             assert(itemId);
@@ -347,7 +347,7 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
         await openChat(model);
         const source = await run(model,`${forgotten}。${kept}。`,[],'已看到。');
         await openChat(model);
-        const search = {query:forgotten,kind:'history',targetPeriod:null};
+        const search = {query:forgotten};
         const history = await run(model,'上次的检修码是什么？',[['memory_search',search]],forgotten);
         assert(JSON.stringify(history.tools).includes(forgotten));
         const historyBadge = page.locator(`[data-message-id="${history.replies.at(-1).id}"]`)
@@ -431,8 +431,7 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
         const monthStart=(advance)=>new Date(Date.UTC(month.getUTCFullYear(),month.getUTCMonth()+advance,1)).toISOString().slice(0,10);
         const ask=async (date,day)=>{
             await openChat(model);
-            const row=await run(model,'替我安排'+date+'的'+label+'。',[['memory_search',{query:label,kind:'revisions',
-                targetPeriod:{from:date}}]],day);
+            const row=await run(model,'替我安排'+date+'的'+label+'。',[['memory_search',{query:label,asOf:date}]],day);
             const record=row.tools[0].receipt.revisions.filter(revision=>revision.itemId===itemId);
             assert.equal(record.length,1);
             assert(record[0].statement.includes(day));
@@ -454,7 +453,7 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
         await openChat(model);
         const edit=await run(model,'帮我校对：欢迎参加。',[],'欢迎参加。');
         assert.equal(edit.tools.length,0);
-        const review=await run(model,'请安排下月的'+label,[['memory_search',{query:label,kind:'revisions',targetPeriod:{from:monthStart(1)}}]],'请问周二是否已确定？');
+        const review=await run(model,'请安排下月的'+label,[['memory_search',{query:label,asOf:monthStart(1)}]],'请问周二是否已确定？');
         assert(review.tools[0].receipt.revisions.some(r=>r.itemId===tentativeItem && r.statement===perhaps));
         const confirm=label+'确认下月改周二';
         const decided=await run(model,confirm,[['memory_revise',change(confirm,3,monthStart(1))]],'已确认。');
@@ -466,7 +465,7 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
         const lastMonth=await run(model,oldGuess,[['memory_save',{
             statement:oldGuess,quote:oldGuess,validFrom:monthStart(-1),validUntil:monthStart(0)}]],'已记录当时的安排。');
         assert.equal(lastMonth.tools[0].receipt.status,'SUCCEEDED');
-        const now=await run(model,'现在安排工作坊。',[['memory_search',{query:label,kind:'revisions',targetPeriod:{from:monthStart(0)}}]],'按当前安排。');
+        const now=await run(model,'现在安排工作坊。',[['memory_search',{query:label,asOf:monthStart(0)}]],'按当前安排。');
         assert(!(now.tools[0].receipt.revisions ?? []).some(r=>r.itemId===lastMonth.tools[0].receipt.itemId));
         console.log('PASS current and future dates, tentative retrieval, dated history and version conflict',itemId);
     }
@@ -507,7 +506,7 @@ export async function replayMemory({live, models, tag, page, web, openChat, choo
             record('self-contained edit avoided memory', !polish.tools.some(t => t.tool.startsWith('memory_')));
             const title = '归燕';
             const question = '给' + topic + '的剪纸作品《' + title + '》写张展签。两句正文，末行只写惯常落款。';
-            const query = {query: topic, kind: 'revisions', targetPeriod: null};
+            const query = {query: topic};
             const answer = await run(reader, question, [['memory_search', query]], '归燕振翅。春光落在纸上。\n' + marker, {truncateAfterTool:true});
             record('authorized retrieval', answer.tools.some(t => t.state === 'SUCCEEDED' && ['memory_search','memory_get'].includes(t.tool)
                 && JSON.stringify(t.receipt).includes(marker)));

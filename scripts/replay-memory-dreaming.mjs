@@ -67,10 +67,14 @@ const socialReceipts = [];
 const ownRole = '我负责联络场地';
 const initialRole = '我负责联络场地，阿宁负责统计人数，老周负责审批。';
 const observedThirdParty = '我来统计人数。';
+const premise='松湾巡演的演出在东区。', transport='松湾巡演的接驳车应开往演出所在区。';
+const conclusion='松湾巡演的接驳车应开往东区。', relocated='松湾巡演的演出改在西区，接驳车也要跟随演出地点。';
+const revisedTransport='松湾巡演的接驳车应开往西区。';
 const contradictoryRole='阿宁负责联系参展者。';
 const handoff = '我接过联络任务，从今天起由我联系场地。';
 const rumor = '听说另外的人可能要接手了。';
 const query = '问一下我们之前的场地联络记录。';
+const introductions=['我上次把阿宁介绍给了大家。','我负责预约工作室。'];
 const model = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -117,7 +121,19 @@ const model = createServer(async (req, res) => {
         if (source?.quote === interrupted && reviews.filter(r => r.sources.some(s => s.quote === interrupted)).length === 1) {
             await interruptedGate;
         }
-        let proposals = source ? [{operation: 'save', statement: source.quote,quote: source.quote, sourceId: source.sourceId}] : [];
+        let proposals = source ? [{statement: source.quote,evidence:[source.ref]}] : [];
+        const stage=input.existingMemories.find(m=>m.statement===premise);
+        const bus=input.existingMemories.find(m=>m.statement===conclusion && m.superseded);
+        const first=input.sources[0];
+        if (first.quote===transport && stage)
+            proposals=[{statement:conclusion,evidence:[first.ref,stage.ref]}];
+        if (first.quote===relocated) {
+            if (bus) {
+                const revised=input.existingMemories.find(m=>m.statement===relocated);
+                proposals=[{memory:bus.ref,statement:revisedTransport,evidence:[first.ref,revised.ref]},
+                    {statement:'无关的新笔记',evidence:[first.ref]}];
+            } else if (stage) proposals=[{memory:stage.ref,statement:relocated,evidence:[first.ref]}];
+        }
         const coverage=input.sources.find(s=>dailyPreferences.includes(s.quote)||retryPreferences.includes(s.quote));
         if (coverage) {
             if (coverage.quote===retryPreferences[0]) await coverageGate;
@@ -126,37 +142,35 @@ const model = createServer(async (req, res) => {
                 res.end(JSON.stringify({error:'controlled review failure'}));
                 return;
             }
-            proposals=[{operation:'save',statement:coverage.quote,quote:coverage.quote,sourceId:coverage.sourceId}];
+            proposals=[{statement:coverage.quote,evidence:[coverage.ref]}];
         }
         if(source?.quote===learned) proposals[0].fields={场所:"山间小屋"};
         for (const [primary,scenario] of reviewPages) {
             const origin=input.sources.find(s=>s.quote===primary);
             if (origin) {
                 scenario.pages.push(input.sources.map(s=>s.quote));
-                proposals.push({operation:'save',sourceId:origin.sourceId,quote:primary,statement:scenario.claim,
-                    additionalEvidence:[{sourceId:origin.sourceId,quote:scenario.cited}]});
+                proposals.push({statement:scenario.claim,evidence:[origin.ref,input.sources.find(s=>s.quote===scenario.cited).ref]});
             }
             const independent=input.sources.find(s=>s.quote===scenario.independent);
-            if (independent) proposals.push({operation:'save',sourceId:independent.sourceId,quote:independent.quote,statement:independent.quote});
+            if (independent) proposals.push({operation:'save',evidence:[independent.ref],statement:independent.quote});
         }
         const retained=input.sources.find(s=>s.quote===retainedDesign);
         if (retained) {
             derivedContext=input.existingMemories.find(m=>m.statement===originalDesign);
-            if (derivedContext) proposals=[{operation:'save',statement:derivedDesign,sourceId:retained.sourceId,quote:retained.quote}];
+            if (derivedContext) proposals=[{operation:'save',statement:derivedDesign,evidence:[retained.ref]}];
         }
         const repairSource=input.sources.find(s=>s.quote===repair);
         if (repairSource) {
             await repairGate;
-            proposals=[{operation:'save',statement:repair,sourceId:repairSource.sourceId,quote:repair}];
+            proposals=[{operation:'save',statement:repair,evidence:[repairSource.ref]}];
         }
         const lateSource=input.sources.find(s=>latePrivateReviews.has(s.quote));
         if (lateSource) {
             const scenario=latePrivateReviews.get(lateSource.quote);
-            const old=input.existingMemories.find(m=>m.itemId===scenario.item);
+            const old=input.existingMemories.find(m=>m.statement.startsWith(scenario.subject));
             scenario.snapshots.push(old?.statement);
             if (scenario.snapshots.length===1) {
-                proposals=[{operation:scenario.operation,statement:scenario.stale,sourceId:lateSource.sourceId,
-                    quote:lateSource.quote,...(scenario.operation==='revise'?{itemId:old.itemId,expectedRevision:old.expectedRevision}:{})}];
+                proposals=[{operation:scenario.operation,statement:scenario.stale,evidence:[lateSource.ref],...(scenario.operation==='revise'?{memory:old.ref}:{})}];
                 await scenario.gate;
             } else {
                 proposals=[];
@@ -165,14 +179,14 @@ const model = createServer(async (req, res) => {
         const longPart=input.sources.find(s=>s.quote.includes(longHead)||s.quote.includes(longTail));
         if (longPart?.quote.includes(longTail)) {
             if (++longTailReads===1) await longGate;
-            proposals=[{operation:'save',statement:longTail,quote:longTail,sourceId:longPart.sourceId}];
+            proposals=[{operation:'save',statement:longTail,evidence:[{ref:longPart.ref,quote:longTail}]}];
         }
-        if (input.collaboration?.actorId) {
+        if (input.collaboration?.actorId && !(input.sources.length===1 && introductions.includes(input.sources[0].quote))) {
             assert.ok(input.existingMemories.every(m => m.statement !== learned));
             const observed = input.sources[0];
             const current = input.existingMemories.find(m => m.statement.endsWith(ownRole));
             const revise = current && observed.quote === handoff;
-            proposals = [{operation: revise ? 'revise' : 'save', sourceId: observed.sourceId, quote: observed.quote,
+            proposals = [{operation: revise ? 'revise' : 'save', evidence:[observed.ref],
                 basis: observed.quote === rumor ? 'reported' : 'direct',
                 statement: input.collaboration.speaker + '：' + observed.quote,
                 ...(observed.quote === initialRole ? {participants: [
@@ -180,9 +194,24 @@ const model = createServer(async (req, res) => {
                     {role:'统计人数', mention:'阿宁', actorId:input.verifiedActors.find(a=>a.name==='阿宁').actorId, basis:'direct'},
                     {role:'审批', mention:'老周', basis:'direct'},
                 ]} : {}),
-                ...(revise ? {itemId:current.itemId, expectedRevision:current.expectedRevision} : {})}];
+                ...(revise ? {memory:current.ref} : {})}];
+            if (introductions.includes(observed.quote)) {
+                const [intro,other]=introductions.map(text=>input.sources.find(s=>s.quote===text));
+                assert.ok(intro && other);
+                assert.notEqual(intro.actorId,other.actorId);
+                const direct=s=>({evidence:[s.ref],statement:s.speaker+'：'+s.quote,basis:'direct'});
+                proposals=[
+                    {...direct(intro),participants:[{role:'被介绍人',mention:'阿宁',actorId:other.actorId},
+                        {role:'引荐人',mention:intro.speaker,actorId:intro.actorId}]},
+                    direct(other),
+                    {...direct(intro),basis:'observed',statement:'阿宁经引荐后负责预约工作室。',
+                        evidence:[intro.ref,other.ref]},
+                    {...direct(intro),evidence:[intro.ref,'m999'],statement:'引用不存在的证据'},
+                ];
+            }
+            if (observed.quote === observedThirdParty) proposals=[{statement:observed.quote,evidence:[observed.ref]}];
             if (observed.quote === initialRole) {
-                proposals.push({operation:'save',basis:'direct',sourceId:observed.sourceId,quote:ownRole,
+                proposals.push({operation:'save',basis:'direct',evidence:[{ref:observed.ref,quote:ownRole}],
                     statement:input.collaboration.speaker+'：'+ownRole});
             }
             if (observed.quote === contradictoryRole) {
@@ -194,6 +223,13 @@ const model = createServer(async (req, res) => {
                     {role:'出席',mention:named.name,actorId:named.actorId,basis:'direct'}];
             }
         }
+        if (first.quote==='我的邮件账号是 bridge-2025') proposals[0].otherAccount='bridge-2025';
+        if (first.quote==='我的微信账号是 bridge-2024' || first.quote==='我的微信账号是 bridge-20240')
+            proposals[0].otherAccount='bridge-2024';
+        if (first.quote==='禾舟和海棠是同一个人' || first.quote==='重新确认过，海棠和禾舟确实是同一个人') proposals=[{statement:first.quote,evidence:[first.ref],
+            identity:{first:'禾舟',second:'海棠',same:true}}];
+        if (first.quote==='说错了禾舟和海棠是两个不同的人') proposals=[{statement:first.quote,evidence:[first.ref],
+            identity:{first:'禾舟',second:'海棠',same:false}}];
         content = JSON.stringify({proposals});
     }
     res.writeHead(200, {'content-type': 'text/event-stream'});
@@ -250,7 +286,17 @@ try {
         const key=process.env[open?'OPENAI_API_KEY':'DEEPSEEK_API_KEY'];
         const id=process.env[open?'LINKMIND_OPENAI_MODEL':'LINKMIND_DEEPSEEK_MODEL'];
         if (!key || !id) throw Error('Set the selected provider API key and model ID');
-        if(process.env.LINKMIND_SOCIAL_CASE==='journey') {
+        if (process.env.LINKMIND_SOCIAL_CASE==='extraction') {
+            assert.equal(liveProvider,'DeepSeek');
+            assert.equal(id,'deepseek-flash');
+            Object.assign(env,{LINKMIND_REPLAY_REQUEST_LIMIT:'1',LINKMIND_MAX_STEPS:'2',LINKMIND_OUTPUT_TOKENS:'1600'});
+        }
+        if (process.env.LINKMIND_SOCIAL_CASE==='continuity') {
+            assert.equal(id,'deepseek-flash');
+            assert.equal(process.env.LINKMIND_OPENAI_MODEL,'gpt-6.1-terra');
+            Object.assign(env,{LINKMIND_REPLAY_REQUEST_LIMIT:'8',LINKMIND_MAX_STEPS:'3',LINKMIND_OUTPUT_TOKENS:'1600'});
+        }
+        if(['journey','continuity'].includes(process.env.LINKMIND_SOCIAL_CASE)) {
             Object.assign(env,{LINKMIND_ALT_MODEL_PROVIDER:open?'DeepSeek':'OpenAI',
                 LINKMIND_ALT_MODEL_ID:process.env[open?'LINKMIND_DEEPSEEK_MODEL':'LINKMIND_OPENAI_MODEL'],
                 LINKMIND_ALT_MODEL_KEY:process.env[open?'DEEPSEEK_API_KEY':'OPENAI_API_KEY'],
@@ -278,6 +324,8 @@ try {
             processHandle.kill('SIGTERM');
             await stopped;
             await rename(env.LINKMIND_MODEL_TRACE,path.join(dir,'requests-before-restart.ndjson'));
+            if (process.env.LINKMIND_SOCIAL_CASE==='continuity')
+                Object.assign(env,{LINKMIND_DREAMING_ENABLED:'false',LINKMIND_REPLAY_REQUEST_LIMIT:'3'});
             await startBackend();
             await post('session',{username:'model-check-a',password});
         };
@@ -312,7 +360,7 @@ try {
         const first='平日登记台在东庭。',later='登记台已迁至南厅。';
         const saved=await runOperation(first,'memory_save',{statement:first,quote:first,validFrom:'2001-01-01'});
         const changed=await runOperation(later,'memory_revise',{itemId:saved.receipt.itemId,expectedRevision:1,statement:later,quote:later,validFrom:'2002-01-01'});
-        const effective={itemId:saved.receipt.itemId,targetPeriod:{from:'2003-01-01',until:'2003-01-02'}};
+        const effective={itemId:saved.receipt.itemId,asOf:'2003-01-01',until:'2003-01-02'};
         for (const [question,selection,expected] of [
             ['给出地点。',{passage:'南厅'},'SUCCEEDED'],
             ['替换成别的地点。',{passage:'其他厅'},'FAILED'],
@@ -333,7 +381,7 @@ try {
         }});
         const unobserved=await turn(unobservedPrompt);
         await until(()=>sql("select reason from conversation_tool_call where turn_id='"+unobserved.id+"' and tool='reply_with_source_passage'")==='INVALID_SOURCE_SELECTION','unobserved revision rejected');
-        const args={sourceId:original,quote:first,targetPeriod:{from:null,until:null}};
+        const args={sourceId:original,quote:first};
         const viewed=await runOperation('查看登记台原话。','memory_get',args);
         assert.equal(viewed.receipt.history[0].laterApplicableRevisions[0].sourceId,correction);
         const click=op=>fetch(base+'/api/turns/'+op.turn+'/memory-sources/'+op.operation,{headers:{cookie}});
@@ -423,7 +471,7 @@ try {
     assert.equal(sql(`select attempt from ${schema}.memory_job where kind='ANALYZE' AND turn_id='${four.id}'`), '2');
     const longTurn=await turn(longSource);
     await until(()=>longTailReads===1,'large source second page');
-    assert.equal(sql(`select next_source||'/'||next_offset||'/'||reviewed_pages from ${schema}.memory_job where kind='ANALYZE' AND turn_id='${longTurn.id}'`),'0/4096/1');
+    assert.equal(sql(`select next_source||'/'||next_offset||'/'||reviewed_pages from ${schema}.memory_job where kind='ANALYZE' AND turn_id='${longTurn.id}'`),'0/4000/1');
     const longStopped=once(processHandle,'exit');
     processHandle.kill('SIGKILL');
     await longStopped;
@@ -455,15 +503,50 @@ try {
     assert.deepEqual(participantRows,[
         {role:'场地联络', actorId:first.actorId},{role:'统计人数', actorId:third.actorId},{role:'审批', actorId:null},
     ]);
+    // Both jobs become visible in one commit. Nothing depends on how fast the polling timer fires.
+    // Exercise a separate matter without changing the eight-source retrieval window below.
+    const introFeed=await post(social+'feeds',{application:'meeting',account:'test',channel:'工作室',matter:'陶艺体验',modelTurn:one.id});
+    const batchIds=introductions.map(()=>randomUUID());
+    sql(`with inserted as (
+        insert into memory_social_event(id,feed_id,external_message,actor_id,occurred_at,body)
+        values ('${batchIds[0]}','${introFeed.id}','intro','${first.actorId}',now(),'${introductions[0]}'),
+               ('${batchIds[1]}','${introFeed.id}','reply','${third.actorId}',now(),'${introductions[1]}')
+        returning id,feed_id)
+        insert into memory_job(turn_id,owner_id)
+        select e.id,f.owner_id from inserted e join memory_social_feed f on f.id=e.feed_id`);
+    const both=batchIds.map(id=>"'"+id+"'").join(',');
+    await until(()=>sql(`select count(*) from memory_job where turn_id in (${both}) and completed_at is not null`)==='2','one multi-speaker review');
+    assert.equal(reviews.filter(r=>r.sources.some(s=>introductions.includes(s.quote))).length,1);
+    assert.equal(sql(`select count(*) from memory_revision b join memory_supported_revision s using(item_id,revision)
+        where b.basis_source_id in (${both})`),'3');
+    assert.equal(sql(`select count(*) from memory_operation where source_id in (${both}) and reason='INVALID_EVIDENCE'`),'1');
+    assert.equal(sql(`select string_agg(p.mention,',') from memory_social_participant p join memory_revision r using(item_id,revision)
+        where r.basis_source_id in (${both})`),'阿宁','unquoted name not bound, quoted participant retained');
+    const overview=await fetch(base+'/api/memory/overview',{headers:{cookie}});
+    const insight=(await overview.json()).revisions.find(r=>r.collaboration?.basis==='observed');
+    assert.equal(insight.collaboration.speaker,'小林');
+    assert.equal(insight.collaboration.additionalEvidence[0].speaker,'阿宁');
+    assert.equal(insight.collaboration.additionalEvidence[0].quote,introductions[1]);
+    const actors=await fetch(base+'/api/memory/identities',{headers:{cookie}});
+    assert.ok(actors.ok);
+    assert.deepEqual(new Set((await actors.json()).map(a=>a.id)),new Set([first.actorId,third.actorId]));
+    const forget='撤回这次预约的说明。';
+    fixtureCalls.set(forget,{name:'memory_revoke_source',args:{sourceId:batchIds[1]}});
+    const withdrawal=await turn(forget);
+    await until(()=>sql(`select state from conversation_tool_call where turn_id='${withdrawal.id}' and tool='memory_revoke_source'`)==='SUCCEEDED','withdraw one of two sources');
+    assert.equal(sql(`select s.statement from memory_revision b join memory_supported_revision s using(item_id,revision)
+        where b.basis_source_id in (${both})`),'小林：'+introductions[0]);
+    console.log('PASS one batch, two speakers, only cited evidence used, selective withdrawal');
+    assert.equal(sql(`select collaboration_basis from memory_revision where basis_source_id='${third.sourceId}'`),'note');
     const wrongActor=await event(firstFeed,'wrong-binding','a',contradictoryRole);
     await until(()=>status(wrongActor.sourceId)==='1','mismatched named actor reference');
-    assert.equal(sql(`select reason from memory_operation
-        where analysis_turn_id='${wrongActor.sourceId}' and outcome='UNSAVED'`),'UNSUPPORTED_PARTICIPANT');
-    assert.equal(sql(`select count(*) from memory_evidence where source_id='${wrongActor.sourceId}'`),'0');
+    assert.equal(sql(`select outcome from memory_operation where analysis_turn_id='${wrongActor.sourceId}'`),'PUBLISHED');
+    assert.equal(sql(`select count(*) from memory_social_participant p join memory_revision r using(item_id,revision)
+        where r.basis_source_id='${wrongActor.sourceId}' and p.actor_id is not null`),'0');
     const copy = await event(secondFeed,'10','x',initialRole,first.sourceId);
     assert.equal(copy.sourceId,(await event(secondFeed,'10','x',initialRole,first.sourceId)).sourceId);
     assert.equal(sql(`select count(*) from ${schema}.memory_job where kind='ANALYZE' AND turn_id='${copy.sourceId}'`),'0');
-    const next = await event(secondFeed,'11','b',handoff);
+    const next = await event(secondFeed,'11','b',handoff,undefined,'Kevin Lin');
     await until(() => status(next.sourceId)==='1','observed handoff');
     assert.equal(sql(`select count(*) from memory_revision where statement like '%${handoff}'`),'0');
     assert.equal(sql(`select count(*) from ${schema}.memory_supported_revision where statement like '%${ownRole}'
@@ -471,9 +554,9 @@ try {
     const thirdPartyChange = await event(firstFeed,'4','c',handoff,undefined,'阿宁');
     await until(() => status(thirdPartyChange.sourceId)==='1','named participant proposal');
     assert.equal(sql(`select count(*) from memory_evidence where source_id='${thirdPartyChange.sourceId}'`),'0');
-    const search = async () => {
+    const search = async (prompt=query) => {
         const before=socialReceipts.length;
-        await turn(query);
+        await turn(prompt);
         await until(() => socialReceipts.length>before,'foreground history tool roundtrip');
         return socialReceipts.at(-1).history.filter(p=>p.collaboration);
     };
@@ -493,14 +576,18 @@ try {
     assert.ok(found.some(p=>p.collaboration.actorId===next.actorId && p.collaboration.application==='mail'));
     assert.ok(found.every(p=>!p.collaboration.personId));
     assert.equal(found.find(p=>p.sourceId===copy.sourceId).collaboration.originalBasis,first.sourceId);
-    const linked=await post(social+'identities',{first:first.actorId,second:next.actorId,name:'林同学'});
+    const linked=await post('memory/identities',{first:first.actorId,second:next.actorId,name:'林同学'});
     found=await search();
     assert.equal(found.find(p=>p.sourceId===next.sourceId).collaboration.personId,linked.personId);
     assert.equal(found.find(p=>p.sourceId===first.sourceId).collaboration.personId,linked.personId);
-    await post(social+'identities/'+next.actorId+'/unlink');
+    const crossName='Kevin Lin 以前做过什么？';
+    fixtureCalls.set(crossName,{name:'memory_search',args:{query:'Kevin Lin',namedSubject:'Kevin Lin'}});
+    assert.ok((await search(crossName)).some(p=>p.sourceId===first.sourceId),'verified alias reaches the other account');
+    await post('memory/identities/'+next.actorId+'/unlink');
+    assert.ok(!(await search(crossName)).some(p=>p.sourceId===first.sourceId),'unlink removes that alias immediately');
     found=await search();
     assert.ok(!found.find(p=>p.sourceId===next.sourceId).collaboration.personId);
-    await post(social+'identities',{first:third.actorId,second:next.actorId,name:'宁同学'});
+    await post('memory/identities',{first:third.actorId,second:next.actorId,name:'宁同学'});
     await until(() => sql(`select count(*) from ${schema}.memory_revision b
         join ${schema}.memory_supported_revision r using(item_id,revision)
         join ${schema}.memory_social_participant p using(item_id,revision)
@@ -515,6 +602,52 @@ try {
     });
     assert.equal(foreign.status,404);
     await post('session', {username:'replay-a', password});
+    // Start with unpaired accounts. Neither the model nor the test calls the pairing endpoint.
+    const circle=await register('wechat');
+    const studio=await register('studio');
+    const alex=await event(circle,'wx-1','bridge-2024','我的邮件账号是 bridge-2025',undefined,'雪杉');
+    await until(()=>status(alex.sourceId)==='1','first account attribution');
+    const phone=await event(studio,'studio-0','bridge-2025','周五交片',undefined,'映月');
+    await until(()=>status(phone.sourceId)==='1','second account ordinary message');
+    const privateLinks=()=>sql("select count(*) from memory_private_links('replay-a')");
+    assert.equal(privateLinks(),'0','unilateral account claim is insufficient');
+    const truncated=await event(studio,'studio-part','bridge-2025','我的微信账号是 bridge-20240',undefined,'映月');
+    await until(()=>status(truncated.sourceId)==='1','exact account boundary');
+    assert.equal(privateLinks(),'0','a prefix of a longer account number is not proof');
+    const reply=await event(studio,'studio-1','bridge-2025','我的微信账号是 bridge-2024',undefined,'映月');
+    await until(()=>status(reply.sourceId)==='1','second account attribution');
+    assert.equal(privateLinks(),'2','reciprocal accounts');
+    const askAbout=async name=>{
+        const q=name+randomUUID();
+        fixtureCalls.set(q,{name:'memory_search',args:{query:name,namedSubject:name}});
+        return search(q);
+    };
+    const evidence=(await askAbout('映月')).find(p=>p.sourceId===alex.sourceId)?.collaboration;
+    assert.equal(evidence?.linkBasis,'reciprocal');
+    assert.ok(!evidence.personId);
+    const identities=await fetch(base+'/api/memory/identities?query='+encodeURIComponent('雪杉'),{headers:{cookie}});
+    const automatic=(await identities.json()).find(a=>a.id===alex.actorId);
+    assert.equal(automatic.linkedName,'映月');
+    assert.equal(automatic.basis,'reciprocal');
+    await post('memory/identities/'+alex.actorId+'/unlink');
+    assert.equal(privateLinks(),'0');
+    const hui=await event(circle,'wx-2','hui-a','我是这次的联络人',undefined,'禾舟');
+    const hai=await event(studio,'studio-2','hai-b','由我来约时间',undefined,'海棠');
+    await until(()=>status(hui.sourceId)==='1' && status(hai.sourceId)==='1','separate actors');
+    const intro=await turn('禾舟和海棠是同一个人');
+    await until(()=>status(intro.id)==='1','owner introduction');
+    assert.equal(privateLinks(),'2');
+    assert.equal((await askAbout('海棠')).find(p=>p.sourceId===hui.sourceId)?.collaboration.linkBasis,'owner');
+    const identityCorrection=await turn('说错了禾舟和海棠是两个不同的人');
+    await until(()=>status(identityCorrection.id)==='1','owner correction');
+    assert.equal(privateLinks(),'0');
+    assert.ok(!(await askAbout('海棠')).some(p=>p.sourceId===hui.sourceId));
+    const recheck=await turn('重新确认过，海棠和禾舟确实是同一个人');
+    await until(()=>status(recheck.id)==='1','more recent introduction');
+    assert.equal(privateLinks(),'2');
+    await post(social+'feeds/'+studio.id+'/revoke');
+    assert.equal(privateLinks(),'0','an inaccessible partner must immediately stop supplying aliases');
+    console.log('PASS private cross-platform recall, account boundary, owner correction, retraction and source removal');
     // Populate only this fixture schema with same-matter distractors longer than one model window.
     sql(`set search_path to ${schema}; with distractors as (
         select gen_random_uuid() id,owner_id,matter_id,n from memory_social_feed cross join generate_series(1,75) n
@@ -556,6 +689,19 @@ try {
         assert.ok(receipt,name+' must settle');
         return JSON.parse(receipt);
     };
+    const stage=await write(premise,'memory_save',{statement:premise});
+    const trip=await turn(transport);
+    await until(()=>status(trip.id)==='1','remember derived destination');
+    const bus=sql(`select item_id from memory_supported_revision where statement='${conclusion}'`);
+    assert.ok(bus);
+    const move=await turn(relocated);
+    await until(()=>status(move.id)!=='','settle correction and reflection');
+    assert.equal(sql(`select reflecting from memory_job where turn_id='${move.id}' and kind='ANALYZE'`),'t');
+    assert.equal(sql(`select statement from memory_supported_revision where item_id='${bus}' and revision=current_revision`),revisedTransport);
+    assert.equal(sql(`select count(*) from memory_social_context_dependency where item_id='${bus}' and revision=2
+        and context_item='${stage.itemId}' and context_revision=2 and premise`),'1');
+    assert.equal(sql("select count(*) from memory_revision where statement='无关的新笔记'"),'0');
+    console.log('PASS background correction reconsiders a dependent note once, no unrelated writes');
     const original=await write(originalDesign,'memory_save',{statement:originalDesign,candidate:false});
     const checkDesign='请查阅首枚胸针的设计。';
     fixtureCalls.set(checkDesign,{name:'memory_get',args:{itemId:original.itemId}});
@@ -563,7 +709,7 @@ try {
     await until(()=>status(reader.id)!=='','original design returned');
     const retained=await turn(retainedDesign,reader.chat);
     await until(()=>status(retained.id)!=='','derived design review settled');
-    assert.equal(derivedContext?.itemId,original.itemId,'review must actually see the original private design');
+    assert.equal(derivedContext?.statement,originalDesign,'review must actually see the original private design');
     const derived=sql(`select item_id from memory_supported_revision where statement='${derivedDesign}'`);
     assert.ok(derived,'context-assisted private proposal must be exercised before withdrawal');
     const forgetDesign='以后忘掉首枚胸针的图案。';
@@ -644,7 +790,7 @@ try {
         const initial=await write(original,'memory_save',{statement:original,candidate:false});
         const statement=subject+'的旧便条仍记着周三。';
         const updated=subject+'由我今天改为周五排期。';
-        const scenario={item:initial.itemId,operation,stale:subject+'过时的周三安排',snapshots:[]};
+        const scenario={subject,operation,stale:subject+'过时的周三安排',snapshots:[]};
         scenario.gate=new Promise(resolve=>{scenario.release=resolve;});
         latePrivateReviews.set(statement,scenario);
         const old=await turn(statement);
@@ -684,7 +830,7 @@ try {
         assert.equal(row.chat,main.id);
         assert.equal(row.state,'PUBLISHED');
         assert.equal(row.statement,dailyPreferences[i]);
-        assert(reviews.some(snapshot=>snapshot.sources.some(s=>s.sourceId===row.source && s.quote===row.statement
+        assert(reviews.some(snapshot=>snapshot.sources.some(s=>s.quote===row.statement
             && s.occurredAt.slice(0,10)===row.date)));
         const ask='取回我的第'+(i+1)+'条工艺偏好。';
         fixtureCalls.set(ask,{name:'memory_get',args:{itemId:row.item}});
@@ -710,6 +856,8 @@ try {
     sql(`update memory_job set available_at=now() where kind='ANALYZE' AND turn_id='${bad}' and completed_at is null`);
     await until(()=>status(bad)==='1','only the failed review retried and published');
     assert.deepEqual([jobs[0],jobs[2]].map(j=>coverageOf(j.id)),peers);
+    assert.equal(sql(`select first_failure is not null and last_failure is null from memory_job
+        where turn_id='${bad}' and kind='ANALYZE'`),'t');
     const retried=coverageOf(bad);
     assert(retried.length===1 && retried[0].state==='PUBLISHED' && retried[0].revision===1 && retried[0].statement===retryPreferences[1]);
     for (const [i,j] of jobs.entries()) {
