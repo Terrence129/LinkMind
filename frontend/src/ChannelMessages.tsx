@@ -1,7 +1,9 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
+import {PreviewImage} from './PreviewImage';
 import {api, errorMessage} from './api';
 import {useHandoff, WechatComposer} from './WechatComposer';
 import {ChannelTime, type ChannelThread} from './Channel';
+import type {ChannelPreview} from './ChannelView';
 import {ChannelAvatar, type Face} from './ChannelAvatar';
 import {usePolling, usePollingVisible} from './usePolling';
 import {Icon} from './WorkspaceControls';
@@ -13,20 +15,15 @@ type Page = {mediaVersion?:number|null; source?: 'platform' | 'fallback' | 'cach
     originalId: string | null; anchor: Message | null};
 type Thread = Pick<ChannelThread, 'title' | 'id' | 'kind'> & {faces?: Face[]; agentUnreadIds?: string[]};
 
-function Sticker({id, thread}: {id: string; thread: string}) {
-    const [failed, setFailed] = useState(false);
-    return failed ? <p className="channel-missing">[表情包暂不可用]</p> :
-        <img className="channel-sticker" alt="微信表情包" loading="lazy" decoding="async"
-            src={'/api/channel/threads/' + encodeURIComponent(thread) + '/sticker?message=' + encodeURIComponent(id)}
-            onError={() => setFailed(true)}/>;
-}
-
 function MessageRow({message, mediaVersion, thread, manual, sent, original, account, toolbar, quoted, unread}: {
     mediaVersion:number|null; message: Message; thread: Thread; manual:boolean; sent: boolean; original: boolean; account: Face;
     toolbar: ReturnType<typeof useChannelActions>['toolbar'];
     quoted?: Message;
     unread: boolean;
 }) {
+    const attachment = message.actions?.includes('attachment') && message.revision
+        ? '/api/wechat/threads/'+thread.id+'/actions/attachment?'+new URLSearchParams({message:message.id,revision:message.revision}) : null;
+    const photo = message.actions?.includes('preview') && attachment;
     const voice = message.actions?.includes('voice') && message.revision;
     const outgoing = message.direction === 'outgoing';
     const direct = message.direction === 'incoming' && thread.kind === 'direct';
@@ -41,7 +38,7 @@ function MessageRow({message, mediaVersion, thread, manual, sent, original, acco
         {emojiText(quoted && !quoted.revision ? quoted.text : quote.text)}</>;
     return <article className={'channel-message' + (outgoing ? ' outbound' : '')} data-original={original || undefined}
         data-voice={voice ? true : undefined} data-message={message.id} tabIndex={-1}>
-        <ChannelAvatar faces={[face]}/>
+        <ChannelAvatar preview faces={[face]}/>
         <div>
             <header>
                 {original && <small>原消息</small>}
@@ -51,15 +48,17 @@ function MessageRow({message, mediaVersion, thread, manual, sent, original, acco
                 {unread && <small>Agent 未读</small>}
                 {toolbar(message, author)}
             </header>
-            {voice ? <ChannelVoice key={voice+':'+mediaVersion} thread={thread.id} message={message.id}
+            {photo ? <PreviewImage key={photo} className="channel-thumbnail" alt="聊天图片"
+                label="查看大图" src={photo+'&preview=true'} download={photo}/> : voice ? <ChannelVoice key={voice+':'+mediaVersion} thread={thread.id} message={message.id}
                 revision={voice} allowed={mediaVersion!==null}/> : message.share ? <div className="channel-share" aria-label="作品卡片">
                 <small>抖音作品</small>
                 <strong dir="auto">{message.share.title || '未提供标题'}</strong>
                 <span>{message.share.author ? '作者 ID · ' + message.share.author : '未提供作者'}</span>
                 <small>作品 ID · {message.share.id}</small>
-            </div> : message.sticker ? <Sticker thread={thread.id} id={message.id}/> : <p dir="auto">{emojiText(message.text)}</p>}
-            {message.actions?.includes('attachment') && message.revision && <a className="channel-action"
-                href={'/api/wechat/threads/'+thread.id+'/actions/attachment?'+new URLSearchParams({message:message.id,revision:message.revision})}
+            </div> : message.sticker ? <PreviewImage className="channel-sticker" alt="微信表情包"
+                src={'/api/channel/threads/'+thread.id+'/sticker?message='+encodeURIComponent(message.id)}/> : <p dir="auto">{emojiText(message.text)}</p>}
+            {attachment && !photo && <a className="channel-action"
+                href={attachment}
                 download="wechat-attachment.bin">下载已缓存附件（最多 25 MB）</a>}
             {quote && <blockquote className="channel-quote" dir="auto">
                 {quoted ? <button type="button" title="定位原消息" className="channel-jump" onClick={event => {
@@ -73,8 +72,9 @@ function MessageRow({message, mediaVersion, thread, manual, sent, original, acco
     </article>;
 }
 
-export function ChannelMessages({wechat, remoteHistory, thread, entry, active, account, destinations, refreshInbox}: {
+export function ChannelMessages({wechat, remoteHistory, thread, entry, active, account, destinations, refreshInbox, updatePreview}: {
     wechat:boolean; remoteHistory:boolean; thread: Thread; entry?: string; active: boolean; account: Face; destinations: Destination[]; refreshInbox: () => void;
+    updatePreview: (id: string, preview: ChannelPreview | null) => void;
 }) {
     const base = '/channel/threads/' + encodeURIComponent(thread.id);
     const path = base + '/messages';
@@ -177,13 +177,9 @@ export function ChannelMessages({wechat, remoteHistory, thread, entry, active, a
         return () => observer.disconnect();
     }, [active, !!data, !!error]);
 
-    if (error) return <div className="activity-empty"><p role="alert">{error}</p>
-        <button type="button" onClick={refresh}>重新读取</button></div>;
-    if (!data) return <p className="channel-hint" role="status">正在读取消息…</p>;
-
     const seen = new Set<string>();
-    const pages = [data, ...older];
-    if (remoteHistory && live.data && !live.error) {
+    const pages = data ? [data, ...older] : [];
+    if (data && remoteHistory && live.data && !live.error) {
         const newest = data.messages[0]?.createdAt;
         // Do not replace the platform cursor with a local message ID.
         const arrivals = live.data.messages.filter(m => !newest || Date.parse(m.createdAt) > Date.parse(newest));
@@ -192,6 +188,19 @@ export function ChannelMessages({wechat, remoteHistory, thread, entry, active, a
     const manual = new Set(pages.flatMap(page=>page.manual??[]));
     const sent = new Set(pages.flatMap(page => page.sent));
     const rows = pages.flatMap(page => page.messages.filter(message => !seen.has(message.id) && seen.add(message.id))).reverse();
+    const latest = rows.at(-1);
+    const author = latest?.direction === 'outgoing' ? account.name : latest?.sender;
+    const summary = latest && (author ? author + ' · ' : '') + latest.text.slice(0, 160);
+    const time = latest?.createdAt;
+    const loaded = remoteHistory && !!data && !error;
+    useLayoutEffect(() => {
+        if (loaded) updatePreview(thread.id, time && summary ? {text: summary, createdAt: time} : null);
+    }, [loaded, thread.id, time, summary, updatePreview]);
+
+    if (error) return <div className="activity-empty"><p role="alert">{error}</p>
+        <button type="button" onClick={refresh}>重新读取</button></div>;
+    if (!data) return <p className="channel-hint" role="status">正在读取消息…</p>;
+
     const anchor = data.originalId && !seen.has(data.originalId) ? data.anchor : null;
     const messages = anchor ? [anchor, ...rows] : rows;
     const originals = new Map(messages.filter(message => message.serverId).map(message => [message.serverId, message]));
@@ -241,7 +250,7 @@ export function ChannelMessages({wechat, remoteHistory, thread, entry, active, a
                     {remoteHistory ? data.source === 'platform' ? '已加载的记录中没有可显示的消息' : '本机暂无缓存消息' : '暂无消息'}
                 </div>}
                 {typing && <div className="channel-message outbound channel-typing" role="status">
-                    <ChannelAvatar faces={[account]}/>
+                    <ChannelAvatar preview faces={[account]}/>
                     <p>Agent 正在输入<span aria-hidden="true"><i/><i/><i/></span></p>
                 </div>}
             </div>

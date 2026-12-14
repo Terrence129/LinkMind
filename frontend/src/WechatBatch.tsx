@@ -109,12 +109,19 @@ export function WechatBatch({status, grants, directory, disabled, error, apply}:
                 {kind !== 'group' && <p className="settings-note">已配对的本人私聊不参与批量操作。群聊专属设置请切换到「群聊」。</p>}
             </div>
             {setting('history', '授权读取历史', '允许私人助手及各会话回看记录。关闭不影响账号级授权。')}
+            {kind === 'direct' && <>
+                {setting('explore', '允许查看个人资料', '允许查询昵称和签名。后台查看资料和朋友圈还需要开启私聊学习和自动探索，平台可能保留访问记录。')}
+                {setting('observeMemory', '从私聊中学习', '记住开启后对方发来的消息和已被平台接受的助手回复。关闭后停用这些来源。')}
+            </>}
             {kind === 'group' && <>
                 {setting('naturalReplies', '允许自然接话', grants.receiveReplies
                     ? '助手发言后，模型会读取后续普通文字消息，判断是否在追问。' : '需先开启「接待新消息」。', grants.receiveReplies)}
                 {setting('ownerRequests', '本人 @ 助手时直接在群内回复', status.ownerSubject
                     ? '同时开启自然接话后，交谈中本人无需重复 @ 也能使用个人工具。邮件等私人内容可能发到群里，所有群成员可见。' : '需先在好友私聊中完成本人配对。', !!status.ownerSubject)}
                 {setting('observeAll', '让关注事项接收普通群消息', '只允许已关注这些群的事项观察，回复仍需另行授权。')}
+                {setting('observeMemory', '从群内日常交流中学习', grants.recordMemory
+                    ? '可记住开启后收到的普通群消息。不自动发言，关闭后停用这部分记忆。'
+                    : '请先开启账号的「允许从群聊提炼记忆」。',grants.recordMemory)}
             </>}
             <label className="settings-row">
                 <span className="settings-label"><strong>回复范围与可公开的信息</strong>

@@ -1,4 +1,4 @@
-import {lazy, Suspense, useEffect, useLayoutEffect, useRef, useState} from 'react';
+import {lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {ReactNode} from 'react';
 import type {AvailableModel} from './api';
 import {ChannelTime, type ChannelStatus, type ChannelThread} from './Channel';
@@ -15,9 +15,10 @@ const ChannelMessages = lazy(() => import('./ChannelMessages').then(m => ({defau
 
 type Kind = ChannelThread['kind'];
 export type ChannelLocation = {app?: string; kind?: Kind; thread?: string; entry?: string; settings?: 'account' | 'thread'};
+export type ChannelPreview = {text: string; createdAt: string};
 type Thread = Pick<ChannelThread, 'id' | 'kind' | 'title' | 'ownerLinked'> & {
     faces?: Face[];
-    preview: {text: string; createdAt: string} | null;
+    preview: ChannelPreview | null;
     agentUnread: number | null;
     agentUnreadIds?: string[];
 };
@@ -34,6 +35,7 @@ const states: Record<string, string> = {
     STARTING: '正在启动', VERIFY: '待验证', SCAN: '待扫码', EXPIRED: '登录已过期', ACCOUNT_MISMATCH: '账号不符',
     ONLINE: '账号在线', RECONNECTING: '正在重连', UNAVAILABLE: '服务暂不可用', LOGIN_REQUIRED: '请重新登录',
     LISTENING: '正在接收', CONNECTING: '连接中', OFF: '自动接待已关闭', DISCONNECTED: '正在重连',
+    RECOVERING: '正在补收已授权的历史消息', LISTENING_WITH_GAP: '正在接收，离线期间记录可能不完整',
     CURSOR_EXPIRED: '需重新开启收发', MODEL_UNAVAILABLE: '回复模型不可用', UNCONFIGURED: '未连接',
 };
 
@@ -95,7 +97,23 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
     const configurable = application === 'wechat' || application === 'douyin' ? application : undefined;
     const [search,setSearch]=useState('');
     useEffect(()=>setSearch(''),[application]);
+    // Platform history is read-only and never populates the SDK directory cache.
+    const [previews, setPreviews] = useState(new Map<string, ChannelPreview>());
+    useEffect(() => setPreviews(new Map()), [owner, application, data?.account]);
+    const updatePreview = useCallback((id: string, preview: ChannelPreview | null) => {
+        setPreviews(previous => {
+            const next = new Map(previous);
+            if (preview) next.set(id, preview);
+            else next.delete(id);
+            return next;
+        });
+    }, []);
     const threads = (data?.threads ?? []).filter(t => !kind || t.kind === kind)
+        .map(t => {
+            const preview = previews.get(t.id);
+            return preview && (t.id === thread || !t.preview?.createdAt || Date.parse(preview.createdAt) >= Date.parse(t.preview.createdAt))
+                ? {...t, preview} : t;
+        })
         .sort((a, b) => (Date.parse(b.preview?.createdAt || '') || 0) - (Date.parse(a.preview?.createdAt || '') || 0));
     const selected = threads.find(t => t.id === thread);
     const empty = !data?.threads.length;
@@ -144,7 +162,7 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
         <header className="activity-heading">
             {sidebarButton}<h1 id="channel-title" tabIndex={-1}>{settings ? label + '设置' : 'Channel'}</h1>
             {data && !error && !settings && <div className="channel-account">
-                {(data.avatar || data.account) && <><ChannelAvatar faces={[account]}/>
+                {(data.avatar || data.account) && <><ChannelAvatar preview faces={[account]}/>
                     <span className="channel-account-name">{data.account || label + '账号'}</span></>}
                 <small data-status={data.status}>{states[data.status] ?? data.status}</small>
             </div>}
@@ -207,7 +225,7 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
                         {compact && !(configuring && selected) && backButton}
                         {selected ? <>
                             <header className="channel-room-title">
-                                <ChannelAvatar faces={selected.faces ?? [{name: selected.title}]} group={selected.kind === 'group'}/>
+                                <ChannelAvatar preview faces={selected.faces ?? [{name: selected.title}]} group={selected.kind === 'group'}/>
                                 <div>
                                     <h2 id="channel-thread-title" tabIndex={-1} dir="auto">{selected.title}</h2>
                                     <small>{selected.kind === 'group' ? '群聊' : '私聊'}{selected.ownerLinked && ' · 已验证本人'}</small>
@@ -227,7 +245,7 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
                             <div className="channel-feed" hidden={configuring && !!configurable}>
                                 <Suspense fallback={<p role="status">正在打开会话…</p>}>
                                     <ChannelMessages wechat={wechat} remoteHistory={douyin && selected.kind === 'group'} key={selected.id + (entry ?? '')} thread={selected} entry={entry}
-                                        active={!settings && !configuring} account={account} destinations={data.threads} refreshInbox={refresh}/>
+                                        active={!settings && !configuring} account={account} destinations={data.threads} refreshInbox={refresh} updatePreview={updatePreview}/>
                                 </Suspense>
                             </div>
                         </> : <div className="activity-empty">

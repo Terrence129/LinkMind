@@ -1,3 +1,4 @@
+import {PreviewImage} from './PreviewImage';
 import {useEffect, useRef, useState} from 'react';
 import {api, errorMessage} from './api';
 import {Icon} from './WorkspaceControls';
@@ -5,6 +6,18 @@ import {Icon} from './WorkspaceControls';
 type Asset = {id:string; name:string; messageId:string; turnId:string; kind:string; generated:boolean};
 type Upload = {file:File; id?:string; error?:string};
 const accept = '.jpg,.jpeg,.png,.webp,.gif,.pdf,.docx,.xlsx,.pptx,.txt,.md,.csv,.mp3,.wav,.m4a,.mp4,.mov,.webm';
+
+const images = new Set(['jpg','jpeg','png','webp','gif']);
+
+function DraftImage({file}: {file:File}) {
+    const [src,setSrc] = useState('');
+    useEffect(() => {
+        const url=URL.createObjectURL(file);
+        setSrc(url);
+        return () => URL.revokeObjectURL(url);
+    },[file]);
+    return src ? <PreviewImage src={src} alt={file.name} name={file.name}/> : null;
+}
 
 export function useMedia(conversation:string, revision:string, locked:boolean, report:(value:string)=>void) {
     const path = '/conversations/'+conversation+'/media';
@@ -41,6 +54,7 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
     }
     const uploads = draft.length>0 && <div className="media-files" aria-live="polite">{draft.map(({file,id,error},i)=>
         <div className="media-file" key={i}>
+            {images.has(file.name.slice(file.name.lastIndexOf('.')+1).toLowerCase()) && <DraftImage file={file}/>}
             <span title={file.name}>{file.name}</span>
             {error ? <button type="button" title={error} onClick={()=>void upload(file)}>重试 · {error}</button> : !id && '处理中…'}
             <button className="icon-button" type="button" disabled={locked} aria-label={'移除 '+file.name}
@@ -56,8 +70,12 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
         if (!items.length) return null;
         return <div className="media-files">{items.map(f=>{
             const url='/api'+path+'/'+f.id;
+            if (images.has(f.kind)) return <div className="media-file" key={f.id}>
+                <PreviewImage src={url+'?preview=true'} alt={f.name} download={url} name={f.name}/>
+                <span title={f.name}>{f.name}</span>
+                <a href={url} download={f.name} aria-label={'下载'+f.name}><Icon name="down"/></a>
+            </div>;
             return <a className="media-file" key={f.id} href={url} download={f.name}>
-                {['jpg','jpeg','png','webp','gif'].includes(f.kind) && <img loading="lazy" alt="" src={url+'?preview=true'}/>}
                 <span>{f.name}</span><Icon name="down"/>
             </a>;
         })}</div>;

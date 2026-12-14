@@ -10,6 +10,7 @@ import {DirectoryStatus, type Grants, type ResourceAccess, type ChannelThread, t
 const statuses: Record<string, string> = {
     ONLINE: '账号在线', UNAVAILABLE: '服务暂不可用', RECONNECTING: '正在重连', LOGIN_REQUIRED: '请重新登录',
     OFF: '已关闭', CONNECTING: '正在连接', LISTENING: '正在接收新消息', DISCONNECTED: '连接中断，正在重连',
+    RECOVERING: '正在补收已授权的历史消息', LISTENING_WITH_GAP: '正在接收，离线期间记录可能不完整',
     CURSOR_EXPIRED: '续读位置已失效。重新开启后从新消息开始',
     MODEL_UNAVAILABLE: '回复模型不可用，请在下方更换模型或思考强度',
     UNCONFIGURED: '请先连接助手微信号',
@@ -49,7 +50,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
 
     const grants = status?.permissions;
     const access = thread && (status?.overrides.find(value => value.id === thread.id)
-        ?? {id: thread.id, history: false, observeAll: false, ownerRequests: false, naturalReplies: false});
+        ?? {id: thread.id, history: false, observeAll: false, observeMemory: false, explore: false, ownerRequests: false, naturalReplies: false});
 
     async function change(path: string, body?: unknown) {
         if (!status || mutation.current) return false;
@@ -94,28 +95,40 @@ export function ChannelSettings({models, threadId, account, directory, applicati
         return <>
             <h3>会话配置</h3>
             {error && <p className="settings-error" role="alert">{error}</p>}
-            {grants && access && !thread.ownerLinked && (wechat || thread.kind === 'group') && <div className="settings-card">
-                <Permission name="授权此会话读取历史" checked={access.history} disabled={working}
+            {grants && access && !thread.ownerLinked && <div className="settings-card">
+                {(wechat || thread.kind === 'group') && <Permission name="授权此会话读取历史" checked={access.history} disabled={working}
                     hint={wechat ? '允许私人助手及本会话回看记录。接待群消息时会带上最近的讨论。你在其他已授权群点名查询时，助手可在那里答复。关闭后仍保留账号级授权。'
                         : '本群接待只读本机缓存。你主动查询时，私人助手可向抖音只读查询本群历史，并在你发起查询的已授权群回复。'}
-                    onChange={() => updateAccess({history: !access.history})}/>
-                {wechat && thread.kind === 'group' && <Permission name="允许本群自然接话"
+                    onChange={() => updateAccess({history: !access.history})}/>}
+                {thread.kind === 'direct' && <Permission name="允许查看个人资料"
+                    checked={!!access.explore} disabled={working}
+                    hint={wechat ? "控制个人资料和后台探索。你主动要求查看可见头像或朋友圈时无需开启。后台保存仍需开启私聊学习和自动探索。" : "控制个人资料和后台探索。你主动要求查看头像时无需开启。"}
+                    onChange={() => updateAccess({explore: !access.explore})}/>}
+                {thread.kind === 'direct' && <Permission name="从这段私聊中学习" checked={access.observeMemory} disabled={working}
+                    hint="记住开启后对方发来的消息和平台已接受的助手回复。关闭或配对本人后，停用这些来源。"
+                    onChange={() => updateAccess({observeMemory: !access.observeMemory})}/>}
+                {thread.kind === 'group' && <Permission name="允许本群自然接话"
                     checked={access.naturalReplies} disabled={working || (!grants.receiveReplies && !access.naturalReplies)}
                     hint={grants.receiveReplies
                         ? '助手发言后会判断群成员的后续文字在问谁。点赞可以不回复，仍可继续追问。群友接手后，需重新 @ 或引用助手。'
                         : '需先开启「接待新消息」。关闭接待期间不会自然接话。'}
                     onChange={() => updateAccess({naturalReplies: !access.naturalReplies})}/>}
-                {thread.kind === 'group' && <Permission name="本人 @ 助手时直接在本群回复"
+                {thread.kind === 'group' && <Permission name="允许本人在本群使用私人助手"
                     checked={access.ownerRequests} disabled={working || !status.ownerSubject}
                     hint={!status.ownerSubject ? '先在与 Agent 的好友私聊里完成本人配对。' :
                         (access.ownerRequests ? '' : '当前仅普通接待。查询其他群需开启此项，并授权目标群历史。') +
-                        '你 @ 助手时可使用已授权的个人工具，另发文字按发送账号的直发设置处理。' +
-                        (wechat ? '同时开启自然接话后，交谈中你不用再 @ 也能交代任务，这类追问要求另发消息时需审核。' : '') +
-                        '回答直接发到本群，包括你要求查看的邮件和其他群消息，所有成员可见。解绑后关闭。'}
+                        '你 @ 助手或原生引用本群助手的发言时，可使用已授权的个人工具，另发文字按发送账号的直发设置处理。' +
+                        '同时开启自然接话后，交谈中你不用再 @ 也能交代任务。未点名时另发消息需审核。' +
+                        '回答直接发到本群，包括你要求查看的头像、朋友圈、邮件和其他群消息，所有成员可见。解绑后关闭。'}
                     onChange={() => updateAccess({ownerRequests: !access.ownerRequests})}/>}
                 {thread.kind === 'group' && <Permission name="让关注事项接收普通群消息" checked={access.observeAll} disabled={working}
                     hint="仅对已关注本群的事项生效。此开关只允许观察，回复还需单独授权。"
                     onChange={() => updateAccess({observeAll: !access.observeAll})}/>}
+                {thread.kind === 'group' && <Permission name="从本群日常交流中学习" checked={access.observeMemory}
+                    disabled={working || (!grants.recordMemory && !access.observeMemory)}
+                    hint={grants.recordMemory ? '助手可记住开启后收到的群消息，包括没人 @ 时的讨论。不自动发言，关闭后停用这部分记忆。'
+                        : '请先开启账号的「允许从群聊提炼记忆」。'}
+                    onChange={() => updateAccess({observeMemory: !access.observeMemory})}/>}
             </div>}
             <ChannelThreadSettings label={label} key={thread.id} thread={thread} enabled={status.enabled} onChanged={refresh}/>
         </>;
@@ -125,7 +138,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
         <h3>账号连接</h3>
         <div className="settings-card">
             <div className="settings-row">
-                {account?.avatar && <ChannelAvatar faces={[account]}/>}
+                {account?.avatar && <ChannelAvatar preview faces={[account]}/>}
                 <div className="settings-label">
                     <strong>{label}{wechat?'自动接待':'收发'}</strong>
                     <small>{status?.account ? 'Agent 账号 · ' + (account?.name || '本账号') : '扫码登录独立助手账号后可开启收发。'}</small>
@@ -183,14 +196,30 @@ export function ChannelSettings({models, threadId, account, directory, applicati
                     onChange={() => void updateReply({participantSearch: !replies.participantSearch})}/>}
             </div>
         </section>}
+        {paired && grants && <section className="settings-block">
+            <h3>私下请示</h3>
+            <div className="settings-card">
+                <label className="settings-row">
+                    <span className="settings-label"><strong>通过{label}联系我</strong>
+                        <small>{grants.canInitiate ? '自动选择时优先在使用中的网页提醒，其次参考本人近期私聊。请示始终可在「活动」答复。'
+                            : '主动联系已关闭，请到「活动」查看待处理问题。'}</small></span>
+                    <select value={status?.questionMode ?? 'AUTO'} disabled={working} aria-label={'通过' + label + '联系我'}
+                        onChange={event => void change('question-mode', {connection: grants.connection, version: grants.version, mode: event.target.value})}>
+                        <option value="AUTO">自动选择</option>
+                        <option value="PREFER">优先使用</option>
+                        <option value="MUTE">免打扰</option>
+                    </select>
+                </label>
+            </div>
+        </section>}
         {grants && <h3 className="channel-permissions">账号权限</h3>}
         {grants && <div className="settings-card">
             {wechat && grant('archiveRead', '读取账号全部聊天记录', '私人助手可按需查找此账号已保存的记录，包括接入前的消息。关闭后仍可逐个授权会话。')}
-            {wechat && grant('mediaRead', '读取媒体和文章', '按已有授权读取附件和文章。启用云端语音后，接待、事项观察和获准回查的语音可送往百炼转写。')}
-            {grant('receiveReplies', '接待新消息', wechat ? '接待好友私聊、群内 @ 和引用助手的消息。自然接话按群开启。本人配对和事项另按各自范围生效。' : '接待好友私信和群内原生 @。本人配对与事项另按各自权限处理。')}
+            {wechat && grant('mediaRead', '读取媒体和文章', '按授权读取聊天附件和文章。启用云端语音后，接待、事项观察和获准回查的语音可送往百炼转写。你主动查询的头像和朋友圈按账号可见范围读取。')}
+            {grant('receiveReplies', '接待新消息', wechat ? '接待好友私聊、群内 @ 和引用助手的消息。自然接话按群开启。本人配对和事项另按各自范围生效。' : '接待好友私信、群内原生 @ 和引用助手的消息。自然接话按群开启。本人配对与事项另按各自权限处理。')}
             {grant('canInitiate', '主动联系好友和群', '允许助手提出对外操作，默认每次由你核对。')}
             {grants.canInitiate && grant('directSend', '按本人指示直接执行', wechat ? '你可以私下交代，也可以在已授权群里 @ 助手，直接用本账号发文字。私下交代时还可直接转发和收藏。要求先看稿、全体提醒、撤回和新发附件仍需确认。' : '你可以私下交代，也可以在已授权群里 @ 助手，直接用本账号发纯文字。要求先看稿时仍会等待审核。')}
-            {grant('recordMemory', '允许从群聊提炼记忆', '仅限符合记忆规则的群来信。单独查询历史不会触发提炼。')}
+            {grant('recordMemory', '允许从群聊提炼记忆', '可记住群内接待。日常交流需在对应群开启学习。关闭后停用这些来源。')}
         </div>}
         {wechat && status?.enabled && grants?.canInitiate && <Upload key={grants.connection} connection={grants.connection}/>}
         {loadError && <div className="settings-actions">

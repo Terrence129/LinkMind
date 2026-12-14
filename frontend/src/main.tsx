@@ -72,7 +72,17 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     const [activity, setActivity] = useState(activityLocation);
     const [channel, setChannel] = useState(channelLocation);
     const chatting = !activity && !channel;
-    const attention = usePolling<{pending: number}>('/activity/attention', true, 5000);
+    const [focused, setFocused] = useState(() => document.hasFocus());
+    useEffect(() => {
+        const update = () => setFocused(document.hasFocus());
+        window.addEventListener('focus', update);
+        window.addEventListener('blur', update);
+        return () => {
+            window.removeEventListener('focus', update);
+            window.removeEventListener('blur', update);
+        };
+    }, []);
+    const attention = usePolling<{pending: number}>('/activity/attention', true, 5000, focused ? '?foreground=true' : '');
     const [focusMessage, setFocusMessage] = useState(() => new URLSearchParams(location.search).get('message'));
     const [focusRevision, setFocusRevision] = useState(0);
     const [revision, setRevision] = useState(0);

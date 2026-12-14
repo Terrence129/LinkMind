@@ -13,9 +13,12 @@ export type Request = {
     confirmation?: Confirmation;
     id: string; conversationId: string; kind: 'CALL' | 'CONNECT' | 'WATCH'; name: string; reason: string;
     appId?: string; endpoint?: string; spec?: string; compatibleIds?: string[]; connectionId?: string; tool?: string;
-    arguments?: object; createdAt: string; intervalSeconds?: number;
+    arguments?: object; createdAt: string; intervalSeconds?: number; pageField?: string; gmailHistoryAvailable?: boolean;
 };
-type Watch = {id: string; connectionId: string; tool: string; intervalSeconds: number; status: string; detail?: string};
+type Watch = {
+    id: string; connectionId: string; tool: string; intervalSeconds: number; status: string; detail?: string;
+    followPages?: boolean; checkedAt?: string; gapStart?: string; gapEnd?: string;
+};
 export type Snapshot = {
     delivery?: {email: string; revision: string | null};
     connections: Connection[]; requests: Request[]; watches: Watch[];

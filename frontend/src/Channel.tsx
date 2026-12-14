@@ -3,12 +3,12 @@ import {errorMessage, post} from './api';
 
 export type Grants = {connection: string; version: number; archiveRead: boolean; receiveReplies: boolean;
     canInitiate: boolean; mediaRead: boolean; directSend: boolean; recordMemory: boolean};
-export type ResourceAccess = {id: string; history: boolean; observeAll: boolean; ownerRequests: boolean; naturalReplies: boolean};
+export type ResourceAccess = {id: string; history: boolean; observeAll: boolean; observeMemory: boolean; explore?: boolean; ownerRequests: boolean; naturalReplies: boolean};
 export type ChannelThread = {id: string; title: string; kind: 'direct' | 'group'; guidance: string; guidanceRevision: number; ownerLinked: boolean};
 export type ChannelReplies = {connection: string; revision: number; provider: string; model: string;
     effort: string | null; search: boolean; participantSearch: boolean};
 export type ChannelStatus = {application?: string; label: string; replies: ChannelReplies | null; status: string; enabled: boolean; directoryStatus: 'LOADING' | 'READY' | 'PARTIAL' | 'UNAVAILABLE' | 'UNCONFIGURED';
-    permissions: Grants | null; overrides: ResourceAccess[]; account: string | null; ownerSubject: string | null; threads: ChannelThread[]};
+    permissions: Grants | null; overrides: ResourceAccess[]; account: string | null; ownerSubject: string | null; questionMode?: 'AUTO' | 'PREFER' | 'MUTE' | null; threads: ChannelThread[]};
 export type ChannelRecord = {id: string; turn: string; text: string; decision: string | null; decisionText: string | null;
     reason?: string | null; retries?: number; voiceVerified?: number | null; voiceTotal?: number | null; sendState: string | null; turnState: string; canAnswer: boolean; receivedAt: string; application: string; label: string;
     threadId: string; threadTitle: string; threadKind: ChannelThread['kind']; workId: string | null; workTitle: string | null};

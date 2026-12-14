@@ -1,3 +1,4 @@
+import {PreviewImage} from './PreviewImage';
 import {useState} from 'react';
 import {errorMessage, post, type AvailableModel} from './api';
 import {ChannelSettings} from './Wechat';
@@ -75,7 +76,7 @@ export function DouyinSettings({models, account, refresh}: {models: AvailableMod
                         onClick={() => void change('unbind')}>解除绑定</button>}
                 </div>
                 {state === 'SCAN' && data?.qr && <div className="douyin-login">
-                    <img alt="抖音登录二维码" src={'data:image/png;base64,' + data.qr}/>
+                    <PreviewImage download={false} alt="抖音登录二维码" src={'data:image/png;base64,' + data.qr}/>
                     <button type="button" className="settings-button" disabled={pending}
                         onClick={() => void change('login')}>重新生成</button>
                 </div>}

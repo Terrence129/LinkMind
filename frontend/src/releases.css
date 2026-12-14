@@ -71,3 +71,4 @@
     .release-grid nav > select, .release-grid nav > input[type=search] { margin-bottom:0; }
     .release-grid article { padding:24px 20px 45px; flex:1; }
 }
+.release-grid figure .image-trigger { width:100%; }

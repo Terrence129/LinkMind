@@ -1,3 +1,4 @@
+import {PreviewImage} from './PreviewImage';
 import {useEffect, useState} from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -25,7 +26,7 @@ function Diagram({source}: {source: string}) {
         return () => {active = false;};
     }, [source]);
     if (!url) return <p>正在绘图…</p>;
-    return url === 'error' ? <pre>{source}</pre> : <figure><img alt="技术关系图" src={url}/>
+    return url === 'error' ? <pre>{source}</pre> : <figure><PreviewImage alt="技术关系图" src={url} name="技术关系图.svg"/>
         <details><summary>查看图表源码</summary><pre>{source}</pre></details></figure>;
 }
 

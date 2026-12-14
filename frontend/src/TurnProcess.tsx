@@ -13,7 +13,7 @@ const toolNames: Record<string, string> = {
     propose_channel_action: '提交应用操作', decide_reply: '处理来信',
     lookup_rooms: '会议室查询', reserve_room: '模拟预订', read_conversation_source: '读取原文', reply_with_source_passage: '直接回复原文',
     memory_import: '导入记忆', memory_import_stop: '停止导入', memory_import_status: '查看导入进度',
-    memory_search: '查找记忆', memory_get: '查看记忆', memory_list: '列出记忆', memory_save: '保存记忆',
+    set_reception: '调整接待范围', memory_search: '查找记忆', memory_get: '查看记忆', memory_list: '列出记忆', memory_save: '保存记忆',
     memory_revise: '纠正记忆', memory_confirm: '确认记忆', memory_forget: '忘记记忆',
     memory_support: '补充记忆出处', memory_revoke_source: '停用记忆来源', memory_list_grants: '查看记忆授权',
     memory_grant: '授权使用记忆', memory_revoke: '撤回记忆授权', resolve_audience: '查找草稿受众', compose_draft: '起草',

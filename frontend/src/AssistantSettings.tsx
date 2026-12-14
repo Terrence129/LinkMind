@@ -1,3 +1,4 @@
+import {PreviewImage} from './PreviewImage';
 import {useRef, useState} from 'react';
 import {usePolling} from './usePolling';
 import {ApiError, errorMessage, post} from './api';
@@ -19,7 +20,8 @@ export function useAssistantProfile() {
 
 export type AssistantState = ReturnType<typeof useAssistantProfile>;
 
-export function AssistantAvatar({profile}: {profile?: Profile}) {
+export function AssistantAvatar({profile,preview=false}: {profile?: Profile;preview?:boolean}) {
+    if (preview && profile?.avatar) return <PreviewImage src={profile.avatar} alt="助手头像" imageClass="assistant-avatar"/>;
     return profile?.avatar ? <img alt="" className="assistant-avatar" src={profile.avatar}/> : <Icon name="assistant"/>;
 }
 
@@ -84,7 +86,7 @@ export function AssistantSettings({assistant}: {assistant: AssistantState}) {
     return <form className="assistant-settings" onSubmit={event => {event.preventDefault(); void submit();}}>
         <div className="settings-card">
             <div className="settings-row">
-                <span className="assistant-portrait"><AssistantAvatar profile={form}/></span>
+                <span className="assistant-portrait"><AssistantAvatar profile={form} preview/></span>
                 <input type="file" ref={upload} hidden accept="image/jpeg,image/png,image/webp" onChange={event => {
                     const file = event.target.files?.[0];
                     event.target.value = '';
@@ -133,7 +135,7 @@ export function Welcome({assistant, compose, configure, disabled}: {
         } finally { setBusy(false); }
     }
     return <section className="assistant-welcome" aria-label="初次见面">
-        <span className="assistant-portrait"><AssistantAvatar profile={profile}/></span>
+        <span className="assistant-portrait"><AssistantAvatar profile={profile} preview/></span>
         <h2 className="empty">你好，我是{profile.displayName || '你的私人助手'}</h2>
         <p>告诉我你最近想推进的事，或者先看看我能帮你做什么。</p>
         <div className="assistant-buttons">

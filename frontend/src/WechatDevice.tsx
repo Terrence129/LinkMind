@@ -1,3 +1,4 @@
+import {PreviewImage} from './PreviewImage';
 import {useEffect, useState} from 'react';
 import {api, errorMessage} from './api';
 import {usePolling} from './usePolling';
@@ -43,7 +44,7 @@ export function WechatDevice({refresh}: {refresh: () => void}) {
     return <section className="wx-device" aria-label="微信登录">
         <strong>{current?.username || '助手微信号'}</strong>
         <span role="status">{busy?'正在处理…':labels[state] || '正在读取登录状态…'}</span>
-        {current?.qr && !device.error && !busy && <img width="200" height="200" alt="助手微信登录二维码"
+        {current?.qr && !device.error && !busy && <PreviewImage download={false} imageClass="wechat-login-qr" alt="助手微信登录二维码"
             src={'data:image/png;base64,'+current.qr}/>}
         <div className="wx-buttons">
             {['OFF','PAUSED','LOGGED_OUT','EXPIRED','LOGIN_REQUIRED','FAILED','UNAVAILABLE'].includes(state) &&

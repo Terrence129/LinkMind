@@ -105,8 +105,10 @@ function RequestCard({item, review}: {item: Request; review: () => void}) {
 }
 
 function Review({request, data, act, open}: {
-    request: Request; data: Snapshot; act: (action: string, connection?: Connection) => void; open: (view: View) => void;
+    request: Request; data: Snapshot; act: (action: string, connection?: Connection, followPages?: boolean, gmailHistory?: boolean) => void; open: (view: View) => void;
 }) {
+    const [gmailHistory, setGmailHistory] = useState(false);
+    const [followPages, setFollowPages] = useState(false);
     const prompt = request.confirmation;
     const promptTitle = useRef<HTMLHeadingElement>(null);
     useLayoutEffect(() => { promptTitle.current?.focus(); }, [prompt?.id]);
@@ -148,6 +150,14 @@ function Review({request, data, act, open}: {
                         <strong>工具 · <bdi>{request.tool}</bdi></strong>
                         {request.kind === 'WATCH' && request.intervalSeconds && <small>检查频率 · {frequency(request.intervalSeconds)}</small>}
                         <pre>{JSON.stringify(request.arguments ?? {}, null, 2)}</pre>
+                        {request.kind === 'WATCH' && request.pageField && <label className="cx-check">
+                            <input type="checkbox" checked={followPages} onChange={e => { setFollowPages(e.target.checked); setGmailHistory(false); }}/>
+                            <span>允许自动翻页，每次最多读取 8 页。只更换服务返回的分页标记（{request.pageField}），保持其他查询条件不变。</span>
+                        </label>}
+                        {followPages && request.gmailHistoryAvailable && <label className="cx-check">
+                            <input type="checkbox" checked={gmailHistory} onChange={e => setGmailHistory(e.target.checked)}/>
+                            <span>同时通过 Gmail API 核对整个邮箱的变更序号，用于发现离线期间的活动。邮件内容仍按上面的查询条件读取。</span>
+                        </label>}
                     </div>
                 </div>
             </>}
@@ -179,7 +189,7 @@ function Review({request, data, act, open}: {
             <div className="settings-actions">
                 <button className="settings-button quiet-btn" onClick={() => act('cancel')}>取消请求</button>
                 <button disabled={account?.status !== 'READY'} className="settings-button ink"
-                    onClick={() => act('approve')}>{request.kind === 'WATCH' ? '确认持续关注' : '确认本次操作'}</button>
+                    onClick={() => act('approve', undefined, followPages, gmailHistory)}>{request.kind === 'WATCH' ? '确认持续关注' : '确认本次操作'}</button>
             </div>
         </>}
     </>;
@@ -203,6 +213,8 @@ function Activity({data, connectionId, stop, acknowledge}: {
                 <div className="settings-label">
                     <strong>{identity(item.connectionId)} · {item.tool}</strong>
                     <small>{logStatus[item.status] ?? item.status} · {frequency(item.intervalSeconds)} {item.detail}</small>
+                    {item.checkedAt && <small>最近取回 {dateTime(item.checkedAt)} · {item.followPages ? '允许自动翻页' : '仅按原参数查询'}</small>}
+                    {item.gapStart && item.gapEnd && <small>检查中断 {dateTime(item.gapStart)} 至 {dateTime(item.gapEnd)}。快照无法确认期间的全部变化。</small>}
                 </div>
                 {stop && (confirm === item.id ? <div className="cx-row">
                     <button className="settings-button danger" onClick={() => stop(item.id)}>确认停止</button>
@@ -361,10 +373,10 @@ export function Connectors({children, initialRequest, finish}: {
             else show(result);
         });
     }
-    function act(action: string, connection?: Connection) {
+    function act(action: string, connection?: Connection, followPages?: boolean, gmailHistory?: boolean) {
         if (!request) return;
         const fields = connection ? {connectionId: connection.id, version: connection.version} :
-            {confirmationId: request.confirmation?.id};
+            {confirmationId: request.confirmation?.id, followPages: followPages || undefined, gmailHistory: gmailHistory || undefined};
         void submit<{confirmation?: Confirmation}>('/requests/' + request.id + '/' + action, fields, result => {
             if (result.confirmation) {
                 setData(previous => previous && {...previous, requests: previous.requests.map(item =>
@@ -418,7 +430,7 @@ export function Connectors({children, initialRequest, finish}: {
                 {requestId && !request ? <p role="status">该请求已失效或已处理。请查看原对话中的最新进展。</p> : <>
                     {view.page === 'add' && <Setup connect={body => body.auth === 'OAUTH'
                         ? void startLogin('/connect', body) : void submit('/connect', body, show)} app={view.app} request={request}/>}
-                    {view.page === 'review' && request && <Review request={request} data={data} act={act} open={open}/>}
+                    {view.page === 'review' && request && <Review key={request.id} request={request} data={data} act={act} open={open}/>}
                     {view.page === 'detail' && !detail && <p role="status">此连接已断开或不可用。</p>}
                     {home && data.delivery && <details className="settings-card settings-disclosure">
                         <summary>默认收件邮箱{data.delivery.email && ' · 已设置'}</summary>

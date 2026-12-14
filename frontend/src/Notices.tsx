@@ -1,3 +1,4 @@
+import {PreviewImage} from './PreviewImage';
 import {useState} from 'react';
 import {errorMessage, post} from './api';
 import {usePolling} from './usePolling';
@@ -62,6 +63,9 @@ function NoticeCard({item, refresh, pending}: {item: Notice; pending?: boolean; 
             {details.sourceThread} · {source.author} · {source.id}{'\n'}{source.preview}</div>)}
         {operation ? <div className="message-text">{details.title || details.fileName} {details.value}</div>
             : <div className="message-text">{item.material}</div>}
+        {details.generated && details.kind==='IMAGE' && <PreviewImage className="channel-thumbnail"
+            src={'/api/conversations/'+item.mainId+'/media/'+details.value+'?preview=true'}
+            download={'/api/conversations/'+item.mainId+'/media/'+details.value} alt={details.fileName || '待发送图片'}/>}
         {details.generated && <a href={'/api/conversations/'+item.mainId+'/media/'+details.value} download={details.fileName}>下载核对后再发送</a>}
         {details.sha256 && <details><summary>附件 · {details.byteLength} 字节</summary>
             <div className="message-text">SHA-256 {details.sha256}</div></details>}
