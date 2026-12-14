@@ -1141,10 +1141,14 @@ class MemoryStoreTest {
                     SELECT ?,item,1,1,CASE WHEN n<=60 THEN ? ELSE item END,'inventory',ARRAY['project'],'subject','note'
                     FROM mem_load WHERE n>?
                     """,owner,target,previous);
+                jdbc.update("""
+                    INSERT INTO memory_topic_member(owner_id,item_id,revision,topic,cues,prominence,topic_id)
+                    SELECT ?,item,1,body,'',0,item FROM mem_load WHERE n>?
+                    """,owner,previous);
                 long writeMs=(System.nanoTime()-writing)/1_000_000;
                 // Autovacuum cannot see this uncommitted batch. Collect planner statistics in the isolated schema.
                 if (System.getenv("LINKMIND_MEMORY_TEST_SCHEMA")!=null)
-                    jdbc.execute("ANALYZE memory_entity_ref,memory_entity,memory_item,memory_revision,memory_evidence,memory_applicability,conversation_message");
+                    jdbc.execute("ANALYZE memory_topic_member,memory_entity_ref,memory_entity,memory_item,memory_revision,memory_evidence,memory_applicability,conversation_message");
                 var reads=new ArrayList<Long>();
                 for (int sample=0;sample<4;sample++) {
                     long start=System.nanoTime();
@@ -1156,6 +1160,19 @@ class MemoryStoreTest {
                 }
                 System.out.printf("PROFILE_SCALE items=%d inserted=%d ref_write_ms=%d overview_ms=%s%n",
                         size,size-previous,writeMs,reads);
+                long opening=System.nanoTime();
+                var index=service.overview(owner,null,null,0);
+                System.out.printf("DIRECTORY_SCALE items=%d overview_ms=%d%n",size,(System.nanoTime()-opening)/1_000_000);
+                assertEquals(48,index.path("topics").size());
+                assertTrue(index.path("profiles").size()<=48);
+                var cursor=UUID.fromString(index.path("nextDirectory").asString());
+                var next=service.overview(owner,null,null,null,0,cursor,"");
+                var seen=new java.util.HashSet<String>();
+                for (var batch:List.of(index,next))
+                    for (var row:batch.path("topics")) assertTrue(seen.add(row.path("id").asString()));
+                var match=service.overview(owner,null,null,null,0,null,"saffron");
+                assertEquals(1,match.path("topics").size());
+                assertFalse(match.hasNonNull("nextDirectory"));
                 previous=size;
                 boolean fallback="1".equals(System.getenv("LINKMIND_MEMORY_SCALE_FALLBACK"));
                 var query=json.createObjectNode().put("query",fallback ? "crocus" : "saffron").put("kind","revisions");

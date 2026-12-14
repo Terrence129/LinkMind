@@ -360,6 +360,11 @@
     .settings-switch::before { content: ""; position: absolute; inset: -10px -2px; }
 }
 
+.memory-directory {
+    margin: 24px 0 12px;
+    input { flex: 1; min-width: 120px; border: var(--line); border-radius: 10px; padding: 0 12px; min-height: 44px; color: inherit; background: var(--bg); }
+    button:disabled { opacity: .5; cursor: default; }
+}
 .memory-reading {
     h2 { font-size: 20px; }
     p { color: inherit; line-height: 1.85; font-size: 15px; }

@@ -26,10 +26,11 @@ interface MemoryMapper {
         """)
     boolean published(String owner,UUID item,int revision,String statement,UUID source,String version,String quote);
 
-    List<String> profiles(String owner, UUID entity);
+    List<UUID> directory(String owner, UUID cursor, String filter);
+    List<String> profiles(String owner, UUID entity, String items);
     List<String> memberships(String owner,String items);
 
-    List<String> topicIndex(String owner);
+    List<String> topicIndex(String owner, String items, UUID topic);
     List<String> experiences(String owner, UUID topic, UUID entity,int offset);
 
     @Select("""

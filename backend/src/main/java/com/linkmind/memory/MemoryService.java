@@ -275,13 +275,25 @@ public class MemoryService {
     }
 
     public JsonNode overview(String owner,UUID after,UUID topic,UUID entity,int offset) {
+        return overview(owner,after,topic,entity,offset,null,"");
+    }
+
+    public JsonNode overview(String owner,UUID after,UUID topic,UUID entity,int offset,UUID cursor,String filter) {
         var args=json.createObjectNode();
         if (after!=null) args.put("afterItemId",after.toString());
         if (topic!=null) args.put("topicId",topic.toString());
         if (entity!=null) args.put("entityId",entity.toString());
         var page=list(owner,args);
-        add(page,"profiles",db.profiles(owner,entity));
-        add(page,"topics",entity==null ? db.topicIndex(owner) : List.of());
+        if (entity!=null) {
+            add(page,"profiles",db.profiles(owner,entity,null));
+            page.putArray("topics");
+        } else {
+            var ids=db.directory(owner,cursor,filter.strip());
+            if (ids.size()>48) page.put("nextDirectory",ids.get(47).toString());
+            String items=json.writeValueAsString(ids.stream().limit(48).toList());
+            add(page,"profiles",db.profiles(owner,null,items));
+            add(page,"topics",db.topicIndex(owner,items,topic));
+        }
         if (topic!=null || entity!=null) {
             var events=db.experiences(owner,topic,entity,Math.max(0,offset));
             add(page,"experiences",events.stream().limit(50).toList());

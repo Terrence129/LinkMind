@@ -19,7 +19,7 @@ type Overview = {
     moreExperiences?: boolean;
     background: Fact[];
     revisions: (Fact & {topicId?: string; topic?: string; quote?: string})[];
-    nextAfterItemId?: string;
+    nextAfterItemId?: string; nextDirectory?: string;
 };
 
 const Markdown = lazy(() => import('react-markdown'));
@@ -52,9 +52,14 @@ export function MemorySettings() {
     const [subject,setSubject] = useState('');
     const [offset,setOffset] = useState(0);
     const [reading,setReading] = useState(false);
+    const [directory,setDirectory] = useState<string[]>([]);
+    const [filter,setFilter] = useState('');
+    const [search,setSearch] = useState('');
     const after = cursors.at(-1);
     const params = new URLSearchParams();
     if (after) params.set('after',after);
+    if (!entity && directory.length) params.set('cursor',directory.at(-1)!);
+    if (!entity && filter) params.set('filter',filter);
     if (entity) params.set('entity',entity);
     if (subject) params.set('topic',subject);
     if (offset) params.set('offset',String(offset));
@@ -83,11 +88,34 @@ export function MemorySettings() {
         <ExplorationSettings/>
         <IdentitySettings onChange={refresh}/>
         <OrganizationSettings onChange={refresh}/>
+        {!entity && <form className="memory-directory" onSubmit={e=>{
+            e.preventDefault();
+            setFilter(search.trim());
+            setDirectory([]);
+            openTopic('');
+        }}>
+            <h3>档案与主题目录</h3>
+            <footer>
+                <input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="查找称呼、主题或记忆正文" aria-label="搜索档案与主题" maxLength={160}/>
+                <button type="submit">查找</button>
+                {filter && <button type="button" onClick={()=>{
+                    setSearch(''); setFilter(''); setDirectory([]); openTopic('');
+                }}>清除</button>}
+            </footer>
+            {page && (directory.length>0 || page.nextDirectory) && <>
+                <p>目录每页按 48 条认识归组。同一对象可能出现在多页，选中后可查看完整档案。</p>
+                <footer>
+                    <button type="button" disabled={!directory.length} onClick={()=>setDirectory(directory.slice(0,-1))}>上一组</button>
+                    <button type="button" disabled={!page.nextDirectory} onClick={()=>setDirectory([...directory,page.nextDirectory!])}>下一组</button>
+                </footer>
+            </>}
+            {filter && page && !page.profiles?.length && !page.topics.length && <p role="status">这组没有匹配的档案或主题。</p>}
+        </form>}
         <h3>对象档案</h3>
         <p>从不同话题中查看同一个人、宠物或项目的近况和经历。关联账号不会改变分享权限。</p>
         <select aria-label="选择对象档案" value={entity} onChange={e=>openTopic('',e.target.value)}>
             <option value="">全部对象</option>
-            {page?.profiles?.map(p=><option key={p.id} value={p.id}>{p.name} · {p.size} 条{p.accounts.length?' · '+p.accounts[0].id:''}</option>)}
+            {page?.profiles?.map(p=><option key={p.id} value={p.id}>{p.name}{entity ? ' · '+p.size+' 条' : ''}{p.accounts.length?' · '+p.accounts[0].id:''}</option>)}
             {entity && !profile && <option value={entity}>{page?'档案已变更或失效':'正在读取…'}</option>}
         </select>
         {profile && <div className="settings-card">
@@ -103,7 +131,7 @@ export function MemorySettings() {
         <p>选择一个主题，查看当前认识和一起经历过的事。可以在私聊中纠正或要求忘记。</p>
         <select aria-label="选择记忆主题" value={subject} onChange={e=>openTopic(e.target.value)}>
             <option value="">全部记忆</option>
-            {page?.topics?.map(t=><option key={t.id} value={t.id}>{t.title}（{t.size}）</option>)}
+            {page?.topics?.map(t=><option key={t.id} value={t.id}>{t.title}{t.id===subject ? '（'+t.size+'）' : ''}</option>)}
             {subject && !page?.topics?.some(t=>t.id===subject) && <option value={subject}>{page?'主题已变更或失效':'正在读取…'}</option>}
         </select>
         {!!related.length && <footer>{page?.topics.filter(t=>related.includes(t.id)).map(t=>

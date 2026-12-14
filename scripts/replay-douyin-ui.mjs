@@ -43,15 +43,27 @@ try {
     console.log('PASS memory coverage and topic selector')
     const overview='**/api/memory/overview*'
     await page.route(overview,async route=>{
-        const entity=new URL(route.request().url()).searchParams.get('entity')
+        const params=new URL(route.request().url()).searchParams
+        const entity=params.get('entity')
         const profiles=[{id:'pet',name:'团宝',size:1,episodes:1,accounts:[]},
             {id:'friend',name:'阿禾',size:1,episodes:1,accounts:[{name:'禾',id:'100001',application:'douyin'}]}]
-        await route.fulfill({json:{profiles,topics:[],background:[],
+        const filtered=params.get('filter') || params.get('cursor')
+        await route.fulfill({json:{profiles:filtered ? profiles.slice(1) : profiles,topics:[],background:[],
+            nextDirectory:!entity && !filtered ? 'second' : undefined,
             revisions:[{itemId:'test',revision:1,statement:'阿禾介绍了团宝。',entities:profiles.map(p=>({...p,role:'参与',basis:'direct'}))}],
             experiences:entity?[{sourceId:'synthetic',quote:'这是团宝。',speaker:'阿禾',occurredAt:'2026-12-14T12:00:00Z'}]:[]}})
     })
     await page.locator('.memory-overview').getByRole('button',{name:'刷新',exact:true}).click()
     const dossier=page.getByLabel('选择对象档案')
+    await page.getByRole('button',{name:'下一组',exact:true}).click()
+    await page.waitForSelector('select[aria-label="选择对象档案"] option[value="friend"]',{state:'attached'})
+    assert.equal(await dossier.locator('option').count(),2)
+    await page.getByRole('button',{name:'上一组',exact:true}).click()
+    await page.getByLabel('搜索档案与主题').fill('阿禾')
+    await page.getByLabel('搜索档案与主题').press('Enter')
+    await page.waitForSelector('select[aria-label="选择对象档案"] option[value="friend"]',{state:'attached'})
+    assert.equal(await dossier.locator('option').count(),2)
+    await page.locator('.memory-directory').getByText('清除',{exact:true}).click()
     await dossier.selectOption('pet')
     await page.getByText('这是团宝。').waitFor()
     await page.getByText('连续阅读本页').click()

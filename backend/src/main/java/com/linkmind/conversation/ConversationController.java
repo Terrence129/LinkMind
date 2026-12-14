@@ -129,9 +129,10 @@ public class ConversationController {
 
     @GetMapping("/memory/overview")
     ResponseEntity<JsonNode> memoryOverview(HttpServletRequest request,@RequestParam(required=false) UUID after,
-                                      @RequestParam(required=false) UUID topic,@RequestParam(required=false) UUID entity,@RequestParam(defaultValue="0") int offset) {
+                                      @RequestParam(required=false) UUID topic,@RequestParam(required=false) UUID entity,@RequestParam(defaultValue="0") int offset,
+                                      @RequestParam(required=false) UUID cursor,@RequestParam(defaultValue="") String filter) {
         return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
-                .body(history.memoryOverview(owner(request),after,topic,entity,offset));
+                .body(history.memoryOverview(owner(request),after,topic,entity,offset,cursor,filter));
     }
 
     @GetMapping("/memory/imports/{id}")

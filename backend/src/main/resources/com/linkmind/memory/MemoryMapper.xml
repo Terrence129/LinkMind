@@ -78,11 +78,45 @@
             END))::text
     </sql>
     <!-- Project only from currently supported revisions. Never use a cached narrative as evidence. -->
+    <!-- Page the underlying notes before expanding people and topics. The cursor is a visible item only. -->
+    <select id="directory">
+        SELECT i.id FROM memory_item i
+        JOIN LATERAL (
+            SELECT 1 FROM memory_applicability a JOIN memory_revision r USING(item_id,revision)
+            WHERE a.item_id=i.id AND r.state='PUBLISHED' AND a.starts&lt;=now() AND (a.ends IS NULL OR a.ends>now())
+            <if test="filter != ''">
+              AND (strpos(lower(r.statement),lower(#{filter}))>0 OR EXISTS (
+                SELECT FROM memory_topic_member t WHERE t.item_id=i.id AND t.revision=r.revision
+                  AND t.owner_id=i.owner_id AND strpos(lower(t.topic),lower(#{filter}))>0)
+                OR EXISTS (SELECT FROM memory_entity_ref x WHERE x.owner_id=i.owner_id AND x.item_id=i.id
+                  AND x.revision=r.revision AND strpos(lower(x.label),lower(#{filter}))>0))
+            </if>
+              AND EXISTS (SELECT FROM memory_supported_revision v WHERE v.item_id=i.id AND v.revision=r.revision)
+            LIMIT 1
+        ) live ON true
+        WHERE i.owner_id=#{owner} AND NOT i.forgotten
+        <if test="cursor != null">AND i.id>#{cursor}</if>
+        ORDER BY i.id LIMIT 49
+    </select>
+    <sql id="directoryItems">ARRAY(SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{items} AS jsonb)))</sql>
     <sql id="navigation">
-        visible AS MATERIALIZED (
-            SELECT t.* FROM memory_topic_member t JOIN memory_supported_revision r USING(owner_id,item_id,revision)
-            JOIN memory_applicability a USING(item_id,revision)
-            WHERE t.owner_id=#{owner} AND r.state='PUBLISHED' AND a.starts&lt;=now() AND (a.ends IS NULL OR a.ends>now())
+        linked AS MATERIALIZED (
+            SELECT item_id,related FROM memory_topic_member WHERE owner_id=#{owner} AND related!='[]'::jsonb
+        ), candidates AS MATERIALIZED (
+            SELECT t.* FROM memory_topic_member t WHERE t.owner_id=#{owner} AND (
+                t.item_id IN (SELECT item_id FROM linked UNION SELECT ref.item FROM linked l
+                              CROSS JOIN LATERAL jsonb_to_recordset(l.related) ref(item uuid))
+                <if test="items != null">
+                    OR t.item_id=ANY(<include refid="directoryItems"/>)
+                    <if test="topic != null">OR t.topic_id=#{topic}</if>
+                </if>
+            )
+        ), visible AS MATERIALIZED (
+            SELECT t.* FROM candidates t JOIN memory_applicability a USING(item_id,revision)
+            JOIN LATERAL (SELECT 1 FROM memory_supported_revision r
+                WHERE r.item_id=t.item_id AND r.revision=t.revision AND r.owner_id=t.owner_id AND r.state='PUBLISHED'
+                LIMIT 1) live ON true
+            WHERE a.starts&lt;=now() AND (a.ends IS NULL OR a.ends>now())
         ), links AS (
             SELECT x.topic_id AS src,y.topic_id AS dst,x.item_id AS first_id,y.item_id AS second_id,ref.conflict
             FROM visible x CROSS JOIN LATERAL jsonb_to_recordset(x.related) ref(item uuid,revision integer,conflict boolean)
@@ -99,11 +133,15 @@
         WITH <include refid="navigation"/>
         SELECT jsonb_build_object('id',t.topic_id,'title',(array_agg(t.topic ORDER BY t.organized_at DESC,t.item_id))[1],
           'related',ARRAY(SELECT dst FROM directions WHERE src=t.topic_id),'size',count(*))::text
-        FROM visible t GROUP BY t.topic_id ORDER BY max(t.organized_at) DESC,t.topic_id
+        FROM visible t WHERE t.item_id=ANY(<include refid="directoryItems"/>)
+        <if test="topic != null">OR t.topic_id=#{topic} OR t.topic_id IN (SELECT dst FROM directions WHERE src=#{topic})</if>
+        GROUP BY t.topic_id ORDER BY max(t.organized_at) DESC,t.topic_id
     </select>
 
     <select id="profiles">
-        WITH refs AS MATERIALIZED (SELECT * FROM memory_entity_members(#{owner},NULL,#{entity,jdbcType=OTHER})),
+        WITH refs AS MATERIALIZED (SELECT * FROM memory_entity_members(#{owner},
+            <choose><when test="items != null"><include refid="directoryItems"/></when><otherwise>NULL</otherwise></choose>,
+            #{entity,jdbcType=OTHER})),
         known AS (
             SELECT DISTINCT m.entity_id,m.actor FROM refs m WHERE m.actor IS NOT NULL
         ), accounts AS (
@@ -178,6 +216,7 @@
     </select>
 
     <select id="listRevisions">
+        <bind name="items" value="null"/>
         <bind name="subject" value="null"/>
         <bind name="named" value="null"/>
         WITH <if test="topic != null or entity != null"><include refid="navigation"/>,</if>
