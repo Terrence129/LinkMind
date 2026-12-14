@@ -137,7 +137,7 @@ public class ModelCatalog {
             var efforts = reasoningEfforts(choice, settings);
             String initial = settings.reasoningEffort();
             if (initial == null && CHAT_DEFAULT.equals(choice) && efforts.contains("high")) initial = "high";
-            return new AvailableModel(choice.provider(), choice.model(), entry.getValue().cloud(), efforts, initial,
+            return new AvailableModel(choice.provider(), choice.model(), entry.getValue().cloud(), efforts, initial, null,
                     webSearchConfigured && settings.protocol() != Protocol.COMPATIBLE_TEXT,
                     settings.protocol() != Protocol.COMPATIBLE_TEXT);
         }).toList();
@@ -253,9 +253,19 @@ public class ModelCatalog {
         return model != null && GPT_6_OR_LATER.matcher(model).matches();
     }
 
-    public record Choice(String provider, String model) {}
+    public record Choice(String provider, String model) {
+        public boolean vision(Settings settings) {
+            return settings.protocol()==Protocol.OPENAI_RESPONSES ||
+                    (settings.protocol()==Protocol.DEEPSEEK_CHAT && "deepseek-flash".equals(model));
+        }
+    }
     public record AvailableModel(String provider, String model, boolean cloud, List<String> reasoningEfforts,
-                                 String defaultEffort, boolean webSearch, boolean toolCalling) {}
+                                 String defaultEffort, String preferredEffort, boolean webSearch, boolean toolCalling) {
+        public AvailableModel prefer(String effort) {
+            return new AvailableModel(provider, model, cloud, reasoningEfforts, defaultEffort,
+                    effort != null && reasoningEfforts.contains(effort) ? effort : null, webSearch, toolCalling);
+        }
+    }
 
     public enum Protocol { COMPATIBLE_TEXT, OPENAI_RESPONSES, DEEPSEEK_CHAT }
 

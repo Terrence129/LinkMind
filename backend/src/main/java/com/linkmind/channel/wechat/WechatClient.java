@@ -110,6 +110,10 @@ final class WechatClient {
         return upload(account,filename,type,file.getSize(),file::getInputStream);
     }
 
+    JsonNode upload(String account,String name,String type,byte[] bytes) {
+        return upload(account,name,type,bytes.length,()->new java.io.ByteArrayInputStream(bytes));
+    }
+
     JsonNode upload(String account,byte[] bytes) {
         return upload(account,"reply.wav","audio/wav",bytes.length,()->new java.io.ByteArrayInputStream(bytes));
     }

@@ -56,7 +56,8 @@ record ConversationExecutor(TurnQueue queue, TurnCompletion completion, ModelSte
                         var toolResults = batch.results();
                         budget.feedback.observe(step, batch);
                         var envelopes = requests.results(toolResults);
-                        exchanges.put(replyId, new Exchange(model.continuation(turn.settings(), result, envelopes),
+                        exchanges.put(replyId, new Exchange(model.continuation(turn.settings(), result, envelopes)
+                                        .withImages(toolResults.stream().flatMap(t -> t.images().stream()).toList()),
                                 step.accessVersion(), toolResults.stream().map(ToolProgress::operationId).toList()));
                         continue;
                     }

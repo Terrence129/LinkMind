@@ -652,7 +652,43 @@ async function replayAgentProfile() {
 
 try {
     await login();
-    if (process.env.LINKMIND_REPLAY_CASE === 'runtime-eval') {
+    if (!live && process.env.LINKMIND_REPLAY_CASE === 'media') {
+        const model=models[0];
+        const chat=await openChat(model);
+        const path=web+'/api/conversations/'+chat+'/media';
+        const uploaded=page.waitForResponse(r=>r.url()===path && r.request().method()==='POST');
+        await page.locator('.composer input[type=file]').setInputFiles({name:'pixel.png',mimeType:'image/png',
+            buffer:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=','base64')});
+        const file=await read(await uploaded);
+        await plan(model,textReply(model,'收到'));
+        const first=await send('');
+        await completed(first.receipt.turnId);
+        const imageCount=r=>r.input?.flatMap(i=>Array.isArray(i.content)?i.content:[]).filter(p=>p.type==='input_image' && p.image_url.startsWith('data:image/jpeg;base64,')).length;
+        assert.equal(imageCount((await allRequests()).at(-1)),1);
+        assert.equal((await read(await page.request.get(path)))[0].id,file.id);
+        await page.locator('.message.user .media-file img').waitFor();
+        for (const [name,args] of [
+            ['read_material',{id:file.id,offset:0}],
+            ['run_python',{attachment:file.id,code:'import io\nfrom PIL import Image\nprint(len(data))\nimage=Image.open(io.BytesIO(data))'}],
+            ['create_document',{format:'xlsx',attachment:null,rows:[['Hotel','Total'],['A','1000']]}],
+        ]) {
+            await plan(model,toolsReply(model,[{id:randomUUID(),name,args:JSON.stringify(args)}]));
+            await plan(model,textReply(model,'已完成 '+name));
+            const {receipt}=await send(name);
+            const row=await completed(receipt.turnId);
+            assert.equal(row.tools[0]?.state,'SUCCEEDED',JSON.stringify(row.tools));
+            const last=(await allRequests()).at(-1);
+            assert.equal(imageCount(last),name==='create_document'?0:1);
+            if (name==='run_python') assert.equal(payload(outputFor(last).at(-1)).receipt.stdout.trim(),String(file.size));
+        }
+        const output=(await read(await page.request.get(path))).find(f=>f.kind==='xlsx');
+        assert(output);
+        assert.equal((await (await page.request.get(path+'/'+output.id)).body()).subarray(0,2).toString(),'PK');
+        await page.locator('.media-file[download$=".xlsx"]').waitFor();
+        const other=await openChat(model);
+        assert.equal((await page.request.get(web+'/api/conversations/'+other+'/media/'+file.id)).status(),404);
+        console.log('PASS web attachment, visual request, re-read, isolated Python, XLSX download and scope');
+    } else if (process.env.LINKMIND_REPLAY_CASE === 'runtime-eval') {
         await evaluateRuntime();
     } else if (!memoryMode && !qualityMode && ['agent-profile', 'agent-research'].includes(process.env.LINKMIND_REPLAY_CASE)) {
         await replayAgentProfile();

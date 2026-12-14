@@ -19,6 +19,7 @@ import java.util.*;
 @Component
 public final class NoticeTools implements LocalReadTool {
     public static final String PROPOSE = "propose_message";
+    private final com.linkmind.media.MediaMapper media;
     private final NoticeMapper notices;
     private final ChannelMapper channel;
     private final ChannelTools capabilities;
@@ -30,7 +31,8 @@ public final class NoticeTools implements LocalReadTool {
     private final Definition action;
     private final Definition propose;
 
-    NoticeTools(NoticeMapper notices, ChannelMapper channel, WorkAccess works, ObjectMapper json, ChannelTools capabilities) {
+    NoticeTools(com.linkmind.media.MediaMapper media,NoticeMapper notices, ChannelMapper channel, WorkAccess works, ObjectMapper json, ChannelTools capabilities) {
+        this.media=media;
         this.notices = notices;
         this.channel = channel;
         this.works = works;
@@ -65,6 +67,7 @@ public final class NoticeTools implements LocalReadTool {
                 RECALL: one own outgoing message. A proposal or pending delivery does not mean success.
                 MARK_READ: value is the observed readStateVersion. SHARE: value is a public URL, title is the title.
                 CONTACT: contact ID. IMAGE, VOICE, FILE and VIDEO: value is an attachment ID from an owner upload.
+                For WeChat FILE or IMAGE you may also propose a generated artifact ID from this conversation for owner review.
                 STICKER: saved sticker ID. Use null and [] for unused fields. Never generate references or use paths.
                 """,json.readTree("""
                     {"type":"object","additionalProperties":false,"properties":{"target":{"type":"string"},
@@ -260,10 +263,19 @@ public final class NoticeTools implements LocalReadTool {
                     UUID upload;
                     try { upload=UUID.fromString(value); } catch (IllegalArgumentException malformed) { return invalid(); }
                     var file=channel.attachment(work.owner(),target,upload);
-                    if (file.isEmpty()) return invalid();
-                    var a=file.get();
-                    composition.put("sourceId",a.source()).put("fileName",a.filename())
-                            .put("byteLength",a.bytes()).put("sha256",a.sha256());
+                    if (file.isPresent()) {
+                        var a=file.get();
+                        composition.put("sourceId",a.source()).put("fileName",a.filename())
+                                .put("byteLength",a.bytes()).put("sha256",a.sha256());
+                    } else {
+                        if (!"wechat".equals(application)) return invalid();
+                        var info=media.list(work.conversationId()).stream().filter(i->i.generated() && i.id().equals(upload))
+                                .findFirst().orElse(null);
+                        if (info==null || !material.equals("png".equals(info.kind())?"IMAGE":"FILE")) return invalid();
+                        var data=media.file(work.conversationId(),upload).orElseThrow();
+                        composition.put("generated",true).put("fileName",info.name()).put("byteLength",info.size())
+                                .put("sha256",com.linkmind.Sha256.hex(data.payload()));
+                    }
                 }
                 composition.put("value",value);
             }

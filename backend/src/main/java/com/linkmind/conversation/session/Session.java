@@ -31,7 +31,13 @@ public record Session(UUID id, String entry, String title, OffsetDateTime update
                              @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
                              WebSearch webSearch,
                              @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-                             UUID voiceClip) {}
+                             UUID voiceClip,
+                             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+                             List<UUID> attachments) {
+        public Submission {
+            if (attachments!=null && !attachments.isEmpty() && (text==null || text.isBlank())) text="附件";
+        }
+    }
     public record QueueChange(QueueAction action, Long version, String text, UUID neighborId, UUID targetTurnId) {}
     public record Receipt(UUID messageId, UUID turnId) {}
     public record Message(UUID id, UUID turnId, long sequence, String role, String text, Integer modelStep, UUID clientMessageId) {

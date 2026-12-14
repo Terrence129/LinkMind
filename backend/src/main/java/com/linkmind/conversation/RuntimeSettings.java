@@ -1,5 +1,7 @@
 package com.linkmind.conversation;
 
+import com.linkmind.model.ModelCatalog;
+import com.linkmind.model.ModelCatalog.AvailableModel;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelCatalog.Settings;
 import org.springframework.core.env.Environment;
@@ -12,7 +14,10 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
 import java.util.LinkedHashMap;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 @Service
 public class RuntimeSettings {
@@ -85,6 +90,41 @@ public class RuntimeSettings {
 
     private static int number(Environment env, String key) {
         return env.getRequiredProperty("linkmind." + key, Integer.class);
+    }
+
+    // An empty provider reserves account settings. The empty model key holds the budget.
+    private static final String MODEL_DEFAULT = "default-model";
+    public record ModelDefault(Choice choice, String effort) {}
+
+    public List<AvailableModel> models(String owner, List<AvailableModel> catalog) {
+        for (var row : mapper.readSettings(owner, "", MODEL_DEFAULT)) {
+            if (MODEL_DEFAULT.equals(row.model())) return prefer(catalog, json.readValue(row.settings(), ModelDefault.class)).orElse(catalog);
+        }
+        return catalog;
+    }
+
+    private Optional<List<AvailableModel>> prefer(List<AvailableModel> catalog, ModelDefault value) {
+        for (var model : catalog) {
+            if (!new Choice(model.provider(), model.model()).equals(value.choice())) continue;
+            var ordered = new ArrayList<>(catalog);
+            ordered.remove(model);
+            ordered.addFirst(model.prefer(value.effort()));
+            return Optional.of(ordered);
+        }
+        return Optional.empty();
+    }
+
+    public List<AvailableModel> saveDefault(String owner, ModelCatalog models, ModelDefault value) {
+        var catalog = models.availableModels();
+        if (value.choice() == null) {
+            mapper.deleteSettings(owner, "", MODEL_DEFAULT);
+            return catalog;
+        }
+        var ordered = prefer(catalog, value).orElseThrow(() ->
+                new ResponseStatusException(HttpStatus.BAD_REQUEST, "所选模型不可用"));
+        snapshot(owner, value.choice(), models.settings(value.choice(), value.effort()));
+        mapper.writeSettings(owner, "", MODEL_DEFAULT, json.writeValueAsString(value));
+        return ordered;
     }
 
     public View view(String owner, Choice choice, Settings route) {

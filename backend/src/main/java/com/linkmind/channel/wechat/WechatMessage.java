@@ -36,6 +36,8 @@ record WechatMessage(String thread, String kind, String title, String id, String
         int type = message.path("type").asInt(0);
         String body = field(message, "body");
         if (type==34) body=null;
+        else if (type==3 || type==43 || (type==49 && message.path("appMessageType").asInt(0)==6))
+            body=switch(type) { case 3 -> "[图片]"; case 43 -> "[视频]"; default -> "[文件]"; };
         else if ((type != 1 && (type != 49 || !quote.isObject())) || !valid(body, 12000)) return null;
         String visibleQuote = quoteText(quote);
         Trigger trigger;

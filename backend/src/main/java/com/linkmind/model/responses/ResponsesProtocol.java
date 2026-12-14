@@ -29,11 +29,7 @@ public final class ResponsesProtocol implements ModelClient.Protocol {
     public Object request(String model, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens, boolean preview) {
         var items = new ArrayList<JsonNode>();
         for (Input input : inputs) {
-            if (input.nativeItems().isEmpty()) {
-                items.add(json.valueToTree(Map.of("role", input.role(), "content", input.content())));
-            } else {
-                items.addAll(input.nativeItems());
-            }
+            input.appendTo(items, json, true);
         }
         var request = new LinkedHashMap<String, Object>();
         request.put("model", model);

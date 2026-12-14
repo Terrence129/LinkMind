@@ -47,6 +47,7 @@ public final class ArchiveTools {
             for more pages, nextOffset for long details. Partial or missing coverage cannot establish that nothing happened.
             MESSAGES optional author (sender ID), from (inclusive), until (exclusive) use ISO-8601 with a time zone.
             Filtered scans batch pages. Continue while more, even after an empty page. Search is literal.
+            MEDIA reads the selected attachment, including images, documents and recordings. offset is zero-based page, slide, row or second. Only claim visual access for supplied images.
             Truncated messages need MESSAGE for exact text. In a bounded assignment save each batch before continuing.
             Use the reported coverage. A partial or empty page does not establish disconnection. Use null for unused fields, offset 0 initially.
             """,json.readTree("""
@@ -203,6 +204,11 @@ public final class ArchiveTools {
             if (grant.resource()!=null) result.put("target",grant.resource().toString());
         }
         return data;
+    }
+
+    public List<String> inspect(Grant grant,JsonNode data,boolean vision) {
+        if (grant.query().kind()!=Kind.MEDIA || !(data instanceof ObjectNode result) || result.has("unavailable")) return List.of();
+        return archives.get(grant.connection().application()).inspect(grant.connection(),grant.query(),result,vision);
     }
 
     public boolean record(Grant grant,UUID op,UUID turn,JsonNode result) {

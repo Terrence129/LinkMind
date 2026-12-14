@@ -638,6 +638,13 @@ public interface ChannelMapper {
     @Select("SELECT channel_reply_memory_current(#{turn})")
     boolean replyMemoryCurrent(UUID turn);
 
+    @Select("""
+        SELECT jsonb_build_object('thread',h.conversation_id,'message',e.message_id)::text
+        FROM channel_event e JOIN channel_thread h USING(connection_id,thread_id)
+        WHERE e.turn_id=#{turn} OR e.id=(SELECT event_id FROM channel_owner_origin WHERE turn_id=#{turn})
+        """)
+    Optional<String> mediaOrigin(UUID turn);
+
     @Select(INBOUND + " AND turn_id=#{turn}")
     Optional<Inbound> turn(UUID turn);
 

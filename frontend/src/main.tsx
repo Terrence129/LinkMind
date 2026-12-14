@@ -64,7 +64,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     const [main, setMain] = useState<Conversation | null>(null);
     const [conversations, setConversations] = useState<Conversation[]>([]);
     const [conversationError, setConversationError] = useState('');
-    const {data: models = [], error: modelError, refresh: reloadModels} = usePolling<AvailableModel[]>('/models');
+    const {data: models = [], error: modelError, refresh: reloadModels, setData: setModels} = usePolling<AvailableModel[]>('/models');
     const assistant = useAssistantProfile();
     const releases = useReleases();
     const [releasePrompt, setReleasePrompt] = useState<string>();
@@ -472,7 +472,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
             setComposerPreferences(value);
             remember('followUp', value.followUp);
             remember('enter', value.enter);
-        }} session={session} assistant={assistant} section={settingsSection} models={models} choice={activeModel?.choice ?? choices[current ?? ''] ?? models[0]}
+        }} session={session} assistant={assistant} section={settingsSection} models={models} onModelsChange={setModels} choice={activeModel?.choice ?? choices[current ?? ''] ?? models[0]}
             onSelectModel={activeModel?.locked || !current ? undefined : selectModel} onClose={() => setSettingsSection(null)}
             appearance={appearance} onAppearanceChange={setAppearance}/>
     </div>;

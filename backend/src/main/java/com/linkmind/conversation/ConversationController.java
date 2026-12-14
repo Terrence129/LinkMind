@@ -83,8 +83,13 @@ public class ConversationController {
     /** Lists the configured provider and model choices for a signed-in user. */
     @GetMapping("/models")
     List<ModelCatalog.AvailableModel> models(HttpServletRequest request) {
-        access.requireOwner(request);
-        return models.availableModels();
+        String owner = owner(request);
+        return runtime.models(owner, models.availableModels());
+    }
+
+    @PostMapping("/models/default")
+    List<ModelCatalog.AvailableModel> saveDefault(HttpServletRequest request, @RequestBody RuntimeSettings.ModelDefault input) {
+        return runtime.saveDefault(owner(request), models, input);
     }
 
     /** Lists the owner's conversations, including the main conversation, most recently updated first. */

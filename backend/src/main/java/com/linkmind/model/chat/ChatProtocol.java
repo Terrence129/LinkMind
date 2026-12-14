@@ -29,11 +29,7 @@ public final class ChatProtocol implements ModelClient.Protocol {
     public Object request(String model, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens, boolean preview) {
         var messages = new ArrayList<JsonNode>();
         for (Input input : inputs) {
-            if (input.nativeItems().isEmpty()) {
-                messages.add(json.valueToTree(Map.of("role", input.role(), "content", input.content())));
-            } else {
-                messages.addAll(input.nativeItems());
-            }
+            input.appendTo(messages, json, false);
         }
         if (settings.protocol() == ModelCatalog.Protocol.DEEPSEEK_CHAT && !messages.isEmpty()) {
             var tail = messages.getLast();

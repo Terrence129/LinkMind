@@ -91,7 +91,7 @@ public interface ConversationMapper {
 
     List<SummaryRow> listSummaries(UUID conversationId, long cutoff);
     void insertSummary(@Param("row") SummaryRow row);
-    record SettingsRow(String provider, String settings) {}
+    record SettingsRow(String provider, String model, String settings) {}
     record Orphan(UUID id, UUID conversationId, String state) {}
     record SummaryRow(UUID id, UUID conversationId, UUID turnId, int callSequence, String sourceIds,
                       String sourceFingerprint, long firstSequence, long lastSequence, long accessVersion, String text) {}

@@ -48,6 +48,7 @@ import static com.linkmind.conversation.turn.TurnJournal.notFound;
 
 @Service
 public class SessionService {
+    private final com.linkmind.media.MediaMapper media;
     private final ConversationMapper mapper;
     private final ObjectMapper json;
     private final ModelCatalog models;
@@ -61,10 +62,11 @@ public class SessionService {
     private final com.linkmind.voice.VoiceService voices;
     private final List<AgentTool.History> reusable;
 
-    SessionService(ConversationMapper mapper, ObjectMapper json, ModelCatalog models,
+    SessionService(com.linkmind.media.MediaMapper media, ConversationMapper mapper, ObjectMapper json, ModelCatalog models,
                    RuntimeSettings runtime, WorkAccess works, ChatHistoryMapper chats,
                    ConversationMemoryMapper dependencies, AudienceDraft drafts, ChannelMapper channel,
                    TurnJournal journal, List<AgentTool.History> reusable, com.linkmind.voice.VoiceService voices) {
+        this.media=media;
         this.voices = voices;
         this.mapper = mapper;
         this.json = json;
@@ -113,7 +115,10 @@ public class SessionService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "发送方式与目标轮次或显示位置不匹配");
         }
         Choice choice = new Choice(input.provider(), input.model());
-        String fingerprint = mode == null && input.reasoningEffort() == null && input.draftSelection() == null
+        var files=input.attachments()==null?List.<UUID>of():input.attachments();
+        if (files.size()>6 || files.stream().anyMatch(Objects::isNull) || (!files.isEmpty() && mode==Delivery.STEER))
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"最多 6 个附件，带附件请排队发送");
+        String fingerprint = files.isEmpty() && mode == null && input.reasoningEffort() == null && input.draftSelection() == null
                 && input.voiceClip() == null && input.webSearch() == null ? null : digest(json.writeValueAsString(input));
 
         // Use the original submitted payload for explicit deliveries even after queue edits.
@@ -157,7 +162,7 @@ public class SessionService {
         String quoteText = input.quote() == null ? null : selectedText(id, input.quote());
         if (mode == Delivery.INTERRUPT_AND_SEND) journal.cancelLocked(target, input.renderedThrough());
         Optional<Snapshot> destination = steer ? Optional.of(target) : Optional.empty();
-        if (mode == null) {
+        if (mode == null && files.isEmpty()) {
             destination = mapper.findPendingTail(id)
                     .filter(turn -> turn.provider().equals(choice.provider()) && turn.model().equals(choice.model())
                             && Objects.equals(turn.reasoningEffort(), input.reasoningEffort())
@@ -165,6 +170,9 @@ public class SessionService {
         }
         var submitted = new Input(id, conversation.entry(), owner, choice, input.text(), input.clientMessageId());
         Message message = append(submitted, destination, webSearch, () -> route);
+        for (int i=0;i<files.size();i++) {
+            if (media.bind(files.get(i),id,message.id(),i)!=1) throw new ResponseStatusException(HttpStatus.CONFLICT,"附件不可用，请重新上传");
+        }
         if (input.voiceClip() != null) voices.attach(owner,id,message.id(),input.voiceClip(),input.text());
         UUID turnId = message.turnId();
         long sequence = message.sequence();
@@ -241,6 +249,8 @@ public class SessionService {
             }
             case REMOVE -> journal.endTurn(item.turnId(), "CANCELLED", "QUEUE_WITHDRAWN");
             case STEER -> {
+                if (media.list(conversationId).stream().anyMatch(f->messageId.equals(f.messageId())))
+                    throw new ResponseStatusException(HttpStatus.CONFLICT,"带附件的消息请保留排队发送");
                 Snapshot running = mapper.findRunning(conversationId)
                         .filter(turn -> turn.id().equals(change.targetTurnId()))
                         .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT, "运行轮次已更新，请刷新后再操作"));
@@ -324,6 +334,7 @@ public class SessionService {
             var copy = mapper.insertMessage(UUID.randomUUID(), child.id(), seed, sequence, message.role(),
                     message.role().equals("user") ? UUID.randomUUID() : null, message.text());
             dependencies.markFork(copy.id(), message.id());
+            if (message.role().equals("user")) media.copy(message.id(),child.id(),copy.id());
             dependencies.copyMaterial(copy.id(), message.id());
             dependencies.recordBackground(copy.id(), json.writeValueAsString(List.of(message.id())), "[]");
             copied.put(message.id(), copy);
@@ -350,6 +361,7 @@ public class SessionService {
         // 编辑问题需要新用户消息；重新生成回答时，刚复制的历史已含当时的问题。
         if (edit) {
             var revised = mapper.insertMessage(UUID.randomUUID(), child.id(), turn, sequence, "user", input.operationId(), input.text());
+            media.copy(anchor.id(),child.id(),revised.id());
             journal.appendEvent(turn, "message", revised);
         }
         mapper.updateTitle(child.id(), original.title() + (edit ? " · 修改" : " · 重新生成"));

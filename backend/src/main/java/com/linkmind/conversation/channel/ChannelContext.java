@@ -35,6 +35,8 @@ record ChannelContext(ChannelMapper channel, ChannelTools tools, NoticeMapper no
                     """ + json.writeValueAsString(pending);
         }
         if (audience.isEmpty()) return questions;
+        audience+=channel.mediaOrigin(scope.turn().turnId()).map(origin ->
+                "\nCurrent read_channel source (reference only, not permission): "+origin+"\n").orElse("");
         if (scope.ownerIngress()) {
             var deliveries=notices.deliveries(scope.conversationId(),scope.turn().turnId());
             if (!deliveries.isEmpty()) audience += "\nLatest delivery evidence supersedes earlier statements. ACCEPTED means platform acceptance only, not receipt or read. "

@@ -13,7 +13,7 @@ public record ChannelReplies(ChannelMapper mapper, ModelCatalog models, RuntimeS
     public record Route(Choice choice, String effort, boolean search, boolean participantSearch) {}
 
     public Route current(String owner, java.util.UUID connection) {
-        return resolve(mapper.replies(owner,connection).orElseThrow(ChannelInbox::missing));
+        return resolve(owner, mapper.replies(owner,connection).orElseThrow(ChannelInbox::missing));
     }
 
     public void validate(String owner, String app, Choice choice) {
@@ -23,7 +23,7 @@ public record ChannelReplies(ChannelMapper mapper, ModelCatalog models, RuntimeS
     }
 
     private void validate(String owner, Replies settings) {
-        var route = resolve(settings);
+        var route = resolve(owner, settings);
         runtime.snapshot(owner, route.choice(), models.settings(route.choice(), route.effort()));
     }
 
@@ -36,12 +36,14 @@ public record ChannelReplies(ChannelMapper mapper, ModelCatalog models, RuntimeS
             throw new ResponseStatusException(HttpStatus.CONFLICT, "回复设置已变化，请核对最新设置");
     }
 
-    private Route resolve(Replies settings) {
+    private Route resolve(String owner, Replies settings) {
         boolean follow = "".equals(settings.provider()) && "".equals(settings.model());
-        var selected = models.availableModels().stream().filter(ModelCatalog.AvailableModel::toolCalling)
+        var catalog = models.availableModels();
+        var selected = (follow ? runtime.models(owner, catalog) : catalog).stream().filter(ModelCatalog.AvailableModel::toolCalling)
                 .filter(m -> follow || (m.provider().equals(settings.provider()) && m.model().equals(settings.model())))
                 .findFirst().orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择可用且支持工具调用的模型"));
-        String effort = settings.effort() == null ? selected.defaultEffort() : settings.effort();
+        String effort = settings.effort() == null ? selected.preferredEffort() : settings.effort();
+        if (effort == null) effort = selected.defaultEffort();
         if (effort != null && !selected.reasoningEfforts().contains(effort))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "所选模型不支持这个思考强度");
         return new Route(new Choice(selected.provider(), selected.model()), effort, settings.search(), settings.participantSearch());

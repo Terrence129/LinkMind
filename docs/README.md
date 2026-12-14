@@ -23,6 +23,7 @@
 | 前端 | [Web 设计与验收](frontend/README.md) | 工作区、设置、记忆提示和活动体验 |
 | 后端 | [架构](backend-architecture.md) · [源码走读](backend-walkthrough/README.md) | 模块职责、事务、数据库与模型协议 |
 | 应用与服务 | [外部交互](connector/external-interactions.md) · [通用连接器](connector/README.md) | 应用发现、授权、持续关注、执行与回查 |
+| 多模态 | [对话与交付](agent/multimodal.md#当前实现) · [运行与验证](agent/multimodal.md#运行与验证) | Web 和微信材料、隔离计算、文档与图片制作 |
 | 语音 | [开通配置](voice/README.md#开通与配置) · [语音交互与音色](voice/README.md) | 口述、朗读、异步语音与对端实收 |
 | 对话渠道 | [Channel 总览](channel/README.md) · [秘书行为](channel/secretary.md) · [并发控制与多连接验收](channel/concurrency.md) | 入口、身份、受众、发话及回送 |
 | 微信 | [当前操作](channel/README.md#本机启动和回复) · [实群验收](channel/README.md#真实微信群验收) · [内置客户端设计](channel/wechat-client.md) | 区分现有接入、实群结果与计划中的接管能力 |

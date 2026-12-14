@@ -886,7 +886,7 @@
     </select>
 
     <select id="readSettings">
-        SELECT provider, settings FROM conversation_runtime_settings WHERE owner_id = #{owner}
+        SELECT provider, model, settings FROM conversation_runtime_settings WHERE owner_id = #{owner}
           AND ((provider = #{provider} AND model = #{model}) OR (provider = '' AND model = ''))
     </select>
 

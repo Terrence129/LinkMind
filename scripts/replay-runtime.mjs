@@ -14,7 +14,7 @@ const fixture = process.env.LINKMIND_REPLAY_FIXTURE;
 const headers = {origin: web};
 const auth = {authorization: `Bearer ${process.env.LINKMIND_REPLAY_CONTROL_KEY}`};
 const measuring = process.env.LINKMIND_REPLAY_CASE === 'stream';
-const owner = live ? (measuring ? 'model-check-b' : 'model-check-a') : 'replay-a';
+const owner = live ? (measuring ? 'model-check-b' : 'model-check-a') : process.env.LINKMIND_REPLAY_NAMESPACE ? 'replay-' + process.env.LINKMIND_REPLAY_NAMESPACE + '-a' : 'replay-a';
 const models = [{provider: 'OpenAI', model: process.env.LINKMIND_MODEL_ID},
     {provider: 'DeepSeek', model: process.env.LINKMIND_ALT_MODEL_ID}];
 if (live && process.env.LINKMIND_REPLAY_REVERSE === '1') models.reverse();
@@ -107,6 +107,46 @@ async function login() {
     await page.getByRole('button', {name: '登录', exact: true}).click();
     await page.getByRole('button', {name: '私人助手', exact: true}).waitFor();
     await modelControl(page).waitFor();
+}
+
+async function modelDefaults() {
+    await openChat();
+    await (await conversationActions(page)).getByRole('menuitem', {name: '执行设置'}).click();
+    const dialog = page.getByRole('dialog', {name: '设置', exact: true});
+    await dialog.getByRole('button', {name: '模型', exact: true}).click();
+    async function save(action) {
+        const response = page.waitForResponse(r => r.url().endsWith('/models/default'));
+        await action();
+        return read(await response);
+    }
+    const catalog = await save(() => dialog.getByLabel('全局默认模型').selectOption('1'));
+    assert.equal(catalog[0].model, models[1].model);
+    await page.setViewportSize({width: 390, height: 844});
+    const saved = await save(() => dialog.getByLabel('默认思考强度').selectOption('high'));
+    assert.equal(saved[0].preferredEffort, 'high');
+    assert(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth));
+    const invalid = await page.request.post(web + '/api/models/default', {headers, data: {choice: models[1], effort: 'medium'}});
+    assert.equal(invalid.status(), 400);
+    await page.keyboard.press('Escape');
+    assert.equal(await modelControl(page).locator('.model-name').innerText(), models[0].model);
+    await page.setViewportSize({width: 1100, height: 840});
+    await page.reload();
+    await modelControl(page).waitFor();
+    await page.getByRole('button', {name: /新建对话/}).click();
+    await modelControl(page).getByText(models[1].model, {exact: true}).waitFor();
+    await modelControl(page).getByText('高', {exact: true}).waitFor();
+    await plan(models[1], [{text: '收到'}, {finish: 'stop'}, {done: true}]);
+    const receipt = await read(await sendChat(page, '请回复收到'), 202);
+    const {turn: actual} = await terminal(receipt.turnId);
+    assert.equal(actual.model, models[1].model);
+    assert.equal(actual.reasoningEffort, 'high');
+    assert.equal(actual.state, 'COMPLETED');
+    assert((await modelRequests()).some(request => request.model === models[1].model && request.reasoning_effort === 'high'));
+    await (await conversationActions(page)).getByRole('menuitem', {name: '执行设置'}).click();
+    await dialog.getByRole('button', {name: '模型', exact: true}).click();
+    const reset = await save(() => dialog.getByRole('button', {name: '恢复系统默认'}).click());
+    assert.equal(reset[0].model, models[0].model);
+    console.log('PASS model defaults, mobile effort, validation, per-chat override, reload and reset');
 }
 
 async function stopAcrossPages() {
@@ -614,6 +654,8 @@ try {
     } else if (process.env.LINKMIND_REPLAY_CASE === 'compact') {
         await compact();
         await failureScenarios();
+    } else if (process.env.LINKMIND_REPLAY_CASE === 'model-defaults') {
+        await modelDefaults();
     } else if (measuring) {
         await streamCleanup();
     } else {

@@ -38,6 +38,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
     const options = models.filter(model => model.toolCalling);
     const replies = status?.replies;
     const choice = replies?.model ? options.find(m => m.provider === replies.provider && m.model === replies.model) : options[0];
+    const defaultEffort = (!replies?.model ? choice?.preferredEffort : null) ?? choice?.defaultEffort;
     const binding = {application, connection: status?.permissions?.connection, version: status?.permissions?.version,
         provider: replies?.provider ?? '', model: replies?.model ?? ''};
     function updateReply(changes: Partial<ChannelReplies>) {
@@ -161,7 +162,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
                     <span className="settings-label"><strong>思考强度</strong></span>
                     <select aria-label="思考强度" disabled={working} value={replies.effort ?? ''}
                         onChange={event => void updateReply({effort: event.target.value || null})}>
-                        <option value="">模型默认{choice.defaultEffort && ' · ' + effortLabel(choice.defaultEffort)}</option>
+                        <option value="">{replies.model ? '模型默认' : '跟随默认'}{defaultEffort && ' · ' + effortLabel(defaultEffort)}</option>
                         {replies.effort && !choice.reasoningEfforts?.includes(replies.effort) &&
                             <option value={replies.effort} disabled>{effortLabel(replies.effort)}（不可用）</option>}
                         {choice.reasoningEfforts?.map(value => <option key={value} value={value}>{effortLabel(value)}</option>)}

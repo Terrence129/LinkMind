@@ -70,7 +70,19 @@ public record Turn(UUID turnId, UUID conversationId, String owner, Choice choice
     public record ToolProgress(UUID operationId, UUID turnId, int step, String tool, String state, String reason,
                                JsonNode receipt,
                                @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-                               MemoryActivity.Summary memoryActivity) {
+                               MemoryActivity.Summary memoryActivity,
+                               @com.fasterxml.jackson.annotation.JsonIgnore List<String> images) {
+        public ToolProgress { images=images==null?List.of():List.copyOf(images); }
+
+        public ToolProgress(UUID operationId, UUID turnId, int step, String tool, String state, String reason,
+                            JsonNode receipt, MemoryActivity.Summary memoryActivity) {
+            this(operationId, turnId, step, tool, state, reason, receipt, memoryActivity, List.of());
+        }
+
+        public ToolProgress withImages(List<String> evidence) {
+            if (!"SUCCEEDED".equals(state) || receipt==null || evidence.isEmpty()) return this;
+            return new ToolProgress(operationId,turnId,step,tool,state,reason,receipt,memoryActivity,List.copyOf(evidence));
+        }
         public int evidenceHash() { return ReadReceiptBatch.evidenceHash(this); }
         public static void referenceDuplicates(ObjectMapper json, List<ToolProgress> tools, List<JsonNode> envelopes) {
             ReadReceiptBatch.referenceDuplicates(json, tools, envelopes);

@@ -17,7 +17,23 @@ import static com.linkmind.channel.wechat.WechatMessage.field;
 
 /** Construct a native action from trusted targets, never from a model-provided HTTP path. */
 @Component
-record WechatDispatch(WechatClient client, ObjectMapper json) {
+record WechatDispatch(WechatClient client, ObjectMapper json, com.linkmind.media.MediaMapper media) {
+    @org.springframework.beans.factory.annotation.Autowired
+    WechatDispatch {}
+    WechatDispatch(WechatClient client,ObjectMapper json) { this(client,json,null); }
+
+    // Only the winner of the approved notice claim may transfer the immutable artifact.
+    void attach(String account,Notice task,Request request) {
+        var options=json.readTree(task.composition());
+        if (!options.path("generated").asBoolean(false)) return;
+        var id=java.util.UUID.fromString(field(options,"value"));
+        var file=media.file(task.mainId(),id).orElseThrow(()->new IllegalArgumentException("MISSING_ARTIFACT"));
+        require(com.linkmind.Sha256.hex(file.payload()).equals(field(options,"sha256")),"ARTIFACT_CHANGED");
+        var upload=client.upload(account,field(options,"fileName"),"png".equals(file.kind())?"image/png":"application/octet-stream",file.payload());
+        request.body().remove("artifactId");
+        request.body().put("sourceId",field(upload,"id"));
+    }
+
     record Request(String path, ObjectNode body) {}
 
     Request reply(String account, WechatMessage original, String style, String text) {
@@ -135,8 +151,12 @@ record WechatDispatch(WechatClient client, ObjectMapper json) {
             case "CONTACT" -> body.put("kind","contact_card").put("contactId",value);
             case "STICKER" -> body.put("kind","sticker").putObject("source").put("kind","saved").put("stickerId",value);
             case "IMAGE","VOICE","FILE","VIDEO" -> {
-                require(!field(options,"sourceId").isBlank(),"UPLOAD_UNAVAILABLE");
-                body.put("kind",kind.toLowerCase(java.util.Locale.ROOT)).put("sourceId",field(options,"sourceId"));
+                body.put("kind",kind.toLowerCase(java.util.Locale.ROOT));
+                if (options.path("generated").asBoolean(false)) body.put("artifactId",value);
+                else {
+                    require(!field(options,"sourceId").isBlank(),"UPLOAD_UNAVAILABLE");
+                    body.put("sourceId",field(options,"sourceId"));
+                }
             }
             default -> throw new IllegalArgumentException("UNSUPPORTED_ACTION");
         }

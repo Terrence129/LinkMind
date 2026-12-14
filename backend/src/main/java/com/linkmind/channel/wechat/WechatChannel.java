@@ -317,6 +317,17 @@ class WechatChannel {
         // Only the winning READY claim can submit. An uncertain operation is reconciled by GET.
         try {
             if (!ready && !sameIdentity(connection,client.read(account,""))) return;
+            if (ready && request.body().has("artifactId")) {
+                try {
+                    dispatch.attach(account,task,request);
+                    if (!online(connection) || !notices.current(task.id(),task.version()+1)
+                            || (mapper.ownerIngress(task.sourceTurn()) && !mapper.ownerTurnAllowed(task.sourceTurn())))
+                        throw new IllegalArgumentException();
+                } catch (IllegalArgumentException | WechatClient.Unavailable failure) {
+                    notices.receipt(task.id(),new DeliveryReceipt("FAILED",null,null,null));
+                    return;
+                }
+            }
             var response=ready ? client.submit(account,request,task.id().toString()) : dispatch.poll(account,task);
             var result=dispatch.result(account,task,response);
             notices.receipt(task.id(),result);

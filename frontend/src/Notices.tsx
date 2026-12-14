@@ -15,10 +15,10 @@ const operations: Record<string,string> = {FORWARD: '逐条转发', COMBINE: '�
 type Source = {id: string; author: string; preview: string};
 type Evidence = {detail?: string; statusCode?: number; checkCode?: number; httpStatus?: number; localRead?: boolean; phoneReceipt?: boolean; partial?: boolean; remoteOutcome?: string;
     items?: {index: number; state: string; serverId?: string; sourceMessageIds: string[]; errorCode?: string}[]};
-type Composition = Partial<Source> & {auto?: boolean; evidence?: Evidence; kind?: string; replyTo?: string; mentions?: string[]; sources?: Source[];
+type Composition = Partial<Source> & {generated?: boolean;auto?: boolean; evidence?: Evidence; kind?: string; replyTo?: string; mentions?: string[]; sources?: Source[];
     sourceThread?: string; title?: string; value?: string; fileName?: string; byteLength?: number; sha256?: string};
 type Notice = {
-    sourceTurn: string; label: string; composition: string; kind: string; failureReason?: string;
+    mainId: string; sourceTurn: string; label: string; composition: string; kind: string; failureReason?: string;
     id: string; version: number; title: string; threadId: string; mode: keyof typeof modes;
     material: string; output?: string; state: keyof typeof status; serverId?: string; sendId?: string;
 };
@@ -62,6 +62,7 @@ function NoticeCard({item, refresh, pending}: {item: Notice; pending?: boolean; 
             {details.sourceThread} · {source.author} · {source.id}{'\n'}{source.preview}</div>)}
         {operation ? <div className="message-text">{details.title || details.fileName} {details.value}</div>
             : <div className="message-text">{item.material}</div>}
+        {details.generated && <a href={'/api/conversations/'+item.mainId+'/media/'+details.value} download={details.fileName}>下载核对后再发送</a>}
         {details.sha256 && <details><summary>附件 · {details.byteLength} 字节</summary>
             <div className="message-text">SHA-256 {details.sha256}</div></details>}
         {item.failureReason && <div className="muted">未执行 · {item.failureReason}</div>}

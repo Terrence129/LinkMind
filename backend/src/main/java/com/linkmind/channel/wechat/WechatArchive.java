@@ -1,5 +1,6 @@
 package com.linkmind.channel.wechat;
 
+import com.linkmind.media.MediaReader;
 import com.linkmind.channel.ChannelInbox;
 import com.linkmind.channel.ChannelEndpoint;
 import com.linkmind.channel.ChannelEndpoint.Incoming;
@@ -32,7 +33,10 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
     private final WechatClient client;
     private final WechatAudio audio;
     private final ObjectMapper json;
-    WechatArchive(WechatClient client,WechatAudio audio,ObjectMapper json) {
+    private final MediaReader reader;
+
+    WechatArchive(WechatClient client,WechatAudio audio,ObjectMapper json,MediaReader reader) {
+        this.reader=reader;
         this.client=client;
         this.audio=audio;
         this.json=json;
@@ -427,6 +431,39 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         if (ordered && previous!=null && q.from()!=null && previous.isBefore(q.from()))
             out.put("beforeWindow",true);
         return out;
+    }
+
+    @Override
+    public List<String> inspect(ChannelMapper.Connection c,Query q,ObjectNode result,boolean vision) {
+        if (result.path("type").asInt(0)==34) return List.of(); // Native voice has its own verified ASR path.
+        for (var item:result.path("assets")) {
+            if (!"available".equals(field(item,"state")) || field(item,"id").isBlank()) continue;
+            String mime=field(item,"contentType");
+            if (mime.startsWith("text/")) continue;
+            String name=field(item,"filename");
+            String kind=switch (mime) {
+                case "image/png","image/webp","image/jpeg","image/gif","video/mp4","video/webm","application/pdf" ->
+                        mime.substring(mime.indexOf('/')+1);
+                case "audio/mpeg" -> "mp3";
+                case "audio/wav" -> "wav";
+                default -> name.substring(name.lastIndexOf('.')+1).toLowerCase(java.util.Locale.ROOT);
+            };
+            if (!MediaReader.TYPES.contains(kind)) continue;
+            if (!vision && (MediaReader.IMAGES.contains(kind) || Set.of("mp4","mov","webm").contains(kind))) {
+                result.put("visual","MODEL_DOES_NOT_SUPPORT_IMAGES");
+                return List.of();
+            }
+            if (!audio.readable(c)) throw new IllegalArgumentException();
+            String account=c.accountId();
+            var bytes=client.attachment(account,item);
+            var material=reader.read(c.ownerId(),kind,bytes,q.offset(),vision,false);
+            verify(c);
+            if (!audio.readable(c) || !field(result,"fingerprint").equals(fingerprint(original(account,q.thread(),q.message()))))
+                throw new IllegalArgumentException();
+            result.put("inspectedAsset",field(item,"id")).set("contentEvidence",material.evidence());
+            return material.images();
+        }
+        return List.of();
     }
 
     private ObjectNode detail(ChannelMapper.Connection connection, Query q) {

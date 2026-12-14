@@ -1,3 +1,4 @@
+import {useMedia} from './Media';
 import {alternateShortcut, followUpLabels, modifiedEnter, type ComposerPreferences} from './followUp';
 import {Brand} from './Brand';
 import {usePollingVisible} from './usePolling';
@@ -304,7 +305,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
     const [effortChoice, setEffortChoice] = useState<Record<string, string>>({});
     const modelKey = choice ? choice.provider + '/' + choice.model : '';
     const preferredEffort = effortChoice[modelKey] ?? (previousChoice === selected ? latestTurn?.reasoningEffort : null)
-        ?? choice?.defaultEffort ?? '';
+        ?? (previousChoice < 0 && preferredChoice < 0 ? choice?.preferredEffort : null) ?? choice?.defaultEffort ?? '';
     const effort = choice?.reasoningEfforts?.includes(preferredEffort) ? preferredEffort : '';
     const sendingChoice = pending
         ? models.find(model => model.provider === pending.provider && model.model === pending.model) : choice;
@@ -335,9 +336,11 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
     const empty = !messages.length && !active.length && !notices.length;
     const steerChoice = models.find(model => model.provider === running?.provider && model.model === running.model);
     const externalRunning = running && history?.externalRunningTurn === running.id;
-    const canChooseDelivery = Boolean(draft.trim() && choice && !pending && !pendingStop && !sending);
+    const media = useMedia(conversationId, messages.length+':'+(history?.tools?.length??0), !!pending || recording, setFeedback);
+    const hasInput = draft.trim() || media.has;
+    const canChooseDelivery = Boolean(hasInput && choice && !pending && !pendingStop && !sending);
     const {followUp, enter} = composerPreferences;
-    const canSteer = running && !externalRunning && steerChoice && running.webSearch === webMode;
+    const canSteer = !media.has && running && !externalRunning && steerChoice && running.webSearch === webMode;
     const primary = canSteer ? followUp : active.length ? 'QUEUE' : undefined;
     const alternate = canSteer ? (followUp === 'STEER' ? 'QUEUE' : 'STEER') : undefined;
     const requiresModifier = enter === 'always' || (enter === 'multiline' && draft.includes('\n'));
@@ -345,8 +348,8 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
     const stoppingToSend = pending?.delivery === 'INTERRUPT_AND_SEND';
     const sendLabel = stoppingToSend ? (sending ? '正在确认停止并发送…' : '重试打断后发送')
         : sending ? '发送中…' : pending ? '重试发送' : primary ? followUpLabels[primary] : '发送';
-    const stopMode = Boolean(running && !draft.trim() && !pending && !pendingStop);
-    const canSend = !sending && !pendingStop && Boolean(pending || (choice && draft.trim()));
+    const stopMode = Boolean(running && !hasInput && !pending && !pendingStop);
+    const canSend = !media.blocked && !sending && !pendingStop && Boolean(pending || (choice && hasInput));
     const isChoiceLocked = pending !== null;
     const mainEntry = history?.conversation.entry === 'MAIN';
     const outbound = useNotices(conversationId, mainEntry, openReceipt);
@@ -369,6 +372,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
             web.sent();
             setPending(null);
             if (pending.delivery === 'INTERRUPT_AND_SEND') setFrozen(null);
+            media.clear();
             setDraft('');
             setRequiredToolResult(undefined);
             setQuote(null);
@@ -472,14 +476,14 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
 
     async function send(delivery?: Delivery,note?: Transcript) {
         const model = delivery === 'STEER' ? steerChoice : choice;
-        if (submitLock.current || pendingStop || (recording && !note) || (!pending && (!(note?.text || draft.trim()) || !model))) return;
+        if (media.blocked || submitLock.current || pendingStop || (recording && !note) || (!pending && (!(note?.text || hasInput) || !model))) return;
         if ((delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND') && !running) return;
         const targetTurnId = delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND' ? running?.id : undefined;
         const snapshot = rendered.current;
         const renderedThrough = delivery === 'INTERRUPT_AND_SEND'
             ? snapshot?.turns.find(item => item.id === targetTurnId)?.cursor ?? 0 : undefined;
         const input = pending ?? {
-            provider: model!.provider, model: model!.model, clientMessageId: crypto.randomUUID(), text: note?.text ?? draft, voiceClip: note?.clip,
+            provider: model!.provider, model: model!.model, clientMessageId: crypto.randomUUID(), text: note?.text ?? draft, voiceClip: note?.clip, attachments: media.ids,
             draftSelection: selectedRange && draftReader.trim() ? {reader: draftReader.trim(), ...selectedRange} : undefined,
             requiredToolResult, quote: quote ?? undefined, delivery, targetTurnId, renderedThrough,
             webSearch: webMode,
@@ -505,6 +509,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
             }
             sessionStorage.removeItem(storageKey);
             web.sent();
+            media.clear();
             setDraft('');
             setDraftReader('');
             setSelectedRange(undefined);
@@ -687,6 +692,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
                                 data-state={turn?.state} tabIndex={-1}>
                                 <div className="sr-only">{message.role === 'user' ? '你' : (mainEntry && assistant.profile?.displayName) || 'LinkMind'}</div>
                                 {lastReply === message.id && <MemoryIndicator turnId={message.turnId} tools={tools}/>}
+                                {media.render(message.id,lastReply===message.id?message.turnId:undefined)}
                                 {voice.has(message) && <Player label={message.role==='user'?'我的语音':'语音回复'}
                                     src={'/api/voice/web/'+conversationId+'/'+message.id}/>}
                                 {voice.has(message) && message.role==='user' ? <details className="voice-text">
@@ -791,7 +797,11 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
                     <button type="button" className="icon-button" disabled={pending !== null} title="移除引用" aria-label="移除引用"
                         onClick={() => {setQuote(null); focusComposer();}}><Icon name="close"/></button>
                 </div>}
-                <form className="composer" onSubmit={handleSend}>
+                <form className="composer" onSubmit={handleSend}
+                    onDragOver={e=>{if (e.dataTransfer.types.includes('Files')) e.preventDefault();}}
+                    onDrop={e=>{if (e.dataTransfer.files.length) {e.preventDefault();media.add(e.dataTransfer.files);}}}
+                    onPaste={e=>{if (e.clipboardData.files.length) {e.preventDefault();media.add(e.clipboardData.files);}}}>
+                    {media.uploads}
                     <label htmlFor="message" className="sr-only">消息</label>
                     <textarea id="message" ref={editor} placeholder={quote?.feedback ? '这次怎么改？以后也要这样吗？' : '输入消息…'} value={draft} maxLength={20000} rows={1} enterKeyHint="send"
                         onKeyDown={composerShortcut}
@@ -816,6 +826,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
                         <button type="button" disabled={pending !== null} onClick={() => setRequiredToolResult(undefined)}>移除回执</button>
                     </div>}
                     <div className="composer-actions">
+                        {media.picker}
                         <WebSearchControl available={Boolean(sendingChoice?.webSearch)} mode={webMode}
                             disabled={isChoiceLocked} select={mode => {web.select(mode); focusComposer();}}/>
                         <ModelControl models={models} choice={sendingChoice} disabled={isChoiceLocked}

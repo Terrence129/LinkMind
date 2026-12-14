@@ -32,7 +32,7 @@ if live and (not {"--channel","--owner"}.intersection(sys.argv) or ("--flash" in
     raise SystemExit("Choose --channel or --owner with a single live model")
 prefix = "model-check-" if live else "replay-"
 choice = dict(provider="OpenAI",model="gpt-6.1-terra") if terra else (
-    dict(provider="DeepSeek",model="deepseek-flash") if live else dict(provider="fixture",model="wechat-check"))
+    dict(provider="DeepSeek",model="deepseek-flash") if live else dict(provider="fixture",model="deepseek-flash" if "--media" in sys.argv else "wechat-check"))
 mobile_reply = "对方在手机上看消息"
 account = "synthetic-" + str(uuid4())
 account_status = dict(id=account, ownUsername="assistant", authenticated=True, connection="online")
@@ -194,6 +194,21 @@ class Sidecar(Handler):
             if not member:
                 return self.send_json(page([person]))
             return self.send_json(dict(groupId=group,state="present" if member=="/wang" else "absent",member=person))
+        if "--media" in sys.argv and ident in ("pic-1/media","photo/content"):
+            import struct,zlib
+            def chunk(tag,data):
+                return struct.pack(">I",len(data))+tag+data+struct.pack(">I",zlib.crc32(tag+data))
+            data=(b"\x89PNG\r\n\x1a\n"+chunk(b'IHDR',struct.pack('>IIBBBBB',320,180,8,2,0,0,0))
+                  +chunk(b'IDAT',zlib.compress((b'\0'+b'\xff\0\0'*160+b'\0\0\xff'*160)*180))+chunk(b'IEND',b''))
+            if route=="messages":
+                return self.send_json(dict(items=[dict(accountId=account,messageId="pic-1",id="photo",filename="pixel.png",
+                    state="available",kind="image",contentType="image/png",byteLength=len(data),sha256=hashlib.sha256(data).hexdigest())]))
+            self.send_response(200)
+            self.send_header("Content-Type","image/png")
+            self.send_header("Content-Length",str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if route=="messages" and ident=="old-1/media":
             return self.send_json(dict(items=[dict(accountId=account,messageId="old-1",id="doc",filename="minutes.txt",
                                          state="available",kind="file",contentType="text/plain",byteLength=4910,
@@ -254,6 +269,13 @@ class Sidecar(Handler):
         if self.path == path_prefix+"/uploads":
             if not self.control_allowed(): return
             data=self.rfile.read(int(self.headers["Content-Length"]))
+            if "--media" in sys.argv:
+                name=data.split(b'filename="')[1].split(b'"')[0].decode()
+                payload=data.split(b'\r\n\r\n',1)[1].rsplit(b'\r\n--',1)[0]
+                assert name.endswith('.docx') and payload.startswith(b'PK')
+                outbox.append(name)
+                return self.send_json(dict(id="generated-file",name=name,byteLength=len(payload),
+                    sha256=hashlib.sha256(payload).hexdigest()),201)
             assert b'filename="minutes.txt"' in data and b"meeting minutes" in data
             return self.send_json(dict(id="verified-file",name="minutes.txt",byteLength=15,
                 sha256=hashlib.sha256(b"meeting minutes").hexdigest()),201)
@@ -381,7 +403,7 @@ def run(backend, fixture, web, restart):
 
     def plan(match, actions, gate=None):
         if gate: actions[0]["gate"] = gate
-        req("/control", dict(action="match", model="wechat-check", include=match, actions=[*actions, {"done": True}]), side=True)
+        req("/control", dict(action="match", model=choice["model"], include=match, actions=[*actions, {"done": True}]), side=True)
 
     def reply(match, text, gate=None, *, include=()):
         plan([match, *include], [{"text": text}, {"finish": "stop"}], gate)
@@ -758,6 +780,19 @@ def run(backend, fixture, web, restart):
             return "PRIVATE" in definition["parameters"]["properties"]["decision"]["enum"]
         pair()
         assert not req("/api/channel")["overrides"]
+        if "--media" in sys.argv and not live:
+            tool("计算示例","run_python",dict(attachment=None,code="print(127 * 19)"))
+            reply("计算示例","2413",include=("2413",))
+            event("friend","python-1","计算示例")
+            wait(lambda:item("friend","计算示例",sendState="ACCEPTED"),"missing calculation")
+            assert sends[-1]["text"]=="2413" and sends[-1]["threadId"]=="friend",sends
+            assert prior_receipt("计算示例","run_python")["stdout"].strip()=="2413"
+            reply("计算权限测试","已收到")
+            group("计算权限测试",sender="wang")
+            wait(lambda:item("group-a","计算权限测试",sendState="ACCEPTED"),"missing group response")
+            assert not tools_for(payloads("计算权限测试",mobile_reply)[0]).intersection({"run_python","read_material","create_document","create_image"})
+            print("PASS paired owner Python, private reply, participant tool isolation")
+            return
         if "--mobile" in sys.argv:
             allow_group(True)
             announcement = ("周六上午九点半在松林公园东门集合。请自带水和防晒用品，骑车来的同学把车停到南侧停车区。"
@@ -1872,6 +1907,53 @@ def run(backend, fixture, web, restart):
         history("out-1","group-a","previous reminder","assistant")
         history("promise-7","group-a","周五可以交付。核对码 "+code)
         grant(archiveRead=True,receiveReplies=False,recordMemory=False)
+        if "--media" in sys.argv and live:
+            history("pic-1","group-a","[图片]")
+            messages["pic-1"].update(type=3)
+            grant(mediaRead=True)
+            result=web_turn("读取微信 group-a（threadId 为 group-a，消息 ID 为 pic-1）的图片。请仅按从左到右顺序说出两个色块的颜色。不要发群。",main)
+            answer=result["replies"][-1]["text"]
+            assert any(t["tool"]=="read_channel" and t["state"]=="SUCCEEDED" for t in result["tools"])
+            assert not sends and "红" in answer and "蓝" in answer and answer.index("红")<answer.index("蓝"),answer
+            print("PASS real model, synthetic channel", choice["model"], answer)
+            return
+        if "--media" in sys.argv and not live:
+            grant(mediaRead=True,receiveReplies=True)
+            access=req("/api/channel/resource-access",dict(permissions=access,access=dict(id=peer,history=True,observeAll=False)))["permissions"]
+            args=read(thread=peer,kind="MEDIA",message="pic-1")
+            tool("[图片]","read_channel",args)
+            reply("[图片]","已看到图片")
+            event("friend","pic-1","test")
+            messages["pic-1"].update(type=3)
+            wait(lambda:item("friend","[图片]",sendState="ACCEPTED"),"missing image reply")
+            records=req("/control/records",side=True)
+            assert len(sends)==1 and len(records)==2, (len(sends),len(records),str(records)[-1300:])
+            last=records[-1]["request"]["messages"]
+            assert last[-1]["content"][-1]["image_url"]["url"].startswith("data:image/jpeg;base64,"),str(last)[-1300:]
+            assert "base64" not in json.dumps(last[:-1])
+            assert prior_receipt("[图片]","read_channel")["contentEvidence"]["imagesProvided"]==1
+            grant(mediaRead=False)
+            tool("denied-media","read_channel",args)
+            reply("denied-media","无权限")
+            assert web_turn("denied-media",main)["tools"][0]["state"]=="SKIPPED"
+            tool("create-summary","create_document",dict(format="docx",attachment=None,rows=[["Summary","Sample"]]))
+            reply("create-summary","created")
+            result=web_turn("create-summary",main)
+            assert result["tools"][0]["state"]=="SUCCEEDED",result
+            doc=req("/api/conversations/"+main+"/media")[0]
+            tool("send-summary","propose_channel_action",dict(target=target,kind="FILE",sourceThread=None,
+                messageIds=[],value=doc["id"],title=None))
+            reply("send-summary","pending")
+            result=web_turn("send-summary",main)
+            assert result["tools"][0]["state"]=="SUCCEEDED",result
+            pending=req(path+"?main="+main)[0]
+            assert pending["state"]=="REVIEW" and not outbox and len(sends)==1
+            approve(pending)
+            current(pending,"ACCEPTED")
+            assert outbox==[doc["name"]] and sends[-1]==dict(threadId="group-a",kind="file",sourceId="generated-file")
+            print("PASS generated Word file approved before upload and accepted once")
+            print("PASS WeChat image inbound, scoped read, visual tool continuation, reply and media revocation")
+            return
         if live and "--window" in sys.argv:
             first="A"+token_hex(2)
             final="B"+token_hex(2)
@@ -2683,7 +2765,7 @@ if __name__ == "__main__":
             "LINKMIND_REPLAY_WECHAT_OWNER": f"{prefix}{test_namespace}-b",
             "LINKMIND_REPLAY_WECHAT_PORT": str(port), "LINKMIND_REPLAY_WECHAT_KEY": key,
             "LINKMIND_MODEL_URL": f"http://127.0.0.1:{port}/v1/chat/completions",
-            "LINKMIND_MODEL_PROVIDER": "fixture", "LINKMIND_MODEL_ID": "wechat-check",
+            "LINKMIND_MODEL_PROVIDER": "fixture", "LINKMIND_MODEL_ID": choice["model"],
             "LINKMIND_MODEL_PROTOCOL": "deepseek-chat", "LINKMIND_MODEL_KEY": key,
             "LINKMIND_CUSTOM_CONTEXT_WINDOW": "131072", "LINKMIND_CUSTOM_MAX_OUTPUT": "16384",
             "LINKMIND_MODEL_REASONING_EFFORTS": "none,low,high", "LINKMIND_MODEL_THINKING": "false", "LINKMIND_DREAMING_ENABLED": "false", "LINKMIND_DB_NAME": "linkmind_demo",

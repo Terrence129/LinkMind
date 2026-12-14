@@ -30,13 +30,15 @@ record ChannelCapabilities(ChannelMapper channel, ChannelTools channels, Archive
                 var request = operations.beginArchive(turn, c.step(), c.id(), c.arguments(), c.budget().stopped());
                 if (request.grant() == null) return request.status();
                 JsonNode response;
+                List<String> images=List.of();
                 try {
                     response = archives.read(request.grant());
+                    images=archives.inspect(request.grant(),response,turn.choice().vision(turn.settings()));
                 } catch (RuntimeException failure) {
                     response = null;
                 }
                 return operations.finishArchive(turn, c.step(), c.id(), c.arguments(),
-                        request.grant(), response, c.budget().stopped());
+                        request.grant(), response, c.budget().stopped()).withImages(images);
             }));
         }
         return result;

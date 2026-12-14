@@ -54,6 +54,7 @@ final class IntegrationTrace {
 
     private static void redact(JsonNode node) {
         if (node instanceof ObjectNode object) {
+            if (object.has("image_url")) object.put("image_url","[image]");
             for (String key : new String[]{"reasoning_content", "encrypted_content"}) {
                 if (object.has(key)) {
                     object.put(key, "[present]");

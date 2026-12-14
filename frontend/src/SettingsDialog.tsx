@@ -1,7 +1,7 @@
 import {alternateShortcut, modifiedEnter, type ComposerPreferences} from './followUp';
 import {Fragment, lazy, Suspense, useLayoutEffect, useRef, useState} from 'react';
 import type {PointerEvent} from 'react';
-import type {AvailableModel, Choice} from './api';
+import {post, errorMessage, type AvailableModel, type Choice} from './api';
 import {DraftAudienceForm, RuntimeSettings} from './RuntimeSettings';
 import {effortLabel} from './Reasoning';
 import {Connectors} from './Connectors';
@@ -32,7 +32,7 @@ const pages: SettingsPage[] = [
     {id: 'account', title: '账号与安全', description: '管理登录密码和恢复方式。'},
     {id: 'assistant', title: '私人助手', description: '自定义你在网页上使用的私人助手。这些设置不影响普通聊天或渠道身份。'},
     {id: 'voice', title: '声音', description: '调整口述、朗读和语音消息使用的声音。'},
-    {id: 'models', title: '模型', description: '查看可用模型，并选择当前对话下一轮使用的模型。'},
+    {id: 'models', title: '模型', description: '新对话和跟随默认的渠道使用全局设置。已有对话沿用上次选择。'},
     {id: 'context', title: '上下文', description: '设置当前模型的输出上限，以及长对话如何压缩较早的历史。'},
     {id: 'connections', title: '应用连接', group: '工具', description: '连接应用，管理账号、工具权限和持续关注的范围。'},
     {id: 'usage', title: '用量与费用', group: '数据', description: '按本地日期核对模型调用、已知估算和缺少计价依据的记录。'},
@@ -94,16 +94,30 @@ function AppearanceSettings({appearance, onAppearanceChange}: AppearanceProps) {
     </section>;
 }
 
-function ProviderMark({name, large}: {name: string; large?: boolean}) {
-    return <span className={large ? 'svc-mark large' : 'svc-mark'} aria-hidden="true">
+function ProviderMark({name}: {name: string}) {
+    return <span className="svc-mark" aria-hidden="true">
         <span className="initial">{Array.from(name.trim())[0]?.toUpperCase() || '?'}</span>
     </span>;
 }
 
-function Models({models, choice, onSelectModel}: {
-    models: AvailableModel[]; choice?: Choice; onSelectModel?: (choice: Choice) => void;
+function Models({models, onModelsChange, choice, onSelectModel}: {
+    models: AvailableModel[]; onModelsChange: (models: AvailableModel[]) => void; choice?: Choice; onSelectModel?: (choice: Choice) => void;
 }) {
     const defaults = models[0];
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState('');
+    async function save(model: AvailableModel | null, effort?: string) {
+        setSaving(true);
+        setError('');
+        try {
+            const choice = model && {provider: model.provider, model: model.model};
+            onModelsChange(await post<AvailableModel[]>('/models/default', {choice, effort: effort || null}));
+        } catch (failure) {
+            setError(errorMessage(failure));
+        } finally {
+            setSaving(false);
+        }
+    }
     const providers = new Map<string, AvailableModel[]>();
     for (const model of models) {
         const choices = providers.get(model.provider);
@@ -114,13 +128,30 @@ function Models({models, choice, onSelectModel}: {
     if (!defaults) return <div className="settings-card"><p className="settings-empty">请在后端配置至少一个文本模型。</p></div>;
 
     return <div className="cx">
-        <div className="settings-card settings-model-hero">
-            <ProviderMark name={defaults.provider} large/>
-            <div>
-                <span>新对话默认模型</span>
-                <strong title={defaults.model}>{defaults.model}</strong>
-                <small>{defaults.provider}{defaults.defaultEffort && ' · 思考强度 ' + effortLabel(defaults.defaultEffort)}</small>
-            </div>
+        <div className="settings-card">
+            <label className="settings-row">
+                <span className="settings-label"><strong>全局默认模型</strong>
+                    {defaults.cloud && <small>允许使用的对话内容将发送给所选云模型。</small>}
+                    {!defaults.toolCalling && <small>渠道会使用首个支持工具调用的模型。</small>}
+                </span>
+                <select aria-label="全局默认模型" disabled={saving} value="0"
+                    onChange={event => void save(models[Number(event.target.value)])}>
+                    {models.map((model, index) => <option key={index} value={index}>{model.provider} · {model.model}</option>)}
+                </select>
+            </label>
+            <label className="settings-row">
+                <span className="settings-label"><strong>默认思考强度</strong></span>
+                <select aria-label="默认思考强度" disabled={saving || !defaults.reasoningEfforts?.length}
+                    value={defaults.preferredEffort ?? ''} onChange={event => void save(defaults, event.target.value)}>
+                    <option value="">模型默认{defaults.defaultEffort && ' · ' + effortLabel(defaults.defaultEffort)}</option>
+                    {defaults.reasoningEfforts?.map(value => <option key={value} value={value}>{effortLabel(value)}</option>)}
+                </select>
+            </label>
+        </div>
+        <div className="settings-actions">
+            {saving && <span className="settings-note" role="status">正在保存…</span>}
+            {error && <span className="settings-error" role="alert">{error}</span>}
+            <button type="button" className="settings-button" disabled={saving} onClick={() => void save(null)}>恢复系统默认</button>
         </div>
         <h3>可用模型</h3>
         <div className="settings-card cx-connections">{Array.from(providers, ([provider, options]) => {
@@ -155,13 +186,13 @@ function Models({models, choice, onSelectModel}: {
     </div>;
 }
 
-export function SettingsDialog({composerPreferences, onComposerChange, session, assistant, section, models, choice, onSelectModel, appearance, onAppearanceChange, onClose}: AppearanceProps & {
+export function SettingsDialog({composerPreferences, onComposerChange, session, assistant, section, models, onModelsChange, choice, onSelectModel, appearance, onAppearanceChange, onClose}: AppearanceProps & {
     composerPreferences: ComposerPreferences;
     onComposerChange: (value: ComposerPreferences) => void;
     session: Session;
     assistant: AssistantState;
     section: SettingsSection | null;
-    models: AvailableModel[];
+    models: AvailableModel[]; onModelsChange: (models: AvailableModel[]) => void;
     choice?: Choice;
     onSelectModel?: (choice: Choice) => void;
     onClose: () => void;
@@ -282,7 +313,7 @@ export function SettingsDialog({composerPreferences, onComposerChange, session, 
                         {current === 'memory' && <MemorySettings/>}
                     </Suspense>}
                     {current === 'appearance' && <AppearanceSettings appearance={appearance} onAppearanceChange={onAppearanceChange}/>}
-                    {current === 'models' && <Models models={models} choice={choice} onSelectModel={onSelectModel}/>}
+                    {current === 'models' && <Models models={models} onModelsChange={onModelsChange} choice={choice} onSelectModel={onSelectModel}/>}
                     {current === 'audiences' && <DraftAudienceForm/>}
                 </div>
             </div>

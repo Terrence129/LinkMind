@@ -510,3 +510,10 @@ kbd { font: 11px/1 var(--mono); color: var(--muted); white-space: nowrap; }
 }
 .notice-receipt:hover, .notice-receipt:focus-visible { color: var(--ink); }
 .notice-receipt span:last-child { color: var(--soft); white-space: nowrap; }
+
+.media-files { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; }
+.media-file { display:flex; align-items:center; min-width:0; max-width:100%; gap:6px; padding:4px 8px; border:var(--line); border-radius:10px; font-size:13px; color:var(--ink); text-decoration:none; }
+.media-file span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:16em; }
+.media-file img { width:64px; height:64px; border-radius:6px; object-fit:contain; }
+.media-file .workspace-icon { flex:none; width:16px; height:16px; }
+.media-file:hover { background:var(--hover); }

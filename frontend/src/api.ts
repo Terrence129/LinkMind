@@ -57,11 +57,11 @@ export function errorMessage(failure: unknown) {
 export type Choice = {provider: string; model: string};
 export type WebSearchMode = 'AUTO' | 'SEARCH' | 'OFF';
 export type WebSource = {site?: string; title: string; url: string; snippet: string; date?: string};
-export type AvailableModel = Choice & {defaultEffort?: string | null; toolCalling?: boolean; webSearch?: boolean; cloud?: boolean; reasoningEfforts?: string[]};
+export type AvailableModel = Choice & {preferredEffort?: string | null; defaultEffort?: string | null; toolCalling?: boolean; webSearch?: boolean; cloud?: boolean; reasoningEfforts?: string[]};
 export type Conversation = {id: string; entry: 'CHAT' | 'MAIN'; title: string; updatedAt?: string};
 export type Delivery = 'STEER' | 'QUEUE' | 'INTERRUPT_AND_SEND';
 export type Submission = Choice & {
-    clientMessageId: string; text: string; voiceClip?: string; draftSelection?: {reader: string; start: number; end: number};
+    clientMessageId: string; text: string; voiceClip?: string; attachments?: string[]; draftSelection?: {reader: string; start: number; end: number};
     webSearch?: WebSearchMode; requiredToolResult?: string; quote?: Quote;
     delivery?: Delivery; targetTurnId?: string; renderedThrough?: number; reasoningEffort?: string;
 };
