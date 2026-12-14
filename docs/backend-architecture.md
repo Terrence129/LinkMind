@@ -75,6 +75,42 @@ LinkMind/
 
 [Dreaming](memory/README.md#用-dreaming-主动提炼)负责合批整理经历、更新认识、复核受影响的判断。没有后续动作时直接提交进度，不为每条消息启动对话。只有对决策有实质影响的不确定性才交给 Agent 判断是否[私下请示](channel/secretary.md#怎样找到本人并接着办)。后台任务不能继承本人发言权。问题由来源模块保存和恢复，循环内不判断特定平台、工具名或社交关系。
 
+[V96](../backend/src/main/resources/db/migration/V96__memory_understanding.sql) 区分提炼时见过的材料与实际引用的前提。已有依赖沿引用链核验，过期、撤回或身份变更时先排除失效判断。[当前重评范围](memory/README.md#纠正一次怎样影响后续行为)限于有来源的候选。[V99](../backend/src/main/resources/db/migration/V99__dreaming_notes.sql) 使私人后台纠正可以在原任务内再复核一次。模型通过[当前材料的短引用](memory/README.md#对标到哪一层)写笔记，版本、出处和账号归属由服务端解析。人物标注无法验证时不建立身份关联。Dreaming 自身不发送请示。
+
+### 社交探索和按需读取
+
+**当前执行路径**　[三种触发与偏好](memory/exploration.md#一个秘书三种探索时机)共用渠道适配器。后台只做一次有预算的选择。普通对话、后台访问和 Dreaming 分别记录来源与用量。
+
+```mermaid
+flowchart TD
+    Q["本人提问"] --> T["原有对话循环"]
+    T --> C["find_conversations / read_channel"]
+    C --> G["复核本人、可见目标与该种读取权限"]
+    G --> R["ArchiveTools 与渠道适配器"]
+    E["获准的好友新交流"] --> B["SocialExploration"]
+    I["空闲且本人允许"] --> B
+    P["Web 偏好和好友授权"] --> B
+    B --> V["锁定偏好，预留次数和费用"]
+    V --> M{"渠道模型选择"}
+    M -->|跳过| S["结算并记录结果"]
+    M -->|资料或近期文字| R
+    R --> W{"复核连接、授权和版本"}
+    W -->|当轮有效| T
+    W -->|后台仍获准| H["可检索的观察快照"]
+    W -->|已撤权| X["丢弃迟到内容"]
+    X -.-> S
+    H --> S
+    E --> D["Dreaming 整理原话"]
+    D --> A["有来源的跨账号证据"]
+    H -.->|下次判断时核对签名| A
+    A --> L["按当前有效证据扩展私人原话检索"]
+    L -.-> T
+```
+
+[ArchiveTools](../backend/src/main/java/com/linkmind/channel/archive/ArchiveTools.java) 管理一个 `read_channel`。本人按需查看头像、相册与媒体沿用 [D11](product-decisions.md) 的身份和目标范围。个人资料需单独授权，获准的资料读取不能打开聊天历史。[SocialExploration](../backend/src/main/java/com/linkmind/channel/SocialExploration.java) 只接收可信来源选出的联系人，不能由模型指定任意账号、地址、收件人或要发送的内容。后台没有工具循环，也不调用发信接口。
+
+[后台来源](../backend/src/main/java/com/linkmind/memory/social/CollaborationSources.java)进入已有事件和检索视图，快照不单独再排一次付费整理。普通交流仍由 [Dreaming](../backend/src/main/java/com/linkmind/memory/dreaming/DreamingWorker.java) 处理。自动认人只为获准的私人检索提供别名，手工配对、身份验证与对外授权分别处理。见[实现与验收](memory/exploration.md#完成度与证据)。
+
 ## 一轮对话怎么走
 
 1. Web 或渠道提交消息，后端先保存可核验的发言者、会话、引用关系和消息 ID。历史回补只入库，不触发自动回复。普通聊天不扫描外部工具目录。
@@ -197,7 +233,7 @@ V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analy
 
 [V54](../backend/src/main/resources/db/migration/V54__conversation_instructions.sql) 增加 `conversation_notice`、`notice_attempt` 和 `work_alarm`。指令 ID 关联原操作、来源消息和获准目标，目标重排保留历次轮次。派发声明按版本提交，声明后只能回查。指令不占用微信入站 ID。模型可见历史只投影平台已接受的正文。定时唤醒将消费标记和输入登记放在同一事务。详见 [Agent Runtime](agent/README.md#跨会话指令如何执行) 和 [微信](channel/README.md#如何发起纠正和核对)。
 
-[V58](../backend/src/main/resources/db/migration/V58__channel_resources.sql) 将原连接、资源、事件、配对与指令迁移到连接 ID 下，外部对话入口为 `EXTERNAL`。每个本地用户当前选用一条通信连接。`channel_subscription` 允许多个事项关注同一会话，`channel_delivery` 对事件和事项分别去重。只观察的事件不用创建对话轮次。[ChannelInbox](../backend/src/main/java/com/linkmind/channel/ChannelInbox.java) 统一处理授权分发和回送。[V59](../backend/src/main/resources/db/migration/V59__channel_content_and_replies.sql) 记录上传来源、回复方式和消息变更位置。
+[V58](../backend/src/main/resources/db/migration/V58__channel_resources.sql) 将原连接、资源、事件、配对与指令迁移到连接 ID 下，外部对话入口为 `EXTERNAL`。每位用户在每个应用选用一条连接。`channel_subscription` 允许多个事项关注同一会话，`channel_delivery` 对事件和事项分别去重。只观察的事件不用创建对话轮次。[ChannelInbox](../backend/src/main/java/com/linkmind/channel/ChannelInbox.java) 统一处理授权分发和回送。[V59](../backend/src/main/resources/db/migration/V59__channel_content_and_replies.sql) 记录上传来源、回复方式和消息变更位置。
 
 [历史工具](../backend/src/main/java/com/linkmind/channel/archive/ArchiveTools.java) 在远程读取前后分两次短事务检查当前账号、权限、资源和订阅。原文仍由外部应用保存，模型调用关联本轮取得的有界回执。撤回、更新和撤权会使相关证据过期。派发前重新核对指令、授权和原始消息。历史默认关闭。私人助手按本人直接执行授权回复、转发和收藏，其他主动操作沿用审核规则。本人在 Channel 点击确认的操作独立校验账号、会话及消息版本。Agent 未读以已接收的输入、历史工具结果和近期讨论标识核对，浏览记录不写平台回执。
 
@@ -219,15 +255,19 @@ V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analy
 
 [V65](../backend/src/main/resources/db/migration/V65__model_recovery.sql) 将一次决策与每次请求的计量分开。`conversation_model_call` 保存决策序号、前一次请求、等待时间及受限故障元数据。模型错误原文不入库。[恢复策略](../backend/src/main/java/com/linkmind/agent/RecoveryPolicy.java) 与时间、费用和工具效果共同约束重试。等待期间不持有数据库事务，停止或改向可中断。续办沿用既有唯一后继和有效证据检查。详见[模型中断](agent/README.md#模型调用中断时怎样继续)。
 
-微信按本机用户绑定已核验的 Agent 微信账号，以平台会话 ID 对应独立的 `EXTERNAL` 会话，复用 Runtime 和 token 窗口。会话列表按 Agent WeChat 的好友关系与群目录同步，保存稳定的本地会话 ID，目录同步不投递历史消息。入站去重、入队和游标更新同事务提交。微信使用常规对话的文本回复和工具往返。普通回复轮次完整结束后，最终文本进入原会话的发送队列。模型可通过 `decide_reply` 选择私下请示、略过或原生引用和提醒发件人。后端从可信事件确定目的地并在发送前复核当前开关、原消息、好友关系或本群触发依据。一般微信好友和群会话不进入普通聊天列表。通过本机登录与微信私聊一次性配对后，本人的微信私聊消息进入 Web 使用的同一个 `MAIN` 会话，沿用原有模型工具、记忆、事项和 Worker。每个轮次保留来源，普通回答只回发起该轮的入口。事项的请示和结果复用既有交付记录，以独立幂等键投递给已验证微信。群内真实点名登记为该群的协作来源，可由现有 Dreaming 处理。回复时复用记忆查找工具，实际账号和微信群确定受众，返回已授权给该群的字段。发送前复核使用过的记忆授权。
+微信为本机用户绑定已核验的 Agent 账号。每个外部会话有独立的 `EXTERNAL` 上下文，复用 Runtime 和 token 窗口。同步目录不投递历史消息。配对后本人的微信私聊进入与 Web 共用的 `MAIN`。普通答复回到本轮发起入口。模型可直接写正文，用 `decide_reply` 略过、原生引用或点名，用 `ask_owner` 私下请示。平台适配器在发送前复核账号、原消息、好友关系或本群触发依据。
 
-[V71](../backend/src/main/resources/db/migration/V71__channel_group_replies.sql) 在会话资源保存自然接话开关，默认关闭。入站事件保留触发方式和所关联的公开发言标识。微信适配器核对直接引用，Channel 按当前连接和本群已接受的回执核验发言。单独引用和自然接话先在 EXTERNAL 判断，复用普通文本回复，不新增协作记忆。`ACK` 仅对本条保持沉默。只有模型通过 `decide_reply` 选择 `IGNORE` 并成功完成轮次才结束接话。[接续查询](../backend/src/main/java/com/linkmind/channel/ChannelMapper.java)排除旧版误记为略过的失败轮次。
+[V94](../backend/src/main/resources/db/migration/V94__channel_observation.sql) 将记忆来源与回复轮次分开。接待过的群消息适用账号群记忆授权。日常群消息另需逐群开启学习。普通私聊逐会话授权，配对本人后退出该来源。入站去重、来源登记与游标推进同事务提交。原作者、实际时间、经核验的提及与平台接受的助手回复可供 Dreaming 合批整理。撤回或撤权在读写时复核。微信补收在授权范围内只登记可核验的文字，不补发旧回复。
+
+[V71](../backend/src/main/resources/db/migration/V71__channel_group_replies.sql) 在会话资源保存自然接话开关，默认关闭。入站事件保留触发方式和所关联的公开发言标识。微信适配器核对直接引用，Channel 按当前连接和本群已接受的回执核验发言。单独引用和自然接话先在 EXTERNAL 判断，复用普通文本回复，协作记忆另按来源授权处理。`ACK` 仅对本条保持沉默。只有模型通过 `decide_reply` 选择 `IGNORE` 并成功完成轮次才结束接话。[接续查询](../backend/src/main/java/com/linkmind/channel/ChannelMapper.java)排除旧版误记为略过的失败轮次。
 
 [V89](../backend/src/main/resources/db/migration/V89__verified_group_follow_up.sql) 将收件时核实的本人身份与点名分开。自然追问转交 MAIN 需同时满足本人配对、逐群本人指令、自然接话、有效接待与原发言校验，不允许事项限定的回复转交。模型可通过 `decide_reply(OWNER)` 提议由 MAIN 处理。后端在连接锁内复核条件，沿用原事件和作者原话，绑定唯一原群回送。未点名的另发文字必须审核。
 
 [模型上下文](../backend/src/main/resources/com/linkmind/conversation/ConversationMapper.xml)在本次自然追问旁附上对应的公开答复。已撤回、授权过期或本人调用个人工具取得的内容不会通过这条路径复用。带引用的本人点名单列 `untrustedQuote`。两种补充都只在本轮生效，保留原始消息，引用不授予权限。
 
-群接待的私下请示复用 `channel_work_notice` 投递给已配对本人。[ChannelQuestions](../backend/src/main/java/com/linkmind/conversation/channel/ChannelQuestions.java) 只在有待答问题的私人 MAIN 请求中提供答复或接手能力。工具不接收目的地。后端锁定连接和原事件，复核轮次、授权及触发依据，核对模型选出的公开片段确实来自本人当轮原话。原群接待负责转述。接手或失效后不能复用旧问题。见[秘书行为与验收](channel/secretary.md)。
+[V95](../backend/src/main/resources/db/migration/V95__private_owner_questions.sql) 复用入站事件或事项原有的等待状态。[OwnerContact](../backend/src/main/java/com/linkmind/channel/OwnerContact.java) 根据账号偏好、Web 前台信号与近期核验过的本人私聊选择可用入口。每次投递在 `channel_work_notice` 保留独立幂等键，原轮次的唯一索引防止并发重投。只有明确失败才可改走另一条私人通道。接收和发送平台可不同，派发前各自复核。[ChannelQuestions](../backend/src/main/java/com/linkmind/conversation/channel/ChannelQuestions.java) 只向私人 MAIN 提供答复或接手能力。工具没有目的地参数。锁定原事件并核实本人当轮的可公开原话后，只恢复原会话一次。事项答复沿用原版本，通知选路不改变汇报目标。
+
+[V98](../backend/src/main/resources/db/migration/V98__reception.sql) 将持续接待绑定实际会话、来源和修订。[Reception](../backend/src/main/java/com/linkmind/conversation/channel/Reception.java) 只允许私人 MAIN 选择本轮核实的会话。委托依据来自本人当次输入。接待侧只取得选中的原文或本轮读到、有本人原话支持的有效字段。引用旧字段时，派发前按条目和版本复核。限制接触时，模型上下文排除旧来往，历史工具在授权解析和返回前都复核。该账号的限制在普通权限修改后继续生效。替换或撤销安排会取消尚未派发的旧回复。见[秘书行为与合成验收](channel/secretary.md#怎样验收)。
 
 [V75](../backend/src/main/resources/db/migration/V75__channel_concurrency.sql) 建立工作回送绑定。[V85](../backend/src/main/resources/db/migration/V85__channel_application_routes.sql) 将选中连接限制调整为每人每个应用一条。本人私信从原事件确定连接，Web 仅在存在唯一可用地址时绑定。接单时保存工作通知的连接、地址、主体与授权版本。普通回复、工作通知和主动指令按连接与实际地址选择待发项，预检取消只能更新待发记录。回复范围使用单独的修订号。见[通知、派发和回执](channel/concurrency.md#通知派发和回执)。
 
@@ -237,7 +277,7 @@ V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analy
 
 助手接单后，用户在「活动 → 正在关注」为事项选择经核验的微信会话。一个事项可选多个会话，每个会话也可以被多个事项关注。来源配置取事项版本、登录用户、当前微信账号和会话身份。回复范围由用户明确填写，回复同时遵守会话的公开范围。Worker 可以观察符合原有条件的新消息、询问本人或通过 `report_work_update` 汇报后继续等待。对外会话仍由自己的轮次处理，模型只收到该会话的公开上下文和用户填写的回复范围。
 
-入站事务保存原事件、当时的事项与绑定版本，并复用事项输入队列唤醒 Worker。仅关注、暂停或结束期间的入站记录可回查。暂停、修改范围或移除来源会使旧的未派发动作和微信请示失效。已派发记录继续按原操作核对。待处理数字只汇总仍可答复的事项和微信请示。记录归属登录用户，按应用、会话、事项和收件时间回查；重新回答微信请示仍用原入站 ID 核对记录。 [回放与实群验收](channel/README.md#单聊与本地回放验收)
+入站事务保存原事件、当时的事项与绑定版本，并复用事项输入队列唤醒 Worker。仅关注、暂停或结束期间的入站记录可回查。暂停、修改范围或移除来源会使旧的未派发动作和微信请示失效。已派发记录继续按原操作核对。待处理数字按当前授权汇总事项、有效请示和待办操作。记录归属登录用户，按应用、会话、事项和收件时间回查；重新回答微信请示仍用原入站 ID 核对记录。 [回放与实群验收](channel/README.md#单聊与本地回放验收)
 
 # 开工顺序与验收
 

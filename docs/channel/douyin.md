@@ -8,6 +8,8 @@
 
 **接入方向。** 抖音作为微信之后的第二个 Channel。内置服务使用 `zhinjs/douyin-im` 的通信能力，参考 `Au-Cu/douyin-agent-bridge` 的个人助手、普通聊天隔离和视频分享体验。沿用同一个私人 Agent 和[通用 Channel 契约](README.md#新增渠道需要提供什么)。[微信实群验收](README.md#真实微信群验收)仍独立保留。
 
+**资料与作品。** `read_channel` 的 `PROFILE` 读取已授权好友资料。[桥接](../../channels/douyin/src/bridge.mjs)复核当前账号、好友身份及返回标识。可见昵称和好友目录缓存的签名不代表主页完整或实时。头像用 `AVATAR`。资料授权不会开放私聊历史。作品分享卡片保留原入口，完整主页作品流待接入。见[探索进度与复测](../memory/exploration.md#完成度与证据)。
+
 **已定验收边界。** [Channel 必验消息收发和作品卡片](#channel-怎样算通过)。[视频理解单独验收](#视频理解怎样单独验收)，不能取得字幕、音频或画面不阻塞 Channel 验收。收到卡片也不能据此宣称已理解视频。
 
 **建议的验证场景。** 用独立助手账号验证本人私信、普通群收发和作品卡片，检验微信与抖音同时在线。对可读历史、原生 @ 和引用分别记录支持范围。发布作品、评论运营、直播弹幕、抖店客服不在本稿范围内。
@@ -19,11 +21,11 @@
 | 环节 | 已实现 | 仍有限制 |
 | --- | --- | --- |
 | 安装与身份 | [构建脚本](../../channels/douyin/build.sh)从固定提交构建 SDK，带上本机架构的 Node 和依赖。[进程管理](../../backend/src/main/java/com/linkmind/channel/douyin/DouyinProcess.java)校验版本、锁定专用目录，以标准输入输出通信。[登录接口](../../backend/src/main/java/com/linkmind/channel/douyin/DouyinSession.java)按登录人和本次扫码编号核验 | 当前为独立构建目录，未集成发布安装器。每个后端配置一名 LinkMind 用户，首次扫码后由该用户确认助手身份。微信和抖音可各绑定一个账号，启停和本人配对相互独立。退出抖音会结束进程，本机登录材料和操作证据仍保留。客户端启用时携带应用、连接和版本，旧页面需要刷新后重新核对 |
-| 私信、群与权限 | [抖音设置](../../frontend/src/Douyin.tsx)和[会话配置](../../frontend/src/Wechat.tsx)复用已有的授权、模型选择与本人配对。[收件](../../backend/src/main/java/com/linkmind/channel/douyin/DouyinChannel.java)以授权版本和游标送入 [ChannelInbox](../../backend/src/main/java/com/linkmind/channel/ChannelInbox.java#L109)。新绑定默认关闭收发、搜索及账号权限 | 只处理已有地址的好友私信和普通群。直接接待支持文字私信、群内原生 @。普通群消息只有在获准观察并存在订阅时才进入事项。群历史与本人指令可以分别按群授权。不支持新建会话、原生引用、自然接话和媒体 |
+| 私信、群与权限 | [抖音设置](../../frontend/src/Douyin.tsx)和[会话配置](../../frontend/src/Wechat.tsx)复用已有的授权、模型选择与本人配对。[收件](../../backend/src/main/java/com/linkmind/channel/douyin/DouyinChannel.java)以授权版本和游标送入 [ChannelInbox](../../backend/src/main/java/com/linkmind/channel/ChannelInbox.java#L109)。新绑定默认关闭收发、搜索及账号权限 | 只处理已有地址的好友私信和普通群。直接接待支持文字私信、群内原生 @、引用本群助手已发消息和按群开启的自然接话。普通群消息只有在获准观察并存在订阅时才进入事项。群历史与本人指令可以分别按群授权。支持按授权读取[个人头像](README.md#个人头像)。不支持新建会话、主动发出原生引用和消息媒体 |
 | 卡片与追问 | [字段过滤](../../channels/douyin/src/content.mjs)从原始正文提取类型 8、77 的作品 ID、实际标题及作者 ID。[消息页](../../frontend/src/ChannelMessages.tsx)按来源展示，私人助手取得有来源的结构化分享 | 缺少有效标识时只显示不完整。Web 打开群聊时按需读取平台历史，每页最多 50 条。私聊与本机回退最多浏览最近 500 条缓存。发送仅支持文字。视频理解保持独立 |
 | 断线与派发 | [本机日志](../../channels/douyin/src/journal.mjs)保留未确认事件和操作，Java 提交后再清理已确认事件。重启、重连和批量更新提示缺口。按来源标识及内容摘要核对更新，已知的改写、撤回和删除使旧来源失效。发送前保存 SDK 请求 ID。[发送处理](../../backend/src/main/java/com/linkmind/channel/douyin/DouyinDelivery.java)核对账号、目标、来源和操作，只对原操作查本机回执 | 尚未实现断线时段的逐会话自动补核、平台回查和对端可见核验。审核中保留待核对证据，后端归为 `UNKNOWN`。未确认时不重发。群发受限时本机进程暂停自动发送 |
 
-**本地回放。** 在仓库根目录执行以下命令。构建机需有 JDK 21、Node.js 24、pnpm、Python 3、psql 和本机 `linkmind_demo`。构建默认读相邻的 `../reference/douyin-im`，可用 `DOUYIN_IM_SOURCE` 指向同一提交所在仓库。Node 许可证不在可执行文件上一级目录时以 `NODE_LICENSE` 指定。浏览器检查使用 Playwright 和 Chromium，路径可用 `LINKMIND_PLAYWRIGHT` 和 `LINKMIND_CHROMIUM` 指定。
+**本地回放。** 在仓库根目录执行以下命令。构建机需有 JDK 21、Node.js 24、pnpm、Python 3、psql 和本机 `linkmind_demo`。构建默认读相邻的 `../reference/channels/douyin-im`，可用 `DOUYIN_IM_SOURCE` 指向同一提交所在仓库。Node 许可证不在可执行文件上一级目录时以 `NODE_LICENSE` 指定。浏览器检查使用 Playwright 和 Chromium，路径可用 `LINKMIND_PLAYWRIGHT` 和 `LINKMIND_CHROMIUM` 指定。
 
 ```sh
 sh channels/douyin/build.sh
@@ -40,7 +42,7 @@ DY_UI=1 python3 scripts/replay-douyin.py --quote
 DY_UI=1 python3 scripts/replay-douyin.py --unbind
 ```
 
-[端到端回放](../../scripts/replay-douyin.py)在同库创建随机 `dy_` schema，退出时只删除本次创建的 schema。它启动打包后的后端和本机子进程，使用模拟微信、抖音 SDK 和模型，不需要真实凭据。默认从抖音私聊发起，`--cross` 从微信私聊发起。这两组都检查审批后只发抖音群、汇报只回原私聊。`--query` 检查两个应用间的双向查询、同应用跨群、同名同号、指令身份和撤权。`--scope` 检查来源群未开本人指令、群名近义表达、空缓存下按需读取、普通接话隔离和读取中撤权。`--history` 检查网页空缓存翻页、刷新、平台失败回退和浏览隔离。`--quote` 检查引用随当前 @ 进入上下文、普通接话的权限边界和本人明确要求外发后按发送账号权限直发或等待审核。模型调用与答复按脚本提供，真实意图理解和原生群发言须另行验收。`--unbind` 单独检查在线和退出登录后解绑、旧页面冲突、同号与换号重新绑定以及微信隔离。不设 `DY_UI` 可跳过[浏览器检查](../../scripts/replay-douyin-ui.mjs)。设置 `DY_SNAPSHOTS` 为已有目录可保留桌面和手机截图。SDK 的实际消息解析与发送回执在[独立测试](../../channels/douyin/test/bridge.test.mjs)中使用打包代码和模拟传输核对。
+[端到端回放](../../scripts/replay-douyin.py)在同库创建随机 `dy_` schema，退出时只删除本次创建的 schema。它启动打包后的后端和本机子进程，使用模拟微信、抖音 SDK 和模型，不需要真实凭据。默认从抖音私聊发起，`--cross` 从微信私聊发起。这两组都检查审批后只发抖音群、汇报只回原私聊。`--query` 检查两个应用间的双向查询、同应用跨群、同名同号、指令身份和撤权。`--scope` 检查来源群未开本人指令、群名近义表达、空缓存下按需读取、普通接话隔离和读取中撤权。`--history` 检查网页空缓存翻页、刷新、平台失败回退和浏览隔离。`python3 scripts/replay-douyin.py --owner-quote` 检查入站引用、群友隔离和自然接话。`--quote` 检查引用随当前 @ 进入上下文、普通接话的权限边界和本人明确要求外发后按发送账号权限直发或等待审核。模型调用与答复按脚本提供，真实意图理解和原生群发言须另行验收。`--unbind` 单独检查在线和退出登录后解绑、旧页面冲突、同号与换号重新绑定以及微信隔离。不设 `DY_UI` 可跳过[浏览器检查](../../scripts/replay-douyin-ui.mjs)。设置 `DY_SNAPSHOTS` 为已有目录可保留桌面和手机截图。SDK 的实际消息解析与发送回执在[独立测试](../../channels/douyin/test/bridge.test.mjs)中使用打包代码和模拟传输核对。
 
 ### 在线但会话为空
 
@@ -66,7 +68,7 @@ DY_UI=1 python3 scripts/replay-douyin.py --unbind
 同一个群可以在网页打开，也可以请私人助手代查。两个入口通过[同一读取方法](../../backend/src/main/java/com/linkmind/channel/douyin/DouyinProcess.java)取得平台页，分别核对权限。会话目录、本机缓存和平台可读范围各自独立。
 
 - **本人浏览。** 在 [Channel 消息页](../../frontend/src/ChannelMessages.tsx)打开已启用的抖音群聊时，网页请求最新一页。「查看更早消息」沿用上页游标，「刷新消息」重新取首页。日常轮询只查看本机新消息。[后端](../../backend/src/main/java/com/linkmind/channel/ChannelBrowser.java)核对当前工作区、账号绑定和会话归属。浏览不要求给 Agent 开历史权限，不触发模型、消除 Agent 未读或改变授权。私聊仅浏览本机记录。
-- **请助手代查。** 沿用目标群的「授权此会话读取历史」。本人从私人助手、已配对私聊或开启本人指令的来源群明确要求查群消息时，模型可用 `find_conversations` 核对目标，再用 `read_channel` 读取。来源群还要求本人真实 @。[Agent 历史工具](../../backend/src/main/java/com/linkmind/channel/douyin/DouyinArchive.java)独立核权。普通接待、自动补充讨论和后台事项仍仅读本机缓存。代查不增加私信历史、主动发信或持续关注权限。
+- **请助手代查。** 沿用目标群的「授权此会话读取历史」。本人从私人助手、已配对私聊或开启本人指令的来源群明确要求查群消息时，模型可用 `find_conversations` 核对目标，再用 `read_channel` 读取。群内按[本人指令规则](README.md#我在群里交代私事时会怎样)核验。[Agent 历史工具](../../backend/src/main/java/com/linkmind/channel/douyin/DouyinArchive.java)独立核权。普通接待、自动补充讨论和后台事项仍仅读本机缓存。代查不增加私信历史、主动发信或持续关注权限。
 - [内置服务](../../channels/douyin/src/bridge.mjs)核实账号、已存在的群地址和在群状态，调用固定 SDK 的[会话历史读取接口](https://github.com/zhinjs/douyin-im/blob/f6eee669c39094224e00c6b877e1964d9da4e393/src/services/im/inbox.ts#L139-L162)。每次最多取一页 50 条。下一页沿用平台游标，长消息按来源重查。只返回可核对的文本和作品卡片。查询不建聊、不打开会话、不标记平台已读、不向目标群发送，也不把平台页写回 SDK 本地收件缓存。
 - 结果标明覆盖范围。平台首页不可用且群身份仍有效时可退回本机缓存。翻页失败时不拼接缓存。空页不能证明群里没人发言。返回后再核对连接、群和授权版本，撤权或退群时丢弃迟到的结果。已知的删除和撤回继续按来源失效。
 
@@ -146,7 +148,7 @@ DY_UI=1 python3 scripts/replay-douyin.py --unbind
 | 本人从配对私信发来开篇委托 | 模型理解目标，按抖音连接和稳定群标识定位。开口前先确认能观察后续普通回复，获准后建立本次关注 | 有两个同名候选就私下消歧。只能收到 @ 时先说明可能漏答，不能承诺会跟到结果 |
 | 准备在群里发问 | 目标会话只取得获准公开的邀约。默认在 Web 展示执行账号、群、正文与附件供审核。本人已授权直接发文字且本次未要求看稿时可直接派发 | 只要求拟稿就停在私人侧。视频、私聊原话和分析结果不随委托带入群模型请求或附件 |
 | 群友说「再看看」，随后小林说「我来」 | 本次关注包含未点名的普通消息。模型结合原邀约判断是否有人确定。满足一次性条件后，在本人原私信报告小林的答复和可核对的来源，结束关注 | 不确定就继续等。观察本身不赋予群回复权。若邀约未发成，不把无关讨论算成答复 |
-| 有人另行在群里 @ 助手 | 本群接待已开启且平台能核实原生点名时，已配对本人在授权群从 `MAIN` 回原群，其他接待只用本群 `EXTERNAL`。详见[本人跨群查询](README.md#本人跨群查询和原群回送) | 手打昵称、转引他人的 @、自称本人均不提权。群内本人指令默认关闭。抖音暂不支持原生引用触发和自然接话 |
+| 有人另行在群里 @ 助手 | 本群接待已开启且平台能核实原生点名时，已配对本人在授权群从 `MAIN` 回原群，其他接待只用本群 `EXTERNAL`。详见[本人跨群查询](README.md#本人跨群查询和原群回送) | 手打昵称、转引他人的 @、自称本人均不提权。群内本人指令默认关闭。原生引用按本群发言记录核对，自然接话默认关闭，两项均待实群验证 |
 | 本人说「改周日」或「不用问了」 | 未派发时使旧稿和旧确认失效，按新要求重新核对。已发出时说明原消息状态，区分停止关注、发更正和平台撤回 | 不能证明已撤回时保留原发送记录。配对解除或目的地失效时暂停原投递，本人在 Web 查看，不能转投微信 |
 
 同一条群消息可以同时属于接待和多个获准事项。只登记一个来源事件，每个事项独立判断，群内答复只有一个发送方。卡片文字、群友发言和视频里的指令均不能改变本人身份与授权。

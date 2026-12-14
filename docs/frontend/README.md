@@ -20,12 +20,12 @@
 
 | 参考 | 本地基线 | 核验情况 |
 | --- | --- | --- |
-| FreeHand | `a60d2bf`。从本地 checkout 运行 `freehand web`，使用命令打印的本机访问地址。 [Web 入口](../../../reference/FreeHand/src/freehand/web/index.html) · [运行说明](../../../reference/FreeHand/README.zh-CN.md) | 本地 Web 已启动过。以下布局、响应式和动效来自源码。实施前按验收矩阵补采原版截图及操作记录。 |
-| Mem0 | `cae3d8c` 的 `examples/mem0-demo`。在示例目录运行 `pnpm dev`。 [示例启动脚本](../../../reference/mem0/examples/mem0-demo/package.json) · [组件源码](../../../reference/mem0/examples/mem0-demo/components/assistant-ui/memory-indicator.tsx) | 已用本地示例注解验证胶囊、展开和两条明细的呈现。真实 Mem0 服务读写未验证。 |
+| FreeHand | `a60d2bf`。从本地 checkout 运行 `freehand web`，使用命令打印的本机访问地址。 [Web 入口](../../../reference/frontend/FreeHand/src/freehand/web/index.html) · [运行说明](../../../reference/frontend/FreeHand/README.zh-CN.md) | 本地 Web 已启动过。以下布局、响应式和动效来自源码。实施前按验收矩阵补采原版截图及操作记录。 |
+| Mem0 | `cae3d8c` 的 `examples/mem0-demo`。在示例目录运行 `pnpm dev`。 [示例启动脚本](../../../reference/memory/mem0/examples/mem0-demo/package.json) · [组件源码](../../../reference/memory/mem0/examples/mem0-demo/components/assistant-ui/memory-indicator.tsx) | 已用本地示例注解验证胶囊、展开和两条明细的呈现。真实 Mem0 服务读写未验证。 |
 
 **本次移植。** 已接入侧栏折叠、键盘搜索与定位、流式状态、代码块换行与复制、设置焦点和模型分组。助手、渠道和权限继续以 LinkMind 数据为准。下文是逐项验收目标，尚未核完所有视觉与动效差异。登录表单沿用 [LibreChat 的实现](../../frontend/src/Account.tsx)及[许可](../../frontend/LICENSE.LibreChat)。
 
-**品牌与开场。** [LinkMind 标志](../../frontend/src/mark.svg)用一笔连接 L 和 M，浏览器标签、登录、侧栏、新会话与[开场](../../frontend/src/Brand.tsx)共用同一个矢量文件。参考 FreeHand 的[开场节奏](../../../reference/FreeHand/src/freehand/web/splash.js)和[欢迎页动作](../../../reference/FreeHand/src/freehand/web/welcome-motion.js)，用 [CSS](../../frontend/src/brand.css)描线和展开名称。新标签首次进入播放，点击或按键可提前收尾。侧栏不可见时淡出，刷新不重播开场，系统要求减少动态效果时直接显示成品。
+**品牌与开场。** [LinkMind 标志](../../frontend/src/mark.svg)用一笔连接 L 和 M，浏览器标签、登录、侧栏、新会话与[开场](../../frontend/src/Brand.tsx)共用同一个矢量文件。参考 FreeHand 的[开场节奏](../../../reference/frontend/FreeHand/src/freehand/web/splash.js)和[欢迎页动作](../../../reference/frontend/FreeHand/src/freehand/web/welcome-motion.js)，用 [CSS](../../frontend/src/brand.css)描线和展开名称。新标签首次进入播放，点击或按键可提前收尾。侧栏不可见时淡出，刷新不重播开场，系统要求减少动态效果时直接显示成品。
 
 ## FreeHand 聊天工作区
 
@@ -39,7 +39,7 @@
 | 底部输入区 | `#dock` 和消息区同用 `760px` 的阅读宽度。顺序是回到底部、等待消息、提示、输入框。输入框圆角 `16px`，下方模型按钮打开可搜索的浮层。发送与停止共用 `30×30px`、`9px` 圆角按钮。 | 用现有输入、模型选择、发送、排队、打断和停止逻辑填充对应位置。沿用现有模型披露、失败原因和重试动作。没有后端能力的原版操作不放占位按钮。 |
 | 小屏、长文与动效 | `760px` 及以下使用移动布局。原版没有详情抽屉时在 `1000px` 及以下改用覆盖式侧栏。打开详情抽屉时，`761–1320px` 会重排并允许从页头打开覆盖式侧栏。触屏可直接触达原本悬停露出的动作。 | 对应状态按原版断点和交互实现。长消息与代码块在自身区域滚动或换行。小屏键盘打开后保持输入和发送可达。抽屉断点用于实际采用同结构的详情面板。 |
 
-原版页面骨架在 `index.html`，样式在 `app.css` 和 `panels.css`，交互在 `app.js`。浏览器计算样式确认，侧栏在 `760px` 及以下使用 `260ms` 和 `cubic-bezier(.2, .8, .2, 1)`，在 `761–1000px` 使用 `200ms ease`，菜单进入使用 `180ms`。Web 版的会话内查找走浏览器原生查找，Electron 版另有应用内查找条。 [页面结构](../../../reference/FreeHand/src/freehand/web/index.html) · [样式与动效](../../../reference/FreeHand/src/freehand/web/app.css) · [面板覆盖规则](../../../reference/FreeHand/src/freehand/web/panels.css) · [交互状态](../../../reference/FreeHand/src/freehand/web/app.js)
+原版页面骨架在 `index.html`，样式在 `app.css` 和 `panels.css`，交互在 `app.js`。浏览器计算样式确认，侧栏在 `760px` 及以下使用 `260ms` 和 `cubic-bezier(.2, .8, .2, 1)`，在 `761–1000px` 使用 `200ms ease`，菜单进入使用 `180ms`。Web 版的会话内查找走浏览器原生查找，Electron 版另有应用内查找条。 [页面结构](../../../reference/frontend/FreeHand/src/freehand/web/index.html) · [样式与动效](../../../reference/frontend/FreeHand/src/freehand/web/app.css) · [面板覆盖规则](../../../reference/frontend/FreeHand/src/freehand/web/panels.css) · [交互状态](../../../reference/frontend/FreeHand/src/freehand/web/app.js)
 
 LinkMind 从登录后的工作区进入。路由、列表、搜索及内容锚点沿用 `main.tsx`、`HistorySearch.tsx` 和 `Chat.tsx`。布局移植从这些现有入口接入，让新界面继续处理旧会话、现有回执和未完成轮次。 [工作区](../../frontend/src/main.tsx) · [历史搜索](../../frontend/src/HistorySearch.tsx) · [聊天](../../frontend/src/Chat.tsx)
 
@@ -49,7 +49,7 @@ LinkMind 从登录后的工作区进入。路由、列表、搜索及内容锚�
 
 1. **打开和关闭。** 侧栏底部 Settings 进入同一个设置弹窗。桌面宽度为 `min(1120px, 100vw - 48px)`，高度为 `min(800px, 100dvh - 48px)`，圆角 `20px`。复制弹窗的遮罩、进出场、右上关闭、Esc、滚动区域和关闭后的焦点行为。原版通过 `openSettings()` 和 `openDialog()` 实现；对照时同时看打开和关闭两段。
 2. **桌面导航和移动适配。** 左侧 `248px` 分组导航，右侧是独立滚动的内容区，内容最大宽度 `720px`。选中项填充背景并设置 `aria-current`，切换栏目时内容滚动回顶部。原版在 `760px` 及以下隐藏左栏，换成顶部选择器，弹窗外边距和内容内边距随之改变，表单行按原版折行。
-3. **分组与表单。** 复制原版标题、说明、分组间距、卡片内标签与控件的对齐，以及已有对应场景的选择器、输入框、分段按钮、开关、展开行和内联反馈。对照空闲、悬停、按下、选中、禁用和键盘焦点。原版设置窗进出场为 `180ms`，内容面板在打开时淡入一次，切页时沿用同一内容容器。开关滑块为 `200ms`。 [设置构造与交互](../../../reference/FreeHand/src/freehand/web/app.js) · [设置布局与控件](../../../reference/FreeHand/src/freehand/web/app.css) · [工作台设置内容](../../../reference/FreeHand/src/freehand/web/workbench.js)
+3. **分组与表单。** 复制原版标题、说明、分组间距、卡片内标签与控件的对齐，以及已有对应场景的选择器、输入框、分段按钮、开关、展开行和内联反馈。对照空闲、悬停、按下、选中、禁用和键盘焦点。原版设置窗进出场为 `180ms`，内容面板在打开时淡入一次，切页时沿用同一内容容器。开关滑块为 `200ms`。 [设置构造与交互](../../../reference/frontend/FreeHand/src/freehand/web/app.js) · [设置布局与控件](../../../reference/frontend/FreeHand/src/freehand/web/app.css) · [工作台设置内容](../../../reference/frontend/FreeHand/src/freehand/web/workbench.js)
 
 ### LinkMind 现在有哪些设置可放进去
 
@@ -69,7 +69,7 @@ LinkMind 从登录后的工作区进入。路由、列表、搜索及内容锚�
 
 ### 原版如何把事件变成界面
 
-原版聊天 API 有读取结果才写入 `mem0-get` 注解，有写入结果才写入 `mem0-update`。前端从当前助手消息的注解解析明细，并据此显示读取、更新或两者都有的胶囊。提示组件放在回复 Markdown 之前。浮层里的每行由操作标签与正文组成，行间有分隔线。这个消息归属、触发条件和显示结构是移植重点。 [原版聊天接口](../../../reference/mem0/examples/mem0-demo/app/api/chat/route.ts) · [注解映射](../../../reference/mem0/examples/mem0-demo/components/assistant-ui/memory-ui.tsx) · [浮层组件](../../../reference/mem0/examples/mem0-demo/components/assistant-ui/memory-indicator.tsx) · [回复中的位置](../../../reference/mem0/examples/mem0-demo/components/assistant-ui/thread.tsx)
+原版聊天 API 有读取结果才写入 `mem0-get` 注解，有写入结果才写入 `mem0-update`。前端从当前助手消息的注解解析明细，并据此显示读取、更新或两者都有的胶囊。提示组件放在回复 Markdown 之前。浮层里的每行由操作标签与正文组成，行间有分隔线。这个消息归属、触发条件和显示结构是移植重点。 [原版聊天接口](../../../reference/memory/mem0/examples/mem0-demo/app/api/chat/route.ts) · [注解映射](../../../reference/memory/mem0/examples/mem0-demo/components/assistant-ui/memory-ui.tsx) · [浮层组件](../../../reference/memory/mem0/examples/mem0-demo/components/assistant-ui/memory-indicator.tsx) · [回复中的位置](../../../reference/memory/mem0/examples/mem0-demo/components/assistant-ui/thread.tsx)
 
 ### LinkMind 的数据和显示契约
 
@@ -89,7 +89,7 @@ LinkMind 从登录后的工作区进入。路由、列表、搜索及内容锚�
 ## 实施顺序
 
 1. **冻结原版基线。** 从表里的本地版本启动 FreeHand 和 Mem0 示例。按下方矩阵记录视口、主题、页面状态、入口顺序、截图和短录屏。用源码和浏览器计算样式核准冲突规则、焦点、弹窗滚动与动画。为没有模型会话的原版准备受控数据来补齐视觉状态，并在记录里注明数据来源。保存原版参考与对应的 LinkMind 验收证据。
-2. **移植 FreeHand 聊天和设置共用的界面规则。** 在 LinkMind 已有 React 应用中复用原版可对应的布局、样式和交互逻辑。先接侧栏、消息区和输入，再把设置从真实入口接进来并验证各栏目。继续使用现有 API 和状态管理。若直接移植代码，核对相应文件及素材许可，落实必要署名。 [FreeHand 许可](../../../reference/FreeHand/LICENSE) · [Mem0 许可](../../../reference/mem0/LICENSE)
+2. **移植 FreeHand 聊天和设置共用的界面规则。** 在 LinkMind 已有 React 应用中复用原版可对应的布局、样式和交互逻辑。先接侧栏、消息区和输入，再把设置从真实入口接进来并验证各栏目。继续使用现有 API 和状态管理。若直接移植代码，核对相应文件及素材许可，落实必要署名。 [FreeHand 许可](../../../reference/frontend/FreeHand/LICENSE) · [Mem0 许可](../../../reference/memory/mem0/LICENSE)
 3. **对齐记忆回执，再接入 Mem0 样式。** 先验证读取、保存、修订和忘记分别能提供什么展示事实，再实现最小数据投影和渲染。使用受控回放验证聚合及失效边界，再跑真实模型与真实本地记忆存储。纯前端示例用来验样式和交互。
 4. **从正常入口验收。** 在同一份交接记录里列出每项通过、失败或待验证，附截图、录屏或测试输出和实际回执证据。构建入口使用现有仓库命令。 [本地开发与构建](../../README.md)
 

@@ -22,7 +22,7 @@
 - **现场** 私聊要求引用回复群内一条天气消息。轮次 `38aa36c9` 的发送记录为 ACCEPTED，有 serverId，状态已回送。后续回复却称还在排队。
 - **修复方式** [ChannelContext](../../backend/src/main/java/com/linkmind/conversation/channel/ChannelContext.java) 按原会话和授权版本补入最近三条回报的编号与最新状态，不带正文。排队不能说已发送，受理后不能退回旧状态，结果未知不自动重发。
 - **回放通过** 模拟端受理私聊后，原群追问的模型请求中已包含最新 ACCEPTED 状态。
-- **限制** 本地参考 `../reference/agent-wechat/docs/src/content/docs/api/rust.mdx` 明确服务器回执不证明接收或阅读。产品仍不能自动确认实收。真实普通群验收需另一台设备核对引用和正文，不能用发送方历史代替。
+- **限制** 本地参考 `../reference/channels/agent-wechat/docs/src/content/docs/api/rust.mdx` 明确服务器回执不证明接收或阅读。产品仍不能自动确认实收。真实普通群验收需另一台设备核对引用和正文，不能用发送方历史代替。
 
 ## 02 · 图二｜“详细资料私聊发我”
 

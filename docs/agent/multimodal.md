@@ -94,17 +94,18 @@
 
 | 入口 | 已接通的行为 | 边界 |
 | --- | --- | --- |
-| [Web](../../frontend/src/Media.tsx) | 普通聊天和私人助手可选择、拖放、粘贴，逐项重试和移除。每条最多 6 个文件，每个最多 25 MB。已发送图片可预览，原件和生成成果可下载 | 纯附件在历史显示「附件」。带附件的追问支持排队，不能中途插入正在流式生成的请求 |
+| [Web](../../frontend/src/Media.tsx) | 普通聊天和私人助手可选择、拖放、粘贴，逐项重试和移除。每条最多 6 个文件，每个最多 25 MB。草稿、已发送和生成图片共用[图片预览](../../frontend/src/PreviewImage.tsx)，原件和生成成果可下载 | 纯附件在历史显示「附件」。带附件的追问支持排队，不能中途插入正在流式生成的请求 |
 | [模型输入](../../backend/src/main/java/com/linkmind/agent/context/RequestContext.java) | Responses 和 deepseek-flash 的 Chat 请求可携带图像。当前消息直接附图，历史保留引用。工具图片跟随成组回执进入下一请求 | 原图校正方向，最长边 1440 像素，动图只取首帧。模型估算每图 2048 tokens。调试追踪遮蔽 image_url |
 | [读取工具](../../backend/src/main/java/com/linkmind/media/MediaTools.java) | read_material 支持图片、PDF、Word、Excel、PPT、TXT、Markdown、CSV、录音和录屏。PDF 按页返回文字与页图，Office 提取正文、单元格或幻灯片文字 | offset 从 0 起。音视频从指定秒开始，最多 30 秒音频，按 0、5、10 秒取可用帧。Web 音轨转写沿用已有语音开关。未进行整段逐帧分析 |
 | [执行与制作](../../backend/media/process.py) | run_python 可使用指定附件的字节、计算数据、裁图并把 PIL 图片交给模型检查。create_document 可制作并重新打开 DOCX、XLSX、PPTX，支持 Word、PPT 图片封面，Excel 数值和 SUM 区间 | 代码输出仅用于当轮分析。暂未接入 Office 页面渲染、复杂公式重算和版式自动检查 |
 | [生图与编辑](../../backend/src/main/java/com/linkmind/media/ImageCreation.java) | 配置后可生成 PNG，或将指定图片的标准化预览作为编辑来源，保存为新文件 | 默认关闭。未实测云端生图，未接入选区编辑。生成费用另计 |
 | [Channel](../../backend/src/main/java/com/linkmind/channel/wechat/WechatArchive.java) | 微信收到图片、文件或视频时保留消息来源。read_channel 的 MEDIA 在历史与媒体读取授权内按需读取，检查账号、线程、消息、资产及摘要。已有原生微信语音仍走独立转写 | 一次读取首个支持的可用资产，渠道视频仅取画面。外部联系人无私人 Python、文件制作或生图权限。抖音未接原件 |
+| [个人头像](../channel/README.md#个人头像) | 微信和抖音共用 read_channel 的 AVATAR。好友按私聊定位，群成员按群和成员 ID 定位 | 本人可按登录账号可见范围查询本人、助手和他人头像及微信朋友圈图文。群里仅已授权的本人指令可查 |
 | [渠道交付](../../backend/src/main/java/com/linkmind/conversation/notice/NoticeTools.java) | 本人从 Web 私人助手或已配对的本人入口提出需求，生成成果保存在私人助手。可通过 propose_channel_action 提议将生成文件或图片发到受支持的微信目标。审批后才上传，发送沿用原通知回执 | 不自动转发，平台受理不能证明对端实收。后台事项可按已有订阅读渠道材料，尚未贯通跨事项文件版本与完整持续交付 |
 
 ### 运行与验证
 
-在仓库根目录构建本机镜像，随后启动或重启后端。后端启动时需要能找到 Docker 命令和本机引擎。缺失时不向模型开放本地执行工具。图片生成需单独设置 LINKMIND_IMAGE_KEY 和 LINKMIND_IMAGE_MODEL，使用 [OpenAI Images API](https://developers.openai.com/api/docs/guides/image-generation)，不自动借用聊天密钥。
+在仓库根目录构建本机镜像，随后启动或重启后端。后端启动时需要能找到 Docker 命令和本机引擎。缺失时不向模型开放本地执行工具。生图和改图共用 [OpenAI Images API](https://developers.openai.com/api/docs/guides/image-generation)。设置 `LINKMIND_IMAGE_MODEL` 后默认复用 `OPENAI_API_KEY`，非空的 `LINKMIND_IMAGE_KEY` 优先。模型名或有效配置的密钥缺失时不提供工具。
 
 ```sh
 docker build -t linkmind-media:1 backend/media

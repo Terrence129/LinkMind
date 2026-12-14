@@ -216,7 +216,15 @@
 3. **核对能力。** 新连接首次成功获取清单后，默认启用全部工具，并为服务声明为只读的工具开启自动读取。不同查询参数无需逐次确认，数据可能返回给模型。可在「调整权限」逐项关闭自动读取或停用工具。已有连接不追溯扩权。重新认证时默认勾选启用全部工具，取消勾选后需自行选择。仅刷新时若清单变化，仍需重新核对授权。对陌生服务，让 Agent 根据获准的接口文档拟定最小 OpenAPI 描述。检查基础地址和路径，先用已知记录做一次只读验证，再对照无访问权限、错误标识等结果。验证只执行本次 GET，结果留在当前界面。不要把令牌放进聊天、文档、地址或参数。
 4. **继续原任务。** 从任务发起连接时，核对已选工具，点击「授权并继续原任务」，再查看原对话和「活动」。模型收到记录号后可读取回执，重新核对目标和已有任务。建议另做一次取消、改口和换账号的反例，检查外部对象数。只有外部系统可核对的结果能证明任务完成。
 5. **处理不确定结果。** 如果写入超时，先到服务方查记录。结果为 `UNKNOWN` 时，系统阻止当前连接版本下同一工具与参数的重复写入提案。本人在「应用连接 → 最近操作」确认核对后解除限制。`CHECKED` 只记录已核对，不会重发，也不代表写入成功。不同参数或不同连接表达同一笔业务时，仍需用业务标识查重。
-6. **持续关注和撤权。** Worker 可申请按固定参数轮询只读工具，需本人单独确认，间隔为 60 秒至一天。首次结果或后续结果变化会投递给原事项。可在设置中停止。事项暂停、改向、撤回或完成时，相关关注随之停止。暂停后恢复不会补发旧操作。断开删除本机使用的凭据，服务方的授权可到其账号页另行撤销。
+6. **持续关注和撤权。** Worker 可申请按固定参数轮询只读工具，需本人单独确认，间隔为 60 秒至一天。首次结果或后续结果变化会投递给原事项。已有授权只查询原参数。兼容的只读工具可以在确认时另行允许[按游标翻页](../memory/social-memory.md#助手离线时发生了什么)。重启复查到期查询，未完整读完时保留上次有效快照和缺口。可在设置中停止。事项暂停、改向、撤回或完成时，相关关注随之停止。暂停后恢复不会补发旧操作。断开删除本机使用的凭据，服务方的授权可到其账号页另行撤销。
+
+### Gmail 离线期间的变化
+
+[官方 search_threads](https://developers.google.com/workspace/gmail/api/reference/mcp/tools_list/search_threads) 的 OAuth 连接在创建新关注时可以[单独允许](../../frontend/src/Connectors.tsx)读取整个邮箱的变更序号，默认关闭。只允许翻页的旧授权继续使用原查询。其他工具、非官方地址、静态令牌都不启用这项能力。
+
+[GmailHistory](../../backend/src/main/java/com/linkmind/connector/execution/GmailHistory.java) 首次查询前从 profile 取起点，后续通过 [history.list](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.history/list) 获取变更序号和翻页标记，不在这一步读取邮件内容。每次仍按获准参数重新查询，避免漏掉随时间变化的筛选结果。[ConnectorActions](../../backend/src/main/java/com/linkmind/connector/execution/ConnectorActions.java) 只在快照成功后随同一次检查提交新位置。无法取得变更权限时保留旧位置，显示仅比较快照。位置过期、重复翻页或八页未读完，提示可能遗漏并按原查询重建基线。
+
+邮箱活动不能证明有符合条件的邮件。仅凭变更序号无法重建期间出现又被删除的内容，不能授权邮件进入长期记忆。当前已验证本机模拟响应与原查询恢复，真实 Google 账号的授权、限额和端到端恢复仍待核对。
 
 ### 当前支持范围
 
@@ -260,7 +268,7 @@ https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/g
 3. 重启后端，选择「设置 → 应用连接 → 添加应用 → Gmail」。在 Google 同意后，回到 LinkMind 查看已启用的工具。原有只读令牌需要重新认证。重新认证会清除原有工具授权，终止相应关注和待确认操作。
 4. 服务要求[额外确认](https://developers.google.com/workspace/guides/mcp-elicitation)时，核对服务提供的预览、收件人和参数，再选择「仅允许本次」或「不允许」。取消会丢弃本地续办信息。仅支持单项一次性审批，遇到无法识别的表单会停止。后台关注不会代替本人批准。先用查询和私人草稿验收，不要从工具清单推断真实发信结果。
 
-Gmail、Google Calendar 和 Google Drive 的精确地址通过 `linkmind.connectors.stateless-mcp` 选用 [2026-07-28 无状态协议及单次确认](https://developers.google.com/workspace/guides/mcp-elicitation?hl=en)。其他服务沿用原先的会话协商。Google 的实际工具与审批要求按账号核对。
+Gmail、Google Calendar 和 Google Drive 共用自动协议识别。遇到 [Google 单次确认](https://developers.google.com/workspace/guides/mcp-elicitation?hl=en)时，按当前账号返回的预览和权限核对。
 
 ### 连接 Google Calendar 和 Google Drive
 
@@ -274,6 +282,14 @@ Gmail、Google Calendar 和 Google Drive 的精确地址通过 `linkmind.connect
 Google 账号需登录或提供有效令牌。看到工具清单只说明发现了能力，不能据此证明已获得数据访问权。首次连接前核对自动读取提示，敏感资料先在 Google 侧限制令牌范围，再在 LinkMind 关闭不需要的工具。指定筛选参数只限制本次查询。持续关注、长期记忆和对外发送分别核验。当前通用回执只传递有限的文本或结构化内容，不提供大文件下载和增量推送。
 
 真实验收时，在本人授权的测试日历和目录各放一条可核实的记录，核对请求实际所用账号、时区、目录和返回 ID。断开其一，再核对旧版本不能取数，另一连接仍可用。另测 Google 拒绝、服务要求本人确认和撤权。浏览器中看见目录或通过回环服务均不算真实账号已验证。
+
+### MCP 新旧协议兼容
+
+预置和自定义地址共用[协议选择逻辑](../../backend/src/main/java/com/linkmind/connector/protocol/ConnectorTransport.java)。旧配置 `linkmind.connectors.stateless-mcp` 已移除，部署时可删除。并行读取的地址限制仍独立生效。
+
+- 新建连接、手动刷新或进程首次访问时，直接按 [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning) 发送 `tools/list`。请求头与 `_meta` 声明相同版本，省去 `server/discover` 和初始化握手。单页目录未缓存时，正常调用共两次 POST，符合条件的自动读取命中缓存时只发 `tools/call`。
+- 按 [Streamable HTTP 回退规则](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#backward-compatibility)，仅首个目录请求返回 HTTP 400 且不含新版头校验、能力或版本错误（`-32020`、`-32021`、`-32022`）时尝试旧版握手。认证失败、超时、后续分页失败、审批续办和工具执行失败均不切换协议。
+- 旧版通过 `initialize` 和 `notifications/initialized` 建立独立会话，支持 2025-11-25、2025-06-18、2025-03-26。目录读取成功后，进程按地址暂存最多 128 个旧版协商结果，后续直接用协商版本发起握手。会话标识不共享，调用结束后尝试关闭。服务升级后可手动刷新重新识别，进程重启或记录淘汰后也会重新识别。
 
 ### 工具调用与性能验收
 
@@ -289,7 +305,7 @@ Google 账号需登录或提供有效令牌。看到工具清单只说明发现�
 | `LINKMIND_PARALLEL_READ_ENDPOINTS` | 精确地址列表，逗号分隔。默认仅预置 Gmail MCP 地址。自定义服务须明确配置，空列表关闭外部读取并行。服务声明只读、本人允许自动读取和私人执行入口须同时满足 |
 | `LINKMIND_TOOL_PARALLELISM` | 当轮执行宽度，默认 10。写入、待审批、Worker 和安全性不明的外部操作分开派发 |
 | `linkmind.connectors.max-reads`、`max-service-reads`、`max-account-reads`（同一前缀） | 进程内自动读取上限分别为 16、每主机 6、每连接 4。排队最多 24 秒，HTTP 429 触发对应连接冷却。派发前再查当前授权和最新指令 |
-| `linkmind.connectors.stateless-mcp` | 同一地址、连接版本和凭据指纹的并发自动读取可合并在途目录请求。服务描述与各页均声明有效缓存期才复用，采用最短值并以 5 分钟封顶。缺失、零值或无效提示均不跨请求缓存。手动复查、审批续办与有状态会话独立发现 |
+| [新版 MCP 工具目录缓存](../../backend/src/main/java/com/linkmind/connector/protocol/StatelessDiscovery.java) | 仅同一地址、连接版本和凭据指纹的自动读取合并在途目录请求。每页均有正整数 `ttlMs` 和有效 `cacheScope` 才复用，取最短期限，最多 5 分钟。手动复查、写入、审批续办和旧版会话独立读取目录。命中缓存仍核对工具定义、参数与当前授权 |
 
 读取和写入都走原有操作记录。只有无状态目录读取遇到 502、503、504 且没有 `Retry-After` 时，允许在剩余预算内重试一次。`tools/call` 和需要本人确认的操作不自动重试。外层 `SUCCEEDED` 表示收到了操作回执，核对业务效果时还要看内层状态和服务端证据。批内相同大结果只在送给模型时引用前项，原有落库大小限制仍然生效。
 
@@ -335,6 +351,8 @@ node scripts/replay-connectors.mjs
 2026-12-13 在 `linkmind_demo` 临时 schema 中复测。V82、V83 两份源码快照均完成日历及云盘模拟并发读取、断开后不再派发、审批重启和 1,500 项工具回放。十路读取均派发十次，模拟的一项服务报错只报告一次，其他各项保持原序。两次峰值并发分别为 3 和 2，耗时 2.75 和 7.78 秒。延迟仍有波动，不能据此推断真实服务速度。
 
 ## 变更记录
+
+- 2026-12-14　MCP 改为自动识别新旧协议，移除地址名单和例行服务发现。[协议测试](../../backend/src/test/java/com/linkmind/connector/protocol/ConnectorTransportTest.java)及本机回放覆盖旧版协商、升级刷新、新版错误不降级、缓存隔离和执行不重放。实际厂商支持情况需逐个核对。
 
 - 2026-12-13　增加 Google Calendar 和 Drive 的官方 MCP 目录、授权范围说明及本机协议回放。收窄审批查询轮次，统一会话与连接的锁顺序，真实账号待验。
 
