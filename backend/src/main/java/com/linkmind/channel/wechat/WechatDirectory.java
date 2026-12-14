@@ -1,6 +1,7 @@
 package com.linkmind.channel.wechat;
 
 import com.linkmind.channel.ChannelEndpoint;
+import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.ChannelInbox.Peer;
 import com.linkmind.channel.ChannelInbox;
 import org.slf4j.Logger;
@@ -51,6 +52,10 @@ class WechatDirectory implements ChannelEndpoint {
         channel.enable(owner,choice,connection,version);
     }
     public void disable(String owner, UUID connection, long version) { channel.disable(owner,connection,version); }
+
+    public boolean currentQuestion(ChannelMapper.Connection source,ChannelMapper.Inbound event) {
+        return channel.currentQuestion(source,event);
+    }
 
     public String refresh(String owner) {
         if (!channel.configuredFor(owner)) return "UNCONFIGURED";

@@ -20,7 +20,7 @@ import java.util.UUID;
 @RequestMapping({"/api/wechat","/api/channel"})
 record ChannelController(AccountAccess access, List<ChannelEndpoint> endpoints, ChannelMapper mapper,
                          ChannelInbox inbox, NoticeMapper notices, NoticeService instructions,
-                         ChannelTurns channels, ActivityMapper activity, ChannelReplies replies) {
+                         ChannelTurns channels, ActivityMapper activity, ChannelReplies replies, OwnerContact.Routes routes) {
     ChannelController {
         endpoints = List.copyOf(endpoints);
     }
@@ -46,12 +46,12 @@ record ChannelController(AccountAccess access, List<ChannelEndpoint> endpoints, 
         String directory=selected.map(e -> e.refresh(owner)).orElse("UNCONFIGURED");
         String state=selected.map(e -> e.status(owner)).orElse("UNCONFIGURED");
         var binding=mapper.application(owner,app);
-        if (binding.isEmpty()) return new View(app,selected.map(ChannelEndpoint::label).orElse(app),null,null,null,List.of(),state,false,directory,null,List.of());
+        if (binding.isEmpty()) return new View(app,selected.map(ChannelEndpoint::label).orElse(app),null,null,null,List.of(),state,false,directory,null,null,List.of());
         var c=binding.get();
         var link=mapper.ownerLink(owner,c.id()).filter(l -> l.subjectId()!=null);
         String linked=link.map(ChannelMapper.OwnerLink::threadId).orElse(null);
         return new View(app,c.label(),mapper.replies(owner,c.id()).orElse(null),c.ownUsername(),mapper.permissions(owner,c.id()).orElse(null),
-                mapper.overrides(owner,c.id()),state,c.enabled(),directory,link.map(ChannelMapper.OwnerLink::subjectId).orElse(null),
+                mapper.overrides(owner,c.id()),state,c.enabled(),directory,link.map(ChannelMapper.OwnerLink::subjectId).orElse(null),link.map(ChannelMapper.OwnerLink::questionMode).orElse(null),
                 mapper.threads(owner,c.id()).stream().map(thread -> new ThreadView(thread.conversationId(),
                         thread.title(),thread.kind(),thread.guidance(),thread.guidanceRevision(),thread.threadId().equals(linked))).toList());
     }
@@ -67,6 +67,18 @@ record ChannelController(AccountAccess access, List<ChannelEndpoint> endpoints, 
         String owner = access.requireWorkspace(request);
         var selected=control(request,owner,settings.connection());
         replies.save(owner, settings);
+        return view(owner,selected.application());
+    }
+
+    record QuestionMode(UUID connection,long version,String mode) {}
+
+    @PostMapping("/question-mode")
+    View preference(HttpServletRequest request,@RequestBody QuestionMode change) {
+        String owner=access.requireWorkspace(request);
+        var selected=byId(request,owner,change.connection());
+        if (change.mode()==null || !java.util.Set.of("AUTO","PREFER","MUTE").contains(change.mode())
+                || routes.preference(owner,change.connection(),change.version(),change.mode())!=1)
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"本人配对或设置已变化，请刷新后核对");
         return view(owner,selected.application());
     }
 
@@ -224,7 +236,7 @@ record ChannelController(AccountAccess access, List<ChannelEndpoint> endpoints, 
         return endpoint;
     }
 
-    record View(String application,String label,ChannelMapper.Replies replies,String account,ChannelMapper.Permissions permissions,List<ChannelMapper.Access> overrides,String status, boolean enabled, String directoryStatus, String ownerSubject, List<ThreadView> threads) {}
+    record View(String application,String label,ChannelMapper.Replies replies,String account,ChannelMapper.Permissions permissions,List<ChannelMapper.Access> overrides,String status, boolean enabled, String directoryStatus, String ownerSubject, String questionMode, List<ThreadView> threads) {}
     record ThreadView(UUID id, String title, String kind, String guidance, long guidanceRevision, boolean ownerLinked) {}
     record WatchChange(long version, String replyScope) {}
     record Text(String text, Long revision) {}

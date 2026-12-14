@@ -39,7 +39,8 @@ public record ConnectorInbox(TurnJournal journal, InputGuard guard, WorkInbox in
     public void changed(Operation op,long tick) {
         var w=works.worker(op.conversation()).orElseThrow();
         inbox.receive(w,op.owner(),"connector",op.id()+"-"+tick,
-                "已授权的外部查询结果有变化。使用 connector_describe 读取最新结果，记录号 "+op.id(),
+                (op.lastHash()==null ? "已取得首次快照，尚不能判断此前变化。" : "外部查询结果有变化。")
+                    +"用 connector_describe 核对最新快照与覆盖范围，按当前委托判断是否提醒。记录号 "+op.id(),
                 w.question()==null);
     }
 

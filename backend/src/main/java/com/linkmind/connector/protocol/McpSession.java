@@ -18,15 +18,16 @@ import java.util.concurrent.TimeUnit;
 
 import static com.linkmind.connector.protocol.ConnectorTransport.*;
 
-/** One stateless invocation owns a fresh Streamable HTTP session. No auth or session crosses accounts. */
+/** One invocation owns its headers and any negotiated legacy session. */
 final class McpSession implements AutoCloseable {
     private static final String STATELESS_VERSION = "2026-07-28";
     private static final Map<String,Object> META = Map.of(
             "io.modelcontextprotocol/protocolVersion", STATELESS_VERSION,
             "io.modelcontextprotocol/clientInfo", Map.of("name","LinkMind","version","1.0"),
             "io.modelcontextprotocol/clientCapabilities", Map.of("elicitation",Map.of("form",Map.of())));
-    private final boolean stateless;
-    private static final String VERSION = "2025-11-25";
+    private boolean stateless = true;
+    static final class HandshakeRequired extends IllegalArgumentException {}
+    static final String VERSION = "2025-11-25";
     private static final Set<String> SUPPORTED = Set.of(VERSION, "2025-06-18", "2025-03-26");
     private final ConnectorHttp http;
     private final String endpoint;
@@ -47,23 +48,20 @@ final class McpSession implements AutoCloseable {
         }
     }
 
-    McpSession(ConnectorHttp http, String endpoint, String token, boolean stateless) {
-        this.stateless = stateless;
+    McpSession(ConnectorHttp http, String endpoint, String token) {
         this.http = http;
         this.endpoint = endpoint;
         this.token = token;
         headers = headers(token);
-        if (stateless) headers.put("MCP-Protocol-Version", STATELESS_VERSION);
+        headers.put("MCP-Protocol-Version", STATELESS_VERSION);
         headers.put("Content-Type", "application/json");
         headers.put("Accept", "application/json, text/event-stream");
     }
 
-    private void initialize() {
-        if (stateless) {
-            freshness(rpc("server/discover", Map.of(), () -> {}));
-            return;
-        }
-        var init = rpc("initialize", Map.of("protocolVersion", VERSION, "capabilities", Map.of(),
+    String initialize(String preferred) {
+        stateless = false;
+        headers.remove("MCP-Protocol-Version");
+        var init = rpc("initialize", Map.of("protocolVersion", preferred, "capabilities", Map.of(),
                 "clientInfo", Map.of("name", "LinkMind", "version", "1.0")), () -> {});
         String protocol = init.path("protocolVersion").asString("");
         if (!SUPPORTED.contains(protocol)) throw new IllegalArgumentException("不支持此 MCP 协议版本");
@@ -72,10 +70,10 @@ final class McpSession implements AutoCloseable {
                 JSON.writeValueAsString(Map.of("jsonrpc", "2.0", "method", "notifications/initialized")),
                 ConnectorHttp::readText, remainingMillis());
         success(response);
+        return protocol;
     }
 
     List<Tool> listTools() {
-        initialize();
         var tools = new ArrayList<Tool>();
         var names = new HashSet<String>();
         var cursors = new HashSet<String>();
@@ -139,6 +137,17 @@ final class McpSession implements AutoCloseable {
         return millis;
     }
 
+    // Streamable HTTP backward compatibility: modern header, capability and version errors
+    // also use HTTP 400. Only an unrecognized rejection of the first list can trigger a handshake.
+    private static boolean legacyRejection(String body) {
+        try {
+            int code = JSON.readTree(body).at("/error/code").asInt(0);
+            return code != -32020 && code != -32021 && code != -32022;
+        } catch (tools.jackson.core.JacksonException malformed) {
+            return true;
+        }
+    }
+
     private JsonNode rpc(String method, Map<String, ?> params, Runnable beforeSend) {
         Map<String, String> requestHeaders = headers;
         if (stateless) {
@@ -167,6 +176,8 @@ final class McpSession implements AutoCloseable {
             }
             response=http.send("POST",endpoint,requestHeaders,request,(input,type)->readReply(input,type,requestId),remainingMillis());
         }
+        if (stateless && requestId == 1 && "tools/list".equals(method) && response.status() == 400
+                && legacyRejection(response.body())) throw new HandshakeRequired();
         success(response);
         String session = response.headers().get("mcp-session-id");
         if (session != null && method.equals("initialize")) {

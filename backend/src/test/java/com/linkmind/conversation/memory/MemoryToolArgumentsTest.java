@@ -24,7 +24,11 @@ class MemoryToolArgumentsTest {
         assertTrue(tools.arguments("memory_search", raw).has("subject"));
         assertFalse(tools.arguments("memory_search", raw).has("namedSubject"));
         assertFalse(tools.arguments("memory_save", raw).has("subject"));
-        assertFalse(tools.arguments("memory_search", json.createObjectNode()).has("subject"));
+        assertEquals("owner", tools.arguments("memory_search", json.createObjectNode().put("query","休假")).path("subject").asString());
+        assertEquals("owner", tools.arguments("memory_search", raw.put("subject","everyone")).path("subject").asString());
+        var shared=tools.arguments("memory_search", raw.put("scopeBasis","共同旅行"));
+        assertEquals("everyone", shared.path("subject").asString());
+        assertEquals("共同旅行", shared.path("scopeBasis").asString());
     }
     @Test void searchAndGetPreserveUnresolvedVersusExplicitlyCurrentPeriod() {
         var json = new ObjectMapper();
@@ -35,7 +39,23 @@ class MemoryToolArgumentsTest {
             assertTrue(tools.arguments(read, json.createObjectNode()).path("targetPeriod").isMissingNode());
             var present=json.createObjectNode();
             present.putObject("targetPeriod").putNull("from").putNull("until");
-            assertEquals(present,tools.arguments(read,present));
+            assertEquals(present.path("targetPeriod"),tools.arguments(read,present).path("targetPeriod"));
+        }
+    }
+
+    @Test void asOfSupportsOneDayOrAnExclusiveEndWithoutMutatingTheProposedCall() {
+        var json = new ObjectMapper();
+        var tools = new MemoryTools(json);
+        for (var read : java.util.List.of("memory_search", "memory_get")) {
+            var raw = json.createObjectNode().put("asOf","2027-01-07");
+            var day=tools.arguments(read,raw);
+            assertFalse(raw.has("targetPeriod"));
+            assertEquals("2027-01-07", day.path("targetPeriod").path("from").asString());
+            assertFalse(day.path("targetPeriod").has("until"));
+            raw.put("until","2027-02-01");
+            assertEquals("2027-02-01",tools.arguments(read,raw).path("targetPeriod").path("until").asString());
+            assertTrue(tools.arguments(read,raw.putNull("targetPeriod")).isNull());
+            assertTrue(tools.arguments(read,json.createObjectNode().put("until","2027-01-07")).isNull());
         }
     }
 }

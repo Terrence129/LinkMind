@@ -2,6 +2,7 @@ package com.linkmind.channel.wechat;
 
 import com.linkmind.channel.DeliveryReceipt;
 import com.linkmind.channel.ChannelInbox;
+import com.linkmind.channel.OwnerContact;
 import com.linkmind.channel.ChannelAudio;
 import com.linkmind.channel.archive.RecentDiscussion;
 import com.linkmind.channel.ChannelMapper;
@@ -41,11 +42,14 @@ class WechatChannel {
     private static final Logger log = LoggerFactory.getLogger(WechatChannel.class);
     private final ConversationSchema schema;
     private final WechatClient client;
+    private final WechatArchive archive;
+    private final java.time.OffsetDateTime started=java.time.OffsetDateTime.now();
     private final WechatDispatch dispatch;
     private final ChannelMapper mapper;
     private final NoticeMapper notices;
     private final NoticeService instructions;
     private final ChannelInbox inbox;
+    private final OwnerContact contact;
     private final ChannelAudio arrivals;
     private final WechatAudio audio;
     private final WechatVoiceDelivery voice;
@@ -58,8 +62,9 @@ class WechatChannel {
     private final AtomicBoolean sending = new AtomicBoolean();
     private volatile String receiveStatus = "CONNECTING";
 
-    WechatChannel(WechatDispatch dispatch, WechatClient client, ChannelMapper mapper, ChannelInbox inbox, NoticeMapper notices, NoticeService instructions, AccountAccess access,
-                  ChannelAudio arrivals, WechatAudio audio, WechatVoiceDelivery voice, ChannelReplies replies, RecentDiscussion discussion, ConversationSchema schema) {
+    WechatChannel(OwnerContact contact, WechatDispatch dispatch, WechatClient client, ChannelMapper mapper, ChannelInbox inbox, NoticeMapper notices, NoticeService instructions, AccountAccess access,
+                  ChannelAudio arrivals, WechatAudio audio, WechatVoiceDelivery voice, ChannelReplies replies, RecentDiscussion discussion, ConversationSchema schema, WechatArchive archive) {
+        this.archive=archive;
         this.client = client;
         this.dispatch=dispatch;
         this.schema = schema;
@@ -67,6 +72,7 @@ class WechatChannel {
         this.notices = notices;
         this.instructions = instructions;
         this.inbox = inbox;
+        this.contact = contact;
         this.arrivals = arrivals;
         this.audio = audio;
         this.voice = voice;
@@ -219,6 +225,7 @@ class WechatChannel {
                 receiveStatus = "DISCONNECTED";
                 return;
             }
+            String listening=mapper.historyGap(connection.id()) ? "LISTENING_WITH_GAP" : "LISTENING";
             client.stream(connection.accountId(), connection.cursor(), (previous,event) -> {
                 long cursor = Long.parseLong(field(event, "cursor"));
                 var data = event.path("data");
@@ -227,33 +234,93 @@ class WechatChannel {
                     inbox.changed(connection,previous,cursor,field(data,"threadId"),field(data,"messageId"),field(data,"serverId"));
                     return;
                 }
-                WechatMessage message = null;
-                if (WechatMessage.liveIncoming(event)) {
-                    if (!online(connection)) throw new WechatClient.Unavailable(0);
-                    message = verifiedMessage(connection, field(data, "threadId"), field(data, "messageId"), null);
-                }
                 java.time.OffsetDateTime recorded=null;
                 try { recorded=java.time.OffsetDateTime.parse(field(event,"createdAt")); }
                 catch (java.time.format.DateTimeParseException ignored) { /* After a handoff, a missing event time cannot authorise a reply. */ }
+                boolean live=WechatMessage.liveIncoming(event);
+                String thread=field(data,"threadId");
+                boolean recovered=WechatMessage.incoming(event,"catchup") || (live && recorded!=null && recorded.isBefore(started)
+                        && mapper.thread(connection.ownerId(),connection.id(),thread).map(t->"group".equals(t.kind())
+                                || mapper.observing(connection.ownerId(),connection.id(),thread)).orElse(true));
+                WechatMessage message=null;
+                if (recovered ? mapper.observing(connection.ownerId(),connection.id(),thread) : live) {
+                    if (!online(connection)) throw new WechatClient.Unavailable(0);
+                    message=verifiedMessage(connection,thread,field(data,"messageId"),null);
+                }
+                if (recovered) {
+                    inbox.recovered(connection,previous,cursor,message);
+                    return;
+                }
                 inbox.receiveRecorded(connection,previous,cursor,message,
                         message!=null && message.spoken() ? null : discussion.read(connection,message),recorded);
             }, () -> {
                 if (mapper.application(connection.ownerId(),"wechat").filter(c -> c.enabled() && c.id().equals(connection.id()) && c.version() == connection.version()).isEmpty()) {
                     throw new StreamClosed();
                 }
-                receiveStatus = "LISTENING";
+                receiveStatus = listening;
             });
             receiveStatus = "DISCONNECTED";
         } catch (StreamClosed closed) {
             // The Web switch or a new enable generation takes precedence over this stream.
         } catch (WechatClient.Unavailable failure) {
             if (failure.status == 410) {
-                inbox.disable(connection.ownerId(), connection.id(), connection.version());
-                receiveStatus = "CURSOR_EXPIRED";
+                receiveStatus = "RECOVERING";
+                mapper.application(connection.ownerId(),"wechat")
+                        .filter(c->c.enabled() && c.id().equals(connection.id()) && c.version()==connection.version())
+                        .ifPresent(this::recoverHistory);
             } else {
                 receiveStatus = "DISCONNECTED";
             }
         }
+    }
+
+    // Pin a new stream boundary before scanning. Replays use message IDs, never the live reply path.
+    private void recoverHistory(Connection c) {
+        if (!online(c)) return;
+        long head=client.newest(c.accountId());
+        if (head<c.cursor()) {
+            receiveStatus="CURSOR_EXPIRED";
+            return;
+        }
+        for (var scope:mapper.historyScopes(c)) {
+            var seen=new java.util.HashSet<String>();
+            String cursor="";
+            while (seen.add(cursor) && seen.size()<=100) {
+                if (!mapper.historyScopes(c).contains(scope) || !online(c)) return;
+                String thread=scope.thread();
+                var rows=new java.util.ArrayList<WechatMessage>();
+                var recalled=new java.util.ArrayList<String>();
+                JsonNode page;
+                try {
+                    page=client.read(c.accountId(),"/threads/"+segment(thread)+"/messages?limit=50"
+                            +(cursor.isEmpty()?"":"&cursor="+segment(cursor)));
+                } catch (WechatClient.Unavailable failure) {
+                    if (failure.status==403 || failure.status==404 || failure.status==410) break;
+                    throw failure;
+                }
+                if (!page.path("items").isArray()) break;
+                boolean before=true;
+                for (var message:page.path("items")) {
+                    if (!thread.equals(field(message,"threadId")) || message.hasNonNull("accountId")
+                            && !c.accountId().equals(field(message,"accountId"))) continue;
+                    var at=WechatMessage.occurredAt(message);
+                    if (at!=null && at.isBefore(scope.since())) continue;
+                    before=false;
+                    String id=field(message,"id");
+                    if (!WechatMessage.valid(id,1024)) continue;
+                    if (message.path("recall").isObject()) recalled.add(id);
+                    else if (at!=null && "incoming".equals(field(message,"direction"))) {
+                        var verified=verifiedMessage(c,thread,id,null);
+                        if (verified!=null) rows.add(verified);
+                    }
+                }
+                inbox.historyPage(c,head,thread,rows,recalled);
+                cursor=field(page,"nextCursor");
+                if (before || cursor.isBlank()) break;
+            }
+        }
+        // Even a complete history listing cannot recover every expired event, e.g. deletions.
+        if (mapper.resumeHistory(c,head)==1) receiveStatus="CONNECTING";
     }
 
     @Scheduled(fixedRate = 2000)
@@ -405,23 +472,21 @@ class WechatChannel {
 
     private void acceptReceipt(Connection connection, Inbound item, JsonNode receipt) {
         var result = receiptFor(connection.accountId(),item.destination(),item.sendId(),receipt);
-        mapper.sendState(item.id(), result.state(), result.sendId(), result.serverId());
+        inbox.receipt(item.id(),result);
+    }
+
+    boolean currentQuestion(Connection connection,Inbound event) {
+        return online(connection) && recheck(connection,event)!=null;
     }
 
     private boolean validWorkSource(Connection connection,WorkNotice notice) {
-        if (notice.questionEvent()!=null) {
-            var question=mapper.turn(notice.id()).filter(e -> e.id().equals(notice.questionEvent())
-                    && "ASK".equals(e.decision()) && mapper.mayReply(e));
-            if (notice.text()==null || question.isEmpty() || recheck(connection,question.get())==null) {
-                return false;
-            }
-        }
+        if (notice.text()==null || !contact.validSource(connection,notice)) return false;
         if (notice.messageId()!=null) {
             var origin=mapper.message(connection.ownerId(),connection.id(),notice.threadId(),notice.messageId()).orElse(null);
             if (origin==null) return false;
-            var current=origin.trigger()==Trigger.FOLLOW_UP ? recheck(connection,origin)
-                    : verifiedMessage(connection,notice.threadId(),notice.messageId(),null);
-            if (current==null || (current.trigger()!=Trigger.MENTION && origin.trigger()!=Trigger.FOLLOW_UP) || !current.verifiedSender()
+            var current=recheck(connection,origin);
+            if (current==null || (current.trigger()!=Trigger.MENTION && current.trigger()!=Trigger.QUOTE
+                    && current.trigger()!=Trigger.FOLLOW_UP) || !current.verifiedSender()
                     || !current.sender().equals(notice.senderId()) || !audio.matches(connection,current,notice.original())) {
                 return false;
             }
@@ -441,7 +506,7 @@ class WechatChannel {
                     mapper.cancelQueuedWorkNotice(notice.id());
                     return;
                 }
-                if (notice.questionEvent()==null && voice.start(connection,voice.work(notice),FORMAT.render(notice.text(),20000),true,
+                if (notice.questionEvent()==null && notice.questionRoute()==null && voice.start(connection,voice.work(notice),FORMAT.render(notice.text(),20000),true,
                         ()->online(connection) && validWorkSource(connection,notice))) return;
                 submitWorkNotice(connection, notice);
             } catch (WechatClient.Unavailable failure) {
@@ -509,8 +574,9 @@ class WechatChannel {
             var thread = client.read(account, "/threads/" + segment(threadId));
             var message = client.read(account, "/messages/" + segment(messageId));
             if (message.hasNonNull("accountId") && !account.equals(field(message,"accountId"))) return null;
-            boolean pairedGroup="group".equals(field(thread,"kind")) && mapper.ownerLink(connection.ownerId(),connection.id())
-                    .filter(link -> link.identifies(field(message,"senderId"))).isPresent();
+            String paired="group".equals(field(thread,"kind")) ? mapper.ownerLink(connection.ownerId(),connection.id())
+                    .map(ChannelMapper.OwnerLink::subjectId).orElse(null) : null;
+            boolean pairedGroup=paired!=null && paired.equals(field(message,"senderId"));
             boolean review=pairedGroup && (mapper.hasPrompt(connection.ownerId(),connection.id(),threadId,field(message,"senderId"))
                     || mapper.reviewEvent(connection.id(),threadId,messageId));
             var verified = WechatMessage.eligible(connection.ownUsername(), threadId, messageId, thread, message,
@@ -520,10 +586,14 @@ class WechatChannel {
             if (verified == null) return null;
             if ("direct".equals(verified.kind())) {
                 var contact = client.read(account, "/contacts/" + segment(verified.sender()));
-                return WechatMessage.friend(verified.sender(), contact) ? verified.withVerifiedSender() : null;
+                return WechatMessage.friend(verified.sender(), contact) ? verified.withVerifiedSender(WechatArchive.name(contact,"nickname")) : null;
             }
-            // Do not infer ownership from a display name, quoted author or typed mention.
-            if (!pairedGroup || (!review && verified.trigger()==Trigger.OBSERVE)) return verified;
+            // The room nickname is a label, never proof of ownership or a cross-account match.
+            if ((verified.senderName().isEmpty() || verified.mentionsOthers()) && mapper.permissions(connection.ownerId(),connection.id())
+                    .filter(ChannelMapper.Permissions::recordMemory).isPresent())
+                verified=verified.withRoster(archive.memberNames(connection,threadId,true),message.path("mentions"),
+                        connection.ownUsername(),paired);
+            if (!pairedGroup) return verified;
             if (!dispatch.memberPresent(account,threadId,verified.sender())) return verified;
             var contact = client.read(account, "/contacts/" + segment(verified.sender()));
             return WechatMessage.friend(verified.sender(),contact) ? verified.withVerifiedSender() : verified;

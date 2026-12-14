@@ -43,7 +43,7 @@ class ConnectorTransportTest {
         base = "http://127.0.0.1:" + server.getAddress().getPort();
         server.start();
         http = new ConnectorHttp(base);
-        transport = new ConnectorTransport(http, java.util.Set.of());
+        transport = new ConnectorTransport(http);
     }
 
     @Test void unsupportedFormNeverBecomesAOneTimeApproval() {
@@ -182,16 +182,82 @@ class ConnectorTransportTest {
     }
 
     @Test
+    void modernErrorsAndAccessFailuresNeverStartHandshake() {
+        var status = new AtomicInteger(400);
+        var body = new AtomicReference<>("");
+        server.createContext("/reject", exchange -> {
+            calls.incrementAndGet();
+            reply(exchange,status.get(),body.get());
+        });
+        for (int code : List.of(-32020,-32021,-32022)) {
+            body.set("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":" + code + ",\"message\":\"modern\"}}");
+            assertThrows(IllegalArgumentException.class, () -> transport.discover(base+"/reject",null,null));
+        }
+        body.set("");
+        for (int rejection : List.of(401,403,404,429,500)) {
+            status.set(rejection);
+            assertThrows(IllegalArgumentException.class, () -> transport.discover(base+"/reject",null,null));
+        }
+        assertEquals(8,calls.get());
+    }
+
+    @Test
+    void neverDowngradesOnSecondPageOrReplaysARejectedCall() {
+        var methods = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var page = new AtomicReference<>("{\"tools\":[],\"nextCursor\":\"more\"}");
+        server.createContext("/modern", exchange -> {
+            var request = JSON.readTree(exchange.getRequestBody());
+            var method = request.path("method").asString();
+            methods.add(method);
+            if (method.equals("tools/list") && !request.path("params").has("cursor"))
+                reply(exchange,200,rpc(request.path("id").asInt(),page.get()));
+            else reply(exchange,400,"");
+        });
+        String endpoint = base+"/modern";
+        assertThrows(IllegalArgumentException.class, () -> transport.discover(endpoint,null,null));
+        assertEquals(List.of("tools/list","tools/list"),methods);
+        methods.clear();
+        page.set("""
+                {"tools":[{"name":"write","inputSchema":{"type":"object"}}]}
+                """);
+        assertThrows(IllegalArgumentException.class, () ->
+                transport.call(endpoint,null,null,"write",JSON.createObjectNode()));
+        assertEquals(List.of("tools/list","tools/call"),methods);
+    }
+
+    @Test
+    void manualRefreshDetectsUpgradeAndDropsLegacyHint() {
+        var methods = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var upgraded = new java.util.concurrent.atomic.AtomicBoolean();
+        server.createContext("/upgrade", exchange -> {
+            var method = exchange.getRequestHeaders().getFirst("Mcp-Method");
+            methods.add(method == null ? "legacy" : method);
+            if (!upgraded.get()) { mcp(exchange); return; }
+            var request = JSON.readTree(exchange.getRequestBody());
+            reply(exchange,200,rpc(request.path("id").asInt(),"""
+                    {"tools":[{"name":"find","inputSchema":{"type":"object"}}]}
+                    """));
+        });
+        String endpoint = base+"/upgrade";
+        transport.discover(endpoint,"secret-101",null);
+        assertEquals(List.of("tools/list","legacy","legacy","legacy","legacy","legacy"),methods);
+        methods.clear();
+        upgraded.set(true);
+        var tool = transport.discover(endpoint,"secret-101",null).getFirst();
+        assertThrows(IllegalStateException.class, () -> transport.call(endpoint,"secret-101",null,tool,
+                JSON.createObjectNode(), () -> { throw new IllegalStateException("revoked"); }));
+        assertEquals(List.of("tools/list","tools/list"),methods);
+    }
+
+    @Test
     void scopedStatelessCacheRespectsZeroTtlCredentialsVersionAndFreshReview() {
         var lists=new AtomicInteger();
         var ttl=new AtomicInteger(10000);
         String endpoint=base+"/stateless";
-        var client=new ConnectorTransport(http,java.util.Set.of(endpoint));
         server.createContext("/stateless", exchange -> {
             var req=JSON.readTree(exchange.getRequestBody().readAllBytes());
             var result=JSON.createObjectNode().put("ttlMs",ttl.get()).put("cacheScope","private");
             switch (req.path("method").asString()) {
-                case "server/discover" -> {}
                 case "tools/list" -> {
                     lists.incrementAndGet();
                     var tool=result.putArray("tools").addObject().put("name","read");
@@ -207,7 +273,7 @@ class ConnectorTransportTest {
             reply(exchange,200,rpc(req.path("id").asInt(),result.toString()));
         });
         var expected=new Tool("read","",JSON.createObjectNode().put("type","object"),true);
-        java.util.function.BiConsumer<String,String> read=(token,revision)->client.callScoped(
+        java.util.function.BiConsumer<String,String> read=(token,revision)->transport.callScoped(
                 endpoint,token,null,expected,JSON.createObjectNode(),null,()->{},revision);
         read.accept("secret-A","A:1");
         read.accept("secret-A","A:1");
@@ -218,7 +284,7 @@ class ConnectorTransportTest {
         ttl.set(0);
         read.accept("secret-A","A:2");
         read.accept("secret-A","A:2");
-        client.call(endpoint,"secret-A",null,expected,JSON.createObjectNode());
+        transport.call(endpoint,"secret-A",null,expected,JSON.createObjectNode());
         assertEquals(6,lists.get());
         assertEquals(7,calls.get());
     }

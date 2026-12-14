@@ -14,6 +14,7 @@ public interface ChannelEndpoint {
     boolean configuredFor(String owner);
     String status(String owner);
     String refresh(String owner);
+    default boolean currentQuestion(ChannelMapper.Connection source,ChannelMapper.Inbound event) { return false; }
     void enable(String owner, Choice choice, UUID connection, Long version);
     void disable(String owner, UUID connection, long version);
 

@@ -9,11 +9,24 @@ import org.springframework.core.io.support.ResourcePropertySource;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class RuntimeSettingsTest {
+    @Test void reservedCostBoundsReportedUsageIncludingLongAndCachedInput() {
+        var rate = new RuntimeSettings.Capacity(16384,2048,9000,BigDecimal.ONE,BigDecimal.TEN,8000,BigDecimal.TWO);
+        var maximum = rate.maximumCost(512);
+        assertEquals(0,new BigDecimal("0.04368").compareTo(maximum));
+        var usage = new ObjectMapper().createObjectNode().put("prompt_tokens",9000).put("completion_tokens",512);
+        assertTrue(rate.estimateCost(usage).compareTo(maximum)<0);
+        usage.put("prompt_cache_hit_tokens",9000);
+        assertEquals(0,rate.estimateCost(usage).compareTo(maximum));
+        assertNull(rate.maximumCost(2049));
+        assertNull(new RuntimeSettings.Capacity(16384,2048,null,null,null,null,null).maximumCost(512));
+    }
+
     @Test void entryLimitsNarrowBudgetsAndSurviveQueueing() throws IOException {
         var json = new ObjectMapper();
         var env = new StandardEnvironment();

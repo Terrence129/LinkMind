@@ -18,7 +18,14 @@ record MemoryRanking(ObjectMapper json, LocalInference inference) {
         var pool=fused.keySet().stream().sorted(Comparator.comparingDouble(fused::get).reversed())
                 .limit(16).map(raw->{
                     JsonNode value=json.readTree(raw);
-                    return new Candidate(raw,value.path("statement").asString(value.path("quote").asString("")),
+                    String body=value.path("statement").asString(value.path("quote").asString(""));
+                    var social=value.path("collaboration");
+                    if (social.isObject()) {
+                        body+=" "+social.path("speaker").asString("")+" "+social.path("confirmedName").asString("")
+                                +" "+social.path("matter").asString("");
+                        for (var alias:social.path("aliases")) body+=" "+alias.asString();
+                    }
+                    return new Candidate(raw,body,
                             value.path("topicId").asString(value.path("sourceId").asString("")),value.path("topic").asString(""),lexical.contains(raw));
                 }).toList();
         var scores=inference.rank(query,pool.stream().map(c->

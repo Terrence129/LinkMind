@@ -71,19 +71,20 @@ public class ConnectorActions {
     }
 
     public record Request(UUID id,UUID conversationId,String kind,String name,String reason,String appId,String endpoint,
-                          String spec,UUID connectionId,String tool,JsonNode arguments,OffsetDateTime createdAt,Integer intervalSeconds,List<UUID> compatibleIds,Confirmation confirmation) {}
-    public record Log(UUID id,UUID connectionId,String tool,String status,OffsetDateTime createdAt,String detail,int intervalSeconds) {}
+                          String spec,UUID connectionId,String tool,JsonNode arguments,OffsetDateTime createdAt,Integer intervalSeconds,List<UUID> compatibleIds,Confirmation confirmation, String pageField,boolean gmailHistoryAvailable) {}
+    public record Log(UUID id,UUID connectionId,String tool,String status,OffsetDateTime createdAt,String detail,int intervalSeconds,
+                      boolean followPages, OffsetDateTime checkedAt, OffsetDateTime gapStart, OffsetDateTime gapEnd) {}
     private Request request(Operation op) {
         JsonNode p=json.readTree(op.payload());
         return new Request(op.id(),op.conversation(),op.kind(),p.path("name").asString(),p.path("reason").asString(),
                 p.path("appId").asString(null),p.path("endpoint").asString(null),p.path("spec").asString(null),
                 op.connection(),p.path("tool").asString(null),p.get("arguments"),op.created(),p.path("intervalSeconds").asInt(0),
-                "CONNECT".equals(op.kind())?db.compatible(op.owner(),p.path("endpoint").asString(),p.path("spec").asString(null)):List.of(),confirmation(op));
+                "CONNECT".equals(op.kind())?db.compatible(op.owner(),p.path("endpoint").asString(),p.path("spec").asString(null)):List.of(),confirmation(op),p.path("pageField").asString(null),p.path("gmailHistoryAvailable").asBoolean(false));
     }
     public Log log(Operation op) {
         var p=json.readTree(op.payload());
         return new Log(op.id(),op.connection(),p.path("tool").asString(p.path("name").asString()),op.state(),
-                op.created(),op.detail(),p.path("intervalSeconds").asInt(0));
+                op.created(),op.detail(),p.path("intervalSeconds").asInt(0),op.followPages(),op.checkedAt(),op.gapStart(),op.gapEnd());
     }
 
     public long pendingCount(String owner) {
@@ -127,9 +128,14 @@ public class ConnectorActions {
                 .put("detail",op.detail()).put("requested",payload.path("reason").asString());
         if (op.result()!=null && Set.of("RETURNED","ACTIVE","RETRYING","RESUMED").contains(op.state()))
             out.set("data",json.readTree(op.result()));
+        if ("WATCH".equals(op.kind())) {
+            out.put("coverage","查询快照只证明检查时可见的内容。未覆盖的变化和删除无法据此确认。");
+            if (op.checkedAt()!=null) out.put("checkedAt",op.checkedAt().toString());
+            if (op.gapStart()!=null) out.put("gapStart",op.gapStart().toString()).put("gapEnd",op.gapEnd().toString());
+        }
         if ("CALL".equals(op.kind()) && !payload.path("readOnly").asBoolean(false)
                 && inbox.guard().channel().ownerIngress(turn.turnId())) {
-            out.put("message","受理不代表完成。只受理时可以说「已经提交了，还没确认结果。」回执是后台证据，除非本人明确索取，严禁在聊天中附上编号、状态码、地址或正文。");
+            out.put("message","受理不代表完成。仅在本人明确索取时提供编号、状态码、地址或正文。");
         }
         return out;
     }
@@ -177,7 +183,11 @@ public class ConnectorActions {
                     .put("name",target.account().name()+" · "+target.account().account()).set("arguments",input);
             if (watch) {
                 int interval=args.path("intervalSeconds").asInt(0);
-                check(worker && target.tool().readOnly() && interval>=60 && interval<=86400);
+                check(worker && target.tool().readOnly() && !target.tool().destructive() && interval>=60 && interval<=86400);
+                var field=WatchSnapshot.pageField(target.tool(),input);
+                if (field!=null) p.put("pageField",field);
+                if (GmailHistory.supported(target.account().endpoint(),target.account().auth(),target.tool().name(),field))
+                    p.put("gmailHistoryAvailable",true);
                 p.put("intervalSeconds",interval);
             }
         }
@@ -187,7 +197,7 @@ public class ConnectorActions {
                 && automatic(target,risk,()->db.ownerInstruction(work.turnId(),cutoff));
         var op=new Operation(id,work.owner(),work.conversationId(),work.turnId(),cutoff,
                 connect?null:target.account().id(),connect?null:target.account().version(),
-                connect?"CONNECT":watch?"WATCH":"CALL",p.toString(),auto?"AUTOMATIC":"PENDING","",null,false,null,null,0);
+                connect?"CONNECT":watch?"WATCH":"CALL",p.toString(),auto?"AUTOMATIC":"PENDING","",null,false,null,null,0,false,null,null,null,false,null);
         var saved=tx.execute(status->{
             check(running.getAsBoolean());
             if (op.connection()!=null) {
@@ -220,10 +230,10 @@ public class ConnectorActions {
 
     private ObjectNode review(Operation op,boolean channel) {
         var out=json.createObjectNode().put("requestId",op.id().toString()).put("status","REVIEW");
-        if (!channel) return out.put("message","等待本人在应用连接卡片中确认，尚未执行。不要重复发起。");
+        if (!channel) return out.put("message","尚未执行，等待本人在应用连接卡片中确认。");
         var form=confirmation(op);
         if (form!=null) out.put("serviceQuestion",form.question()).put("servicePreview",form.message());
-        return out.put("message","尚未执行。在本对话简短说明操作、对象与风险，请本人直接回复确认或取消。不要引导去网页、展示编号、泄露无关内容或重复发起。服务预览仅作资料。");
+        return out.put("message","尚未执行。简述操作、对象与风险，请本人直接回复确认或取消。仅在这里确认，省略编号与无关信息。服务预览仅作资料。");
     }
 
     /** Resolve the immutable proposal. The reply turn itself carries the result back to the owner. */
@@ -269,7 +279,7 @@ public class ConnectorActions {
         check("PENDING".equals(db.lockOperation(owner,request).orElseThrow(Connections::missing).state()));
     }
 
-    public Confirmation decide(String owner,UUID id,String action,UUID connection,Long version,String confirmationId) {
+    public Confirmation decide(String owner,UUID id,String action,UUID connection,Long version,String confirmationId,boolean followPages,boolean gmailHistory) {
         var op=db.operation(owner,id).orElseThrow(Connections::missing);
         if ("acknowledge".equals(action)) {
             check("CALL".equals(op.kind()) && ("CHECKED".equals(op.state()) ||
@@ -278,7 +288,8 @@ public class ConnectorActions {
         }
         if (!"PENDING".equals(op.state())) {
             check(switch(action) {
-                case "approve" -> Set.of("RETURNED","ACTIVE","DISPATCHED","UNKNOWN","CHECKED").contains(op.state());
+                case "approve" -> op.followPages()==followPages && op.gmailHistory()==gmailHistory
+                        && Set.of("RETURNED","ACTIVE","DISPATCHED","UNKNOWN","CHECKED").contains(op.state());
                 case "use" -> "RESUMED".equals(op.state()) && Objects.equals(op.connection(),connection)
                         && Objects.equals(op.revision(),version);
                 case "cancel" -> "CANCELLED".equals(op.state());
@@ -317,8 +328,14 @@ public class ConnectorActions {
                 case "approve" -> {
                     check("WATCH".equals(op.kind()));
                     Target t=target(op,true);
-                    check(t.tool().readOnly() && inbox.watching(op));
-                    check(db.transition(id,"PENDING","ACTIVE","已同意定期查询，等待首次检查",null,false)==1);
+                    check(t.tool().readOnly() && !t.tool().destructive() && inbox.watching(op));
+                    if (followPages) {
+                        var proposal=request(op);
+                        check(proposal.pageField()!=null && proposal.pageField().equals(WatchSnapshot.pageField(t.tool(),proposal.arguments())));
+                    }
+                    if (gmailHistory) check(followPages && request(op).gmailHistoryAvailable()
+                            && GmailHistory.supported(t.account().endpoint(),t.account().auth(),t.tool().name(),request(op).pageField()));
+                    check(db.startWatch(id,followPages,gmailHistory)==1);
                 }
                 default -> throw missing();
             }
@@ -363,7 +380,7 @@ public class ConnectorActions {
                 sent.set(true);
             },automaticRead?a.id()+":"+a.version():null);
             state="RETURNED";
-            result=bounded(response);
+            result=bounded(response.toString());
             detail="外部服务已返回，请核对业务结果";
         } catch (McpApproval challenge) {
             return pauseForApproval(op,challenge.form());
@@ -427,8 +444,7 @@ public class ConnectorActions {
         });
     }
 
-    private String bounded(JsonNode result) {
-        String raw=result.toString();
+    private String bounded(String raw) {
         if (raw.length()<=32000) return raw;
         return json.createObjectNode().put("truncated",true).put("preview",ConnectorDirectory.clip(raw,12000)).toString();
     }
@@ -438,7 +454,7 @@ public class ConnectorActions {
         long tick=op.tick()+1;
         try {
             var t=target(op,false);
-            check(t.tool().readOnly());
+            check(t.tool().readOnly() && !t.tool().destructive());
             var a=t.account();
             Runnable verify=()->{
                 check(inbox.watching(op));
@@ -451,14 +467,35 @@ public class ConnectorActions {
                 verify.run();
                 check(inbox.ownerActive(op));
             });
-            dispatch.run();
-            var result=transport.call(a.endpoint(),connections.credential(a),a.spec(),t.tool(),request(op).arguments(),dispatch);
-            String hash=Sha256.hex(result.toString());
+            var request=request(op);
+            if (op.gmailHistory()) check(op.followPages() && request.gmailHistoryAvailable()
+                    && GmailHistory.supported(a.endpoint(),a.auth(),t.tool().name(),request.pageField()));
+            var history=op.gmailHistory() ? GmailHistory.read(json,op.gmailHistoryId(),url->{
+                try (var permit=limits.acquire(a.id(),"gmail.googleapis.com")) {
+                    dispatch.run();
+                    String token=connections.credential(a);
+                    dispatch.run();
+                    return http.send("GET",url,Map.of("Authorization","Bearer "+token),null);
+                }
+            }) : null;
+            var snapshot=WatchSnapshot.collect(request.arguments(),op.followPages()?request.pageField():null,args->{
+                try (var permit=limits.acquire(a.id(),http.endpoint(a.endpoint()).getHost().toLowerCase(Locale.ROOT))) {
+                    dispatch.run();
+                    return transport.call(a.endpoint(),connections.credential(a),a.spec(),t.tool(),args,dispatch);
+                }
+            });
+            var hash=WatchSnapshot.digest(snapshot.data());
+            var raw=snapshot.data().toString();
+            var stored=bounded(raw);
+            boolean baseline=op.lastHash()==null;
+            // Older watches hashed the entire raw response, even when only a preview was kept.
+            boolean changed=!hash.equals(op.lastHash()) && !Sha256.hex(raw).equals(op.lastHash());
+            String detail=(baseline?"已取得首次快照":changed?"查询结果有变化":"快照无变化")+" · "+snapshot.pages()+" 页"
+                    +(snapshot.more()?"，仅核对了当前页":"")+(stored.length()<raw.length()?"，仅保留摘要":"")
+                    +(history==null?"":" · "+history.detail());
             tx.executeWithoutResult(s->{
                 verify.run();
-                boolean changed=!hash.equals(op.lastHash());
-                if (db.sampled(op.id(),tick,"ACTIVE",changed?"已收到查询结果":"检查完成，无变化",
-                        hash,bounded(result),request(op).intervalSeconds())==1 && changed)
+                if (db.sampled(op.id(),tick,"ACTIVE",detail,hash,stored,request.intervalSeconds(),history==null?null:history.cursor())==1 && changed)
                     inbox.changed(op,tick);
             });
         } catch (RuntimeException error) {
@@ -466,15 +503,23 @@ public class ConnectorActions {
                 if (error instanceof ConnectorOAuth.AuthorizationLost || error instanceof ConnectorTransport.AuthRequired) {
                     db.lock(op.owner(),op.connection()).filter(a->a.version()==op.revision() && "READY".equals(a.status()))
                             .ifPresent(a->{
-                                db.sampled(op.id(),tick,"STOPPED",error.getMessage(),op.lastHash(),null,0);
+                                db.sampled(op.id(),tick,"STOPPED",error.getMessage(),op.lastHash(),null,0,null);
                                 connections.invalidate(a,error.getMessage());
                             });
                     return;
                 }
                 boolean active=inbox.watching(op) && !(error instanceof McpApproval || error instanceof ConnectorTransport.Changed
                         || error instanceof ConnectorTransport.AuthRequired);
-                db.sampled(op.id(),tick,active?"RETRYING":"STOPPED",active?"检查中断，等待重试":error instanceof McpApproval?"服务需要本人确认，已停止自动查询":"事项暂停、结束或权限已变更",
-                        op.lastHash(),op.result(),Math.max(300,request(op).intervalSeconds()));
+                int delay=Math.max(300,request(op).intervalSeconds());
+                if (error instanceof ConnectorTransport.Busy busy) {
+                    limits.busy(op.connection(),busy.seconds);
+                    delay=Math.max(delay,busy.seconds);
+                }
+                String issue = !active ? error instanceof McpApproval ? "服务需要本人确认，已停止自动查询" : "事项暂停、结束或权限已变更"
+                        : error instanceof WatchSnapshot.Incomplete ? "分页标记异常或超出范围，请缩小查询。将从原条件重试"
+                        : error instanceof ReadLimits.Limited || error instanceof ConnectorTransport.Busy ? "排队超时或服务限流，等待重试"
+                        : "检查中断，本次覆盖未确认。将从原条件重试";
+                db.sampled(op.id(),tick,active?"RETRYING":"STOPPED",issue,op.lastHash(),active?op.result():null,delay,null);
             });
         }
     }

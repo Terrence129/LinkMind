@@ -117,12 +117,12 @@ class ChannelContractTest {
 
     @Test
     void pairedSubjectIsIndependentOfPrivateReplyAddress() {
-        var link = new ChannelMapper.OwnerLink("private-thread", "user-17", null, null, null);
+        var link = new ChannelMapper.OwnerLink("private-thread", "user-17", null, null, null, "AUTO");
         assertTrue(link.identifies("user-17"));
         assertFalse(link.identifies("private-thread"));
         assertFalse(link.identifies("User-17"));
         assertFalse(link.identifies(null));
-        assertFalse(new ChannelMapper.OwnerLink(null,null,"peer","pending",null).identifies("peer"));
+        assertFalse(new ChannelMapper.OwnerLink(null,null,"peer","pending",null,"AUTO").identifies("peer"));
     }
 
     @Test
@@ -137,7 +137,7 @@ class ChannelContractTest {
         assertTrue(incoming.addressed());
         assertFalse(incoming.verifiedSender());
         assertEquals("member",incoming.sender());
-        assertFalse(new ChannelMapper.OwnerLink("dm","owner",null,null,null)
+        assertFalse(new ChannelMapper.OwnerLink("dm","owner",null,null,null,"AUTO")
                 .identifies(incoming.withVerifiedSender().sender()));
     }
 
@@ -146,6 +146,11 @@ class ChannelContractTest {
         var tools=new ChannelTools(json,List.of(WechatChannel.messagingFeatures()));
         var schema=tools.decision("wechat",false).parameters();
         assertFalse(schema.path("properties").path("decision").toString().contains("PRIVATE"));
+        assertFalse(schema.path("properties").path("decision").toString().contains("ASK"));
+        var question=ChannelTools.QUESTION.parameters();
+        assertEquals(1,question.path("properties").size());
+        assertEquals("string",question.path("properties").path("question").path("type").asString());
+        assertFalse(question.path("additionalProperties").asBoolean(true));
         assertEquals(2,schema.path("properties").size());
         assertFalse(schema.path("additionalProperties").asBoolean(true));
         var body=new WechatDispatch(null,json).privateReply("private","result").body();

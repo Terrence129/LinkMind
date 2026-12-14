@@ -25,7 +25,8 @@ public interface ConnectorMapper {
                    String spec, String status, long version, String tools, String allowed, String automatic, String error, boolean initialDiscovery) {}
     record Operation(UUID id, String owner, UUID conversation, UUID turn, long cutoff, UUID connection,
                      Long revision, String kind, String payload, String state, String detail, String result,
-                     boolean resume, OffsetDateTime created, String lastHash, long tick) {}
+                     boolean resume, OffsetDateTime created, String lastHash, long tick, boolean followPages,
+                     OffsetDateTime checkedAt, OffsetDateTime gapStart, OffsetDateTime gapEnd, boolean gmailHistory, String gmailHistoryId) {}
 
     String ACCOUNTS = """
             SELECT id,owner_id,name,account,endpoint,auth,secret,spec,status,version,tools,allowed,automatic,error,initial_discovery
@@ -33,7 +34,8 @@ public interface ConnectorMapper {
             """;
     String OPS = """
             SELECT id,owner_id,conversation_id,source_turn,cutoff,connection_id,revision,kind,payload,state,detail,result,
-                   resume,created_at,last_hash,tick FROM connector_operation o WHERE owner_id=#{owner}
+                   resume,created_at,last_hash,tick,follow_pages,checked_at,lower(last_gap),upper(last_gap),gmail_history,gmail_history_id
+            FROM connector_operation o WHERE owner_id=#{owner}
             """;
 
     @Insert("""
@@ -219,7 +221,8 @@ public interface ConnectorMapper {
             SELECT id,owner_id,conversation_id,source_turn,cutoff,connection_id,revision,kind,
               jsonb_build_object('name',payload::jsonb->>'name','tool',payload::jsonb->>'tool',
               'intervalSeconds',payload::jsonb->'intervalSeconds')::text AS payload,
-              state,detail,NULL::text AS result,resume,created_at,last_hash,tick
+              state,detail,NULL::text AS result,resume,created_at,last_hash,tick,follow_pages,checked_at,
+              lower(last_gap),upper(last_gap),gmail_history,gmail_history_id
             FROM connector_operation WHERE owner_id=#{owner}
             """;
     @Select(LOG+"""
@@ -287,6 +290,13 @@ public interface ConnectorMapper {
     List<Operation> due(String owner);
 
     @Update("""
+            UPDATE connector_operation SET state='ACTIVE', follow_pages=#{pages},gmail_history=#{history}, changed_at=now(), due_at=now(),
+              detail='已同意定期查询，等待首次检查'
+            WHERE id=#{id} AND state='PENDING' AND kind='WATCH'
+            """)
+    int startWatch(UUID id, boolean pages,boolean history);
+
+    @Update("""
             UPDATE connector_operation SET due_at=now()+interval '3 minutes', tick=tick+1
             WHERE id=#{id} AND tick=#{tick} AND
             """ + DUE)
@@ -294,7 +304,13 @@ public interface ConnectorMapper {
 
     @Update("""
             UPDATE connector_operation SET state=#{state},detail=#{detail},changed_at=now(),last_hash=#{hash},result=#{result},
-            due_at=now()+make_interval(secs=>#{seconds}) WHERE id=#{id} AND tick=#{tick} AND state IN ('ACTIVE','RETRYING')
+              gmail_history_id=coalesce(#{historyId,jdbcType=VARCHAR},gmail_history_id),
+              checked_at=CASE WHEN #{state}='ACTIVE' THEN now() ELSE checked_at END,
+              last_gap=CASE WHEN #{state}='ACTIVE' AND checked_at IS NOT NULL
+                  AND (state='RETRYING' OR now() >= checked_at + 2*make_interval(secs=>#{seconds}))
+                THEN tstzrange(checked_at, now()) ELSE last_gap END,
+              due_at=now()+make_interval(secs=>#{seconds})
+            WHERE id=#{id} AND tick=#{tick} AND state IN ('ACTIVE','RETRYING')
             """)
-    int sampled(UUID id,long tick,String state,String detail,String hash,String result,int seconds);
+    int sampled(UUID id,long tick,String state,String detail,String hash,String result,int seconds,String historyId);
 }

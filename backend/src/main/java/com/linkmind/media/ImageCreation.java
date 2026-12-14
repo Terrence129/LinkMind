@@ -14,11 +14,16 @@ final class ImageCreation {
     private final ObjectMapper json;
     private final String key,model;
     ImageCreation(ObjectMapper json,@Value("${LINKMIND_IMAGE_KEY:}") String key,
+                  @Value("${OPENAI_API_KEY:}") String openaiKey,
                   @Value("${LINKMIND_IMAGE_MODEL:}") String model) {
         this.json=json;
-        this.key=key;
+        this.key=selectKey(key,openaiKey);
         this.model=model;
     }
+    static String selectKey(String dedicated,String shared) {
+        return (dedicated.isBlank() ? shared : dedicated).strip();
+    }
+
     boolean enabled() { return !key.isBlank() && !model.isBlank(); }
 
     byte[] create(String prompt,String source) {

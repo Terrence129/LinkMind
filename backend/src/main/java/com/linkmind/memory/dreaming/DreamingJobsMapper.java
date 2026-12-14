@@ -42,6 +42,14 @@ public interface DreamingJobsMapper {
 
     Optional<DreamingJobs.Job> claim(Set<String> owners, UUID claim);
 
+    int reserveNeighbors(String owner, UUID turn, UUID claim);
+
+    List<Map<String,Object>> observations(String owner, UUID turn, UUID claim);
+
+    int settleNeighbors(UUID turn, UUID claim, boolean finished);
+
+    List<Map<String,Object>> affected(String owner,UUID turn);
+
     List<Map<String,Object>> laterRevisions(String owner, UUID turn);
 
     List<Map<String,Object>> speaker(String owner, UUID event);
@@ -55,7 +63,7 @@ public interface DreamingJobsMapper {
     Integer lockClaim(UUID turn, UUID claim);
 
     int advance(UUID turn, UUID claim, UUID key, int source, int offset, boolean finished, boolean limited,
-                int proposals, String usage);
+                int proposals, String usage, boolean reflect);
 
     int retry(UUID turn, UUID claim, String reason);
 

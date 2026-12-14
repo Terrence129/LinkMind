@@ -134,11 +134,77 @@
             available_at=now()+interval '2 minutes'
         FROM next LEFT JOIN memory_social_event e ON e.id=next.turn_id
         LEFT JOIN memory_social_feed f ON f.id=e.feed_id
-        JOIN conversation_turn t ON t.id=coalesce(f.model_turn,next.turn_id)
+        LEFT JOIN conversation_turn t ON t.id=coalesce(f.model_turn,next.turn_id)
         WHERE j.kind='ANALYZE' AND j.turn_id=next.turn_id
-        RETURNING j.turn_id,j.claim_id,j.owner_id,t.conversation_id,t.provider,t.model,t.configuration::text,e.id IS NOT NULL AS observed,
+        RETURNING j.turn_id,j.claim_id,j.owner_id,coalesce(t.conversation_id,f.matter_id) AS conversation_id,
+            coalesce(e.channel_input->>'provider',t.provider) AS provider,coalesce(e.channel_input->>'model',t.model) AS model,
+            coalesce(e.channel_input->>'configuration',t.configuration::text) AS configuration,e.id IS NOT NULL AS observed,
             j.review_key,j.next_source,j.next_offset,j.last_failure,j.import_source,
-            extract(epoch from (statement_timestamp()-next.ready_at))*1000 AS queue_millis
+            extract(epoch from (statement_timestamp()-next.ready_at))*1000 AS queue_millis,j.reflecting
+    </select>
+
+    <!-- One lease, same authorized feed and model route. Never annex a partial or retried page. -->
+    <update id="reserveNeighbors">
+        WITH neighbors AS (
+            SELECT j.id FROM memory_social_event root
+            JOIN memory_social_event e ON e.feed_id=root.feed_id AND e.id&lt;&gt;root.id
+            JOIN memory_job j ON j.turn_id=e.id AND j.owner_id=#{owner} AND j.kind='ANALYZE'
+            WHERE root.id=#{turn} AND length(root.body)&lt;=480 AND length(e.body)&lt;=480
+              AND e.occurred_at BETWEEN root.occurred_at - interval '15 minutes' AND root.occurred_at + interval '15 minutes'
+              AND (e.channel_input - ARRAY['name','server','owner','assistant','mentions'])
+                    IS NOT DISTINCT FROM (root.channel_input - ARRAY['name','server','owner','assistant','mentions'])
+              AND j.completed_at IS NULL AND j.available_at&lt;=now() AND j.attempt=0
+            ORDER BY e.occurred_at,j.queued_at FOR UPDATE OF j SKIP LOCKED LIMIT 7
+        )
+        UPDATE memory_job j SET claim_id=#{claim},available_at=now()+interval '2 minutes',attempt=1
+        FROM neighbors n WHERE j.id=n.id
+    </update>
+
+    <select id="observations" resultType="java.util.LinkedHashMap">
+        SELECT s.source_id::text AS "sourceId",s.source_version AS "sourceVersion",s.occurred_at::text AS "occurredAt",
+               r.quote,r.start_offset AS "startOffset",r.end_offset AS "endOffset",
+               c.actor_id::text AS "actorId",c.source_name AS speaker,c.person_name AS "confirmedName",
+               c.owner_speaker AS "ownerSpeaker",c.assistant_speaker AS "assistantSpeaker",a.mapping_version AS "mappingVersion"
+        FROM memory_job j JOIN memory_reference_source s ON s.source_id=j.turn_id AND s.owner_id=j.owner_id
+        JOIN memory_social_context c ON c.source_id=s.source_id AND c.owner_id=s.owner_id
+        JOIN memory_social_actor a ON a.id=c.actor_id
+        CROSS JOIN LATERAL memory_review_ranges(s.original) r
+        WHERE j.owner_id=#{owner} AND j.claim_id=#{claim} AND j.kind='ANALYZE' AND j.completed_at IS NULL
+          AND memory_range_visible(s.owner_id,s.source_id,s.source_version,s.original,r.start_offset,r.end_offset)
+        ORDER BY (s.source_id=#{turn}) DESC,s.occurred_at,j.queued_at,s.source_id,r.start_offset
+    </select>
+
+    <update id="settleNeighbors">
+        UPDATE memory_job j SET claim_id=NULL,available_at=now(),completed_at=CASE WHEN #{finished} THEN now() END,
+          reviewed_pages=CASE WHEN #{finished} THEN 1 ELSE 0 END,
+          proposal_count=CASE WHEN #{finished} THEN (SELECT count(*) FROM memory_operation op
+            WHERE op.analysis_turn_id=#{turn} AND op.source_id=j.turn_id) END
+        WHERE kind='ANALYZE' AND claim_id=#{claim} AND turn_id&lt;&gt;#{turn} AND completed_at IS NULL
+    </update>
+
+    <!-- The correction turn reviews only its descendants. Do not feed withdrawn material back to a model. -->
+    <select id="affected" resultType="java.util.LinkedHashMap">
+        WITH RECURSIVE affected(item_id,revision) AS (
+            SELECT r.item_id,r.base_revision FROM memory_reference_source src
+            JOIN memory_evidence e ON e.source_id=src.source_id AND e.source_version=src.source_version
+            JOIN memory_revision r USING(item_id,revision)
+            WHERE src.owner_id=#{owner} AND src.turn_id=#{turn} AND r.base_revision>0
+            UNION
+            SELECT d.item_id,d.revision FROM affected a JOIN memory_social_context_dependency d
+              ON d.context_item=a.item_id AND d.context_revision=a.revision AND d.premise
+        )
+        SELECT i.id::text AS "itemId",r.revision,r.revision AS "expectedRevision",r.statement,true AS superseded,
+               src.quote FROM affected a JOIN memory_item i ON i.id=a.item_id AND i.owner_id=#{owner}
+        JOIN memory_revision r ON r.item_id=i.id AND r.revision=a.revision AND r.revision=i.current_revision
+        JOIN LATERAL (
+            SELECT e.quote FROM memory_evidence e WHERE e.item_id=i.id AND e.revision=r.revision AND NOT e.confirmation
+              AND memory_origin_passage_visible(i.owner_id,e.source_id,e.source_version,e.quote) LIMIT 1
+        ) src ON true
+        WHERE NOT i.forgotten AND r.state='PUBLISHED' AND memory_derivation_available(i.id,r.revision,false)
+          AND NOT memory_social_identity_current(i.id,r.revision)
+          AND NOT EXISTS (SELECT FROM memory_evidence e WHERE e.item_id=i.id AND e.revision=r.revision
+              AND e.confirmation AND NOT memory_origin_passage_visible(i.owner_id,e.source_id,e.source_version,e.quote))
+        ORDER BY r.created_at DESC LIMIT 12
     </select>
 
     <select id="laterRevisions" resultType="java.util.LinkedHashMap">
@@ -156,7 +222,7 @@
     </select>
 
     <select id="speaker" resultType="java.util.LinkedHashMap">
-        SELECT actor_id::text AS "actorId", source_name AS "speaker",application, matter_label AS "matter",
+        SELECT actor_id::text AS "actorId", source_name AS "speaker",owner_speaker AS "ownerSpeaker",assistant_speaker AS "assistantSpeaker",application, matter_label AS "matter",
                (SELECT mapping_version FROM memory_social_actor a WHERE a.id=s.actor_id) AS "mappingVersion",
                person_name AS "confirmedName", source_version AS "sourceVersion", matter_id::text AS "matterId",
                (SELECT string_agg(DISTINCT concat(a.id,'/',a.mapping_version),',' ORDER BY concat(a.id,'/',a.mapping_version))
@@ -199,7 +265,7 @@
 
     <update id="advance">
         UPDATE memory_job SET claim_id=NULL, last_failure=NULL, page_failures=0, available_at=now(),prepared_analysis=NULL,
-            completed_at=CASE WHEN #{finished} THEN now() END,
+            reflecting=reflecting OR #{reflect},completed_at=CASE WHEN #{finished} THEN now() END,
             reviewed_pages=CASE WHEN review_key=#{key} THEN reviewed_pages+1 ELSE 1 END,
             limited_context_pages=CASE WHEN review_key=#{key} THEN limited_context_pages ELSE 0 END
                 + CASE WHEN #{limited} THEN 1 ELSE 0 END,
@@ -209,7 +275,7 @@
     </update>
 
     <update id="retry">
-        UPDATE memory_job SET claim_id=NULL,last_failure=#{reason,jdbcType=VARCHAR},last_retry_reason=#{reason,jdbcType=VARCHAR},retry_count=retry_count+1,
+        UPDATE memory_job SET claim_id=NULL,first_failure=coalesce(first_failure,#{reason,jdbcType=VARCHAR}),last_failure=#{reason,jdbcType=VARCHAR},last_retry_reason=#{reason,jdbcType=VARCHAR},retry_count=retry_count+1,
           page_failures=page_failures+CASE WHEN #{reason,jdbcType=VARCHAR}='SNAPSHOT_CHANGED' THEN 0 ELSE 1 END,
           prepared_analysis=CASE WHEN #{reason,jdbcType=VARCHAR}='SNAPSHOT_CHANGED' OR page_failures&gt;=2 THEN NULL ELSE prepared_analysis END,
           failed_at=CASE WHEN (#{reason,jdbcType=VARCHAR}&lt;&gt;'SNAPSHOT_CHANGED' AND page_failures&gt;=2)
@@ -223,12 +289,12 @@
 
     <update id="pauseImport">
         UPDATE memory_job SET claim_id=NULL,completed_at=now(),failed_at=now(),
-            last_failure=#{reason,jdbcType=VARCHAR},last_retry_reason=#{reason,jdbcType=VARCHAR},retry_count=retry_count+1
+            first_failure=coalesce(first_failure,#{reason,jdbcType=VARCHAR}),last_failure=#{reason,jdbcType=VARCHAR},last_retry_reason=#{reason,jdbcType=VARCHAR},retry_count=retry_count+1
         WHERE kind='ANALYZE' AND turn_id=#{turn} AND claim_id=#{claim}
     </update>
 
     <update id="retryImport">
-        UPDATE memory_job SET claim_id=NULL,last_failure=#{reason,jdbcType=VARCHAR},last_retry_reason=#{reason,jdbcType=VARCHAR},
+        UPDATE memory_job SET claim_id=NULL,first_failure=coalesce(first_failure,#{reason,jdbcType=VARCHAR}),last_failure=#{reason,jdbcType=VARCHAR},last_retry_reason=#{reason,jdbcType=VARCHAR},
             retry_count=retry_count+1, available_at=now()+make_interval(secs=&gt;#{delay})
         WHERE kind='ANALYZE' AND turn_id=#{turn} AND claim_id=#{claim}
     </update>
@@ -243,6 +309,7 @@
             reviewed_pages=reviewed_pages+#{covered},usage=coalesce(CAST(#{usage,jdbcType=VARCHAR} AS jsonb),usage),
             completed_at=CASE WHEN coverage.remaining=0 THEN now() END,
             failed_at=CASE WHEN coverage.remaining=0 AND coverage.incomplete IS NOT NULL THEN now() END,
+            first_failure=coalesce(first_failure,CAST(#{failure,jdbcType=VARCHAR} AS text),coverage.incomplete),
             last_failure=coalesce(CAST(#{failure,jdbcType=VARCHAR} AS text),coverage.incomplete),
             last_retry_reason=coalesce(CAST(#{failure,jdbcType=VARCHAR} AS text),last_retry_reason),
             retry_count=retry_count+CASE WHEN CAST(#{failure,jdbcType=VARCHAR} AS text) IS NULL THEN 0 ELSE 1 END

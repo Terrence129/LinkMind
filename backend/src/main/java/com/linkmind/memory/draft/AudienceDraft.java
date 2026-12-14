@@ -36,15 +36,13 @@ public class AudienceDraft {
         this.models = models;
         this.json = json;
         definitions = List.of(new Definition(RESOLVE,
-                "Look up an audience registered by the owner, such as an external group or a draft reader. A match supplies the audience ID for an explicit sharing request. A lookup by itself grants no access.",
+                "Find a registered audience ID. Lookup grants no access.",
                 json.readTree("""
                         {"type":"object","properties":{"query":{"type":"string"}},
                          "required":["query"],"additionalProperties":false}
                         """), 1),
                 new Definition(COMPOSE,
-                "Compose a reader-facing draft from memory items authorized for this registered audience. "
-                        + "The draft appears separately for the owner to review. Supply item references and the date they must apply to. "
-                        + "Private explanations belong in the owner conversation. This tool cannot deliver messages.",
+                "Draft from items authorized for this reader and date. Private explanations stay here. The owner reviews the unsent draft.",
                 json.readTree("""
                         {"type":"object","properties":{"audienceId":{"type":"string"},
                          "itemIds":{"type":"array","items":{"type":"string"}},
@@ -73,9 +71,8 @@ public class AudienceDraft {
 
     public String selectedReader(Turn work, Step step) {
         return directory.selected(work.owner(), work.turnId(), step.cutoff())
-                .map(reader -> "The user has selected a passage for a draft to audience " + reader.id()
-                        + ". The separate reader-facing draft is requested by this form. Its authorized input is available to compose_draft "
-                        + "with empty itemIds. Keep the private answer and the generated reader copy separate.")
+                .map(reader -> "The owner requested a separate draft to audience " + reader.id()
+                        + ". Use compose_draft with empty itemIds for the selected passage.")
                 .orElse("");
     }
 

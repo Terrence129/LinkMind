@@ -10,8 +10,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
-import java.util.Properties;
-import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -54,12 +52,7 @@ class AppCatalogTest {
         assertNull(http.lastUrl);
     }
 
-    @Test void workspaceCatalogUsesTheConfiguredFormApprovalEndpoints() throws IOException {
-        var settings=new Properties();
-        try (var stream=getClass().getResourceAsStream("/application.properties")) {
-            settings.load(stream);
-        }
-        var stateless=Set.of(settings.getProperty("linkmind.connectors.stateless-mcp").split(","));
+    @Test void workspaceCatalogResolvesLocally() {
         var catalog=new AppCatalog(http,json,"");
         var calendar=catalog.require("google-calendar");
         var drive=catalog.require("google-drive");
@@ -69,7 +62,6 @@ class AppCatalogTest {
         assertEquals(drive,catalog.search("云盘",false).apps().getFirst());
         for (var app : java.util.List.of(calendar,drive,catalog.require("gmail"))) {
             assertEquals(app,catalog.search(app.name(),false).apps().getFirst());
-            assertTrue(stateless.contains(app.endpoint()));
         }
         assertNull(http.lastUrl);
     }

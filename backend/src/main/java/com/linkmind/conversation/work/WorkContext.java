@@ -1,6 +1,7 @@
 package com.linkmind.conversation.work;
 
 import com.linkmind.channel.archive.HistoryWork;
+import com.linkmind.channel.ChannelMapper;
 import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.conversation.context.ConversationContext;
 import org.springframework.stereotype.Component;
@@ -11,10 +12,11 @@ import java.util.Map;
 import java.util.Optional;
 
 @Component
-record WorkContext(WorkMapper works, WorkSearch workSearch, ObjectMapper json, HistoryWork history) implements ConversationContext.Source {
+record WorkContext(ChannelMapper channel, WorkMapper works, WorkSearch workSearch, ObjectMapper json, HistoryWork history) implements ConversationContext.Source {
     public String instructions(AgentTool.Scope scope, Optional<ConversationContext.Assignment> worker) {
         if ("MAIN".equals(scope.entry())) {
-            var items = works.discover(scope.conversationId(), scope.grantVersion(), true, "", 6, 0)
+            var items = scope.ownerIngress() && channel.groupOrigin(scope.turn().turnId()).isPresent()
+                    ? java.util.List.of() : works.discover(scope.conversationId(), scope.grantVersion(), true, "", 6, 0)
                     .stream().map(workSearch::summary).toList();
             return "You are the user's main assistant. Local time: " + ZonedDateTime.now().withNano(0) + ". "
                     + "Delegate only explicit work. Preserve constraints and questions for the worker. "

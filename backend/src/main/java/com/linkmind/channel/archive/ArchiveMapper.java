@@ -8,6 +8,13 @@ import java.util.UUID;
 
 @Mapper
 public interface ArchiveMapper {
+    // The same route resolves recent discussion before admission and explicit reads before and after I/O.
+    @Select(ChannelMapper.THREAD_ROUTE + """
+        AND NOT EXISTS (SELECT FROM channel_thread h JOIN channel_current_reception r USING(connection_id,thread_id)
+                        WHERE h.conversation_id=#{thread} AND r.share='[]'::jsonb)
+        """)
+    java.util.Optional<ChannelMapper.Connection> externalRoute(String owner,UUID thread);
+
     @Select(ChannelMapper.THREADS + " AND (conversation_id::text=#{thread} OR thread_id=#{thread})")
     List<ChannelMapper.Thread> targets(String owner,String thread);
 
@@ -22,6 +29,15 @@ public interface ArchiveMapper {
             AND tc.state='SUCCEEDED' AND NOT EXISTS(SELECT FROM channel_stale_read s WHERE s.operation_id=r.operation_id)
         """)
     java.util.Optional<String> source(String owner,UUID id);
+
+    @Select("""
+        SELECT EXISTS (SELECT FROM channel_read r JOIN conversation_tool_call t USING(operation_id)
+          CROSS JOIN LATERAL jsonb_array_elements(t.receipt->'items') i
+          WHERE r.turn_id=#{turn} AND r.connection_id=#{connection} AND r.resource_id IS NOT DISTINCT FROM CAST(#{resource} AS uuid) AND NOT r.invalidated AND r.grant_version=#{version}
+            AND t.state='SUCCEEDED' AND t.tool='read_channel' AND t.receipt->>'album'='true'
+            AND i->>'id'=#{post} AND i->>'kind'='images' AND (i->>'mediaCount')::int>#{index})
+        """)
+    boolean albumPhoto(UUID turn,UUID connection,UUID resource,long version,String post,int index);
 
     @Insert("""
         INSERT INTO channel_read(operation_id,turn_id,connection_id,grant_version,resource_id,subscription_id)
@@ -67,7 +83,7 @@ public interface ArchiveMapper {
 
     @Select("""
         SELECT EXISTS (SELECT FROM channel_thread r JOIN channel_route c ON c.id=r.connection_id
-          WHERE r.owner_id=#{owner} AND r.connection_id=#{connection} AND (r.history_allowed OR (c.archive_read AND #{entry}<>'EXTERNAL'))
+          WHERE r.owner_id=#{owner} AND r.connection_id=#{connection} AND (r.history_allowed OR (r.explore AND #{entry}='MAIN') OR (c.archive_read AND #{entry}<>'EXTERNAL'))
             AND (#{entry}='MAIN' OR (#{entry}='EXTERNAL' AND r.conversation_id=#{conversation})
               OR EXISTS (SELECT FROM channel_subscription s JOIN delegated_work w ON w.id=s.work_id
                         WHERE s.conversation_id=r.conversation_id AND w.worker_id=#{conversation})))

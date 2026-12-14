@@ -65,7 +65,16 @@
           'expectedRevision',r.current_revision,'baseRevision',r.base_revision,'statement',r.statement,
           'fields',r.fields,'validFrom',r.starts,'validUntil',r.ends,
           'state',r.state,'sourceId',r.source_id,'quote',r.quote,
-          'collaboration',memory_social_roles(r.item_id,r.revision)))::text
+          'collaboration',CASE WHEN r.basis_source_id IS NOT NULL THEN
+            memory_social_roles(r.item_id,r.revision) || (
+              SELECT jsonb_build_object('speaker',s.source_name,'confirmedName',s.person_name,
+                'additionalEvidence',(SELECT jsonb_agg(cite) FROM (
+                    SELECT p.source_id AS "sourceId",v.source_name AS speaker,p.quote
+                    FROM memory_context_passage p JOIN memory_social_context v ON v.source_id=p.source_id
+                    WHERE p.item_id=r.item_id AND p.revision=r.revision AND p.cited AND v.owner_id=r.owner_id
+                    ORDER BY v.occurred_at,p.source_id,p.quote LIMIT 4) cite))
+              FROM memory_social_context s WHERE s.owner_id=r.owner_id AND s.source_id=r.basis_source_id)
+            END))::text
     </sql>
     <select id="listRevisions">
         <bind name="subject" value="null"/>
@@ -106,9 +115,11 @@
             LEFT JOIN memory_topic_member t ON t.owner_id=i.owner_id AND t.item_id=r.item_id AND t.revision=r.revision
             CROSS JOIN LATERAL (
                 SELECT concat_ws(' ', t.topic, t.cues, CASE WHEN i.matter_id IS NULL THEN r.statement ELSE concat_ws(' ',r.statement,
+                    (SELECT concat_ws(' ',s.source_name,s.person_name,array_to_string(memory_actor_aliases(s.owner_id,s.person_id),' ')) FROM memory_social_context s
+                      WHERE s.source_id=r.basis_source_id AND s.owner_id=i.owner_id),
                     (SELECT min(f.matter_label) FROM memory_social_feed f
                      WHERE f.owner_id=i.owner_id AND f.matter_id=i.matter_id AND f.active),
-                    (SELECT string_agg(concat_ws(' ',p.mention,p.role,a.person_name),' ')
+                    (SELECT string_agg(concat_ws(' ',p.mention,p.role,a.person_name,array_to_string(memory_actor_aliases(a.owner_id,a.person_id),' ')),' ')
                      FROM memory_social_participant p LEFT JOIN memory_social_actor a ON a.id=p.actor_id
                       AND a.owner_id=i.owner_id AND a.mapping_version=p.mapping_version
                      WHERE p.item_id=r.item_id AND p.revision=r.revision)) END) AS body
@@ -191,17 +202,30 @@
         ORDER BY sum(ln(1+(n-frequency+0.5)/(frequency+0.5)) * least(occurrences,2)) DESC, item_id LIMIT 1
     </select>
     <select id="history">
-        WITH lexical AS MATERIALIZED (
+        WITH inferred AS MATERIALIZED (
+            SELECT l.actor,l.basis,l.source_id,l.corroboration,array_agg(DISTINCT p.source_name) AS aliases
+            FROM memory_private_links(#{owner}) l JOIN memory_social_presence p ON p.actor_id=l.peer
+            WHERE p.owner_id=#{owner} AND NOT p.owner_speaker AND NOT p.assistant_speaker
+            GROUP BY l.actor,l.basis,l.source_id,l.corroboration
+        ), lexical AS MATERIALIZED (
         SELECT f.*, rank.score, CASE WHEN s.source_id IS NOT NULL THEN
                                   jsonb_strip_nulls(jsonb_build_object('application',s.application,'matterId',s.matter_id,
                                   'matter',s.matter_label,'actorId',s.actor_id,'speaker',s.source_name,
-                                  'personId',s.person_id,'confirmedName',s.person_name,'originalBasis',s.original_basis,
+                                  'personId',s.person_id,'confirmedName',s.person_name,'originalBasis',s.original_basis,'aliases',linked.aliases,
+                                  'linkBasis',d.basis,'linkSource',d.source_id,'corroboration',d.corroboration,
+                                  'ownerSpeaker',s.owner_speaker,'assistantSpeaker',s.assistant_speaker,
                                   'quotedSource',s.origin_id)) END AS collaboration
         FROM memory_search_fragment f LEFT JOIN memory_social_context s ON s.owner_id=f.owner_id AND s.source_id=f.source_id
-        CROSS JOIN LATERAL (SELECT concat_ws(' ',f.quote,s.source_name,s.person_name,s.matter_label,s.application) AS body) visible
+        LEFT JOIN inferred d ON d.actor=s.actor_id
+        LEFT JOIN LATERAL (SELECT coalesce(memory_actor_aliases(s.owner_id,s.person_id),d.aliases) AS aliases) linked ON true
+        CROSS JOIN LATERAL (SELECT concat_ws(' ',f.quote,s.source_name,s.person_name,array_to_string(linked.aliases,' '),
+            s.matter_label,s.application) AS body) visible
         CROSS JOIN LATERAL (<include refid="lexicalScore"/>) rank
         WHERE f.owner_id=#{owner}
-        <if test="subject != null or named != null">AND memory_passage_matches_subject(f.owner_id,f.source_id,f.source_version,f.quote,#{subject},#{named})</if>
+        <if test="subject != null or named != null">
+          AND (memory_passage_matches_subject(f.owner_id,f.source_id,f.source_version,f.quote,#{subject},#{named})
+            <if test="named != null"> OR #{named} IN (s.source_name,s.person_name) OR #{named}=ANY(linked.aliases)</if>)
+        </if>
         <if test="from != null"> AND f.occurred_at>=#{from} </if>
         <if test="until != null"> AND f.occurred_at&lt;#{until} </if>
         <if test="source != null"> AND f.source_id=#{source} </if>

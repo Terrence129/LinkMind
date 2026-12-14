@@ -18,6 +18,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 final class IntegrationTrace {
     private final ObjectMapper json;
     private final Path file;
+    private int remaining;
     private final String cutMarker;
     private final java.util.Set<String> cutModels = new java.util.HashSet<>();
 
@@ -30,12 +31,17 @@ final class IntegrationTrace {
             this.file = null;
             return;
         }
+        remaining=environment.getProperty("linkmind.replay.request-limit",Integer.class,Integer.MAX_VALUE);
         this.file = Path.of(path);
         Files.createFile(file, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
     }
 
+    static final class Limit extends IOException {}
+
     synchronized boolean request(byte[] body) throws IOException {
         if (file == null) return false;
+        if (remaining<=0) throw new Limit();
+        remaining--;
         JsonNode request = json.readTree(body);
         redact(request);
         String saved = json.writeValueAsString(request);

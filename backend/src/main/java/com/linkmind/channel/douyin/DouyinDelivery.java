@@ -2,6 +2,7 @@ package com.linkmind.channel.douyin;
 
 import com.linkmind.channel.DeliveryReceipt;
 import com.linkmind.channel.ChannelInbox;
+import com.linkmind.channel.OwnerContact;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.ChannelMapper.Connection;
 import com.linkmind.channel.ChannelMapper.Inbound;
@@ -20,7 +21,7 @@ import java.util.Map;
 import java.util.UUID;
 
 @Service
-record DouyinDelivery(ChannelMapper mapper, ChannelInbox inbox, NoticeMapper notices,
+record DouyinDelivery(OwnerContact contact, ChannelMapper mapper, ChannelInbox inbox, NoticeMapper notices,
                       NoticeService instructions, DouyinProcess child, ObjectMapper json) {
     void run(Connection c) {
         for (var e:mapper.unsettled(c)) {
@@ -37,7 +38,7 @@ record DouyinDelivery(ChannelMapper mapper, ChannelInbox inbox, NoticeMapper not
         }
     }
 
-    private void finish(Inbound e,DeliveryReceipt r) { mapper.sendState(e.id(),r.state(),r.sendId(),r.serverId()); }
+    private void finish(Inbound e,DeliveryReceipt r) { inbox.receipt(e.id(),r); }
 
     private void reply(Connection c,Inbound e) {
         String text=e.privateTurnId()==null ? e.decisionText() : mapper.privateReply(e.id()).orElse(null);
@@ -88,12 +89,11 @@ record DouyinDelivery(ChannelMapper mapper, ChannelInbox inbox, NoticeMapper not
         if ("QUEUED".equals(n.state())) {
             if (!c.enabled()) return;
             Map<String,String> origin=null;
-            if (n.questionEvent()!=null) {
-                var question=mapper.turn(n.id()).filter(e -> e.id().equals(n.questionEvent())
-                        && e.connectionId().equals(c.id()) && "ASK".equals(e.decision()) && mapper.mayReply(e));
-                if (question.isEmpty()) { mapper.cancelQueuedWorkNotice(n.id()); return; }
-                origin=source(question.get());
-            } else if (n.messageId()!=null) {
+            if (!contact.validSource(c,n)) {
+                mapper.cancelQueuedWorkNotice(n.id());
+                return;
+            }
+            if (n.messageId()!=null) {
                 origin=Map.of("id",n.messageId(),"thread",n.threadId(),"sender",n.senderId(),"text",n.original());
             }
             if (n.text()==null || n.text().length()>16000 || !verify(c,n.threadId(),origin)) {
@@ -105,6 +105,10 @@ record DouyinDelivery(ChannelMapper mapper, ChannelInbox inbox, NoticeMapper not
         }
         var r=submit(c,n.id(),n.threadId(),text);
         mapper.workNoticeState(n.id(),r.state(),r.sendId(),r.serverId());
+    }
+
+    boolean currentQuestion(Connection c, Inbound event) {
+        return verify(c,event.threadId(),source(event));
     }
 
     private boolean verify(Connection c,String thread,Map<String,String> source) {

@@ -1,6 +1,7 @@
 package com.linkmind.channel.activity;
 
 import com.linkmind.channel.ChannelMapper;
+import com.linkmind.channel.OwnerContact;
 import com.linkmind.connector.execution.ConnectorActions;
 import com.linkmind.conversation.work.WorkInbox;
 import com.linkmind.account.AccountAccess;
@@ -26,9 +27,11 @@ public class ActivityController {
     private final ChannelMapper inbox;
     private final ActivityMapper activity;
     private final ConnectorActions connectors;
+    private final OwnerContact contact;
 
     ActivityController(AccountAccess access, WorkInbox assignments,
-                       ChannelMapper inbox, ActivityMapper activity, ConnectorActions connectors) {
+                       ChannelMapper inbox, ActivityMapper activity, ConnectorActions connectors,OwnerContact contact) {
+        this.contact=contact;
         this.access = access;
         this.assignments = assignments;
         this.inbox = inbox;
@@ -37,8 +40,9 @@ public class ActivityController {
     }
 
     @GetMapping("/api/activity/attention")
-    Attention attention(HttpServletRequest request) {
+    Attention attention(HttpServletRequest request,@RequestParam(defaultValue="false") boolean foreground) {
         String owner = owner(request);
+        if (foreground) contact.activeWeb(owner);
         return new Attention(assignments.workAttention(owner) + connectors.pendingCount(owner)
                 + (!inbox.connections(owner).isEmpty() ? inbox.actionableQuestions(owner) + activity.noticeAttention(owner) : 0));
     }

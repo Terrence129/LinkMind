@@ -62,20 +62,17 @@ public class MemoryService {
         this.zone = configuredZone.isBlank() ? ZoneId.systemDefault() : ZoneId.of(configuredZone);
     }
 
-    /** Exact extra quotations are citations. Other text used by a paraphrasing review is a
-     * withdrawal dependency only: the service cannot infer which words the reviewer relied on. */
+    /** Preserve exposure for withdrawal separately from explicitly cited premises. */
     public void recordReviewOrigins(String owner, UUID contextTurn, JsonNode proposal, JsonNode receipt, List<Map<String,Object>> revisions,
-                                    List<Map<String,Object>> page, List<Map<String,Object>> cited) {
+                                    List<Map<String,Object>> cited) {
         UUID item=uuid(receipt,"itemId");
         int revision=integer(receipt,"revision");
-        if (!proposal.path("quote").asString("").contains(proposal.path("statement").asString(""))) {
-            if (contextTurn!=null) db.recordAnalysisTurnOrigins(owner,contextTurn,item,revision);
-            if (!revisions.isEmpty()) db.recordRevisionOrigins(owner,item,revision,json.writeValueAsString(revisions));
-            if (!page.isEmpty()) db.recordReviewPassages(item,revision,json.writeValueAsString(page),false);
-        }
+        if (contextTurn!=null && !proposal.path("quote").asString("").contains(proposal.path("statement").asString("")))
+            db.recordAnalysisTurnOrigins(owner,contextTurn,item,revision);
+        if (!revisions.isEmpty()) db.recordRevisionOrigins(owner,item,revision,json.writeValueAsString(revisions));
         for(var ref:cited) db.registerReference(owner,UUID.fromString(ref.get("sourceId").toString()),
                 ref.get("sourceVersion").toString(),ref.get("quote").toString());
-        if (!cited.isEmpty()) db.recordReviewPassages(item,revision,json.writeValueAsString(cited),true);
+        if (!cited.isEmpty()) db.recordReviewPassages(item,revision,json.writeValueAsString(cited));
     }
 
     @Value("${linkmind.memory.background-bytes:1800}")
@@ -113,9 +110,8 @@ public class MemoryService {
             var instant = OffsetDateTime.parse(source.get("occurredAt").toString());
             source.put("occurredAt", instant.atZoneSameInstant(zone).toOffsetDateTime().toString());
         }
-        return "Current server date " + now.toLocalDate() + " in " + zone.getId()
-                + ". Current user source timestamps in conversation order: " + json.writeValueAsString(sources)
-                + ". Resolve relative dates at each message time. Effective dates may differ.";
+        return "Today " + now.toLocalDate() + " in " + zone.getId()
+                + ". Resolve relative dates at each message time. User sources " + json.writeValueAsString(sources);
     }
 
     public List<Map<String,Object>> related(String owner, String query) {
@@ -176,37 +172,48 @@ public class MemoryService {
         if (owner == null || args == null || !args.isObject() || operationId == null) return status("INVALID");
         String entry = db.entry(owner, conversationId, turnId);
         if (entry == null) return status("NOT_AVAILABLE");
-        if ("memory_list".equals(tool)) {
-            if (!Set.of("MAIN","CHAT").contains(entry)) return status("NOT_AVAILABLE");
-            try {
-                return list(owner, args);
-            } catch (InvalidArgument invalid) {
-                return status("INVALID").put("instruction", invalid.getMessage());
+        try {
+            boolean lookup=Set.of("memory_search","memory_get").contains(tool);
+            if ("WORKER".equals(entry) && lookup) {
+                UUID audience=db.workerAudience(conversationId);
+                return audience==null ? status("NOT_AVAILABLE") : read(owner,audience,turnId,tool,args,mayRetry);
             }
-        }
-        if ("memory_list_grants".equals(tool)) {
             if (!Set.of("MAIN","CHAT").contains(entry)) return status("NOT_AVAILABLE");
-            try {
+            if (lookup) return read(owner,null,turnId,tool,args,mayRetry);
+            if ("memory_list".equals(tool)) return list(owner,args);
+            if ("memory_list_grants".equals(tool)) {
                 var item=args.hasNonNull("itemId") ? uuid(args,"itemId") : null;
                 var reader=args.hasNonNull("audienceId") ? uuid(args,"audienceId") : null;
-                var result=status("SUCCEEDED");
                 var after=args.hasNonNull("afterGrantId") ? uuid(args,"afterGrantId") : null;
                 var rows=db.grants(owner,item,reader,after);
+                var result=status("SUCCEEDED");
                 add(result,"grants",rows.stream().limit(50).toList());
                 if (rows.size()>50) result.put("nextAfterGrantId",result.path("grants").get(49).path("grantId").asString());
                 return result;
-            } catch (InvalidArgument invalid) { return status("INVALID"); }
+            }
+            return change(owner,turnId,operationId,tool,args,false);
+        } catch (InvalidArgument invalid) {
+            return status("INVALID").put("instruction",invalid.getMessage());
+        } catch (DateTimeException invalid) {
+            return status("INVALID").put("instruction","Use ISO dates or timestamps.");
         }
-        boolean read = Set.of("memory_search","memory_get").contains(tool);
-        UUID audience = null;
-        if ("WORKER".equals(entry)) {
-            if (!read) return status("NOT_AVAILABLE");
-            audience = db.workerAudience(conversationId);
-            if (audience == null) return status("NOT_AVAILABLE");
-        }
+    }
+
+    /** Only the channel review can supply an event as the evidence boundary. */
+    @Transactional
+    public JsonNode executeObserved(String owner, UUID eventId, UUID operationId,String tool,JsonNode args) {
+        if (operationId==null || eventId==null || args==null || !args.isObject()) return status("INVALID");
+        if (!Set.of("memory_save","memory_revise","memory_support").contains(tool)) return status("NOT_AVAILABLE");
+        return change(owner,eventId,operationId,tool,args,true);
+    }
+
+    private JsonNode change(String owner,UUID turnId,UUID operationId,String tool,JsonNode args,boolean observed) {
         try {
-            if (read) return read(owner, audience, turnId, tool, args, mayRetry);
             lockVersion(owner);
+            UUID matter=observed ? db.sourceMatter(owner,turnId) : null;
+            if (observed && (matter==null || !turnId.equals(uuid(args,"sourceId"))
+                    || !"memory_save".equals(tool) && !matter.equals(db.itemMatter(owner,uuid(args,"itemId")))))
+                return status("NOT_AVAILABLE");
             String fingerprint = fingerprint(tool, args);
             var receipt = db.receipt(owner,operationId);
             if (receipt != null) {
@@ -218,6 +225,9 @@ public class MemoryService {
                         || !db.audience(owner,uuid(args,"audienceId")))) return status("NOT_AVAILABLE");
                 return result;
             }
+            if (observed && !"memory_save".equals(tool)
+                    && !db.actorCanUpdate(turnId,uuid(args,"itemId"),integer(args,"expectedRevision")))
+                return status("NOT_AVAILABLE");
             ObjectNode result = switch (tool) {
                 case "memory_save", "memory_revise" -> write(owner,turnId,tool,args);
                 case "memory_support" -> support(owner,turnId,args);
@@ -228,42 +238,7 @@ public class MemoryService {
                 default -> status("INVALID");
             };
             if ("SUCCEEDED".equals(result.path("status").asString())) {
-                db.changed(owner);
-                db.saveReceipt(owner,operationId,fingerprint,result.toString());
-            }
-            return result;
-        } catch (InvalidArgument invalid) {
-            return status("INVALID").put("instruction",invalid.getMessage());
-        } catch (DateTimeException invalid) {
-            return status("INVALID").put("instruction","Use ISO dates or timestamps. Use JSON null for unspecified dates.");
-        }
-    }
-
-    /** Trusted ingestion of one observed event. Its matter and source identity come from the event record. */
-    @Transactional
-    public JsonNode executeObserved(String owner, UUID eventId, UUID operationId,String tool,JsonNode args) {
-        if (operationId==null || args==null || !args.isObject()) return status("INVALID");
-        try {
-            lockVersion(owner);
-            UUID matter=db.sourceMatter(owner,eventId);
-            if (matter==null || !eventId.equals(uuid(args,"sourceId"))) return status("NOT_AVAILABLE");
-            if (!Set.of("memory_save","memory_revise","memory_support").contains(tool)) return status("NOT_AVAILABLE");
-            if (!"memory_save".equals(tool) && !matter.equals(db.itemMatter(owner,uuid(args,"itemId"))))
-                return status("NOT_AVAILABLE");
-            if (evidence(owner,eventId,args)==null) return status("NOT_AVAILABLE");
-            String fingerprint=fingerprint(tool,args);
-            var prior=db.receipt(owner,operationId);
-            if (prior!=null) {
-                if (!prior.fingerprint().equals(fingerprint)) return status("CONFLICT");
-                var saved=json.readTree(prior.result());
-                return db.usableReceiptRevision(owner,uuid(saved,"itemId"),integer(saved,"revision")) ? saved : status("NOT_AVAILABLE");
-            }
-            if (!"memory_save".equals(tool) && !db.actorCanUpdate(eventId, uuid(args,"itemId"), integer(args,"expectedRevision")))
-                return status("NOT_AVAILABLE");
-            var result = "memory_support".equals(tool)
-                    ? support(owner,eventId,args) : write(owner,eventId,tool,args);
-            if ("SUCCEEDED".equals(result.path("status").asString())) {
-                if ("memory_save".equals(tool)) db.socialItem(owner,uuid(result,"itemId"),matter);
+                if (observed && "memory_save".equals(tool)) db.socialItem(owner,uuid(result,"itemId"),matter);
                 db.changed(owner);
                 db.saveReceipt(owner,operationId,fingerprint,result.toString());
             }
@@ -323,11 +298,6 @@ public class MemoryService {
         return db.draftExpiry(owner,audience,json.writeValueAsString(items));
     }
 
-    public String normalizedPeriod(JsonNode target) {
-        var period=period(target);
-        return json.createObjectNode().put("from",period.from().toString()).put("until",period.until().toString()).toString();
-    }
-
     private JsonNode read(String owner, UUID audience, UUID turn, String tool, JsonNode args, java.util.function.BooleanSupplier mayRetry) {
         boolean byId = tool.equals("memory_get");
         UUID item = args.hasNonNull("itemId") ? uuid(args,"itemId") : null;
@@ -345,17 +315,17 @@ public class MemoryService {
         if (named!=null && !db.userNamedSubject(owner,turn,named))
             return status("INVALID").put("instruction","Use a name quoted from the current user request, or null.");
         String scope=byId || audience!=null ? null : searchSubject(args);
-        if (!byId && audience==null && named==null && Set.of("everyone","other").contains(args.path("subject").asString(""))
-                && db.searchedPersonalScope(owner,turn)) {
+        if (!byId && audience==null && named==null && Set.of("everyone","other").contains(args.path("subject").asString(""))) {
             String basis=args.hasNonNull("scopeBasis") ? text(args,"scopeBasis",500) : null;
-            if (basis==null || !db.userNamedSubject(owner,turn,basis)) return status("INVALID")
-                    .put("instruction","An earlier lookup was personal. To broaden it, quote the part of the current request that calls for another person's details or a shared matter in scopeBasis. If the task is still personal, leave the missing detail open.");
+            if (basis==null ? db.searchedPersonalScope(owner,turn) : !db.userNamedSubject(owner,turn,basis))
+                return status("INVALID").put("instruction","Quote the shared matter from the current request in scopeBasis.");
         }
         var result = lookup(owner,audience,byId,item,selector,keywords,args,range,named,args.path("query").asString(""));
         if (!byId && audience==null) result.put("searchedSubject",named!=null ? "named" : scope==null ? "everyone" : scope);
         if (byId) return selectRevisionWindow(owner,audience,args,result);
-        String request=audience==null ? db.latestUserInput(owner,turn) : null;
         String rewrite=args.path("fallbackQuery").asString("").strip();
+        boolean needsContext = !result.path("history").isEmpty() && result.path("revisions").isEmpty();
+        String request=audience==null && (needsContext || !rewrite.isEmpty()) ? db.latestUserInput(owner,turn) : null;
         if (!rewrite.isEmpty() && rewrite.length()<=500 && mayRetry.getAsBoolean()) {
             boolean weak=!independentEvidence(result,request,selector);
             String alternate=terms(rewrite);
@@ -393,11 +363,8 @@ public class MemoryService {
                 && request!=null && mayRetry.getAsBoolean()) {
             includeSourceContext(owner,result,request,target,range,scope,named);
         }
-        if (audience==null && result.path("revisions").isEmpty()
-                && (result.path("history").isEmpty() || !"history".equals(selector))) {
-            result.put("searchFeedback", "This result contains no supported memory. A history passage may simply repeat the question. "
-                    + "Use what the evidence supports. An empty lexical match alone does not establish absence.");
-        }
+        if (audience==null && result.path("revisions").isEmpty() && result.path("history").isEmpty())
+            result.put("searchFeedback", "No match. Absence is unconfirmed.");
         return selectRevisionWindow(owner,audience,args,result);
     }
 
@@ -450,7 +417,7 @@ public class MemoryService {
         result.path("dateChoices").forEach(row->ambiguous.add(row.path("itemId").asString()));
         omitUnselected(result,"revisions",ambiguous);
         for (var passage:result.path("history")) omitUnselected((ObjectNode)passage,"laterApplicableRevisions",ambiguous);
-        result.put("timeEvidence","The itemId stays the same across these versions. For its current value, call memory_get with that itemId and targetPeriod {\"from\":null,\"until\":null}. For a dated task use its interval. To forget the whole item, use its itemId directly.");
+        result.put("timeEvidence","Use memory_get with itemId and an optional asOf date to select a version.");
         return result;
     }
 
@@ -462,7 +429,7 @@ public class MemoryService {
     }
 
     private static String searchSubject(JsonNode args) {
-        // Historical callers omitted the filter. Current structured model calls always provide it.
+        // The conversation adapter normalizes the private default. Internal callers can scan all subjects.
         String subject=args.has("subject") ? args.path("subject").asString("owner") : null;
         return "everyone".equals(subject) ? null : subject;
     }
@@ -476,9 +443,6 @@ public class MemoryService {
         result.putObject("revisionWindow")
                 .put("basis",target.hasNonNull("from") || target.hasNonNull("until") ? "requested" : "current")
                 .put("from",from.toString()).put("until",until.toString()).put("timeZone",zone.getId());
-        result.put("timeEvidence","Revisions apply in their validFrom/validUntil interval. If this lookup window misses the date the user needs, repeat the lookup with that targetPeriod before answering. History timestamps date the source message. A history passage with laterApplicableRevisions is older evidence. Use the linked revisions for the requested interval.");
-        if (audience==null && (target.hasNonNull("from") || target.hasNonNull("until")))
-            result.put("delivery","If the user needs one of the applicable values itself, submit reply_with_source_passage alone with its itemId, revision, sourceId, task date and literal value. A terminal delivery supplies the entire reply.");
         if (audience != null) {
             var records = "history".equals(selector) || (byId && item==null) ? List.<String>of()
                     : db.shared(owner,audience,db.resourcePurpose(owner,audience),item,keywords,from,until);
@@ -519,16 +483,9 @@ public class MemoryService {
         String statement = text(args,"statement",2000);
         Evidence source = evidence(owner,turn,args);
         if (source == null) return evidenceFailure(owner,turn,args);
-        if (create && args.hasNonNull("relationship")) {
-            String relationship=args.path("relationship").asString("");
-            if ("replacement".equals(relationship) || "corroboration".equals(relationship)) {
-                String operation="replacement".equals(relationship) ? "memory_revise" : "memory_support";
-                return status("INVALID").put("instruction","A "+relationship+" needs the existing item identity. "
-                        +"Use memory_search to resolve it from the earlier fact, then "+operation
-                        +" with its itemId and expectedRevision. No new item was created.");
-            }
-            if (!"independent".equals(relationship)) return status("INVALID").put("instruction","Unknown fact relationship.");
-        }
+        if (create && (args.hasNonNull("itemId") || args.hasNonNull("expectedRevision")
+                || args.hasNonNull("relationship") && !"independent".equals(args.path("relationship").asString(""))))
+            return status("INVALID").put("instruction","Use memory_revise or memory_support for an existing item.");
         JsonNode fields = args.path("fields");
         if (!fields.isMissingNode() && !fields.isNull()) {
             if (!fields.isObject() || fields.size()>24) return status("INVALID");

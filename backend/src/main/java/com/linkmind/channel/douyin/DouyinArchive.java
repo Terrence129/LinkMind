@@ -16,6 +16,15 @@ import java.time.Instant;
 record DouyinArchive(DouyinProcess child, ObjectMapper json) implements ChannelArchive {
     public String application() { return "douyin"; }
 
+    @Override public com.linkmind.channel.ChannelEndpoint.Picture portrait(Connection c,Query q) {
+        if (!child.authorised(c.ownerId()) || !child.accepts(c.accountId())) throw new IllegalArgumentException();
+        var data=child.call(java.util.Map.of("op","avatar","account",c.accountId(),"identity",c.ownUsername(),
+                "thread",q.thread()==null ? "" : q.thread(),"author",q.author()==null ? "" : q.author()));
+        if (q.thread()==null && !c.accountId().equals(data.path("author").asString(""))) throw new IllegalArgumentException();
+        if (q.author()!=null && !q.author().equals(data.path("author").asString(""))) throw new IllegalArgumentException();
+        return DouyinChannel.downloadPortrait(data.path("avatar").asString(""));
+    }
+
     public JsonNode fetch(Connection c, Query q) {
         return fetch(c,q,false);
     }
@@ -27,6 +36,22 @@ record DouyinArchive(DouyinProcess child, ObjectMapper json) implements ChannelA
 
     private JsonNode fetch(Connection c, Query q, boolean platform) {
         return switch (q.kind()) {
+            case PROFILE -> {
+                if (!platform || !child.authorised(c.ownerId()) || !child.accepts(c.accountId()))
+                    throw new IllegalArgumentException();
+                var data=child.call(java.util.Map.of("op","profile","account",c.accountId(),
+                        "identity",c.ownUsername(),"thread",q.thread()));
+                String uid=data.path("author").asString("");
+                if (!uid.matches("[1-9][0-9]{0,39}") || uid.equals(c.accountId()) || uid.equals(c.ownUsername()))
+                    throw new IllegalArgumentException();
+                var result=json.createObjectNode().put("author",uid);
+                for (var field:java.util.List.of("nickname","signature","coverage")) {
+                    var value=data.path(field).asString("").strip();
+                    if (!value.isEmpty() && value.length()<=1024 && value.indexOf(0)<0 && !ChannelInbox.linkCode(value))
+                        result.put(field,value);
+                }
+                yield result;
+            }
             case MESSAGES -> platform
                     ? HistoryWindow.read(json,q,1,(cursor,limit)->page(q,read(c,q,cursor,true)))
                     : HistoryWindow.read(json,q,(cursor,limit)->page(q,read(c,q,cursor,false)));

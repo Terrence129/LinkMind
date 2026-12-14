@@ -5,7 +5,6 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.context.annotation.Profile;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.Map;
 import java.util.UUID;
 
 /** Stand-in for an authenticated channel adapter; available only in the isolated synthetic-account test profiles. */
@@ -32,14 +31,4 @@ record CollaborationReplay(AccountAccess access, CollaborationSources sources,
 
     @PostMapping("/feeds/{feed}/revoke")
     void revoke(HttpServletRequest request,@PathVariable UUID feed) { sources.revoke(access.requireWorkspace(request),feed); }
-
-    record Pair(UUID first,UUID second,String name) {}
-
-    @PostMapping("/identities")
-    Map<String,UUID> link(HttpServletRequest request,@RequestBody Pair pair) {
-        return Map.of("personId",sources.link(access.requireWorkspace(request),pair.first(),pair.second(),pair.name()));
-    }
-
-    @PostMapping("/identities/{actor}/unlink")
-    void unlink(HttpServletRequest request,@PathVariable UUID actor) { sources.unlink(access.requireWorkspace(request),actor); }
 }

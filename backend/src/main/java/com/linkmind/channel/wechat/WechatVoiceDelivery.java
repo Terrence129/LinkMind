@@ -164,6 +164,6 @@ record WechatVoiceDelivery(VoiceService voices, WechatClient client, ChannelMapp
 
     private void finish(Reply r,String state,String job,String server) {
         if (r.work()) channel.workNoticeState(r.id(),state,job,server);
-        else channel.sendState(r.id(),state,job,server);
+        else inbox.receipt(r.id(),new DeliveryReceipt(state,job,server,null));
     }
 }

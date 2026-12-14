@@ -287,10 +287,20 @@ public class RuntimeSettings {
             long input = usage.path("input_tokens").asLong(usage.path("prompt_tokens").asLong(-1));
             long output = usage.path("output_tokens").asLong(usage.path("completion_tokens").asLong(-1));
             if (input < 0 || output < 0) return null;
-            boolean longRequest = longInput != null && input > longInput;
             long cached = cachedInputPerMillion == null ? 0 : Math.clamp(
                     usage.path("input_tokens_details").path("cached_tokens").asLong(
                             usage.path("prompt_cache_hit_tokens").asLong(0)), 0, input);
+            return price(input, output, cached);
+        }
+
+        public BigDecimal maximumCost(int output) {
+            if (!priced() || output > maxOutput || inputLimit(output) <= 0) return null;
+            int input = inputLimit(output);
+            return price(input, output, cachedInputPerMillion != null && cachedInputPerMillion.compareTo(inputPerMillion) > 0 ? input : 0);
+        }
+
+        private BigDecimal price(long input, long output, long cached) {
+            boolean longRequest = longInput != null && input > longInput;
             BigDecimal inputCost = inputPerMillion.multiply(BigDecimal.valueOf(input - cached));
             if (cached > 0) inputCost = inputCost.add(cachedInputPerMillion.multiply(BigDecimal.valueOf(cached)));
             BigDecimal outputCost = outputPerMillion.multiply(BigDecimal.valueOf(output));

@@ -3,6 +3,7 @@ package com.linkmind.channel.archive;
 import tools.jackson.databind.node.ObjectNode;
 import com.linkmind.channel.ChannelMapper.Connection;
 import com.linkmind.channel.ChannelMapper;
+import com.linkmind.media.MediaReader;
 import com.linkmind.channel.archive.ChannelArchive.Kind;
 import com.linkmind.channel.archive.ChannelArchive.Query;
 import com.linkmind.model.ModelClient.Definition;
@@ -30,8 +31,10 @@ public final class ArchiveTools {
     private final ObjectMapper json;
     private final Map<String,ChannelArchive> archives;
     private final Definition definition;
+    private final MediaReader reader;
 
-    ArchiveTools(ChannelMapper channels,ArchiveMapper mapper,HistoryWork history,ObjectMapper json,List<ChannelArchive> adapters) {
+    ArchiveTools(ChannelMapper channels,ArchiveMapper mapper,HistoryWork history,ObjectMapper json,List<ChannelArchive> adapters,MediaReader reader) {
+        this.reader=reader;
         this.channels=channels;
         this.mapper=mapper;
         this.history=history;
@@ -42,6 +45,11 @@ public final class ArchiveTools {
             A personal group lookup may request history from the platform. Only consult a group the owner asked to read.
             THREADS and CONTACTS browse the account. STICKERS lists saved stickers (offset pages). MEMBERS lists group members. MESSAGES searches all allowed account
             history (thread=null only with account access) or a single thread, newest first. Use the target UUID from find_conversations as thread, including for follow-ups.
+            Owner MAIN (including verified owner requests in groups): AVATAR and WeChat Moments (POSTS for visible text and photo counts, POST_IMAGE for one photo)
+            accept a direct target or thread owner:wechat (paired human) or self:wechat (assistant login). For Douyin avatars
+            use owner:douyin or self:douyin. Set author=null. PROFILE reads a friend's name and signature only for a profileAllowed target. Saved fields may be stale.
+            Group AVATAR takes the group target and an exact member ID in author from MEMBERS or senderId in that group.
+            POST_IMAGE needs a post ID from POSTS this turn in message, same target and zero-based offset. Never guess IDs or pass URLs.
             Match application and group. Native IDs can collide. Distinguish sources and disclose only what the owner requested.
             Report partial coverage, never infer missing messages or speaker names. For MESSAGE, ARTICLE and MEDIA use thread and message ID. Use nextCursor with the same query
             for more pages, nextOffset for long details. Partial or missing coverage cannot establish that nothing happened.
@@ -52,7 +60,7 @@ public final class ArchiveTools {
             Use the reported coverage. A partial or empty page does not establish disconnection. Use null for unused fields, offset 0 initially.
             """,json.readTree("""
             {"type":"object","additionalProperties":false,"properties":{
-              "kind":{"type":"string","enum":["THREADS","CONTACTS","STICKERS","MEMBERS","MESSAGES","MESSAGE","ARTICLE","MEDIA"]},
+              "kind":{"type":"string","enum":["THREADS","CONTACTS","STICKERS","MEMBERS","MESSAGES","MESSAGE","ARTICLE","MEDIA","AVATAR","PROFILE","POSTS","POST_IMAGE"]},
               "thread":{"type":["string","null"]},"search":{"type":["string","null"]},
               "author":{"type":["string","null"]},"from":{"type":["string","null"]},"until":{"type":["string","null"]},
               "cursor":{"type":["string","null"]},"message":{"type":["string","null"]},"offset":{"type":"integer"}
@@ -76,10 +84,14 @@ public final class ArchiveTools {
     private List<Connection> routes(String owner,UUID conversation,String entry) {
         var candidates=switch (entry) {
             case "MAIN","WORKER" -> channels.connections(owner);
-            case "EXTERNAL" -> channels.forThread(owner,conversation).stream().toList();
+            case "EXTERNAL" -> mapper.externalRoute(owner,conversation).stream().toList();
             default -> List.<Connection>of();
         };
         return candidates.stream().filter(c -> c.enabled() && archives.containsKey(c.application())).toList();
+    }
+
+    public boolean readable(String owner,UUID conversation,String entry) {
+        return "MAIN".equals(entry) ? !routes(owner,conversation,entry).isEmpty() : available(owner,conversation,entry);
     }
 
     public boolean available(String owner,UUID conversation,String entry) {
@@ -124,10 +136,10 @@ public final class ArchiveTools {
         String cursor=optional(args,"cursor",8192);
         String author=optional(args,"author",1024);
         Instant from=instant(args,"from"),until=instant(args,"until");
-        if ((kind!=Kind.MESSAGES && (author!=null || from!=null || until!=null))
+        if ((kind!=Kind.MESSAGES && ((kind!=Kind.AVATAR && author!=null) || from!=null || until!=null))
                 || (from!=null && until!=null && !from.isBefore(until))) throw new IllegalArgumentException();
         int offset=args.path("offset").asInt(0);
-        boolean detail=Set.of(Kind.MESSAGE,Kind.ARTICLE,Kind.MEDIA).contains(kind);
+        boolean detail=Set.of(Kind.MESSAGE,Kind.ARTICLE,Kind.MEDIA,Kind.POST_IMAGE).contains(kind);
         boolean directory=kind==Kind.THREADS || kind==Kind.CONTACTS || kind==Kind.STICKERS;
         if (args.has("offset") && (!args.get("offset").isIntegralNumber() || !args.get("offset").canConvertToInt())) throw new IllegalArgumentException();
         if (offset<0 || offset>16_000_000 || detail!=(message!=null) || (!detail && kind!=Kind.STICKERS && offset!=0)
@@ -135,6 +147,24 @@ public final class ArchiveTools {
             throw new IllegalArgumentException();
         var task="WORKER".equals(entry) ? history.progress(conversation).orElse(null) : null;
         UUID assigned=task==null ? null : mapper.historyTarget(conversation);
+        boolean album=kind==Kind.POSTS || kind==Kind.POST_IMAGE;
+        boolean personal=kind==Kind.AVATAR || kind.social();
+        if (personal && (!"MAIN".equals(entry) || thread==null || search!=null || (cursor!=null && kind!=Kind.POSTS)))
+            throw new IllegalArgumentException();
+        if ((kind==Kind.AVATAR || album) && (thread.startsWith("owner:") || thread.startsWith("self:"))) {
+            if (author!=null) throw new IllegalArgumentException();
+            String app=thread.substring(thread.indexOf(':')+1);
+            var matches=routes(owner,conversation,entry).stream().filter(c->c.application().equals(app)).toList();
+            if (matches.size()!=1 || (album && !"wechat".equals(app))) throw new IllegalArgumentException();
+            var account=matches.getFirst();
+            if (thread.startsWith("self:")) {
+                return new Grant(account,account.id(),null,null,
+                        new Query(kind,album ? account.ownUsername() : null,null,cursor,message,offset,null,null,null,true),null);
+            }
+            var link=channels.ownerLink(owner,account.id()).filter(l->l.subjectId()!=null).orElseThrow();
+            thread=channels.thread(owner,account.id(),link.threadId()).filter(t->t.available() && "direct".equals(t.kind()))
+                    .orElseThrow().conversationId().toString();
+        }
         var selected=select(owner,conversation,entry,thread,assigned);
         var route=selected.connection();
         var access=channels.permissions(owner,route.id()).orElseThrow();
@@ -166,7 +196,13 @@ public final class ArchiveTools {
             watch=mapper.subscription(conversation,resource.conversationId());
             if (watch==null) throw new IllegalArgumentException();
         }
-        if ("EXTERNAL".equals(entry) || !access.archiveRead()) {
+        if (personal) {
+            String expected=author==null ? "direct" : "group";
+            if (resource==null || !expected.equals(resource.kind()) || (album && !"wechat".equals(route.application())))
+                throw new IllegalArgumentException();
+            if (kind==Kind.PROFILE && !Boolean.TRUE.equals(channels.access(owner,resource.conversationId()).orElseThrow().explore()))
+                throw new IllegalArgumentException();
+        } else if ("EXTERNAL".equals(entry) || !access.archiveRead()) {
             if (resource==null || !channels.access(owner,resource.conversationId()).orElseThrow().history())
                 throw new IllegalArgumentException();
         }
@@ -193,21 +229,54 @@ public final class ArchiveTools {
         return archives.get(grant.connection().application()).fetch(grant.connection(),grant.query());
     }
 
+    public boolean eligible(UUID turn,Grant grant) {
+        var q=grant.query();
+        return q.kind()!=Kind.POST_IMAGE || mapper.albumPhoto(turn,grant.binding(),grant.resource(),grant.connection().version(),q.message(),q.offset());
+    }
+
+    // Background callers supply a pre-authorized contact, never model-supplied native IDs or pagination.
+    public JsonNode observe(Connection connection,String contact,Kind kind) {
+        if (kind!=Kind.PROFILE && !(kind==Kind.POSTS && connection.application().equals("wechat")))
+            throw new IllegalArgumentException();
+        return archives.get(connection.application()).fetchForOwner(connection,
+                new Query(kind,contact,null,null,null,0,null,null,null,true));
+    }
+
     public JsonNode read(Grant grant) {
         if (grant.progress()!=null && grant.progress().pending() && grant.query().kind()==Kind.MESSAGES)
             return json.readTree(history.pending(grant.progress().work()));
-        var data=grant.resource()!=null && grant.query().privateAudience()
+        var data=grant.query().kind()==Kind.AVATAR ? json.createObjectNode().put("kind","AVATAR")
+                : grant.resource()!=null && grant.query().privateAudience()
                 ? archives.get(grant.connection().application()).fetchForOwner(grant.connection(),grant.query())
                 : context(grant);
         if (data instanceof ObjectNode result) {
             result.put("application",grant.connection().label());
+            if (grant.resource()==null && (grant.query().kind()==Kind.AVATAR || grant.query().kind().social())) result.put("subject","SELF");
+            if (grant.query().kind()==Kind.POSTS) result.put("album",true);
             if (grant.resource()!=null) result.put("target",grant.resource().toString());
         }
         return data;
     }
 
     public List<String> inspect(Grant grant,JsonNode data,boolean vision) {
-        if (grant.query().kind()!=Kind.MEDIA || !(data instanceof ObjectNode result) || result.has("unavailable")) return List.of();
+        if (!(data instanceof ObjectNode result) || result.has("unavailable")) return List.of();
+        if (grant.query().kind()==Kind.AVATAR) {
+            if (!vision) {
+                result.put("visual","MODEL_DOES_NOT_SUPPORT_IMAGES");
+                return List.of();
+            }
+            var c=grant.connection();
+            var picture=archives.get(c.application()).portrait(c,grant.query());
+            if (picture==null) {
+                result.put("unavailable",true);
+                return List.of();
+            }
+            if (grant.query().author()!=null) result.put("author",grant.query().author());
+            var material=reader.read(c.ownerId(),picture.contentType().substring(6),picture.bytes(),0,true,false);
+            result.set("contentEvidence",material.evidence());
+            return material.images();
+        }
+        if (grant.query().kind()!=Kind.MEDIA && grant.query().kind()!=Kind.POST_IMAGE) return List.of();
         return archives.get(grant.connection().application()).inspect(grant.connection(),grant.query(),result,vision);
     }
 

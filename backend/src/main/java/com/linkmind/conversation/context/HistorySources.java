@@ -35,8 +35,7 @@ public class HistorySources {
         this.journal = journal;
         this.guard = guard;
         this.source = new Definition(SOURCE_TOOL,
-                "Read one authorized original message referenced by the historical summary. "
-                + "Use the exact short reference shown in the summary, such as S12. Use for exact wording and citations.",
+                "Read the original message behind a summary reference for exact wording or citation.",
                 json.readTree("""
                     {"type":"object","properties":{"messageId":{"type":"string","description":"Exact message_ref from the summary, such as S12"}},
                      "required":["messageId"],"additionalProperties":false}

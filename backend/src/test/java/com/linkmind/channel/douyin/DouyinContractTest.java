@@ -23,12 +23,12 @@ class DouyinContractTest {
 
     @Test
     void nativeMentionRequiresTextAndAnIncomingSender() {
-        assertEquals(ChannelMapper.Trigger.MENTION,DouyinMessage.read(message(),connection).trigger());
+        assertEquals(ChannelMapper.Trigger.MENTION,DouyinMessage.read(message(),connection,null).trigger());
         for (var sender : new String[]{"10001","10009","", "20002.0"}) {
-            assertNull(DouyinMessage.read(message().put("sender",sender),connection));
+            assertNull(DouyinMessage.read(message().put("sender",sender),connection,null));
         }
-        assertNull(DouyinMessage.read(message().put("outgoing",true),connection));
-        assertNull(DouyinMessage.read(message().put("incomplete",true),connection));
+        assertNull(DouyinMessage.read(message().put("outgoing",true),connection,null));
+        assertNull(DouyinMessage.read(message().put("incomplete",true),connection,null));
     }
 
     @Test
@@ -36,12 +36,12 @@ class DouyinContractTest {
         var event=message();
         var share=json.createObjectNode().put("id","7391234567890123456").put("author","9007199254740993");
         event.set("share",share);
-        var parsed=DouyinMessage.read(event,connection);
+        var parsed=DouyinMessage.read(event,connection,null);
         assertEquals(ChannelMapper.Trigger.OBSERVE,parsed.trigger());
         assertEquals("7391234567890123456",parsed.share().id());
         assertEquals("9007199254740993",parsed.share().author());
         share.put("id",7391234567890123456L);
-        assertNull(DouyinMessage.read(event,connection));
+        assertNull(DouyinMessage.read(event,connection,null));
     }
 
     @Test

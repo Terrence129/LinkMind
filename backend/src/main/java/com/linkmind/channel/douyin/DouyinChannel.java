@@ -55,10 +55,10 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
     public String label() { return "抖音"; }
     public Reader reader() { return this; }
     public boolean supports(ChannelMapper.Permissions grants, ChannelMapper.Access access) {
-        return grants!=null && !grants.archiveRead() && !grants.mediaRead() &&
-                (access==null || !Boolean.TRUE.equals(access.naturalReplies())
-                        && (!access.history() || mapper.ownedThread(child.owner,access.id())
-                            .filter(t->t.available() && t.connectionId().equals(grants.connection()) && t.kind().equals("group")).isPresent()));
+        return grants!=null && !grants.archiveRead() &&
+                (access==null || (!access.history() && !Boolean.TRUE.equals(access.naturalReplies()))
+                        || mapper.ownedThread(child.owner,access.id())
+                            .filter(t->t.available() && t.connectionId().equals(grants.connection()) && t.kind().equals("group")).isPresent());
     }
     public boolean configuredFor(String owner) {
         return child.authorised(owner) && child.installed() && mapper.application(owner,application()).filter(session::matches).isPresent();
@@ -68,6 +68,10 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
         if (mapper.application(owner,application()).filter(Connection::enabled).isEmpty()) return "OFF";
         return "ONLINE".equals(state)?"LISTENING":state;
     }
+    public boolean currentQuestion(Connection source,ChannelMapper.Inbound event) {
+        return delivery.currentQuestion(source,event);
+    }
+
     public String refresh(String owner) {
         if (!configuredFor(owner)) return "UNAVAILABLE";
         if (!"ONLINE".equals(state)) {
@@ -151,7 +155,7 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
                 inbox.changed(c,c.cursor(),seq,event.path("thread").asString(),event.path("id").asString(""),"");
             } else {
                 // An event captured before a grant change may not inherit the new permissions.
-                var message=event.path("revision").asLong(-1)==c.version() ? DouyinMessage.read(event,c) : null;
+                var message=event.path("revision").asLong(-1)==c.version() ? DouyinMessage.read(event,c,mapper) : null;
                 if (message!=null && message.trigger()==ChannelMapper.Trigger.OBSERVE &&
                         !mapper.observing(c.ownerId(),c.id(),message.thread()) &&
                         !mapper.hasPrompt(c.ownerId(),c.id(),message.thread(),message.sender())) message=null;
@@ -253,9 +257,13 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
                 null,DouyinMessage.share(m));
     }
 
-    // Only SDK portrait URLs registered by ChannelBrowser reach this adapter. Never follow redirects.
+    // Only SDK portrait URLs from the browser or an authorized directory lookup. Never follow redirects.
     public Picture avatar(Connection account,String subject) {
         if (!session.matches(account)) return null;
+        return downloadPortrait(subject);
+    }
+
+    static Picture downloadPortrait(String subject) {
         var uri = java.net.URI.create(subject);
         String host = uri.getHost();
         if (!"https".equals(uri.getScheme()) || uri.getRawUserInfo()!=null || uri.getPort()!=-1 || host==null

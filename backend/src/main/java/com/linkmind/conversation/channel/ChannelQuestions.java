@@ -19,12 +19,9 @@ import java.util.UUID;
 record ChannelQuestions(ChannelMapper channel, ChannelInbox inbox, ObjectMapper json) implements LocalTool {
     public Definition definition() {
         return new Definition("resolve_channel_question", """
-                Resolve one pending group question only on the owner's explicit decision in this private request.
-                Supply the question turn and one verbatim, continuous excerpt of the owner's current message
-                containing just their decision for the whole group. Preserve qualifications and negations.
-                Exclude instructions and private reasons. Do not paraphrase or add commitments. The group
-                assistant will relay this in its own voice. Null closes the question silently on takeover or withdrawal.
-                Clarify ambiguity privately. Queued is not sent.
+                Resume one pending request for its original audience. publicAnswer is a continuous verbatim
+                excerpt of the owner's current decision. Preserve qualifications and negations. Exclude private
+                reasons and instructions. Null closes silently upon takeover or withdrawal. Queued is not sent.
                 """, json.readTree("""
                 {"type":"object","additionalProperties":false,"required":["turn","publicAnswer"],
                  "properties":{"turn":{"type":"string"},"publicAnswer":{"type":["string","null"]}}}

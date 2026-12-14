@@ -21,7 +21,9 @@ public interface ActivityMapper {
               WHERE r.conversation_id=activity.thread_id), application) AS label, thread_id, thread_title, thread_kind, coalesce(origin.turn_id,activity.turn) AS turn, text, decision, decision_text,
                    send_state, CASE WHEN decision='PRIVATE' THEN
                        (SELECT t.state FROM channel_event i JOIN conversation_turn t ON t.id=i.private_turn_id
-                        WHERE i.id=activity.id) ELSE coalesce(execution.state,turn_state) END, received_at, work_id, work_title, reply_allowed,
+                        WHERE i.id=activity.id) ELSE coalesce(execution.state,turn_state) END, received_at, work_id, work_title,
+                   CASE WHEN decision='ASK' THEN EXISTS(SELECT FROM channel_open_question q WHERE q.id=activity.id)
+                     ELSE reply_allowed END AS reply_allowed,
                    execution.reason, (SELECT count(*) FROM conversation_model_call mc
                         WHERE mc.turn_id=execution.execution_id AND mc.retry_of IS NOT NULL) AS retries,
                    voice.verified, voice.total
@@ -56,7 +58,8 @@ public interface ActivityMapper {
             <if test="app != null">AND application=#{app}</if>
             <if test="thread != null">AND thread_id=#{thread}</if>
             <if test="work != null">AND (work_id=#{work} OR id IN (SELECT event_id FROM channel_delivery WHERE work_id=#{work}))</if>
-            <if test="pending">AND decision IN ('ASK','NOTICE') AND reply_allowed</if>
+            <if test="pending">AND ((decision='NOTICE' AND reply_allowed)
+                OR (decision='ASK' AND EXISTS(SELECT FROM channel_open_question q WHERE q.id=activity.id)))</if>
             <if test="before != null">AND (received_at, id) &lt; (#{before}, #{beforeId})</if>
             ORDER BY received_at DESC, id DESC LIMIT #{limit}
             </script>

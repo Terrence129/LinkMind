@@ -149,6 +149,22 @@ public class DreamingJobs {
         return mapper.claim(owners, UUID.randomUUID());
     }
 
+    void reserveNeighbors(Job job) {
+        mapper.reserveNeighbors(job.owner(),job.turn(),job.claim());
+    }
+
+    List<Map<String,Object>> observations(Job job) {
+        return mapper.observations(job.owner(),job.turn(),job.claim());
+    }
+
+    void settleNeighbors(Job job, boolean finished) {
+        mapper.settleNeighbors(job.turn(),job.claim(),finished);
+    }
+
+    List<Map<String,Object>> affected(Job job) {
+        return job.importing() ? List.of() : mapper.affected(job.owner(),job.turn());
+    }
+
     // Include intervening corrections even when their wording has no lexical overlap with this older input.
     List<Map<String, Object>> laterRevisions(Job job) {
         var rows = mapper.laterRevisions(job.owner(), job.turn());
@@ -186,11 +202,14 @@ public class DreamingJobs {
         return mapper.lockClaim(job.turn(), job.claim()) != null;
     }
 
-    void advance(Job job, UUID key, int source, int offset, boolean finished, boolean limited, int proposals, String usage) {
-        mapper.advance(job.turn(), job.claim(), key, source, offset, finished, limited, proposals, usage);
+    void advance(Job job, UUID key, int source, int offset, boolean finished, boolean limited, int proposals, String usage, boolean revised) {
+        boolean reflect=finished && !job.observed() && !job.reflecting() && (revised || job.nextSource()>0 || job.nextOffset()>0)
+                && !affected(job).isEmpty();
+        mapper.advance(job.turn(), job.claim(), key, reflect ? 0 : source, reflect ? 0 : offset, finished && !reflect, limited, proposals, usage,reflect);
     }
 
     void retry(Job job, String reason) {
+        if (job.observed()) settleNeighbors(job,false);
         mapper.retry(job.turn(), job.claim(), reason);
     }
 
@@ -229,7 +248,7 @@ public class DreamingJobs {
     }
 
     public record Job(UUID turn, UUID claim, String owner, UUID conversation, String provider, String model,
-                      String configuration, boolean observed, UUID reviewKey, int nextSource, int nextOffset,String lastFailure,UUID importSource,long queueMillis) {
+                      String configuration, boolean observed, UUID reviewKey, int nextSource, int nextOffset,String lastFailure,UUID importSource,long queueMillis,boolean reflecting) {
         boolean importing() { return importSource != null; }
     }
 }

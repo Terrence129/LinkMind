@@ -47,6 +47,10 @@ final class WechatClient {
         return image("/" + segment(account) + "/media/" + segment(asset) + "/content", 8 * 1024 * 1024);
     }
 
+    com.linkmind.channel.ChannelEndpoint.Picture photo(String account, String post, int index) {
+        return image("/"+segment(account)+"/moments/"+segment(post)+"/media/"+index+"/content",8*1024*1024);
+    }
+
     private com.linkmind.channel.ChannelEndpoint.Picture image(String path, int limit) {
         var request = open(path, "image/*");
         try (var stream = response(request)) {

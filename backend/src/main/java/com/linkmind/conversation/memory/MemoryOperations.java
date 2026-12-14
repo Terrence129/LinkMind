@@ -76,9 +76,8 @@ public class MemoryOperations {
     public void contribute(Turn work, Step step, List<Input> base) {
         if (canWrite(step)) {
             base.add(new Input("system", """
-                    Answer directly when context suffices. Recall missing facts as needed. Clarify material uncertainties.
-                    Write memory in chat only at the user's request. Report the receipt. Background learning handles observations.
-                    Preserve the speaker's language, subject, effective dates, scope and uncertainty.
+                    Recall only missing context. Clarify consequential uncertainty.
+                    Change memory here only on request. Preserve speaker, language, scope, dates and uncertainty.
                     """));
             String selectedReader = drafts.selectedReader(work, step);
             if (!selectedReader.isEmpty()) base.add(new Input("system", selectedReader));
@@ -251,13 +250,13 @@ public class MemoryOperations {
         }
         if (MemoryTools.invalidStatement(row.tool(), arguments)) {
             var failure = json.createObjectNode().put("status", "INVALID").put("instruction",
-                    "Submit a single valid JSON object with statement and quote at the top level, without an arguments wrapper. "
-                    + "Use a JSON string for each date, or null when unspecified.");
+                    "Supply statement and quote directly in the JSON object.");
             return journal.settle(row, new Outcome("FAILED", "INVALID", failure));
         }
         long before = memory.version(work.owner());
         var args=memoryArguments(work,step,row,arguments);
-        if(args==null) return journal.settle(row,new Outcome("SKIPPED","MEMORY_SOURCE_REQUIRED",null));
+        if (args==null) return journal.settle(row,new Outcome("SKIPPED","MEMORY_SOURCE_REQUIRED",null));
+        if (!args.isObject()) return journal.settle(row,new Outcome("FAILED","INVALID",null));
         if (Set.of("memory_import","memory_import_status","memory_import_stop").contains(row.tool())) {
             JsonNode result;
             try {
@@ -278,7 +277,7 @@ public class MemoryOperations {
             if ("memory_import".equals(row.tool()) && ok) {
                 result=json.createObjectNode().put("status",status).put("importId",result.path("importId").asString());
             }
-            dependencies.markTool(row.operationId(),before);
+            dependencies.markTool(row.operationId(),before,null);
             return journal.settle(row,new Outcome(ok ? "SUCCEEDED" : "FAILED",ok ? null : status,result));
         }
         java.util.function.BooleanSupplier mayRetry = () -> guard.toolDenial(work, step, row, budgetStop.get(), !MemoryTools.READS.contains(row.tool()), materialCurrent) == null;
@@ -293,22 +292,19 @@ public class MemoryOperations {
         }
         String status = receipt.path("status").asString("FAILED");
         boolean success = "SUCCEEDED".equals(status);
-        if (success && Set.of("memory_save","memory_revise").contains(row.tool())
-                && !args.path("quote").asString("").contains(args.path("statement").asString(""))) {
-            dependencies.recordRevisionOrigins(work.owner(),UUID.fromString(receipt.path("itemId").asString()),
-                    receipt.path("revision").asInt(),json.writeValueAsString(
-                            java.util.stream.Stream.concat(step.inputs().messages().stream(),
-                                    java.util.stream.Stream.of(step.assistant().id())).toList()),
-                    json.writeValueAsString(step.operations()));
+        if (success && Set.of("memory_save","memory_revise").contains(row.tool())) {
+            var item = UUID.fromString(receipt.path("itemId").asString());
+            int revision = receipt.path("revision").asInt();
+            if (!args.path("quote").asString("").contains(args.path("statement").asString("")))
+                dependencies.recordRevisionOrigins(work.owner(),item,revision,json.writeValueAsString(
+                        java.util.stream.Stream.concat(step.inputs().messages().stream(),
+                                java.util.stream.Stream.of(step.assistant().id())).toList()),
+                        json.writeValueAsString(step.operations()));
+            dreaming.enqueueOrganization(work.owner(),work.turnId(),item,revision);
         }
-        if (success && Set.of("memory_save","memory_revise").contains(row.tool()))
-            dreaming.enqueueOrganization(work.owner(),work.turnId(),UUID.fromString(receipt.path("itemId").asString()),
-                    receipt.path("revision").asInt());
         long version = MemoryTools.READS.contains(row.tool()) ? before : memory.version(work.owner());
-        dependencies.markTool(row.operationId(), version);
-        if (success && MemoryTools.READS.contains(row.tool()) && (args.path("targetPeriod").hasNonNull("from") || args.path("targetPeriod").hasNonNull("until"))) {
-            dependencies.recordPeriod(row.operationId(), memory.normalizedPeriod(args.get("targetPeriod")));
-        }
+        var window = receipt.path("revisionWindow");
+        dependencies.markTool(row.operationId(), version, "requested".equals(window.path("basis").asString("")) ? window.toString() : null);
         return journal.settle(row, new Outcome(success ? "SUCCEEDED" : "FAILED", success ? null : status, receipt));
     }
 
@@ -336,7 +332,7 @@ public class MemoryOperations {
         if (denial != null || works.entry(work.conversationId()).equals("WORKER")) return row.state().equals("PROPOSED")
                 ? journal.settle(row,new Outcome("SKIPPED",denial == null ? "WORK_ACCESS_CHANGED" : denial,null)) : redacted(row,"MATERIAL_UNAVAILABLE");
         if (!row.state().equals("PROPOSED")) return redacted(row,"ALREADY_PROCESSED");
-        dependencies.markTool(row.operationId(), memory.version(work.owner()));
+        dependencies.markTool(row.operationId(), memory.version(work.owner()), null);
         return journal.progress(mapper.dispatchTool(row.operationId()).orElseThrow());
     }
 

@@ -9,13 +9,13 @@ import java.time.OffsetDateTime;
 import java.util.Set;
 
 record DouyinMessage(String thread, String kind, String title, String id, String sender, String text,
-                     OffsetDateTime occurredAt, ChannelMapper.Trigger trigger, ChannelEndpoint.Share share)
+                     OffsetDateTime occurredAt, ChannelMapper.Trigger trigger, ChannelEndpoint.Share share, String senderName,
+                     String referenceServerId, String quote, boolean mentionsOthers)
         implements ChannelInbox.Incoming {
     public boolean verifiedSender() { return true; }
-    public String quote() { return null; }
     public String serverId() { return id; }
 
-    static DouyinMessage read(JsonNode event, ChannelMapper.Connection connection) {
+    static DouyinMessage read(JsonNode event, ChannelMapper.Connection connection, ChannelMapper mapper) {
         String thread=event.path("thread").asString("");
         String sender=event.path("sender").asString("");
         String id=event.path("id").asString("");
@@ -31,7 +31,24 @@ record DouyinMessage(String thread, String kind, String title, String id, String
         if (event.has("share") && share==null) return null;
         var trigger="direct".equals(kind) ? ChannelMapper.Trigger.DIRECT :
                 share==null && event.path("mentioned").asBoolean(false) ? ChannelMapper.Trigger.MENTION : ChannelMapper.Trigger.OBSERVE;
-        return new DouyinMessage(thread,kind,title,id,sender,text,OffsetDateTime.parse(event.path("createdAt").asString()),trigger,share);
+        String reference=null,quote=null;
+        boolean others=event.path("mentionsOthers").asBoolean(false);
+        if ("group".equals(kind) && share==null) {
+            if (event.has("reference")) {
+                String server=event.path("reference").asString("");
+                if (server.matches("[1-9][0-9]{0,39}"))
+                    quote=mapper.groupSpeech(connection.ownerId(),connection.id(),thread,server).orElse(null);
+                if (quote!=null) {
+                    reference=server;
+                    if (trigger!=ChannelMapper.Trigger.MENTION) trigger=ChannelMapper.Trigger.QUOTE;
+                }
+            } else if (!others && trigger==ChannelMapper.Trigger.OBSERVE) {
+                reference=mapper.continuation(connection.ownerId(),connection.id(),thread,null).orElse(null);
+                if (reference!=null) trigger=ChannelMapper.Trigger.FOLLOW_UP;
+            }
+        }
+        return new DouyinMessage(thread,kind,title,id,sender,text,OffsetDateTime.parse(event.path("createdAt").asString()),trigger,share,
+                event.path("displayName").asString(""),reference,quote,others);
     }
 
     static ChannelEndpoint.Share share(JsonNode event) {

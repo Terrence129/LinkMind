@@ -247,6 +247,8 @@ public class ModelClient {
             Thread.currentThread().interrupt();
             abort(request, "CANCELLED_BY_USER");
             return Result.failure(request.reason.get(), stream.usage());
+        } catch (IntegrationTrace.Limit limit) {
+            return Result.failure("INTEGRATION_REQUEST_LIMIT",stream.usage());
         } catch (IOException | ExecutionException | CancellationException failure) {
             String reason = request.reason.get();
             if (reason == null) {

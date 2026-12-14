@@ -7,16 +7,22 @@ import tools.jackson.databind.JsonNode;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.Optional;
+import java.util.Map;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 record WechatMessage(String thread, String kind, String title, String id, String sender,
                      String text, String quote, OffsetDateTime occurredAt, Trigger trigger, String serverId,
-                     boolean verifiedSender, String referenceServerId, boolean mentionsOthers, boolean spoken) implements ChannelInbox.Incoming {
+                     boolean verifiedSender, String referenceServerId, boolean mentionsOthers, boolean spoken,
+                     String senderName,Map<String,String> mentionedMembers) implements ChannelInbox.Incoming {
     static boolean liveIncoming(JsonNode event) {
+        return incoming(event,"live");
+    }
+
+    static boolean incoming(JsonNode event,String origin) {
         var data = event.path("data");
         return "message.committed".equals(field(event, "kind"))
-                && "incoming".equals(field(data, "direction")) && "live".equals(field(data, "origin"));
+                && "incoming".equals(field(data, "direction")) && origin.equals(field(data, "origin"));
     }
 
     static WechatMessage eligible(String ownUsername, String threadId, String messageId,
@@ -71,7 +77,7 @@ record WechatMessage(String thread, String kind, String title, String id, String
         String title = field(thread, "displayName");
         if (!valid(title, 160)) title = "group".equals(kind) ? "微信群聊" : "微信好友";
         return new WechatMessage(threadId, kind, title, messageId, sender, body, visibleQuote, occurredAt(message),
-                trigger, field(message,"serverId"), false, reference, others, type==34);
+                trigger, field(message,"serverId"), false, reference, others, type==34,WechatArchive.name(message,"senderName"),Map.of());
     }
 
     private static String quoteText(JsonNode quote) {
@@ -91,18 +97,36 @@ record WechatMessage(String thread, String kind, String title, String id, String
         return valid(server,512) && sentHere.test(server) ? server : null;
     }
 
-    WechatMessage withVerifiedSender() {
+    WechatMessage withVerifiedSender() { return withVerifiedSender(senderName); }
+
+    WechatMessage withVerifiedSender(String name) {
         return new WechatMessage(thread,kind,title,id,sender,text,quote,occurredAt,trigger,serverId,true,
-                referenceServerId,mentionsOthers,spoken);
+                referenceServerId,mentionsOthers,spoken,name,mentionedMembers);
+    }
+
+    // The native mention list supplies identity. A typed @, a private remark
+    // or an unresolvable group nickname alone cannot introduce an account.
+    WechatMessage withRoster(Map<String,String> names,JsonNode mentions,String own,String paired) {
+        var members=new java.util.HashMap<String,String>();
+        if (text!=null && "known".equals(field(mentions,"state"))) {
+            for (var member:mentions.path("userIds")) {
+                String id=member.asString("");
+                String name=names.get(id);
+                if (name!=null && id.length()<=256 && !id.equals(sender) && !id.equals(own) && !id.equals(paired)
+                        && text.contains("@"+name)) members.put(id,name);
+            }
+        }
+        return new WechatMessage(thread,kind,title,id,sender,text,quote,occurredAt,trigger,serverId,verifiedSender,
+                referenceServerId,mentionsOthers,spoken,names.getOrDefault(sender,senderName),Map.copyOf(members));
     }
 
     WechatMessage transcript(String value) {
         if (!spoken || !valid(value,20000)) throw new IllegalArgumentException();
         return new WechatMessage(thread,kind,title,id,sender,value,quote,occurredAt,trigger,serverId,
-                verifiedSender,referenceServerId,mentionsOthers,true);
+                verifiedSender,referenceServerId,mentionsOthers,true,senderName,mentionedMembers);
     }
 
-    private static OffsetDateTime occurredAt(JsonNode message) {
+    static OffsetDateTime occurredAt(JsonNode message) {
         try {
             return OffsetDateTime.parse(field(message, "createdAt"));
         } catch (DateTimeParseException unavailable) {

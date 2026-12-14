@@ -20,11 +20,13 @@ interface CollaborationSourcesMapper {
     boolean hasOriginal(UUID feed, UUID origin, String body);
 
     Optional<UUID> insertEvent(UUID newSource, UUID feed, String message, UUID actor, OffsetDateTime at,
-                               String body, UUID origin);
+                               String body, UUID origin, String channelInput);
 
     List<UUID> findEvent(UUID feed, String message, UUID actor, OffsetDateTime at, String body, UUID origin);
 
     int enqueueObserved(UUID newSource, String owner);
+
+    List<IdentityController.Actor> actors(String owner,String query,UUID after);
 
     List<UUID> findPeople(String owner, UUID a, UUID b);
 

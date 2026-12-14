@@ -162,13 +162,13 @@ interface MemoryMapper {
     List<String> grants(String owner, UUID item, UUID audience, UUID after);
 
     @Insert("""
-        INSERT INTO memory_social_context_dependency(item_id,revision,context_item,context_revision)
-        SELECT #{item},#{revision},i.id,r.revision
+        INSERT INTO memory_social_context_dependency(item_id,revision,context_item,context_revision,premise)
+        SELECT #{item},#{revision},i.id,r.revision,true
         FROM jsonb_to_recordset(CAST(#{context} AS jsonb)) AS ref("itemId" uuid,revision integer)
         JOIN memory_item i ON i.id=ref."itemId" AND i.owner_id=#{owner}
         JOIN memory_revision r ON r.item_id=i.id AND r.revision=ref.revision
-        WHERE (i.id,r.revision)<>(#{item},#{revision})
-        ON CONFLICT DO NOTHING
+        WHERE i.id<>#{item}
+        ON CONFLICT (item_id,revision,context_item,context_revision) DO UPDATE SET premise=true
         """)
     void recordRevisionOrigins(String owner,UUID item,int revision,String context);
 
@@ -183,12 +183,12 @@ interface MemoryMapper {
 
     @Insert("""
         INSERT INTO memory_context_passage(item_id,revision,source_id,source_version,quote,quote_hash,cited)
-        SELECT #{item},#{revision},ref."sourceId",ref."sourceVersion",ref.quote,sha256(convert_to(ref.quote,'UTF8')),#{cited}
+        SELECT #{item},#{revision},ref."sourceId",ref."sourceVersion",ref.quote,sha256(convert_to(ref.quote,'UTF8')),true
         FROM jsonb_to_recordset(CAST(#{passages} AS jsonb)) AS ref("sourceId" uuid,"sourceVersion" text,quote text)
         ON CONFLICT(item_id,revision,source_id,source_version,quote_hash) DO UPDATE
-            SET cited=memory_context_passage.cited OR excluded.cited
+            SET cited=true
         """)
-    void recordReviewPassages(UUID item,int revision,String passages,boolean cited);
+    void recordReviewPassages(UUID item,int revision,String passages);
 
     @Select("SELECT matter_id FROM memory_social_context WHERE owner_id=#{owner} AND source_id=#{source}")
     UUID sourceMatter(String owner,UUID source);

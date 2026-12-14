@@ -13,6 +13,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
+import java.math.BigDecimal;
 import java.util.Set;
 import java.util.UUID;
 
@@ -50,6 +51,29 @@ class ChannelConcurrencyDatabaseTest {
     @AfterAll void close() {
         context.close();
         if (db!=null) db.execute("DROP SCHEMA "+schema+" CASCADE");
+    }
+
+    @Test void aSecondPollerCannotSpendAnExplorationReservationTwice() {
+        var visits=context.getBean(ExplorationMapper.class);
+        String owner="observer-"+UUID.randomUUID();
+        var p=new ExplorationMapper.Preference(0,"IDLE",false,1,BigDecimal.ONE);
+        assertEquals(1,visits.save(owner,p));
+        assertEquals(0,visits.save(owner,p));
+        var id=UUID.randomUUID();
+        var target=new ExplorationMapper.Target(UUID.randomUUID(),UUID.randomUUID(),1,"wechat","peer","name",
+                null,null,false,null,null,null);
+        transaction.executeWithoutResult(first->{
+            var current=visits.claim(owner).orElseThrow();
+            transaction.executeWithoutResult(second->assertTrue(visits.claim(owner).isEmpty()));
+            visits.reserve(id,owner,target,current,BigDecimal.ONE);
+            visits.defer(owner,current.revision(),"RESERVED",180);
+        });
+        assertTrue(visits.claim(owner).isEmpty());
+        assertEquals(1,visits.usage(owner).attempts());
+        assertEquals(0,visits.usage(owner).used().compareTo(BigDecimal.ONE));
+        assertEquals(1,visits.finish(id,null,"UNKNOWN_COST",0));
+        assertEquals(0,visits.finish(id,BigDecimal.ZERO,"CANCELLED",0));
+        assertEquals(0,visits.usage(owner).used().compareTo(BigDecimal.ONE));
     }
 
     @Test void admissionIsSharedAndFavorsTheOwnerWithFewerLiveTurns() {
@@ -143,7 +167,7 @@ class ChannelConcurrencyDatabaseTest {
                 assertEquals(1,channel.advance(c,1));
             }
             var wxThread=channel.threads("one",wx.id()).getFirst().conversationId();
-            assertEquals(0,channel.accessChange("one",dy.id(),new ChannelMapper.Access(wxThread,true,false,false,false)));
+            assertEquals(0,channel.accessChange("one",dy.id(),new ChannelMapper.Access(wxThread,true,false,false,false,false,false)));
             assertEquals(1,channel.disable(dy));
             channel.cancelPending(dy.id(),null);
             assertTrue(channel.queued(dy).isEmpty());

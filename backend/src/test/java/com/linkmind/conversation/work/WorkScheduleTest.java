@@ -103,7 +103,7 @@ class WorkScheduleTest {
     @Test void ordinaryChatsNeedNoHistoryQueryAndScheduleSummariesUseTheLoadedRecord() {
         var json = new ObjectMapper();
         // Missing collaborators make any extra database lookup fail.
-        var context = new WorkContext(null, null, json, null);
+        var context = new WorkContext(null, null, null, json, null);
         for (String entry : List.of("CHAT", "EXTERNAL")) {
             var scope = new AgentTool.Scope(null,entry,1,false,true,false);
             assertEquals("",context.instructions(scope,Optional.empty()));

@@ -15,8 +15,10 @@ import static org.springframework.http.HttpStatus.*;
 public class CollaborationSources {
     private final CollaborationSourcesMapper mapper;
     private final MemoryService memory;
+    private final CollaborationRoles roles;
 
-    public CollaborationSources(CollaborationSourcesMapper mapper, MemoryService memory) {
+    public CollaborationSources(CollaborationSourcesMapper mapper, MemoryService memory, CollaborationRoles roles) {
+        this.roles = roles;
         this.mapper = mapper;
         this.memory = memory;
     }
@@ -45,6 +47,27 @@ public class CollaborationSources {
     /** The adapter calls this after verifying the origin and speaker; a model cannot create a channel observation. */
     @Transactional
     public Receipt observe(String owner, UUID feed, Event ev) {
+        return observe(owner,feed,ev,null);
+    }
+
+    @Transactional
+    public Receipt observe(String owner, UUID feed, Event ev, String channelInput) {
+        return record(owner,feed,ev,channelInput,true);
+    }
+
+    /** A background read has already spent its reserved budget. Keep the source searchable without a second paid job. */
+    @Transactional
+    public Receipt snapshot(String owner, UUID feed, Event ev, String channelInput) {
+        return record(owner,feed,ev,channelInput,false);
+    }
+
+    @Transactional
+    public void signature(String owner, UUID source, String signature, String account) {
+        memory.lockVersion(owner);
+        if (roles.claim(owner,source,signature,account)) mapper.bumpOwnerVersion(owner);
+    }
+
+    private Receipt record(String owner,UUID feed,Event ev,String channelInput,boolean dream) {
         memory.lockVersion(owner);
         String speaker = required(ev.speaker(), 256);
         String name = required(ev.name(), 256);
@@ -54,14 +77,16 @@ public class CollaborationSources {
         UUID actor = mapper.upsertActor(UUID.randomUUID(), owner, feed, speaker, name).orElseThrow(this::unavailable);
         UUID newSource = UUID.randomUUID();
         if (ev.original()!=null && !mapper.hasOriginal(feed, ev.original(), body)) throw unavailable();
-        var saved = mapper.insertEvent(newSource, feed, message, actor, ev.occurredAt(), body, ev.original());
+        var saved = mapper.insertEvent(newSource, feed, message, actor, ev.occurredAt(), body, ev.original(),channelInput);
         if (saved.isEmpty()) {
             var previous = mapper.findEvent(feed, message, actor, ev.occurredAt(), body, ev.original());
             if (previous.isEmpty()) throw new ResponseStatusException(CONFLICT,"同一条渠道消息的内容发生变化");
             return new Receipt(previous.getFirst(), actor);
         }
-        if (ev.original()==null) mapper.enqueueObserved(newSource, owner);
-        mapper.bumpOwnerVersion(owner);
+        if (dream && ev.original()==null) mapper.enqueueObserved(newSource, owner);
+        // Appending a channel event does not edit existing memories. A busy
+        // room must not force unrelated, in-flight reviews to start over.
+        if (!dream || channelInput==null) mapper.bumpOwnerVersion(owner);
         return new Receipt(saved.get(), actor);
     }
 
@@ -98,10 +123,18 @@ public class CollaborationSources {
     @Transactional
     public void revoke(String owner, UUID feed) {
         memory.lockVersion(owner);
-        if (mapper.revokeFeed(owner, feed)>0) {
-            mapper.recheckWithdrawnContext(owner);
-            mapper.bumpOwnerVersion(owner);
-        }
+        if (mapper.revokeFeed(owner, feed)>0) changed(owner);
+    }
+
+    @Transactional
+    public void accessChanged(String owner) {
+        memory.lockVersion(owner);
+        changed(owner);
+    }
+
+    private void changed(String owner) {
+        mapper.recheckWithdrawnContext(owner);
+        mapper.bumpOwnerVersion(owner);
     }
 
     private String required(String value, int limit) {

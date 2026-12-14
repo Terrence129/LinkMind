@@ -89,9 +89,11 @@ record WechatActions(AccountAccess access, ConversationSchema schema, ChannelMap
 
     @GetMapping("/attachment")
     org.springframework.http.ResponseEntity<byte[]> attachment(HttpServletRequest request,@PathVariable UUID source,
-            @RequestParam String message,@RequestParam String revision) {
+            @RequestParam String message,@RequestParam String revision,
+            @RequestParam(defaultValue="false") boolean preview) {
         var c=account(request);
         var target=thread(c.ownerId(),source);
+        if (!c.id().equals(target.connectionId())) throw ChannelInbox.missing();
         try {
             archive.verify(c);
             String id=c.accountId();
@@ -103,12 +105,18 @@ record WechatActions(AccountAccess access, ConversationSchema schema, ChannelMap
                 if (!id.equals(field(asset,"accountId")) || !message.equals(field(asset,"messageId"))
                         || !kind.equals(field(asset,"kind")) || !"available".equals(field(asset,"state"))
                         || !WechatMessage.valid(field(asset,"id"),8192)) continue;
+                String mime=field(asset,"contentType");
+                if (preview && (!"image".equals(kind) || !java.util.Set.of("image/png","image/jpeg","image/gif","image/webp").contains(mime)))
+                    continue;
                 byte[] bytes=client.attachment(id,asset);
                 archive.verify(c);
-                if (!revision.equals(WechatArchive.fingerprint(archive.original(id,target.threadId(),message)))) break;
+                if (!revision.equals(WechatArchive.fingerprint(archive.original(id,target.threadId(),message)))
+                        || !target.connectionId().equals(thread(c.ownerId(),source).connectionId())) break;
                 // Never serve a sender-controlled name or active content on the application origin.
-                return org.springframework.http.ResponseEntity.ok().header("Cache-Control","private, no-store")
-                        .header("X-Content-Type-Options","nosniff").header("Content-Type","application/octet-stream")
+                var response=org.springframework.http.ResponseEntity.ok().header("Cache-Control","private, no-store")
+                        .header("X-Content-Type-Options","nosniff");
+                if (preview) return response.header("Content-Type",mime).header("Content-Security-Policy","default-src 'none'; sandbox").body(bytes);
+                return response.header("Content-Type","application/octet-stream")
                         .header("Content-Disposition","attachment; filename=wechat-attachment.bin").body(bytes);
             }
         } catch (IllegalArgumentException | WechatClient.Unavailable invalid) { throw ChannelInbox.missing(); }

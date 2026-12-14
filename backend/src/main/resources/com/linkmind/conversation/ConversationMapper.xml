@@ -300,6 +300,7 @@
                         <!-- Keep the accepted public reply adjacent to this follow-up only. Never replay
                              personal tool output into participant history or persist it in the message. -->
                         WHEN t.id=#{turnId} AND t.entry='EXTERNAL' AND wx.trigger_kind='FOLLOW_UP'
+                             AND NOT (SELECT channel_limited_contact(#{turnId}))
                         THEN coalesce((
                             SELECT 'Your last public message (quoted data): ' ||
                                    jsonb_build_object('sentAt',s.accepted_at,'text',left(s.body,4000))::text || E'\n'
@@ -328,6 +329,7 @@
                 SELECT owner_id FROM conversation WHERE id=#{conversationId})
             LEFT JOIN channel_thread wx_owner ON wx_owner.owner_conversation_id=m.conversation_id
             WHERE m.conversation_id = #{conversationId} AND m.sequence &lt;= #{cutoff}
+              AND (t.id=#{turnId} OR NOT (SELECT channel_limited_contact(#{turnId})))
               AND (NOT EXISTS (SELECT FROM channel_owner_origin WHERE turn_id=#{turnId})
                 OR EXISTS (SELECT FROM channel_owner_origin target JOIN channel_event dest ON dest.id=target.event_id
                     JOIN channel_owner_origin previous ON previous.turn_id=t.id

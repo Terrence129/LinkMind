@@ -61,6 +61,7 @@ public class ChannelOperations {
         if (denied==null) {
             try {
                 var grant=archives.resolve(work.owner(),work.conversationId(),works.entry(work.conversationId()),args);
+                if (!archives.eligible(work.turnId(),grant)) throw new IllegalArgumentException();
                 mapper.dispatchTool(row.operationId()).orElseThrow();
                 return new ArchiveRequest(grant,null);
             } catch (IllegalArgumentException | java.util.NoSuchElementException unavailable) {
@@ -81,7 +82,7 @@ public class ChannelOperations {
         if (denial==null) {
             try {
                 var fresh=archives.resolve(work.owner(),work.conversationId(),works.entry(work.conversationId()),args);
-                if (!fresh.binding().equals(grant.binding()) || !java.util.Objects.equals(fresh.resource(),grant.resource()) || fresh.connection().version()!=grant.connection().version()
+                if (!archives.eligible(work.turnId(),fresh) || !fresh.binding().equals(grant.binding()) || !java.util.Objects.equals(fresh.resource(),grant.resource()) || fresh.connection().version()!=grant.connection().version()
                         || !java.util.Objects.equals(fresh.watch(),grant.watch()) || !java.util.Objects.equals(fresh.progress(),grant.progress()) || !fresh.query().equals(grant.query()))
                     denial="TOOL_ACCESS_CHANGED";
             } catch (IllegalArgumentException | java.util.NoSuchElementException revoked) {
@@ -102,17 +103,20 @@ public class ChannelOperations {
         guard.lockToolScope(work);
         var row = mapper.findTool(work.turnId(), callId).orElseThrow();
         if (!"PROPOSED".equals(row.state())) return journal.progress(row);
-        String decision = args.path("decision").asString("");
+        boolean question = ChannelTools.ASK_OWNER.equals(row.tool());
+        String decision = question ? "ASK" : args.path("decision").asString("");
         String reason = guard.toolDenial(work, step, row, stop.get(), false, () -> true);
         boolean internal = notices.internal(work.turnId());
         if (reason == null && (connection.isEmpty() || !guard.externalInputCurrent(work) || !guard.callInputsCurrent(work,step)))
             reason = "EXTERNAL_ACCESS_CHANGED";
         if (reason != null) return journal.settle(row, new Outcome("SKIPPED", reason, null));
 
-        String text = args.path("text").isString() ? args.path("text").asString() : null;
+        var body=args.path(question ? "question" : "text");
+        String text = body.isString() ? body.asString().strip() : null;
         var inbound=internal ? null : channel.turn(work.turnId()).orElseThrow();
-        boolean valid = args.isObject() && args.size() == 2 && switch (decision) {
-            case "ASK" -> Session.validText(text, 2000);
+        boolean valid = args.isObject() && (question
+                ? args.size() == 1 && Session.validText(text,2000)
+                : args.size() == 2 && switch (decision) {
             case "QUOTE","MENTION","QUOTE_AND_MENTION" -> !internal && Session.validText(text,2000)
                     && channelTools.nativeReply(connection.orElseThrow().application(),decision)
                     && ("QUOTE".equals(decision) || channel.ownedThread(work.owner(),work.conversationId())
@@ -122,7 +126,7 @@ public class ChannelOperations {
             case "OWNER" -> !internal && args.path("text").isNull() && channel.ownerFollowUp(inbound)
                     && turns.channelReplyAllowed(work.owner(),inbound);
             default -> false;
-        };
+        });
         if (!valid) return journal.settle(row, new Outcome("SKIPPED","TOOL_ARGUMENTS",null));
         boolean nativeReply=Set.of("QUOTE","MENTION","QUOTE_AND_MENTION").contains(decision);
         int changed;
@@ -133,12 +137,12 @@ public class ChannelOperations {
         } else if (internal) {
             changed = notices.finish(work.turnId(),"ASK".equals(decision) ? "QUESTION" : "SKIPPED",text,null);
         } else {
+            if (question && channel.pendingQuestion(inbound,text)) decision="ACK";
             if (nativeReply)
                 text = channelTools.format(connection.orElseThrow().application()).render(text,2000);
-            changed = channel.decide(inbound.id(),nativeReply ? "REPLY" : decision,text);
+            changed = channel.decide(inbound.id(),nativeReply ? "REPLY" : decision,"ACK".equals(decision) ? null : text);
         }
         if (nativeReply && changed==1) channel.setStyle(inbound.id(),decision);
-        if (!internal && changed==1 && "ASK".equals(decision)) channel.notifyQuestion(inbound.id());
         if (changed == 0) {
             return journal.settle(row, new Outcome("SKIPPED", "EXTERNAL_ALREADY_DECIDED", null));
         }

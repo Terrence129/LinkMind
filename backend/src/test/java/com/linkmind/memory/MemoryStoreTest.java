@@ -634,7 +634,8 @@ class MemoryStoreTest {
             var before=legacy.queryForList("SELECT source_id,ordinal,quote FROM memory_search_fragment WHERE owner_id=? ORDER BY source_id,ordinal",owner);
 
             Flyway.configure().dataSource(scoped).defaultSchema(schema).load().migrate();
-            assertEquals(24,legacy.queryForObject("""
+            assertEquals(0,legacy.queryForObject("SELECT count(*) FROM memory_identity_evidence",Integer.class));
+            assertEquals(25,legacy.queryForObject("""
                 SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND left(tablename,7)='memory_'
                 """,Integer.class));
             assertEquals(before,legacy.queryForList("SELECT source_id,ordinal,quote FROM memory_search_fragment WHERE owner_id=? ORDER BY source_id,ordinal",owner));
@@ -873,6 +874,32 @@ class MemoryStoreTest {
         var after=run("get",get);
         assertTrue(after.at("/history/0/quote").asString().contains("opens at four"));
         assertTrue(after.at("/history/0/laterApplicableRevisions").isEmpty());
+    }
+
+    @Test void correctionRetiresIndirectInferencesButKeepsIndependentEvidence() {
+        String fact="The editor selects the venue.", hypothesis="Ask the editor to decide.",
+                derived="Reserve only after the editor chooses.", independent="The editor must sign the form.";
+        var items = new ArrayList<UUID>();
+        for (String text:List.of(fact,hypothesis,derived,independent))
+            items.add(saved(run("save",source(say(text),text).put("statement",text))));
+        var mapper=context.getBean(MemoryMapper.class);
+        for(int n=1;n<=2;n++) mapper.recordRevisionOrigins(owner,items.get(n),1,
+                json.writeValueAsString(List.of(java.util.Map.of("itemId",items.get(n-1),"revision",1))));
+        jdbc.update("INSERT INTO memory_social_context_dependency(item_id,revision,context_item,context_revision) VALUES(?,1,?,1)",
+                items.getLast(),items.getFirst());
+        String count="SELECT count(*) FROM memory_supported_revision WHERE owner_id=? AND current_revision=revision";
+        assertEquals(4,jdbc.queryForObject(count,Integer.class,owner));
+        String correction="The editor signs for compliance only.";
+        saved(run("revise",source(say(correction),correction).put("statement",correction)
+                .put("expectedRevision",1).put("itemId",items.getFirst().toString())));
+        assertEquals(2,jdbc.queryForObject(count,Integer.class,owner));
+        var jobs=context.getBean(com.linkmind.memory.dreaming.DreamingJobsMapper.class);
+        var affected=jobs.affected(owner,turn);
+        assertEquals(java.util.Set.of(hypothesis,derived),affected.stream().map(row->row.get("statement"))
+                .collect(java.util.stream.Collectors.toSet()));
+        assertTrue(jobs.affected(owner+"-other",turn).isEmpty());
+        assertEquals("SUCCEEDED",run("forget",item(items.get(1))).path("status").asString());
+        assertTrue(jobs.affected(owner,turn).isEmpty());
     }
 
     @Test void collaborativeHistoryKeepsAnotherSourceAlongsideALongWitnessReport() {

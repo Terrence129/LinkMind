@@ -1,5 +1,6 @@
 package com.linkmind.conversation.work;
 
+import com.linkmind.channel.ChannelTools;
 import com.linkmind.channel.archive.ArchiveTools;
 import com.linkmind.channel.archive.HistoryWork;
 import com.linkmind.agent.tool.AgentTool.Policy;
@@ -56,7 +57,8 @@ public class WorkTools {
             tool(json, CHECKPOINT, "Save a cumulative private note (≤6000 characters) with IDs, dates, corrections and gaps. Automatically "
                     + "advances this review.", "note"),
             tool(json, SCHEDULE, "Wait once until a future ISO time with UTC offset. Give the reason to resume.", "at", "reason"),
-            tool(json, WAIT, "Ask the owner a question or await an eventKey. Both null skips delivery on a quiet recurring check.", "question", "eventKey"),
+            ChannelTools.QUESTION,
+            tool(json, WAIT, "Await an eventKey. Null skips a quiet recurring check. Set question only when an event must also be buffered while awaiting an owner decision.", "question", "eventKey"),
             tool(json, REPORT, "Send this run's requested reminder or result to the owner. Closes non-recurring work.", "text"),
             tool(json, UPDATE, "Report a material change and its evidence to the owner. Keeps work open.", "text"),
             tool(json, HAND_BACK, "Return the latest out-of-scope human input to the main assistant with a brief reason.", "text"));
@@ -109,6 +111,7 @@ public class WorkTools {
             case READ -> args.size() == 1 && id(args) != null;
             case MANAGE -> args.size() == 4 && versioned(args) && validManagement(args);
             case SCHEDULE -> args.size()==2 && validText(args,"at",64) && validText(args,"reason",1000);
+            case ChannelTools.ASK_OWNER -> args.size()==1 && validText(args,"question",2000);
             case WAIT -> args.size() == 2 && nullableText(args, "question", 2000) && nullableText(args, "eventKey", 120);
             case REPORT, UPDATE, HAND_BACK -> args.size() == 1 && validText(args, "text", 6000);
             default -> false;
@@ -149,7 +152,7 @@ public class WorkTools {
     }
 
     private static Definition tool(ObjectMapper json, String name, String description, String... keys) {
-        return AgentTool.define(name, description, key -> {
+        var definition = AgentTool.define(name, description, key -> {
             var field = json.createObjectNode();
             boolean edit = CHANGE_SCHEDULE.equals(name);
             String type = switch (key) {
@@ -166,6 +169,7 @@ public class WorkTools {
                     : List.of("reply", "queue", "pause", "resume", "interrupt_and_send", "withdraw")));
             return field;
         }, keys);
+        return WAIT.equals(name) ? new Definition(name,description,definition.parameters(),2) : definition;
     }
 
     @Bean

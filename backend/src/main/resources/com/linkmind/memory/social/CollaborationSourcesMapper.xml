@@ -29,8 +29,16 @@
     </select>
 
     <select id="insertEvent" affectData="true" flushCache="true">
-        INSERT INTO memory_social_event(id,feed_id,external_message,actor_id,occurred_at,body,origin_id)
-        VALUES(#{newSource},#{feed},#{message},#{actor,jdbcType=OTHER},#{at},#{body},#{origin,jdbcType=OTHER}) ON CONFLICT DO NOTHING RETURNING id
+        WITH event AS (
+            INSERT INTO memory_social_event(id,feed_id,external_message,actor_id,occurred_at,body,origin_id,channel_input)
+            VALUES(#{newSource},#{feed},#{message},#{actor,jdbcType=OTHER},#{at},#{body},#{origin,jdbcType=OTHER},CAST(#{channelInput} AS jsonb))
+            ON CONFLICT DO NOTHING RETURNING id,feed_id,channel_input
+        ), mentioned AS (
+            INSERT INTO memory_social_actor(id,owner_id,application,account_key,speaker_key,source_name)
+            SELECT gen_random_uuid(),f.owner_id,f.application,f.account_key,m.key,m.value
+            FROM event e JOIN memory_social_feed f ON f.id=e.feed_id
+            CROSS JOIN LATERAL jsonb_each_text(e.channel_input->'mentions') m ON CONFLICT DO NOTHING
+        ) SELECT id FROM event
     </select>
 
     <select id="findEvent">
@@ -42,8 +50,29 @@
         INSERT INTO memory_job(turn_id,owner_id) VALUES(#{newSource},#{owner})
     </insert>
 
+    <sql id="visibleActor">
+        SELECT c.source_name,c.matter_label FROM memory_social_presence c
+        WHERE c.actor_id=a.id AND c.owner_id=#{owner} AND NOT c.owner_speaker AND NOT c.assistant_speaker
+        ORDER BY c.occurred_at DESC,c.source_id LIMIT 1
+    </sql>
+
+    <select id="actors">
+        SELECT a.id,a.application,v.source_name,v.matter_label,a.speaker_key,a.person_name,l.basis,
+               (SELECT p.source_name FROM memory_social_presence p WHERE p.actor_id=l.peer AND p.owner_id=#{owner}
+                AND NOT p.owner_speaker AND NOT p.assistant_speaker ORDER BY p.occurred_at DESC LIMIT 1) AS linked_name
+        FROM memory_social_actor a JOIN LATERAL (<include refid="visibleActor"/>) v ON true
+        LEFT JOIN memory_private_links(#{owner}) l ON l.actor=a.id
+        WHERE a.owner_id=#{owner}
+        <if test="after != null"> AND a.id>#{after}</if>
+        <if test="query != ''">
+          AND strpos(lower(concat_ws(' ',v.source_name,v.matter_label,a.person_name,a.speaker_key,a.application)),lower(#{query}))>0
+        </if>
+        ORDER BY a.id LIMIT 51
+    </select>
+
     <select id="findPeople">
-        SELECT person_id FROM memory_social_actor WHERE owner_id=#{owner} AND id IN (#{a},#{b})
+        SELECT a.person_id FROM memory_social_actor a WHERE a.owner_id=#{owner} AND a.id IN (#{a},#{b})
+          AND EXISTS (<include refid="visibleActor"/>)
     </select>
 
     <select id="hasOtherName">
@@ -56,14 +85,15 @@
     </update>
 
     <update id="unlink">
-        UPDATE memory_social_actor SET person_id=NULL,person_name=NULL,mapping_version=mapping_version+1
-        WHERE owner_id=#{owner} AND id=#{a} AND person_id IS NOT NULL
+        UPDATE memory_social_actor SET person_id=NULL,person_name=NULL,mapping_version=mapping_version+1,dismissed_before=clock_timestamp()
+        WHERE owner_id=#{owner} AND id=#{a} AND (person_id IS NOT NULL OR EXISTS(
+            SELECT FROM memory_private_links(#{owner}) l WHERE l.actor=#{a}))
     </update>
 
     <update id="recheckRoles">
         UPDATE memory_job j SET claim_id=NULL,completed_at=NULL,available_at=now()
         FROM memory_social_event e WHERE j.kind='ANALYZE' AND j.owner_id=#{owner} AND e.id=j.turn_id AND (
-            e.actor_id IN (#{a},#{b}) OR EXISTS (
+            EXISTS (SELECT FROM memory_social_presence s WHERE s.source_id=e.id AND s.actor_id IN (#{a},#{b})) OR EXISTS (
                 SELECT FROM memory_revision b JOIN memory_social_participant p USING(item_id,revision)
                 WHERE b.basis_source_id=e.id AND p.actor_id IN (#{a},#{b})))
     </update>

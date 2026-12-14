@@ -23,8 +23,11 @@ public record ChannelReplies(ChannelMapper mapper, ModelCatalog models, RuntimeS
     }
 
     private void validate(String owner, Replies settings) {
-        var route = resolve(owner, settings);
-        runtime.snapshot(owner, route.choice(), models.settings(route.choice(), route.effort()));
+        snapshot(owner, resolve(owner, settings));
+    }
+
+    ModelCatalog.Settings snapshot(String owner, Route route) {
+        return runtime.snapshot(owner, route.choice(), models.settings(route.choice(), route.effort()));
     }
 
     void save(String owner, Replies settings) {

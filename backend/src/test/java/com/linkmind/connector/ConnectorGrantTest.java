@@ -41,7 +41,7 @@ class ConnectorGrantTest {
     @Test void firstSuccessfulDiscoveryEnablesAllAndOnlyAutomatesReadsOnce() throws Exception {
         var http=new ConnectorHttp("");
         try {
-            var transport=new ConnectorTransport(http,Set.of()) {
+            var transport=new ConnectorTransport(http) {
                 int attempts;
                 @Override public List<Tool> discover(String endpoint,String token,String spec) {
                     if (++attempts==1) throw new AuthRequired();
@@ -73,7 +73,7 @@ class ConnectorGrantTest {
     @Test void onlyExplicitReauthorizationCanRestoreAllTools() throws Exception {
         var http=new ConnectorHttp("");
         try {
-            var transport=new ConnectorTransport(http,Set.of()) {
+            var transport=new ConnectorTransport(http) {
                 @Override public List<Tool> discover(String endpoint,String token,String spec) {
                     var schema=json.createObjectNode().put("type","object");
                     return List.of(new Tool("update","",schema,false),new Tool("list","",schema,true));

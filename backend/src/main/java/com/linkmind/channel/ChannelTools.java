@@ -1,5 +1,6 @@
 package com.linkmind.channel;
 
+import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.model.ModelClient.Definition;
 import org.springframework.stereotype.Component;
 import java.util.List;
@@ -11,6 +12,12 @@ import tools.jackson.databind.ObjectMapper;
 @Component
 public class ChannelTools {
     public static final String DECIDE = "decide_reply";
+    public static final String ASK_OWNER = "ask_owner";
+    public static final Definition QUESTION = AgentTool.define(ASK_OWNER,
+            "Privately ask the owner one necessary question and wait. Describe the decision in context. "
+            + "Resolve routine details within the existing grant. A question never authorizes an action.",
+            key -> tools.jackson.databind.node.JsonNodeFactory.instance.objectNode().put("type","string"),"question");
+
     public record Features(String application,Set<String> outgoing,Set<String> nativeReplies,ChannelText format) {
         public Features {
             outgoing=Set.copyOf(outgoing);
@@ -33,12 +40,8 @@ public class ChannelTools {
     public Definition decision(String application, boolean internal, boolean ownerFollowUp) {
         var options = json.createArrayNode();
         var instructions = new StringBuilder();
-        options.add("ASK").add("IGNORE");
-        instructions.append("""
-                ASK privately forwards a question that needs the owner's decision. The answer can return to this chat.
-                Use it to consult the owner on a participant's behalf. Supply a concise question in text.
-                IGNORE silently ends your participation when the message addresses someone else, people take over or the exchange ends. Pass null text.
-                """);
+        options.add("IGNORE");
+        instructions.append("IGNORE silently ends participation. Pass null text.\n");
         if (!internal) {
             options.add("ACK");
             instructions.append("ACK is only for a reaction or acknowledgement of your reply. Stay silent and remain available. Pass null text.\n");

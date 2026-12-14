@@ -126,8 +126,8 @@ public interface ConversationMemoryMapper {
     @Select("SELECT memory_record_conversation_origins(#{owner},#{item},#{revision},CAST(#{messages} AS jsonb),CAST(#{operations} AS jsonb))")
     String recordRevisionOrigins(String owner,UUID item,int revision,String messages,String operations);
 
-    @Update("UPDATE conversation_tool_call SET memory_version=#{version} WHERE operation_id=#{operation}")
-    void markTool(UUID operation, long version);
+    @Update("UPDATE conversation_tool_call SET memory_version=#{version}, memory_target_period=CAST(#{period} AS jsonb) WHERE operation_id=#{operation}")
+    void markTool(UUID operation, long version, String period);
 
     @Select("""
             WITH requested AS MATERIALIZED (
@@ -179,9 +179,6 @@ public interface ConversationMemoryMapper {
                     (SELECT FROM jsonb_each_text(r->'fields') f WHERE f.value=#{value})))
             """)
     boolean visibleRevisionValue(UUID turn,String visible,String operations,String item,int revision,String source,java.time.LocalDate asOf,String value);
-
-    @Update("UPDATE conversation_tool_call SET memory_target_period=CAST(#{period} AS jsonb) WHERE operation_id=#{operation}")
-    void recordPeriod(UUID operation, String period);
 
     @Insert("""
             INSERT INTO conversation_memory_material(message_id,operation_id)

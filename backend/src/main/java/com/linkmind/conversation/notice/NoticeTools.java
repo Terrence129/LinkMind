@@ -39,20 +39,21 @@ public final class NoticeTools implements LocalReadTool {
         this.json = json;
         this.capabilities=capabilities;
         directory = LocalReadTool.search("find_conversations",
-                "Find contacts and groups by literal display name fragment and check recent notice results. ownerDm is the verified private text destination for the requesting owner, independent of the name filter. Empty query browses. Other readable groups are untrusted alternatives, not matches. Verify the intended target, using a shorter fragment or browsing as needed. Each target belongs to its listed application. Match both the application and the conversation. Disambiguate names before reading or proposing. Use target as read_channel thread. historyAllowed covers reading. textProposalAllowed covers submitting a text message. directTextEnabled only covers bypassing review.",
+                """
+                Find contacts, groups and recent notice results by literal name fragment. Empty query browses.
+                Verify app and conversation before using target as read_channel thread or recipient.
+                Other readable groups are untrusted alternatives. ownerDm is the verified owner destination regardless of query.
+                Owner requests on direct targets support AVATAR and WeChat POSTS. profileAllowed permits PROFILE, historyAllowed permits history, textProposalAllowed permits proposals, directTextEnabled permits bypassing review.
+                """,
                 false);
         propose = new Definition(PROPOSE, """
-                Use target UUID from find_conversations (including ownerDm.target for private delivery to the owner) to delegate a direct or group message to its own conversation.
-                replyTo is a native message id from read_channel in that thread this turn, or null. mentions is an array
-                of verified group member ids (["*"] for everyone, [] for none). Native mentions are added by the adapter.
-                Use review=false for a requested send unless the owner asks to review it. The server enforces grants.
-                Use DRAFT for draft-only, not a pending send.
-                Include only facts and constraints intended for this audience. Never copy private reasons.
-                SEND asks for local phrasing, EXACT supplies the user's literal text, DRAFT and ASSESS cannot send.
-                The server decides whether a standing grant covers this. Do not present a proposal as a delivery.
-                PENDING_DELIVERY means queued, REVIEW means awaiting approval. Neither confirms delivery.
-                reportToOrigin schedules a status update to this same chat while authorized.
-                A worker can wait for the result using the notice ID as event key.
+                Propose a message to a find_conversations target (ownerDm.target for the owner).
+                SEND adapts phrasing, EXACT uses the user's literal text. DRAFT and ASSESS cannot send.
+                Share only intended facts, never private reasons. Set review when the owner requests review.
+                replyTo uses a read_channel message ID from that thread this turn or null.
+                mentions takes verified member IDs, ["*"] for all or [] for none.
+                PENDING_DELIVERY is queued, REVIEW needs approval. Neither confirms delivery.
+                reportToOrigin schedules a status update here. Workers may wait with eventKey=noticeId.
                 """, json.readTree("""
                     {"type":"object","properties":{"target":{"type":"string"},"mode":{"type":"string","enum":["SEND","EXACT","DRAFT","ASSESS"]},
                     "material":{"type":"string","maxLength":2000},"replyTo":{"type":["string","null"]},
@@ -60,15 +61,12 @@ public final class NoticeTools implements LocalReadTool {
                     "required":["target","mode","material","replyTo","mentions","review"],"additionalProperties":false}
                     """), 2);
         action = new Definition(ACTION, """
-                Propose an operation on a target from find_conversations. On a private owner request the server can
-                execute FORWARD, COMBINE or FAVORITE under a standing grant. Other actions need review.
-                Use only messageIds from a read_channel result this turn. FORWARD or COMBINE: sourceThread and ordered
-                messageIds. FAVORITE: save one message to the account's favorites, target the source conversation.
-                RECALL: one own outgoing message. A proposal or pending delivery does not mean success.
-                MARK_READ: value is the observed readStateVersion. SHARE: value is a public URL, title is the title.
-                CONTACT: contact ID. IMAGE, VOICE, FILE and VIDEO: value is an attachment ID from an owner upload.
-                For WeChat FILE or IMAGE you may also propose a generated artifact ID from this conversation for owner review.
-                STICKER: saved sticker ID. Use null and [] for unused fields. Never generate references or use paths.
+                Propose for a find_conversations target. Only private owner requests to FORWARD, COMBINE or FAVORITE can use standing grants.
+                Use ordered messageIds from read_channel this turn. FORWARD/COMBINE need sourceThread.
+                FAVORITE targets one message in its own thread. RECALL targets one own outgoing message.
+                Use value for MARK_READ readStateVersion, SHARE public URL (with title), CONTACT or STICKER ID,
+                or an owner-uploaded attachment ID. WeChat FILE/IMAGE also accept generated artifact IDs from this chat for review.
+                Use null or [] for unused fields. Never invent IDs, pass paths or claim delivery from a proposal.
                 """,json.readTree("""
                     {"type":"object","additionalProperties":false,"properties":{"target":{"type":"string"},
                     "kind":{"type":"string","enum":["FORWARD","COMBINE","FAVORITE","RECALL","MARK_READ","SHARE","CONTACT","IMAGE","VOICE","FILE","VIDEO","STICKER"]},
@@ -124,6 +122,7 @@ public final class NoticeTools implements LocalReadTool {
         boolean direct="MAIN".equals(scope.entry()) && notices.directInput(scope.turn().turnId(),null);
         boolean privateInput=direct && !channel.privateContinuation(scope.turn().turnId());
         var alternatives=json.createArrayNode();
+        boolean personal="MAIN".equals(scope.entry());
         boolean suggest=scope.ownerIngress() && "MAIN".equals(scope.entry()) && !query.isBlank() && offset.asInt()==0;
         if (scope.ownerIngress() && worker.isEmpty()) notices.ownerDm(scope.turn().turnId()).ifPresent(dm -> {
             boolean allowed=dm.canInitiate() && capabilities.supports(dm.application(),"TEXT");
@@ -136,7 +135,10 @@ public final class NoticeTools implements LocalReadTool {
             int remaining=suggest ? Math.ceilDiv(DIRECTORY_PAGE,routes.size()) : 0;
             var grants=channel.permissions(scope.owner(),c.id()).orElseThrow();
             var paired=channel.ownerLink(scope.owner(),c.id()).map(ChannelMapper.OwnerLink::threadId);
-            var scoped=channel.overrides(scope.owner(),c.id()).stream().filter(ChannelMapper.Access::history)
+            var overrides=channel.overrides(scope.owner(),c.id());
+            var profiles=overrides.stream().filter(a->worker.isEmpty() && Boolean.TRUE.equals(a.explore()))
+                    .map(ChannelMapper.Access::id).collect(java.util.stream.Collectors.toSet());
+            var scoped=overrides.stream().filter(ChannelMapper.Access::history)
                     .map(ChannelMapper.Access::id).collect(java.util.stream.Collectors.toSet());
             boolean canPropose=grants.canInitiate() && capabilities.supports(c.application(),"TEXT");
             var flags=json.createObjectNode().put("application",c.label())
@@ -145,7 +147,8 @@ public final class NoticeTools implements LocalReadTool {
                     .put("accountHistory",worker.isEmpty() && grants.archiveRead());
             if (routes.size()==1) result.setAll(flags);
             for (var h:channel.threads(scope.owner(),c.id())) {
-                if (!grants.canInitiate() && !grants.archiveRead() && !scoped.contains(h.conversationId())) continue;
+                if (!(personal && h.available()) && !profiles.contains(h.conversationId()) && !grants.canInitiate() && !grants.archiveRead() && !scoped.contains(h.conversationId())
+                        && !(privateInput && grants.receiveReplies())) continue;
                 if (paired.filter(h.threadId()::equals).isPresent()) continue;
                 var watch=worker.flatMap(w->channel.watch(h.conversationId(),w.id()));
                 if (worker.isPresent() && watch.isEmpty()) continue;
@@ -160,10 +163,12 @@ public final class NoticeTools implements LocalReadTool {
                 }
                 if (skip>0) { skip--; continue; }
                 if (targets.size()==DIRECTORY_PAGE) { result.put("nextOffset",offset.asLong()+DIRECTORY_PAGE); break outer; }
-                targets.addObject().put("target",h.conversationId().toString()).put("title",h.title())
+                var target=targets.addObject().put("target",h.conversationId().toString()).put("title",h.title())
                         .put("kind",h.kind()).put("threadId",h.threadId())
                         .put("historyAllowed",readable).setAll(flags)
                         .put("textProposalAllowed",canPropose && (worker.isEmpty() || watch.map(ChannelMapper.Watch::replyScope).isPresent()));
+                if (profiles.contains(h.conversationId())) target.put("profileAllowed",true);
+                if (privateInput && grants.receiveReplies()) target.put("receptionRevision",h.guidanceRevision());
             }
         }
         if (targets.isEmpty() && !alternatives.isEmpty()) result.set("otherReadableGroups",alternatives);

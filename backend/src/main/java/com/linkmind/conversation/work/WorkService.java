@@ -2,6 +2,7 @@ package com.linkmind.conversation.work;
 
 import com.linkmind.agent.tool.AgentTool.Outcome;
 import com.linkmind.channel.ChannelMapper;
+import com.linkmind.channel.ChannelTools;
 import com.linkmind.channel.archive.ArchiveTools;
 import com.linkmind.channel.archive.HistoryWork;
 import com.linkmind.connector.ConnectorMapper;
@@ -147,7 +148,7 @@ public class WorkService {
                     .filter(item -> item.mainId().equals(work.conversationId()) && guard.validGrant(item))
                     .map(item -> journal.settle(row, new Outcome("SUCCEEDED", null, json.valueToTree(inbox.workView(item, true)))))
                     .orElseGet(() -> journal.settle(row, new Outcome("SKIPPED", "WORK_NOT_VISIBLE", null)));
-            case WorkTools.CHECKPOINT, WorkTools.SCHEDULE, WorkTools.WAIT, WorkTools.REPORT, WorkTools.UPDATE, WorkTools.HAND_BACK ->
+            case WorkTools.CHECKPOINT, WorkTools.SCHEDULE, WorkTools.WAIT, ChannelTools.ASK_OWNER, WorkTools.REPORT, WorkTools.UPDATE, WorkTools.HAND_BACK ->
                     reportWork(work, works.worker(work.conversationId()).orElseThrow(), row, args);
             default -> throw new IllegalStateException("Unexpected work tool");
         };
@@ -271,6 +272,8 @@ public class WorkService {
                 WorkAction command = action.equals("reply") ? WorkAction.STEER : WorkAction.valueOf(action.toUpperCase(java.util.Locale.ROOT));
                 String text = args.path("text").asString();
                 if ((command == WorkAction.PAUSE || command == WorkAction.RESUME) && text.isBlank()) text = null;
+                if (item.question()!=null && text!=null && channel.groupOrigin(main.turnId()).isPresent())
+                    return journal.settle(row,new Outcome("SKIPPED","PRIVATE_ANSWER_REQUIRED",null));
                 controlWorkLocked(main.owner(), item, new WorkCommand(origin, version, command, text, null), false);
             }
         } catch (WorkRejection rejected) {
@@ -315,13 +318,12 @@ public class WorkService {
                     return journal.settle(row,new Outcome("SKIPPED","INVALID_OR_PENDING_WAKE",null));
                 works.transition(item.id(),"WAITING",null,null,worker.turnId());
             }
-            case WorkTools.WAIT -> {
+            case WorkTools.WAIT, ChannelTools.ASK_OWNER -> {
                 if (question == null && eventKey == null && !item.recurring())
                     return journal.settle(row, new Outcome("SKIPPED", "TOOL_ARGUMENTS", null));
                 works.transition(item.id(), "WAITING", question, eventKey, worker.turnId());
                 if (question != null) {
                     works.publish(row.operationId(), item.id(), version, "QUESTION", question);
-                    channel.queueWorkNotice(row.operationId(), worker.turnId());
                 }
             }
             case WorkTools.REPORT, WorkTools.UPDATE -> {

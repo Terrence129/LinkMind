@@ -74,7 +74,7 @@ public record ConnectorController(AccountAccess access, ConnectorMapper db,
             return tx.execute(status->{
                 actions.lockSetup(user,change.requestId());
                 var result=connections.change(user,id,action,change);
-                actions.decide(user,change.requestId(),"use",id,result.connection().version(),null);
+                actions.decide(user,change.requestId(),"use",id,result.connection().version(),null,false,false);
                 return result;
             });
         }
@@ -82,11 +82,11 @@ public record ConnectorController(AccountAccess access, ConnectorMapper db,
         return result==null?Map.of():result;
     }
 
-    record Decision(UUID connectionId,Long version,String confirmationId) {}
+    record Decision(UUID connectionId,Long version,String confirmationId,Boolean followPages,Boolean gmailHistory) {}
 
     @PostMapping("/requests/{id}/{action}")
     Map<String,?> decide(HttpServletRequest req,@PathVariable UUID id,@PathVariable String action,@RequestBody Decision body) {
-        var confirmation=actions.decide(access.requireWorkspace(req),id,action,body.connectionId(),body.version(),body.confirmationId());
+        var confirmation=actions.decide(access.requireWorkspace(req),id,action,body.connectionId(),body.version(),body.confirmationId(),Boolean.TRUE.equals(body.followPages()),Boolean.TRUE.equals(body.gmailHistory()));
         return confirmation==null ? Map.of() : Map.of("confirmation",confirmation);
     }
 

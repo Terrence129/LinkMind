@@ -59,7 +59,7 @@ record WechatDispatch(WechatClient client, ObjectMapper json, com.linkmind.media
         return present(lookup,target,id);
     }
 
-    private static boolean present(JsonNode lookup,String target,String id) {
+    static boolean present(JsonNode lookup,String target,String id) {
         return "present".equals(field(lookup,"state")) && target.equals(field(lookup,"groupId"))
                 && id.equals(field(lookup.path("member"),"id"));
     }

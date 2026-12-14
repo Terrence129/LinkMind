@@ -52,6 +52,19 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
                 || !status.path("authenticated").asBoolean(false)) throw new IllegalArgumentException();
     }
 
+    @Override public ChannelEndpoint.Picture portrait(ChannelMapper.Connection account, Query q) {
+        verify(account);
+        if (q.thread()==null) return avatar(account,account.ownUsername());
+        if (q.author()==null) {
+            contact(account.accountId(),q.thread());
+            return avatar(account,q.thread());
+        }
+        var lookup=client.read(account.accountId(),"/groups/"+segment(q.thread())+"/members/"+segment(q.author()));
+        checkAccount(lookup,account.accountId());
+        if (!WechatDispatch.present(lookup,q.thread(),q.author())) throw new IllegalArgumentException();
+        return avatar(account,q.author());
+    }
+
     @Override public ChannelEndpoint.Picture avatar(ChannelMapper.Connection account, String subject) {
         verify(account);
         var image = client.avatar(account.accountId(), subject);
@@ -206,7 +219,7 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         String thread = selected.threadId();
         String path = "/threads/" + segment(thread) + "/messages?limit=50";
         var data = readPage(account.accountId(), path + (cursor == null ? "" : "&cursor=" + segment(cursor)), cursor);
-        var names = "group".equals(selected.kind()) ? memberNames(account, thread) : Map.<String, String>of();
+        var names = "group".equals(selected.kind()) ? memberNames(account, thread,false) : Map.<String, String>of();
         var messages = new ArrayList<Message>();
         for (var row : data.path("items")) messages.add(displayMessage(row, thread, names));
         Message focused = null;
@@ -226,14 +239,17 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
     }
 
     // NativeMessage usually carries only senderId. Resolve the active room once, including paged and pinned messages.
-    private record Roster(String account, String username, String room, java.time.Instant until, Map<String, String> names) {}
+    private record Roster(String account,String username,String room,java.time.Instant until,
+                          Map<String,String> names,Map<String,String> publicNames) {}
     private volatile Roster roster;
 
-    private Map<String, String> memberNames(ChannelMapper.Connection account, String room) {
+    Map<String, String> memberNames(ChannelMapper.Connection account, String room,boolean publicOnly) {
         var saved = roster;
         if (saved != null && saved.account().equals(account.accountId()) && saved.username().equals(account.ownUsername())
-                && saved.room().equals(room) && java.time.Instant.now().isBefore(saved.until())) return saved.names();
+                && saved.room().equals(room) && java.time.Instant.now().isBefore(saved.until()))
+            return publicOnly ? saved.publicNames() : saved.names();
         var result = new HashMap<String, String>();
+        var visible = new HashMap<String, String>();
         var cursors = new HashSet<String>();
         String cursor = null;
         try {
@@ -246,15 +262,18 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
                     if (!WechatMessage.valid(id, 1024) || (member.hasNonNull("username") && !id.equals(field(member, "username")))) continue;
                     String name = name(member, "displayName", "roomDisplayName", "nickname", "mentionName");
                     if (!name.isBlank()) result.put(id, name);
+                    String label=name(member,"mentionName","roomDisplayName","nickname");
+                    if (!label.isBlank()) visible.put(id,label);
                 }
                 cursor = field(page, "nextCursor");
             } while (!cursor.isBlank() && cursors.add(cursor) && cursors.size() < 5);
         } catch (WechatClient.Unavailable | IllegalArgumentException ignored) {
             // Names are optional. Never discard readable history or borrow another group's member list.
-            return result;
+            return publicOnly ? visible : result;
         }
-        roster = new Roster(account.accountId(), account.ownUsername(), room, java.time.Instant.now().plusSeconds(60), Map.copyOf(result));
-        return result;
+        roster = new Roster(account.accountId(), account.ownUsername(), room, java.time.Instant.now().plusSeconds(60),
+                Map.copyOf(result),Map.copyOf(visible));
+        return publicOnly ? visible : result;
     }
 
     static String name(JsonNode row, String... keys) {
@@ -297,9 +316,10 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         int type = row.path("type").asInt(0);
         int app = row.path("appMessageType").asInt(row.hasNonNull("quote") ? 57 : 0);
         var actions = new HashSet<String>();
-        if (!field(row, "body").isBlank() && type != 47) actions.add("copy");
+        if (!field(row, "body").isBlank() && type != 47 && type != 3) actions.add("copy");
         if (!usable(row) || !Set.of("incoming", "outgoing").contains(field(row, "direction"))) return actions;
         if (type==34) actions.add("voice");
+        if (type==3) actions.add("preview");
         if (type==3 || type==49 && app==6) actions.add("attachment");
         boolean text = type == 1 && !field(row, "body").isBlank();
         boolean link = type == 49 && app == 5;
@@ -317,9 +337,9 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         String text = field(row, key);
         if (row.hasNonNull("recall")) return "消息已撤回";
         if (ChannelInbox.linkCode(text.strip())) return "配对码已隐藏";
+        if (row.path("type").asInt(0)==3) return "[图片]";
         if (!text.isBlank()) return text;
         return switch (row.path("type").asInt(0)) {
-            case 3 -> "[图片]";
             case 34 -> "[语音]";
             case 43 -> "[视频]";
             case 47 -> "[表情包]";
@@ -333,6 +353,8 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         verify(connection);
         String id=connection.accountId();
         var result=switch (q.kind()) {
+            case AVATAR -> throw new IllegalArgumentException();
+            case PROFILE,POSTS,POST_IMAGE -> social(connection,q);
             case STICKERS -> stickers(id,q.offset());
             case THREADS -> page(id,q,"/threads");
             case CONTACTS -> page(id,q,"/contacts");
@@ -361,6 +383,61 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
 
     private ObjectNode page(String account,Query q,String path) {
         return page(account,q,path,q.cursor(),20);
+    }
+
+    private JsonNode contact(String account,String thread) {
+        var contact=client.read(account,"/contacts/"+segment(thread));
+        checkAccount(contact,account);
+        if (!WechatMessage.friend(thread,contact)) throw new IllegalArgumentException();
+        return contact;
+    }
+
+    private ObjectNode social(ChannelMapper.Connection c,Query q) {
+        String account=c.accountId();
+        if (!q.privateAudience() || q.thread()==null) throw new IllegalArgumentException();
+        if (q.kind()==Kind.PROFILE) {
+            var profile=fields(contact(account,q.thread()),"nickname","alias","signature");
+            if (credential(profile)) throw new IllegalArgumentException();
+            return profile.put("author",q.thread()).put("coverage","saved contact, may be outdated");
+        }
+        if (!c.ownUsername().equals(q.thread())) contact(account,q.thread());
+        if (q.kind()==Kind.POST_IMAGE) return post(account,q);
+        if (q.cursor()!=null && !postId(q.cursor())) throw new IllegalArgumentException();
+        var data=client.read(account,"/moments?author="+segment(q.thread())+"&limit=10&refresh=true"
+                +(q.cursor()==null?"":"&before="+q.cursor()));
+        checkAccount(data,account);
+        if (!data.path("items").isArray() || data.path("items").size()>10) throw new IllegalArgumentException();
+        var result=json.createObjectNode().put("partial",true).put("coverage","visible album text only");
+        var posts=result.putArray("items");
+        for (var row:data.path("items")) {
+            checkAccount(row,account);
+            if (!q.thread().equals(field(row,"author")) || !postId(field(row,"id"))
+                    || row.path("deleted").asBoolean(true)) continue;
+            posts.add(summary(row));
+        }
+        String next=field(data,"next");
+        if (postId(next) && !next.equals(q.cursor())) result.put("nextCursor",next);
+        return result;
+    }
+
+    private static boolean postId(String id) {
+        return id!=null && !id.isEmpty() && id.length()<=20 && id.chars().allMatch(c->c>='0' && c<='9');
+    }
+
+    private ObjectNode summary(JsonNode row) {
+        var item=fields(row,"author","id","createdAt","kind","text");
+        if (credential(item)) item.remove("text");
+        return item.put("mediaCount",row.path("media").size());
+    }
+
+    private ObjectNode post(String account,Query q) {
+        if (!postId(q.message())) throw new IllegalArgumentException();
+        var row=client.read(account,"/moments/"+q.message()+"?refresh=true");
+        checkAccount(row,account);
+        if (!q.thread().equals(field(row,"author")) || !q.message().equals(field(row,"id"))
+                || row.path("deleted").asBoolean(true) || !"images".equals(field(row,"kind"))
+                || q.offset()<0 || q.offset()>=row.path("media").size()) throw new IllegalArgumentException();
+        return summary(row);
     }
 
     private static void checkAccount(JsonNode row, String account) {
@@ -435,6 +512,20 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
 
     @Override
     public List<String> inspect(ChannelMapper.Connection c,Query q,ObjectNode result,boolean vision) {
+        if (q.kind()==Kind.POST_IMAGE) {
+            if (!vision) {
+                result.put("visual","MODEL_DOES_NOT_SUPPORT_IMAGES");
+                return List.of();
+            }
+            verify(c);
+            var image=client.photo(c.accountId(),q.message(),q.offset());
+            var material=reader.read(c.ownerId(),image.contentType().substring(6),image.bytes(),0,true,false);
+            if (!post(c.accountId(),q).properties().stream().allMatch(e->e.getValue().equals(result.get(e.getKey()))))
+                throw new IllegalArgumentException();
+            verify(c);
+            result.put("index",q.offset()).set("contentEvidence",material.evidence());
+            return material.images();
+        }
         if (result.path("type").asInt(0)==34) return List.of(); // Native voice has its own verified ASR path.
         for (var item:result.path("assets")) {
             if (!"available".equals(field(item,"state")) || field(item,"id").isBlank()) continue;

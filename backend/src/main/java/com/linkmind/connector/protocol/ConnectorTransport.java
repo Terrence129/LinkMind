@@ -2,7 +2,6 @@ package com.linkmind.connector.protocol;
 
 import com.networknt.schema.SchemaRegistry;
 import com.networknt.schema.SpecificationVersion;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.core.StreamReadConstraints;
 import tools.jackson.core.json.JsonFactory;
@@ -14,7 +13,8 @@ import tools.jackson.databind.json.JsonMapper;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 
 /** External descriptions are untrusted. A readOnly hint is for presentation only, never a grant. */
 @Component
@@ -67,16 +67,31 @@ public class ConnectorTransport {
 
     private final StatelessDiscovery discovery=new StatelessDiscovery();
     private final ConnectorHttp http;
-    private final Set<String> stateless;
+    // Only a protocol hint is shared by endpoint. Credentials, grants and session IDs never are.
+    private final Map<String,String> legacy = Collections.synchronizedMap(new LinkedHashMap<>(16,0.75f,true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String,String> entry) { return size()>128; }
+    });
 
-    public ConnectorTransport(ConnectorHttp http,
-            @Value("${linkmind.connectors.stateless-mcp:}") Set<String> stateless) {
+    public ConnectorTransport(ConnectorHttp http) {
         this.http = http;
-        this.stateless = Set.copyOf(stateless);
     }
 
-    private McpSession session(String endpoint, String token) {
-        return new McpSession(http, endpoint, token, stateless.contains(endpoint));
+    private List<Tool> directory(McpSession mcp, String endpoint, String token, String version, boolean refresh) {
+        String protocol = refresh ? null : legacy.get(endpoint);
+        if (protocol == null) {
+            try {
+                var tools = version == null ? mcp.listTools() : discovery.load(endpoint,version,token,mcp);
+                if (refresh) legacy.remove(endpoint);
+                return tools;
+            } catch (McpSession.HandshakeRequired fallback) {
+                // Even callers sharing a failed directory probe must open their own legacy session.
+                protocol = McpSession.VERSION;
+            }
+        }
+        String negotiated = mcp.initialize(protocol);
+        var tools = mcp.listTools();
+        legacy.put(endpoint,negotiated);
+        return tools;
     }
 
     public List<Tool> inspect(String spec) { return OpenApiOperations.parse(spec).tools(); }
@@ -84,7 +99,9 @@ public class ConnectorTransport {
     public List<Tool> discover(String endpoint, String token, String spec) {
         http.endpoint(endpoint);
         if (spec != null && !spec.isBlank()) return inspect(spec);
-        try (var mcp = session(endpoint, token)) { return mcp.listTools(); }
+        try (var mcp = new McpSession(http, endpoint, token)) {
+            return directory(mcp,endpoint,token,null,true);
+        }
     }
 
     public JsonNode call(String endpoint, String token, String spec, String name, JsonNode arguments) {
@@ -120,9 +137,8 @@ public class ConnectorTransport {
             check(api.tools(), name, expected, arguments);
             return api.execute(http, endpoint, token, name, arguments, beforeSend);
         }
-        try (var mcp = session(endpoint, token)) {
-            var tools=version!=null && stateless.contains(endpoint) && confirmedState==null
-                    ? discovery.load(endpoint,version,token,mcp) : mcp.listTools();
+        try (var mcp = new McpSession(http, endpoint, token)) {
+            var tools = confirmedState == null ? directory(mcp,endpoint,token,version,false) : mcp.listTools();
             check(tools, name, expected, arguments);
             return mcp.call(name, arguments, confirmedState, beforeSend);
         }

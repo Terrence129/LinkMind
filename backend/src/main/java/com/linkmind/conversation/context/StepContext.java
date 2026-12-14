@@ -161,17 +161,15 @@ public class StepContext {
                 usedOperations.addAll(exchange.operations());
             }
         }
-        // Never ask for another decision from a prefix missing a valid tool exchange.
-        if (pending.values().stream().anyMatch(exchange -> !exchange.operations().isEmpty())) {
-            journal.endTurn(work.turnId(), "FAILED", "MATERIAL_UNAVAILABLE");
-            return Optional.empty();
-        }
-        // A mutation may outlive a revoked read in the same exchange.
+        // A committed write can invalidate the read behind its own proposal. Keep only the
+        // revalidated receipt, never the now-hidden proposal or the read it depended on.
         for (var row : priorCalls) {
-            if (memoryWrite(row) && !stale.contains(row.operationId()) && usedOperations.add(row.operationId()))
+            if (memoryWrite(row) && row.accessVersion() == access.version()
+                    && !stale.contains(row.operationId()) && usedOperations.add(row.operationId()))
                 facts.add(journal.progress(row));
         }
-        if (!usedOperations.containsAll(required)) {
+        if (!usedOperations.containsAll(required)
+                || pending.values().stream().anyMatch(exchange -> !usedOperations.containsAll(exchange.operations()))) {
             journal.endTurn(work.turnId(), "FAILED", "MATERIAL_UNAVAILABLE");
             return Optional.empty();
         }

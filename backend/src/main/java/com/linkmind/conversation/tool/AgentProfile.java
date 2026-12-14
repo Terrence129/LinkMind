@@ -54,7 +54,7 @@ public final class AgentProfile {
     Definition definition(ObjectMapper json, boolean owner) {
         var parameters = json.createObjectNode().put("type", "object").put("additionalProperties", false);
         var field = parameters.putObject("properties").putObject("section").put("type", "string")
-                .put("description", "The single relevant topic. Fetch another topic only when needed.");
+                .put("description", "One relevant topic.");
         var choices = field.putArray("enum");
         sections.forEach((id, section) -> {
             if (section.visibleTo(owner)) choices.add(id);
@@ -62,10 +62,9 @@ public final class AgentProfile {
         choices.add(CURRENT_MODEL);
         parameters.putArray("required").add("section");
         return new Definition(TOOL_NAME,
-                "Read maintained facts about the assistant or Yaqi's views. For self-introduction use identity and answer briefly in your own words. "
-                + "Use current_model to identify only the model answering this turn; previous turns keep their own model assignments. "
-                + "Attribute research to Yaqi, keep its scenarios conditional, and quote its Chinese excerpts when asked for original wording. "
-                + "Use capability records and current channel state when asked what can be done now. Reuse adequate facts from the conversation.",
+                "Read assistant facts or Yaqi's views. Use identity for a brief introduction and current_model for this turn only. "
+                + "Check capabilities against current channel access. Attribute research to Yaqi, keep scenarios conditional "
+                + "and quote original Chinese on request.",
                 parameters, 2);
     }
 
