@@ -339,6 +339,15 @@ function historyGroup(t,imService) {
   return {bridge,group,request:{...who,op:'history',thread:group.threadId}}
 }
 
+test('directory lists group members without history, excludes self and rejects a departed group',async t=>{
+  const {bridge,group,request}=historyGroup(t,{})
+  const lookup={...request,op:'members'}
+  group.getMemberList=async()=>new Map([[who.account,{}],[who.identity,{}],['3001',{}],['3002',{uid:'3003'}]])
+  assert.deepEqual(await bridge.handle(lookup),{members:[{uid:'3001',name:'3001'}]})
+  group.getMemberList=async()=>{group.updateMetadata({isParticipant:false});return new Map([['3001',{}]])}
+  await assert.rejects(bridge.handle(lookup))
+})
+
 test('account, direct and group faces respect local remarks, room aliases and missing data',async()=>{
   const friend={uid:'2',remark:'小王',nickname:'王先生',avatar:'friend'}
   const profiles=new Profiles({uid:'1',profile:{nickname:'本人',avatarThumb:'self'},fl:new Map([['2',friend]])})

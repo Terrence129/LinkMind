@@ -227,11 +227,25 @@ export class Bridge {
         d.refresh()
         const peers = this.contacts().map(c=>{
           const rows = this.snapshot(c).filter(m=>!pairingCode(m))
-          return {thread:c.threadId,title:label(c),kind:c.groupId?'group':'direct',latest:rows.at(-1),
+          return {thread:c.threadId,uid:c.groupId ? undefined : c.uid,title:label(c),kind:c.groupId?'group':'direct',latest:rows.at(-1),
             faces:this.profiles.directory(c,rows),
             incoming:rows.filter(m=>!m.outgoing && !m.incomplete).map(m=>m.id)}
         })
         return {self:this.profiles.self(),peers,status:d.status(peers.length),group:d.groups.complete,direct:d.friends.complete}
+      }
+      case 'members': {
+        const group = this.contact(r.thread)
+        if (!group?.groupId || group.isParticipant !== true || !eligible(group)) throw Error('Unavailable group')
+        const roster = group.getMemberList ? await group.getMemberList() : group.memberList
+        if (!roster || !this.ready() || this.uid !== r.account || this.imUid !== r.identity ||
+            this.contact(r.thread)?.isParticipant !== true) throw Error('Unavailable roster')
+        const members = []
+        for (const [uid,member] of roster) {
+          if (!accountId(uid) || uid === this.uid || uid === this.imUid || (member.uid && member.uid !== uid)) continue
+          const name = this.profiles.sender(group,{sender:uid}).name
+          members.push({uid,name:name || uid})
+        }
+        return {members}
       }
       case 'avatar':
       case 'profile': {
