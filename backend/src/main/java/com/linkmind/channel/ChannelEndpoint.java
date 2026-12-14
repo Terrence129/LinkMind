@@ -24,6 +24,8 @@ public interface ChannelEndpoint {
 
     /** Owner-facing reads only. Never mark read, admit an event or supply model context. */
     interface Reader {
+        default Map<String,String> memberLabels(ChannelMapper.Connection account,String room) { return Map.of(); }
+        default Map<String,String> contactIds(ChannelMapper.Connection account) { return Map.of(); }
         Directory previews(ChannelMapper.Connection account, Set<String> threads);
         Page messages(ChannelMapper.Connection account, ChannelMapper.Thread thread, String cursor, String anchor);
         default Page history(ChannelMapper.Connection account, ChannelMapper.Thread thread, String cursor, String anchor) {

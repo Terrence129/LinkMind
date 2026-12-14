@@ -40,9 +40,9 @@
     </sql>
     <!-- rankedInput is one of two static CTE names supplied below. Both batches enforce identical evidence checks. -->
     <sql id="supportedMatches">
-        SELECT r.*,support.source_id,support.source_version,support.quote
+        SELECT r.*,support.source_id,support.source_version,support.quote,support.occurred_at
         FROM ${rankedInput} r JOIN LATERAL (
-            SELECT e.source_id,e.source_version,e.quote FROM memory_evidence e
+            SELECT e.source_id,e.source_version,e.quote,live.occurred_at FROM memory_evidence e
             JOIN LATERAL (
                 SELECT f.occurred_at FROM memory_reference_source f WHERE f.owner_id=r.owner_id AND f.source_id=e.source_id
                   AND f.source_version=e.source_version AND memory_origin_passage_visible(r.owner_id,e.source_id,e.source_version,e.quote) LIMIT 1
@@ -64,10 +64,11 @@
                    AND t.item_id=r.item_id AND t.revision=r.revision),
           'expectedRevision',r.current_revision,'baseRevision',r.base_revision,'statement',r.statement,
           'fields',r.fields,'validFrom',r.starts,'validUntil',r.ends,
-          'state',r.state,'sourceId',r.source_id,'quote',r.quote,
+          'state',r.state,'sourceId',r.source_id,'quote',r.quote,'occurredAt',r.occurred_at,
           'collaboration',CASE WHEN r.basis_source_id IS NOT NULL THEN
             memory_social_roles(r.item_id,r.revision) || (
               SELECT jsonb_build_object('speaker',s.source_name,'confirmedName',s.person_name,
+                'assistantSpeaker',s.assistant_speaker,'ownerSpeaker',s.owner_speaker,'application',s.application,
                 'additionalEvidence',(SELECT jsonb_agg(cite) FROM (
                     SELECT p.source_id AS "sourceId",v.source_name AS speaker,p.quote
                     FROM memory_context_passage p JOIN memory_social_context v ON v.source_id=p.source_id
@@ -76,21 +77,138 @@
               FROM memory_social_context s WHERE s.owner_id=r.owner_id AND s.source_id=r.basis_source_id)
             END))::text
     </sql>
+    <!-- Project only from currently supported revisions. Never use a cached narrative as evidence. -->
+    <sql id="navigation">
+        visible AS MATERIALIZED (
+            SELECT t.* FROM memory_topic_member t JOIN memory_supported_revision r USING(owner_id,item_id,revision)
+            JOIN memory_applicability a USING(item_id,revision)
+            WHERE t.owner_id=#{owner} AND r.state='PUBLISHED' AND a.starts&lt;=now() AND (a.ends IS NULL OR a.ends>now())
+        ), links AS (
+            SELECT x.topic_id AS src,y.topic_id AS dst,x.item_id AS first_id,y.item_id AS second_id,ref.conflict
+            FROM visible x CROSS JOIN LATERAL jsonb_to_recordset(x.related) ref(item uuid,revision integer,conflict boolean)
+            JOIN visible y ON y.item_id=ref.item AND y.revision=ref.revision
+        ), directions AS (
+            SELECT src,dst FROM links WHERE src!=dst AND NOT coalesce(conflict,false)
+            UNION SELECT dst,src FROM links WHERE src!=dst AND NOT coalesce(conflict,false)
+        ), conflicts AS (
+            SELECT first_id AS item,second_id AS other FROM links WHERE conflict AND src=dst
+            UNION SELECT second_id,first_id FROM links WHERE conflict AND src=dst
+        )
+    </sql>
+    <select id="topicIndex">
+        WITH <include refid="navigation"/>
+        SELECT jsonb_build_object('id',t.topic_id,'title',(array_agg(t.topic ORDER BY t.organized_at DESC,t.item_id))[1],
+          'related',ARRAY(SELECT dst FROM directions WHERE src=t.topic_id),'size',count(*))::text
+        FROM visible t GROUP BY t.topic_id ORDER BY max(t.organized_at) DESC,t.topic_id
+    </select>
+
+    <select id="profiles">
+        WITH refs AS MATERIALIZED (SELECT * FROM memory_entity_members(#{owner},NULL,#{entity,jdbcType=OTHER})),
+        known AS (
+            SELECT DISTINCT m.entity_id,m.actor FROM refs m WHERE m.actor IS NOT NULL
+        ), accounts AS (
+            SELECT * FROM known
+            UNION
+            SELECT k.entity_id,a.id FROM known k JOIN memory_social_actor a ON a.person_id=k.entity_id
+            WHERE a.owner_id=#{owner}
+            UNION
+            SELECT k.entity_id,l.peer FROM known k JOIN memory_private_links(#{owner}) l ON l.actor=k.actor
+        ), visible AS (
+            SELECT k.entity_id,jsonb_agg(jsonb_build_object('application',a.application,'id',a.speaker_key,
+                'name',a.source_name) ORDER BY a.application,a.id) AS accounts
+            FROM accounts k JOIN memory_social_actor a ON a.id=k.actor AND a.owner_id=#{owner}
+            WHERE EXISTS (SELECT FROM memory_social_presence s WHERE s.owner_id=#{owner} AND s.actor_id=k.actor)
+            GROUP BY k.entity_id
+        )
+        SELECT jsonb_build_object('id',m.entity_id,'name',(array_agg(m.label ORDER BY r.created_at DESC,m.label))[1],
+          'kind',(array_agg(m.kind ORDER BY r.created_at DESC,m.item_id) FILTER (WHERE m.kind IS NOT NULL))[1],
+          'kinds',coalesce(array_agg(DISTINCT tag ORDER BY tag) FILTER (WHERE tag IS NOT NULL),'{}'),
+          'aliases',array_remove(array_agg(DISTINCT m.label ORDER BY m.label),
+              (array_agg(m.label ORDER BY r.created_at DESC,m.label))[1]),
+          'size',count(DISTINCT m.item_id),
+          'episodes',count(DISTINCT m.episode_id) FILTER (WHERE t.experience IS NOT NULL),
+          'accounts',coalesce((SELECT accounts FROM visible WHERE entity_id=m.entity_id),'[]'))::text
+        FROM refs m JOIN memory_revision r USING(item_id,revision)
+        LEFT JOIN LATERAL unnest(m.kinds) AS types(tag) ON true
+        LEFT JOIN memory_topic_member t USING(item_id,revision)
+        GROUP BY m.entity_id ORDER BY max(r.created_at) DESC,m.entity_id
+    </select>
+
+    <select id="memberships">
+        SELECT jsonb_build_object('item',item_id,'revision',revision,'entities',jsonb_agg(DISTINCT
+            jsonb_strip_nulls(jsonb_build_object('id',entity_id,'name',label,'role',role,'kind',kind,'kinds',kinds,
+                'basis',basis,'episodeId',episode_id))))::text
+        FROM memory_entity_members(#{owner},ARRAY(SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{items} AS jsonb))))
+        GROUP BY item_id,revision
+    </select>
+
+    <select id="experiences">
+        WITH members AS MATERIALIZED (
+            <choose><when test="entity != null">
+            SELECT DISTINCT item_id,revision FROM memory_entity_members(#{owner},NULL,#{entity})
+            </when><otherwise>
+            SELECT DISTINCT r.item_id,r.revision FROM memory_topic_member t
+            JOIN memory_supported_revision r ON r.item_id=t.item_id AND r.owner_id=t.owner_id
+            JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
+            WHERE t.owner_id=#{owner} AND t.topic_id=#{topic} AND r.state='PUBLISHED'
+              AND a.starts&lt;=now() AND EXISTS (
+                  SELECT FROM memory_supported_revision v JOIN memory_applicability w USING(item_id,revision)
+                  WHERE v.item_id=t.item_id AND v.revision=t.revision AND v.state='PUBLISHED'
+                    AND w.starts&lt;=now() AND (w.ends IS NULL OR w.ends>now()))
+            </otherwise></choose>
+        ), passages AS (
+            SELECT e.source_id,e.source_version,e.quote FROM members m JOIN memory_evidence e USING(item_id,revision)
+            WHERE NOT e.confirmation
+            UNION
+            SELECT p.source_id,p.source_version,p.quote FROM members m JOIN memory_context_passage p USING(item_id,revision)
+            WHERE p.cited
+        )
+        SELECT jsonb_strip_nulls(jsonb_build_object('sourceId',p.source_id,'quote',p.quote,'occurredAt',f.occurred_at,
+          'application',s.application,'speaker',s.source_name,'ownerSpeaker',s.owner_speaker,
+          'experience',(SELECT t.experience FROM members m JOIN memory_evidence e USING(item_id,revision)
+            JOIN memory_topic_member t USING(item_id,revision)
+            WHERE e.source_id=p.source_id AND e.quote=p.quote AND NOT e.confirmation
+              AND t.owner_id=#{owner} <if test="topic != null">AND t.topic_id=#{topic}</if> AND t.experience IS NOT NULL
+            ORDER BY t.organized_at DESC LIMIT 1),
+          'assistantSpeaker',s.assistant_speaker))::text
+        FROM passages p JOIN memory_reference_source f USING(source_id,source_version)
+        LEFT JOIN memory_social_context s ON s.owner_id=f.owner_id AND s.source_id=f.source_id
+        WHERE f.owner_id=#{owner} AND memory_origin_passage_visible(f.owner_id,p.source_id,p.source_version,p.quote)
+        ORDER BY f.occurred_at DESC,p.source_id,p.quote LIMIT 51 OFFSET #{offset}
+    </select>
+
     <select id="listRevisions">
         <bind name="subject" value="null"/>
         <bind name="named" value="null"/>
-        WITH applicable AS NOT MATERIALIZED (
+        WITH <if test="topic != null or entity != null"><include refid="navigation"/>,</if>
+        applicable AS NOT MATERIALIZED (
             SELECT r.*,i.owner_id,i.current_revision,a.starts,a.ends
             FROM memory_item i JOIN memory_revision r ON r.item_id=i.id
             JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
             WHERE i.owner_id=#{owner} AND NOT i.forgotten AND r.state='PUBLISHED'
               AND a.starts&lt;=#{asOf} AND (a.ends IS NULL OR a.ends>#{asOf})
+            <if test="topic != null">
+              AND EXISTS (SELECT FROM memory_topic_member t WHERE t.topic_id=#{topic} AND t.owner_id=i.owner_id
+                          AND t.item_id=r.item_id AND t.revision=r.revision)
+            </if>
+            <if test="entity != null">
+              AND (r.item_id,r.revision) IN (SELECT item_id,revision FROM memory_entity_members(#{owner},NULL,#{entity}))
+            </if>
             <if test="after != null">AND i.id>#{after}</if>
         ), verified AS (
             <include refid="supportedMatches"><property name="rankedInput" value="applicable"/></include>
             ORDER BY r.item_id LIMIT 13
         )
-        SELECT <include refid="revisionReceipt"/> FROM verified r ORDER BY r.item_id
+        SELECT <choose>
+            <when test="topic != null or entity != null">
+                (CAST(<include refid="revisionReceipt"/> AS jsonb) || jsonb_strip_nulls(jsonb_build_object(
+                    'conflictsWith',(SELECT jsonb_agg(other) FROM conflicts WHERE item=r.item_id),
+                    <if test="topic != null">'relatedTopicIds',(SELECT jsonb_agg(dst) FROM directions WHERE src=#{topic}),</if>
+                    'experience',(SELECT t.experience FROM memory_topic_member t WHERE t.owner_id=r.owner_id
+                      AND t.item_id=r.item_id AND t.revision=r.revision))))::text
+            </when>
+            <otherwise><include refid="revisionReceipt"/></otherwise>
+        </choose> FROM verified r ORDER BY r.item_id
     </select>
     <select id="semantic">
         WITH nearest AS MATERIALIZED (
@@ -153,7 +271,9 @@
                   ORDER BY score DESC,created_at DESC,item_id LIMIT 2) anchor
             CROSS JOIN LATERAL (
                 SELECT rev.*,i.owner_id,i.current_revision,0::bigint AS score,a.starts,a.ends,
-                       e.source_id,e.source_version,e.quote
+                       e.source_id,e.source_version,e.quote,
+                       (SELECT f.occurred_at FROM memory_reference_source f WHERE f.owner_id=i.owner_id
+                         AND f.source_id=e.source_id AND f.source_version=e.source_version LIMIT 1) AS occurred_at
                 FROM (
                     SELECT item_id,revision,source_id,source_version,quote FROM memory_evidence
                     WHERE source_id=anchor.source_id AND source_version=anchor.source_version AND NOT confirmation

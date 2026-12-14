@@ -163,6 +163,7 @@
     <select id="observations" resultType="java.util.LinkedHashMap">
         SELECT s.source_id::text AS "sourceId",s.source_version AS "sourceVersion",s.occurred_at::text AS "occurredAt",
                r.quote,r.start_offset AS "startOffset",r.end_offset AS "endOffset",
+               (SELECT channel_input->>'observation' FROM memory_social_event WHERE id=s.source_id) AS observation,
                c.actor_id::text AS "actorId",c.source_name AS speaker,c.person_name AS "confirmedName",
                c.owner_speaker AS "ownerSpeaker",c.assistant_speaker AS "assistantSpeaker",a.mapping_version AS "mappingVersion"
         FROM memory_job j JOIN memory_reference_source s ON s.source_id=j.turn_id AND s.owner_id=j.owner_id

@@ -29,9 +29,9 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
     private final DouyinDelivery delivery;
     private final ConversationSchema schema;
     private final AtomicBoolean polling=new AtomicBoolean();
-    private record Cache(UUID connection,Instant refreshAfter,String status,Directory directory) {}
+    private record Cache(UUID connection,Instant refreshAfter,String status,Directory directory,Map<String,String> contacts) {}
     private static final Directory NO_DIRECTORY = new Directory(new Face("", null), Map.of(), null);
-    private static final Cache EMPTY=new Cache(null,Instant.MIN,"LOADING",NO_DIRECTORY);
+    private static final Cache EMPTY=new Cache(null,Instant.MIN,"LOADING",NO_DIRECTORY,Map.of());
     private volatile Cache cache=EMPTY;
     private volatile String state="OFF";
 
@@ -124,7 +124,7 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
                     catch (RuntimeException failure) {
                         // A directory failure must not interrupt event processing or send reconciliation.
                         log.warn("Douyin directory sync failed ({})",failure.getClass().getSimpleName());
-                        cache=new Cache(c.id(),Instant.now().plusSeconds(8),"UNAVAILABLE",NO_DIRECTORY);
+                        cache=new Cache(c.id(),Instant.now().plusSeconds(8),"UNAVAILABLE",NO_DIRECTORY,Map.of());
                     }
                 }
                 if (c.enabled()) drain(c);
@@ -175,6 +175,7 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
         var incoming=new HashMap<String,Set<String>>();
         String status=data.path("status").asString("PARTIAL");
         if (!data.path("peers").isArray()) throw new IllegalStateException("抖音目录响应缺少会话列表");
+        var contacts=new HashMap<String,String>();
         boolean counted=data.has("status") && !"UNAVAILABLE".equals(status);
         for (String kind:List.of("direct","group")) {
             var peers=new ArrayList<ChannelInbox.Peer>();
@@ -188,6 +189,8 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
                     status="PARTIAL";
                     continue;
                 }
+                String uid=p.path("uid").asString("");
+                if ("direct".equals(kind) && uid.matches("[1-9][0-9]{0,39}")) contacts.put(id,uid);
                 if (p.path("incoming").isArray()) {
                     var ids=new HashSet<String>();
                     for (var item:p.path("incoming")) {
@@ -211,11 +214,28 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
         }
         inbox.syncDirectory(c,pages,Set.of(),start);
         cache=new Cache(c.id(),Instant.now().plusSeconds("LOADING".equals(status)?1:8),status,
-                new Directory(face(data.path("self")), Map.copyOf(next),counted ? new Incoming(Map.copyOf(incoming),true) : null));
+                new Directory(face(data.path("self")), Map.copyOf(next),counted ? new Incoming(Map.copyOf(incoming),true) : null),Map.copyOf(contacts));
     }
 
     private static Face face(JsonNode node) {
         return new Face(node.path("name").asString(""),node.path("avatar").asString(null));
+    }
+
+    @Override public Map<String,String> memberLabels(Connection c,String room) {
+        if (!session.matches(c)) throw ChannelInbox.missing();
+        var members=child.call(Map.of("op","members","account",c.accountId(),"identity",c.ownUsername(),"thread",room)).path("members");
+        if (!members.isArray() || !session.matches(c)) throw ChannelInbox.missing();
+        var names=new HashMap<String,String>();
+        for (var member:members) {
+            String uid=member.path("uid").asString("");
+            if (uid.matches("[1-9][0-9]{0,39}")) names.put(uid,member.path("name").asString(uid));
+        }
+        return names;
+    }
+
+    @Override public Map<String,String> contactIds(Connection c) {
+        var current=cache;
+        return c.id().equals(current.connection()) && session.matches(c) ? current.contacts() : Map.of();
     }
 
     public Directory previews(Connection c, Set<String> threads) {

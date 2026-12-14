@@ -3,7 +3,15 @@
 <mapper namespace="com.linkmind.memory.dreaming.MemoryOrganizerMapper">
     <select id="claim" affectData="true" flushCache="true">
         WITH next AS (
-            SELECT j.id FROM memory_job j
+            SELECT j.id,coalesce(e.channel_input->>'provider',t.provider) AS provider,
+                coalesce(e.channel_input->>'model',t.model) AS model,
+                coalesce(e.channel_input->>'configuration',t.configuration::text) AS configuration,
+                (e.id IS NOT NULL OR r.basis_source_id IS NOT NULL) AS observed
+            FROM memory_job j
+            LEFT JOIN memory_revision r ON r.item_id=j.item_id AND r.revision=j.item_revision
+            LEFT JOIN memory_social_event e ON e.id=j.turn_id
+            LEFT JOIN memory_social_feed f ON f.id=e.feed_id AND f.owner_id=j.owner_id
+            LEFT JOIN conversation_turn t ON t.id=coalesce(f.model_turn,j.turn_id)
             LEFT JOIN memory_job d ON d.kind='ANALYZE' AND d.turn_id=j.turn_id
             WHERE j.kind='ORGANIZE' AND j.owner_id IN
                 <foreach collection="owners" item="owner" open="(" separator="," close=")">#{owner}</foreach>
@@ -13,9 +21,8 @@
         )
         UPDATE memory_job j SET claim_id=#{claim},attempt=attempt+1,
             available_at=now()+interval '2 minutes'
-        FROM next, conversation_turn t
-        WHERE j.id=next.id AND t.id=j.turn_id
-        RETURNING j.item_id,j.item_revision,j.owner_id,j.claim_id,t.provider,t.model,t.configuration::text,j.topic_only
+        FROM next WHERE j.id=next.id
+        RETURNING j.item_id,j.item_revision,j.owner_id,j.claim_id,next.provider,next.model,next.configuration,j.topic_only,next.observed
     </select>
 
     <select id="sourceStatement">
@@ -54,6 +61,15 @@
         ON CONFLICT DO NOTHING
     </insert>
 
+    <select id="missingEvidence">
+        SELECT EXISTS (
+            SELECT source_id,source_version,quote,subject_scope,subject_mention FROM memory_evidence
+            WHERE item_id=#{item} AND revision=#{revision} AND NOT confirmation
+            EXCEPT
+            SELECT source_id,source_version,quote,subject_scope,subject_mention FROM memory_evidence
+            WHERE item_id=#{target} AND revision=1 AND NOT confirmation
+        )
+    </select>
     <select id="readableTarget">
         SELECT 1 FROM memory_organizable WHERE owner_id=#{owner} AND item_id=#{target} AND revision=1
     </select>
@@ -76,13 +92,14 @@
     </update>
 
     <update id="finish">
-        UPDATE memory_job SET completed_at=now(),claim_id=NULL,last_failure=NULL
+        UPDATE memory_job SET completed_at=now(),claim_id=NULL,last_failure=#{reason,jdbcType=VARCHAR}
         WHERE kind='ORGANIZE' AND item_id=#{item} AND item_revision=#{revision} AND claim_id=#{claim}
     </update>
 
     <update id="retry">
         UPDATE memory_job SET claim_id=NULL,available_at=now()+interval '5 seconds',last_failure=#{reason,jdbcType=VARCHAR},
-            completed_at=CASE WHEN attempt&gt;=3 AND #{reason,jdbcType=VARCHAR}&lt;&gt;'SNAPSHOT_CHANGED' THEN now() END
+            attempt=CASE WHEN #{reason}='SNAPSHOT_CHANGED' THEN greatest(0,attempt-1) ELSE attempt END,
+            completed_at=CASE WHEN attempt&gt;=3 AND #{reason}&lt;&gt;'SNAPSHOT_CHANGED' THEN now() END
         WHERE kind='ORGANIZE' AND item_id=#{item} AND item_revision=#{revision}
             AND claim_id=#{claim} AND completed_at IS NULL
     </update>

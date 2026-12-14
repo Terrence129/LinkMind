@@ -91,12 +91,16 @@ public class CollaborationSources {
     }
 
     // Matching display names carry no identity authority. Only an authenticated owner can confirm this pair.
+    record Contact(String application,String accountKey,String account,String name) {}
+
     @Transactional
-    public UUID link(String owner, UUID first, UUID second, String name) {
-        if (first==null || second==null || first.equals(second)) throw new ResponseStatusException(BAD_REQUEST,"请选择两个账号");
+    public UUID link(String owner, UUID first, UUID second, String name, Contact left, Contact right) {
         memory.lockVersion(owner);
+        if (left!=null) first=mapper.directoryActor(owner,left);
+        if (right!=null) second=mapper.directoryActor(owner,right);
+        if (first==null || second==null || first.equals(second)) throw new ResponseStatusException(BAD_REQUEST,"请选择两个账号");
         String confirmedName = required(name, 256);
-        var actors = mapper.findPeople(owner, first, second);
+        var actors = mapper.findPeople(owner, first, second, left!=null, right!=null);
         if (actors.size()!=2) throw unavailable();
         var known = actors.stream().filter(Objects::nonNull).distinct().toList();
         if (known.size()>1) throw new ResponseStatusException(CONFLICT,"请先解除原来的身份关联");

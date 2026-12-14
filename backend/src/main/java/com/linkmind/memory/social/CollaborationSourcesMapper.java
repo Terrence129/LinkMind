@@ -10,6 +10,16 @@ import java.util.UUID;
 
 @Mapper
 interface CollaborationSourcesMapper {
+    record Membership(UUID actor,UUID room,String title) {}
+
+    @org.apache.ibatis.annotations.Select("""
+        SELECT DISTINCT p.actor_id,h.conversation_id,h.title
+        FROM memory_social_presence p JOIN channel_thread h ON h.conversation_id=p.matter_id AND h.owner_id=p.owner_id
+        WHERE p.owner_id=#{owner} AND h.kind='group' AND h.available AND NOT p.owner_speaker AND NOT p.assistant_speaker
+        ORDER BY h.title,h.conversation_id
+        """)
+    List<Membership> groups(String owner);
+
     boolean hasMatter(String owner, UUID matter, String label);
 
     Optional<UUID> insertFeed(UUID id, String owner, String app, String account, String channel, UUID matter,
@@ -26,9 +36,11 @@ interface CollaborationSourcesMapper {
 
     int enqueueObserved(UUID newSource, String owner);
 
-    List<IdentityController.Actor> actors(String owner,String query,UUID after);
+    List<IdentityController.Actor> actors(String owner,String query,UUID after,boolean directory);
 
-    List<UUID> findPeople(String owner, UUID a, UUID b);
+    UUID directoryActor(String owner, CollaborationSources.Contact contact);
+
+    List<UUID> findPeople(String owner, UUID a, UUID b, boolean firstVerified, boolean secondVerified);
 
     boolean hasOtherName(String owner, UUID person, String name);
 

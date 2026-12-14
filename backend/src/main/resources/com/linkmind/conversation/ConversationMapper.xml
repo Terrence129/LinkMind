@@ -15,11 +15,11 @@
 
     <insert id="insertMainIfMissing">
         INSERT INTO conversation (id, owner_id, entry, title) VALUES (#{id}, #{owner}, 'MAIN', '私人助手')
-        ON CONFLICT (owner_id) WHERE entry = 'MAIN' DO NOTHING
+        ON CONFLICT (owner_id) WHERE entry = 'MAIN' AND deleted_at IS NULL DO NOTHING
     </insert>
 
     <select id="findMain">
-        SELECT id, entry, title, updated_at FROM conversation WHERE owner_id = #{owner} AND entry = 'MAIN'
+        SELECT id, entry, title, updated_at FROM conversation WHERE owner_id = #{owner} AND entry = 'MAIN' AND deleted_at IS NULL
     </select>
 
     <select id="findOwnedConversation">

@@ -91,6 +91,7 @@ public class ChannelOperations {
         }
         if (denial!=null) return journal.settle(row,new Outcome("SKIPPED",denial,null));
         if (response==null) return journal.settle(row,new Outcome("FAILED","CHANNEL_DATA_UNAVAILABLE",null));
+        response=archives.forAudience(work.turnId(),grant,response);
         if (!archives.record(grant,row.operationId(),work.turnId(),response))
             return journal.settle(row,new Outcome("SKIPPED","CHANNEL_SOURCE_CHANGED",null));
         return journal.settle(row,new Outcome("SUCCEEDED",null,response));

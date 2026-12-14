@@ -8,6 +8,23 @@ import java.util.UUID;
 
 @Mapper
 public interface ArchiveMapper {
+    record Contact(String thread,String title,UUID profile,String body,boolean learnSnapshots) {}
+
+    @Select("""
+        SELECT h.thread_id,r.title,prior.id,prior.body,coalesce(s.learn_snapshots,false)
+        FROM channel_memory_scope h JOIN channel_resource r ON r.conversation_id=h.conversation_id
+        LEFT JOIN social_exploration s ON s.owner_id=h.owner_id
+        LEFT JOIN LATERAL (
+            SELECT e.id,e.body FROM memory_social_feed f JOIN memory_social_event e ON f.id=e.feed_id
+            WHERE f.owner_id=h.owner_id AND f.matter_id=h.conversation_id AND f.active
+              AND e.channel_input->>'observation'='PROFILE'
+            ORDER BY e.occurred_at DESC LIMIT 1
+        ) prior ON true
+        WHERE h.owner_id=#{c.ownerId} AND h.connection_id=#{c.id} AND h.version=#{c.version}
+          AND h.conversation_id=#{resource} AND r.kind='direct' AND r.explore AND h.observed_since IS NOT NULL
+        """)
+    java.util.Optional<Contact> observableContact(ChannelMapper.Connection c, UUID resource);
+
     // The same route resolves recent discussion before admission and explicit reads before and after I/O.
     @Select(ChannelMapper.THREAD_ROUTE + """
         AND NOT EXISTS (SELECT FROM channel_thread h JOIN channel_current_reception r USING(connection_id,thread_id)
@@ -35,9 +52,9 @@ public interface ArchiveMapper {
           CROSS JOIN LATERAL jsonb_array_elements(t.receipt->'items') i
           WHERE r.turn_id=#{turn} AND r.connection_id=#{connection} AND r.resource_id IS NOT DISTINCT FROM CAST(#{resource} AS uuid) AND NOT r.invalidated AND r.grant_version=#{version}
             AND t.state='SUCCEEDED' AND t.tool='read_channel' AND t.receipt->>'album'='true'
-            AND i->>'id'=#{post} AND i->>'kind'='images' AND (i->>'mediaCount')::int>#{index})
+            AND i->>'author'=#{author} AND i->>'id'=#{post} AND i->>'kind'='images' AND (i->>'mediaCount')::int>#{index})
         """)
-    boolean albumPhoto(UUID turn,UUID connection,UUID resource,long version,String post,int index);
+    boolean albumPhoto(UUID turn,UUID connection,UUID resource,long version,String author,String post,int index);
 
     @Insert("""
         INSERT INTO channel_read(operation_id,turn_id,connection_id,grant_version,resource_id,subscription_id)

@@ -530,7 +530,9 @@ public interface ChannelMapper {
 
     // An ordinary follow-up can see progress, never the target, submitted text or personal tool output.
     @Select("""
-            SELECT t.state AS request_state,prev.send_state AS reply_state,n.state AS delivery_state
+            SELECT t.state AS request_state,prev.send_state AS reply_state,n.state AS delivery_state,
+                (SELECT r.state FROM conversation_tool_call r WHERE r.turn_id=t.id AND r.tool='read_channel'
+                 ORDER BY r.step DESC,r.batch_index DESC LIMIT 1) AS last_read_state
             FROM channel_event current_event JOIN channel_owner_request allowed ON allowed.id=current_event.id
             JOIN channel_event prev ON prev.connection_id=current_event.connection_id
               AND prev.thread_id=current_event.thread_id AND prev.sender_id=current_event.sender_id
@@ -544,7 +546,7 @@ public interface ChannelMapper {
             ORDER BY prev.received_at DESC,n.created_at DESC LIMIT 1
             """)
     Optional<OwnerProgress> priorOwnerProgress(UUID event);
-    record OwnerProgress(String requestState,String replyState,String deliveryState) {}
+    record OwnerProgress(String requestState,String replyState,String deliveryState,String lastReadState) {}
 
     String OWNER_EXECUTION = "SELECT turn_id FROM channel_owner_origin WHERE event_id=#{event} AND initial";
 

@@ -56,7 +56,7 @@ class ChannelConcurrencyDatabaseTest {
     @Test void aSecondPollerCannotSpendAnExplorationReservationTwice() {
         var visits=context.getBean(ExplorationMapper.class);
         String owner="observer-"+UUID.randomUUID();
-        var p=new ExplorationMapper.Preference(0,"IDLE",false,1,BigDecimal.ONE);
+        var p=new ExplorationMapper.Preference(0,"IDLE",false,1,BigDecimal.ONE,false);
         assertEquals(1,visits.save(owner,p));
         assertEquals(0,visits.save(owner,p));
         var id=UUID.randomUUID();

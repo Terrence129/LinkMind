@@ -51,7 +51,7 @@
     </insert>
 
     <sql id="visibleActor">
-        SELECT c.source_name,c.matter_label FROM memory_social_presence c
+        SELECT c.source_name,c.matter_label,c.matter_id FROM memory_social_presence c
         WHERE c.actor_id=a.id AND c.owner_id=#{owner} AND NOT c.owner_speaker AND NOT c.assistant_speaker
         ORDER BY c.occurred_at DESC,c.source_id LIMIT 1
     </sql>
@@ -59,20 +59,30 @@
     <select id="actors">
         SELECT a.id,a.application,v.source_name,v.matter_label,a.speaker_key,a.person_name,l.basis,
                (SELECT p.source_name FROM memory_social_presence p WHERE p.actor_id=l.peer AND p.owner_id=#{owner}
-                AND NOT p.owner_speaker AND NOT p.assistant_speaker ORDER BY p.occurred_at DESC LIMIT 1) AS linked_name
-        FROM memory_social_actor a JOIN LATERAL (<include refid="visibleActor"/>) v ON true
+                AND NOT p.owner_speaker AND NOT p.assistant_speaker ORDER BY p.occurred_at DESC LIMIT 1) AS linked_name,a.account_key,v.matter_id
+        FROM memory_social_actor a <if test="directory">LEFT</if> JOIN LATERAL (<include refid="visibleActor"/>) v ON true
         LEFT JOIN memory_private_links(#{owner}) l ON l.actor=a.id
         WHERE a.owner_id=#{owner}
+        <if test="directory"> AND (v.matter_id IS NOT NULL OR a.person_id IS NOT NULL)</if>
         <if test="after != null"> AND a.id>#{after}</if>
         <if test="query != ''">
           AND strpos(lower(concat_ws(' ',v.source_name,v.matter_label,a.person_name,a.speaker_key,a.application)),lower(#{query}))>0
         </if>
-        ORDER BY a.id LIMIT 51
+        ORDER BY a.id <if test="!directory">LIMIT 51</if>
+    </select>
+
+    <select id="directoryActor" affectData="true" flushCache="true">
+        INSERT INTO memory_social_actor(id,owner_id,application,account_key,speaker_key,source_name)
+        VALUES(gen_random_uuid(),#{owner},#{contact.application},#{contact.accountKey},#{contact.account},#{contact.name})
+        ON CONFLICT(owner_id,application,account_key,speaker_key)
+            DO UPDATE SET speaker_key=excluded.speaker_key RETURNING id
     </select>
 
     <select id="findPeople">
         SELECT a.person_id FROM memory_social_actor a WHERE a.owner_id=#{owner} AND a.id IN (#{a},#{b})
-          AND EXISTS (<include refid="visibleActor"/>)
+          AND (EXISTS (<include refid="visibleActor"/>)
+            <if test="firstVerified"> OR a.id=#{a}</if>
+            <if test="secondVerified"> OR a.id=#{b}</if>)
     </select>
 
     <select id="hasOtherName">

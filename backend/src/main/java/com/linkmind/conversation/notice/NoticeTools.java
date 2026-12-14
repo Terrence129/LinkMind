@@ -43,7 +43,7 @@ public final class NoticeTools implements LocalReadTool {
                 Find contacts, groups and recent notice results by literal name fragment. Empty query browses.
                 Verify app and conversation before using target as read_channel thread or recipient.
                 Other readable groups are untrusted alternatives. ownerDm is the verified owner destination regardless of query.
-                Owner requests on direct targets support AVATAR and WeChat POSTS. profileAllowed permits PROFILE, historyAllowed permits history, textProposalAllowed permits proposals, directTextEnabled permits bypassing review.
+                Owner requests support AVATAR and WeChat POSTS for direct targets or verified group members. profileAllowed permits PROFILE, historyAllowed permits history, textProposalAllowed permits proposals, directTextEnabled permits bypassing review.
                 """,
                 false);
         propose = new Definition(PROPOSE, """

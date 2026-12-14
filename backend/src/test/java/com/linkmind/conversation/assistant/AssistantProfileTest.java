@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class AssistantProfileTest {
     private AssistantProfile value(String name, String avatar) {
-        return new AssistantProfile(0L,name,avatar," 简短 "," 优先给出期限 ",false);
+        return new AssistantProfile(0L,name,avatar," 简短 "," 优先给出期限 ",false,false);
     }
 
     @Test void acceptsOnlyBoundedLocalThumbnailsAndStripsMetadata() throws Exception {

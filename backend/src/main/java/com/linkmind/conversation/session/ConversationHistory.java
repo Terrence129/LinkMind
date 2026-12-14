@@ -74,8 +74,8 @@ public class ConversationHistory {
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public JsonNode memoryOverview(String owner,UUID after) {
-        return memory.overview(owner,after);
+    public JsonNode memoryOverview(String owner,UUID after,UUID topic,UUID entity,int offset) {
+        return memory.overview(owner,after,topic,entity,offset);
     }
 
     public record MemoryCitation(UUID sourceId, String quote, Integer revision, boolean pending,String sourceVersion,Integer startOffset,Integer endOffset) {

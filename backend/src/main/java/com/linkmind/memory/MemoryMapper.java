@@ -16,7 +16,21 @@ interface MemoryMapper {
         """)
     List<PersonalContext.Fact> background(String owner);
 
-    List<String> listRevisions(String owner, UUID after, OffsetDateTime asOf);
+    List<String> listRevisions(String owner, UUID after, OffsetDateTime asOf, UUID topic,UUID entity);
+
+    @Select("""
+        SELECT EXISTS(SELECT FROM memory_supported_revision r JOIN memory_evidence e USING(item_id,revision)
+            WHERE r.owner_id=#{owner} AND r.item_id=#{item} AND r.revision=#{revision}
+              AND r.state='PUBLISHED' AND r.statement=#{statement} AND NOT e.confirmation
+              AND e.source_id=#{source} AND e.source_version=#{version} AND e.quote=#{quote})
+        """)
+    boolean published(String owner,UUID item,int revision,String statement,UUID source,String version,String quote);
+
+    List<String> profiles(String owner, UUID entity);
+    List<String> memberships(String owner,String items);
+
+    List<String> topicIndex(String owner);
+    List<String> experiences(String owner, UUID topic, UUID entity,int offset);
 
     @Select("""
         SELECT jsonb_build_object('itemId',i.id,'periods',p.periods)::text
@@ -78,6 +92,36 @@ interface MemoryMapper {
         ORDER BY s.occurred_at,s.source_id,r.start_offset
         """)
     List<String> sources(String owner, UUID turn);
+
+    // Only the immediately preceding owner turn, under the same route. A successful image read
+    // proves the action, not the content of the picture or the assistant's interpretation of it.
+    @Select("""
+        WITH previous AS (
+            SELECT prior.id FROM conversation_turn t JOIN conversation_available c ON c.id=t.conversation_id
+            CROSS JOIN LATERAL (
+                SELECT id,provider,model,state FROM conversation_turn p WHERE p.conversation_id=t.conversation_id
+                  AND p.first_sequence<t.first_sequence ORDER BY p.first_sequence DESC LIMIT 1
+            ) prior
+            WHERE t.id=#{turn} AND c.owner_id=#{owner} AND t.entry IN ('MAIN','CHAT')
+              AND prior.provider=t.provider AND prior.model=t.model AND prior.state='COMPLETED'
+              AND NOT EXISTS (SELECT FROM conversation_tool_call op WHERE op.turn_id=prior.id
+                AND op.tool IN ('get_engineering_notes','memory_import') AND op.state='SUCCEEDED')
+        )
+        SELECT jsonb_strip_nulls(jsonb_build_object('sourceId',s.source_id,'sourceVersion',s.source_version,
+            'quote',s.original,'occurredAt',s.occurred_at,'startOffset',0,'endOffset',length(s.original),
+            'speakerRole','owner','observation',(
+              SELECT jsonb_build_object('application',op.receipt->>'application','kind','avatar',
+                  'viewer','assistant','accountHolder','assistant') FROM conversation_tool_call op
+              WHERE op.turn_id=s.turn_id AND op.tool='read_channel' AND op.state='SUCCEEDED'
+                AND op.receipt->>'kind'='AVATAR' AND op.receipt->>'subject'='SELF'
+                AND op.receipt->'contentEvidence'->>'imagesProvided'='1'
+              ORDER BY op.operation_id LIMIT 1)))::text
+        FROM previous p JOIN memory_user_source s ON s.turn_id=p.id
+        WHERE s.owner_id=#{owner} AND length(s.original)<=800
+          AND memory_origin_passage_visible(s.owner_id,s.source_id,s.source_version,s.original)
+        ORDER BY s.occurred_at DESC LIMIT 1
+        """)
+    List<String> previousEpisode(String owner,UUID turn);
 
     @Select("""
         SELECT jsonb_build_object('sourceId',m.id,'occurredAt',m.submitted_at)::text

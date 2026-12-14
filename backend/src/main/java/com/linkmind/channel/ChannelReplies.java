@@ -26,6 +26,15 @@ public record ChannelReplies(ChannelMapper mapper, ModelCatalog models, RuntimeS
         snapshot(owner, resolve(owner, settings));
     }
 
+    public java.util.Map<String,Object> observation(String owner, java.util.UUID connection) {
+        var route=current(owner,connection);
+        var input=new java.util.HashMap<String,Object>();
+        input.put("provider",route.choice().provider());
+        input.put("model",route.choice().model());
+        input.put("configuration",snapshot(owner,route));
+        return input;
+    }
+
     ModelCatalog.Settings snapshot(String owner, Route route) {
         return runtime.snapshot(owner, route.choice(), models.settings(route.choice(), route.effort()));
     }

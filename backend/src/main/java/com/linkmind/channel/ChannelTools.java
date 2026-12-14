@@ -51,7 +51,7 @@ public class ChannelTools {
             instructions.append("""
                     OWNER routes this verified owner's current words to their personal assistant in this group.
                     Use for requests addressed to you that need personal context, tools or action, including
-                    contacting another conversation. Pass null text. You cannot rewrite the request or grant permission.
+                    reading avatars, social posts or contacting another conversation. Pass null text. You cannot rewrite the request or grant permission.
                     """);
         }
         var features=capabilities.get(application);

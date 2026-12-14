@@ -18,7 +18,7 @@ record ExplorationController(AccountAccess access,ExplorationMapper visits) {
     @GetMapping
     View view(HttpServletRequest request) {
         String owner=access.requireWorkspace(request);
-        return new View(visits.preference(owner).orElse(new Preference(0,"ASK",null,0,BigDecimal.ZERO)),visits.usage(owner));
+        return new View(visits.preference(owner).orElse(new Preference(0,"ASK",null,0,BigDecimal.ZERO,false)),visits.usage(owner));
     }
 
     @PostMapping

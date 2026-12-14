@@ -9,12 +9,12 @@ import java.util.UUID;
 
 @Mapper
 interface ExplorationMapper {
-    record Preference(long revision,String mode,Boolean independent,int dailyLimit,BigDecimal dailyUsd) {}
+    record Preference(long revision,String mode,Boolean independent,int dailyLimit,BigDecimal dailyUsd,boolean learnSnapshots) {}
     record Usage(int attempts,BigDecimal used,int saved,OffsetDateTime lastAt,String status) {}
     record Target(UUID resource,UUID connection,long version,String application,String thread,String title,
                   UUID source,String fragment,boolean interaction,String previous,UUID profile,String profileBody) {}
 
-    String SETTINGS="SELECT revision,mode,independent,daily_limit,daily_usd FROM social_exploration s WHERE owner_id=#{owner}";
+    String SETTINGS="SELECT revision,mode,independent,daily_limit,daily_usd,learn_snapshots FROM social_exploration s WHERE owner_id=#{owner}";
     @Select(SETTINGS)
     Optional<Preference> preference(String owner);
 
@@ -22,11 +22,11 @@ interface ExplorationMapper {
     Optional<Preference> lock(String owner);
 
     @Insert("""
-        INSERT INTO social_exploration(owner_id,mode,independent,daily_limit,daily_usd)
-        SELECT #{owner},#{p.mode},#{p.independent},#{p.dailyLimit},#{p.dailyUsd}
+        INSERT INTO social_exploration(owner_id,mode,independent,daily_limit,daily_usd,learn_snapshots)
+        SELECT #{owner},#{p.mode},#{p.independent},#{p.dailyLimit},#{p.dailyUsd},#{p.learnSnapshots}
         WHERE #{p.revision}=0 OR EXISTS(SELECT FROM social_exploration WHERE owner_id=#{owner})
         ON CONFLICT(owner_id) DO UPDATE SET mode=excluded.mode,independent=excluded.independent,
-          daily_limit=excluded.daily_limit,daily_usd=excluded.daily_usd,revision=social_exploration.revision+1,
+          daily_limit=excluded.daily_limit,daily_usd=excluded.daily_usd,learn_snapshots=excluded.learn_snapshots,revision=social_exploration.revision+1,
           changed_at=clock_timestamp(),next_at=clock_timestamp(),last_status=NULL
         WHERE social_exploration.revision=#{p.revision}
         """)

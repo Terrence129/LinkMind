@@ -43,6 +43,33 @@ final class WechatClient {
         return image("/" + segment(account) + "/avatars/" + segment(subject), 1024 * 1024);
     }
 
+    // Only an explicit agent lookup may fill a cold cache. Inbox thumbnails stay local.
+    com.linkmind.channel.ChannelEndpoint.Picture portrait(String account,String subject,String room) {
+        try {
+            return avatar(account,subject);
+        } catch (Unavailable miss) {
+            if (miss.status!=404) throw miss;
+        }
+        var body=room==null ? Map.of() : Map.of("roomId",room);
+        var op=request("/"+segment(account)+"/avatars/"+segment(subject)+"/refresh",json.writeValueAsBytes(body),null);
+        String id=op.path("id").asString("");
+        long deadline=System.nanoTime()+8_000_000_000L;
+        while (!id.isBlank() && id.equals(op.path("id").asString("")) && account.equals(op.path("accountId").asString(""))) {
+            switch (op.path("state").asString("")) {
+                case "succeeded" -> { return avatar(account,subject); }
+                case "failed","cancelled","expired","needs_review" -> throw new Unavailable(404);
+            }
+            if (System.nanoTime()>=deadline) throw new Unavailable(408);
+            try { Thread.sleep(250); }
+            catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new Unavailable(0);
+            }
+            op=read(account,"/account-operations/"+segment(id));
+        }
+        throw new Unavailable(0);
+    }
+
     com.linkmind.channel.ChannelEndpoint.Picture sticker(String account, String asset) {
         return image("/" + segment(account) + "/media/" + segment(asset) + "/content", 8 * 1024 * 1024);
     }

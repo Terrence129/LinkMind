@@ -10,8 +10,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.Base64;
 
-record AssistantProfile(Long revision, String displayName, String avatar, String style, String instructions, Boolean introduced) {
-    static final AssistantProfile EMPTY = new AssistantProfile(0L, "", "", "", "", false);
+record AssistantProfile(Long revision, String displayName, String avatar, String style, String instructions, Boolean introduced, boolean deleted) {
+    static final AssistantProfile EMPTY = new AssistantProfile(0L, "", "", "", "", false, false);
     private static final String JPEG = "data:image/jpeg;base64,";
 
     AssistantProfile checked(AssistantProfile current) {
@@ -22,7 +22,7 @@ record AssistantProfile(Long revision, String displayName, String avatar, String
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请检查助手名称、风格和长期指令");
         }
         return new AssistantProfile(revision, displayName.strip(), avatar.equals(current.avatar()) ? avatar : thumbnail(avatar),
-                style.strip(), instructions.strip(), introduced);
+                style.strip(), instructions.strip(), introduced, false);
     }
 
     // Only accept a bounded, square browser thumbnail. Discard metadata and never fetch a URL.

@@ -93,6 +93,10 @@ public class MemoryService {
         return db.lockOwner(owner);
     }
 
+    public List<Map<String,Object>> previousEpisode(String owner,UUID turn) {
+        return maps(db.previousEpisode(owner,turn));
+    }
+
     public List<Map<String,Object>> sources(String owner, UUID turnId) {
         var rows=maps(db.sources(owner,turnId));
         for (var row : rows) {
@@ -179,7 +183,11 @@ public class MemoryService {
                 return audience==null ? status("NOT_AVAILABLE") : read(owner,audience,turnId,tool,args,mayRetry);
             }
             if (!Set.of("MAIN","CHAT").contains(entry)) return status("NOT_AVAILABLE");
-            if (lookup) return read(owner,null,turnId,tool,args,mayRetry);
+            if (lookup) {
+                var result=read(owner,null,turnId,tool,args,mayRetry);
+                if (!args.hasNonNull("targetPeriod")) attachEntities(owner,result);
+                return result;
+            }
             if ("memory_list".equals(tool)) return list(owner,args);
             if ("memory_list_grants".equals(tool)) {
                 var item=args.hasNonNull("itemId") ? uuid(args,"itemId") : null;
@@ -250,19 +258,48 @@ public class MemoryService {
         }
     }
 
-    public JsonNode overview(String owner,UUID after) {
+    private void attachEntities(String owner, JsonNode page) {
+        var ids=new java.util.ArrayList<String>();
+        for (var row:page.path("revisions")) if (row.hasNonNull("itemId")) ids.add(row.get("itemId").asString());
+        if (ids.isEmpty()) return;
+        for (String raw:db.memberships(owner,json.writeValueAsString(ids))) {
+            var ref=json.readTree(raw);
+            for (var row:page.path("revisions"))
+                if (ref.path("item").equals(row.path("itemId")) && ref.path("revision").asInt()==row.path("revision").asInt())
+                    ((ObjectNode)row).set("entities",ref.get("entities"));
+        }
+    }
+
+    public JsonNode overview(String owner,UUID after,UUID topic,int offset) {
+        return overview(owner,after,topic,null,offset);
+    }
+
+    public JsonNode overview(String owner,UUID after,UUID topic,UUID entity,int offset) {
         var args=json.createObjectNode();
         if (after!=null) args.put("afterItemId",after.toString());
+        if (topic!=null) args.put("topicId",topic.toString());
+        if (entity!=null) args.put("entityId",entity.toString());
         var page=list(owner,args);
+        add(page,"profiles",db.profiles(owner,entity));
+        add(page,"topics",entity==null ? db.topicIndex(owner) : List.of());
+        if (topic!=null || entity!=null) {
+            var events=db.experiences(owner,topic,entity,Math.max(0,offset));
+            add(page,"experiences",events.stream().limit(50).toList());
+            page.put("moreExperiences",events.size()>50);
+        }
         page.set("background",json.valueToTree(background(owner).facts()));
         return page;
     }
 
     private ObjectNode list(String owner, JsonNode args) {
         UUID after = args.hasNonNull("afterItemId") ? uuid(args,"afterItemId") : null;
-        var rows = db.listRevisions(owner, after, OffsetDateTime.now(zone));
+        UUID topic=args.hasNonNull("topicId") ? uuid(args,"topicId") : null;
+        UUID entity=args.hasNonNull("entityId") ? uuid(args,"entityId") : null;
+        if (entity!=null && topic!=null) return status("INVALID");
+        var rows = db.listRevisions(owner, after, OffsetDateTime.now(zone),topic,entity);
         var result = status("SUCCEEDED");
         add(result, "revisions", rows.stream().limit(12).toList());
+        attachEntities(owner,result);
         if (rows.size()>12) result.put("nextAfterItemId", result.path("revisions").get(11).path("itemId").asString());
         return result;
     }
@@ -515,6 +552,8 @@ public class MemoryService {
             db.attributeEvidence(item,revision,source.id(),source.version(),source.quote(),scope,mention);
         }
         publish(item,revision,from,until);
+        if (!db.published(owner,item,revision,statement,source.id(),source.version(),source.quote()))
+            throw new IllegalStateException("Memory write not readable with its original evidence");
         return itemResult("SUCCEEDED",item,revision);
     }
 

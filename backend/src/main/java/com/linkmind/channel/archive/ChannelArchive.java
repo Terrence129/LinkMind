@@ -15,6 +15,8 @@ public interface ChannelArchive {
         throw new IllegalArgumentException();
     }
     enum Kind { AVATAR, THREADS, CONTACTS, STICKERS, MEMBERS, MESSAGES, MESSAGE, ARTICLE, MEDIA, PROFILE, POSTS, POST_IMAGE;
+        boolean directory() { return this==THREADS || this==CONTACTS || this==STICKERS; }
+        boolean personal() { return this==AVATAR || social(); }
         public boolean social() { return this==PROFILE || this==POSTS || this==POST_IMAGE; }
     }
     record Query(Kind kind, String thread, String search, String cursor, String message, int offset, String author,

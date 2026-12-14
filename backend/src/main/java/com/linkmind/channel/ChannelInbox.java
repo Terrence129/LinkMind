@@ -350,16 +350,17 @@ public class ChannelInbox {
     }
 
     private void observe(Connection c,Incoming message,boolean ordinary,boolean owner) {
-        if (message.share()!=null || message.text()==null || linkCode(message.text().strip())
+        if (message.text()==null || linkCode(message.text().strip())
                 || message.occurredAt()==null || message.sender().length()>256 || message.id().length()>512) return;
         String name=message.senderName();
         if (name==null || name.isBlank() || name.length()>256 || name.indexOf(0)>=0) name=message.sender();
-        var event=new CollaborationSources.Event(message.id(),message.sender(),name,message.occurredAt(),message.text(),null);
+        String body=message.share()==null ? message.text() :
+                json.writeValueAsString(Map.of("sharedCard",message.share()));
+        var event=new CollaborationSources.Event(message.id(),message.sender(),name,message.occurredAt(),body,null);
         mapper.registerObservation(c,message.thread(),message.id(),message.serverId(),event.occurredAt(),ordinary).ifPresent(feed->{
-            var route=replies.current(c.ownerId(),c.id());
-            var input=Map.of("provider",route.choice().provider(),"model",route.choice().model(),
-                    "configuration",replies.snapshot(c.ownerId(),route),"owner",owner,"assistant",false,
-                    "ordinary",ordinary,"server",message.serverId(),"name",event.name(),"mentions",message.mentionedMembers());
+            var input=replies.observation(c.ownerId(),c.id());
+            input.putAll(Map.of("owner",owner,"assistant",false,"ordinary",ordinary,
+                    "server",message.serverId(),"name",event.name(),"mentions",message.mentionedMembers()));
             sources.observe(c.ownerId(),feed,event,json.writeValueAsString(input));
         });
     }

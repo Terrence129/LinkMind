@@ -1,6 +1,5 @@
 package com.linkmind.channel;
 
-import com.linkmind.Sha256;
 import com.linkmind.account.AccountAccess;
 import com.linkmind.channel.ExplorationMapper.Preference;
 import com.linkmind.channel.ExplorationMapper.Target;
@@ -19,12 +18,9 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
-import tools.jackson.databind.node.ObjectNode;
 
 import java.math.BigDecimal;
-import java.time.OffsetDateTime;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -176,12 +172,7 @@ final class SocialExploration {
             var route=channel.lockConnection(v.owner(),t.connection());
             visits.lock(v.owner());
             boolean active=route.isPresent() && current(v);
-            int count=0;
-            if (active && data!=null) {
-                if (state.equals("POSTS")) {
-                    for (var post:data.path("items")) count+=save(route.get(),t,state,post);
-                } else count=save(route.get(),t,state,data);
-            }
+            int count=active && data!=null ? archives.remember(route.get(),t.resource(),Kind.valueOf(state),data) : 0;
             if (active && !signature.isBlank() && claim!=null && claim.isString()
                     && (state.equals("SKIP") || state.equals("POSTS") || state.equals("PROFILE") && count==0))
                 sources.signature(v.owner(),t.profile(),signature,claim.asString().strip());
@@ -191,24 +182,4 @@ final class SocialExploration {
         });
     }
 
-    private int save(ChannelMapper.Connection c,Target t,String kind,JsonNode row) {
-        var speaker=row.path("author").asString("");
-        if (speaker.isBlank() || speaker.length()>256 || speaker.indexOf(0)>=0) return 0;
-        boolean post=kind.equals("POSTS");
-        String name=row.path("nickname").asString(t.title());
-        if (name.isBlank() || name.length()>256 || name.indexOf(0)>=0) name=speaker;
-        if (post && row.path("text").asString("").isBlank()) return 0;
-        if (!(row instanceof ObjectNode details)) return 0;
-        String body=details.deepCopy().put("observation",post?"朋友圈（发布时间为 Unix 秒）":"个人资料（可能有缓存）").toString();
-        if (body.length()>32000 || body.equals(t.profileBody())) return 0;
-        // Repeated posts are one source. Profiles can change back to a previous value.
-        String key="observation:"+Sha256.hex(post ? body : t.profile()+" "+body);
-        var at=OffsetDateTime.now();
-        var feed=channel.registerObservation(c,t.thread(),key,"",at,true);
-        if (feed.isEmpty()) return 0;
-        var input=Map.of("name",name,"ordinary",true,"assistant",false,"owner",false,"observation",kind);
-        sources.snapshot(c.ownerId(),feed.get(),new CollaborationSources.Event(key,speaker,name,at,body,null),
-                json.writeValueAsString(input));
-        return 1;
-    }
 }

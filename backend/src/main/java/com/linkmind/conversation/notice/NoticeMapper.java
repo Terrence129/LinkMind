@@ -122,7 +122,7 @@ public interface NoticeMapper {
             SELECT #{id},c.owner_id,m.id,#{turn},#{origin},#{work},#{watch},h.conversation_id,h.title,
                 c.account_id,c.version,m.fixture_tools_version,#{mode},#{material},'REVIEW',c.id,CAST(#{composition} AS jsonb)
             FROM channel_route c JOIN channel_thread h ON h.connection_id=c.id AND h.owner_id=c.owner_id
-            JOIN conversation m ON m.owner_id=c.owner_id AND m.entry='MAIN'
+            JOIN conversation m ON m.owner_id=c.owner_id AND m.entry='MAIN' AND m.deleted_at IS NULL
             WHERE c.owner_id=#{owner} AND c.enabled AND h.available AND c.can_initiate
               AND (NOT EXISTS (SELECT FROM channel_owner_link l WHERE l.connection_id=c.id AND l.thread_id=h.thread_id)
                 OR (CAST(#{work} AS uuid) IS NULL AND CAST(#{composition} AS jsonb)->>'kind'='TEXT'

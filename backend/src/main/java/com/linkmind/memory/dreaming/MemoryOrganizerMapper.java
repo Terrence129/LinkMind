@@ -28,6 +28,47 @@ interface MemoryOrganizerMapper {
         """)
     int scheduleReviews(@Param("owners") Set<String> owners);
 
+    record Route(UUID turn,String provider,String model) {}
+    record Plan(String provider,String model,int daily,int remaining) {}
+    record Coverage(long total,long organized,long reviewed,long pending,long failed) {}
+
+    @Select("""
+        SELECT DISTINCT ON (t.provider,t.model) t.id,t.provider,t.model
+        FROM conversation_turn t JOIN conversation_available c ON c.id=t.conversation_id
+        WHERE c.owner_id=#{owner} AND t.entry='CHAT' AND t.state='COMPLETED'
+        ORDER BY t.provider,t.model,t.created_at DESC
+        """)
+    List<Route> routes(String owner);
+
+    @Select("""
+        SELECT provider,model,daily_limit,remaining FROM memory_topic_review WHERE owner_id=#{owner}
+        """)
+    Optional<Plan> plan(String owner);
+
+    @Select("""
+        SELECT count(*),count(t.item_id),count(*) FILTER(WHERE t.entities_reviewed),count(j.id) FILTER(WHERE j.completed_at IS NULL),
+               count(j.id) FILTER(WHERE j.completed_at IS NOT NULL AND j.last_failure IN ('ORGANIZATION_FAILED','SOURCE_UNAVAILABLE'))
+        FROM memory_supported_revision r JOIN memory_applicability a USING(item_id,revision)
+        LEFT JOIN memory_topic_member t USING(owner_id,item_id,revision)
+        LEFT JOIN memory_job j ON j.owner_id=r.owner_id AND j.kind='ORGANIZE'
+          AND j.item_id=r.item_id AND j.item_revision=r.revision
+        WHERE r.owner_id=#{owner} AND r.state='PUBLISHED' AND a.starts<=now() AND (a.ends IS NULL OR a.ends>now())
+        """)
+    Coverage coverage(String owner);
+
+    @Insert("""
+        INSERT INTO memory_topic_review(owner_id,turn_id,provider,model,daily_limit,remaining)
+        SELECT #{owner},t.id,t.provider,t.model,#{daily},#{total}
+        FROM conversation_turn t JOIN conversation_available c ON c.id=t.conversation_id
+        WHERE c.owner_id=#{owner} AND t.id=#{turn} AND t.entry='CHAT' AND t.state='COMPLETED'
+        ON CONFLICT(owner_id) DO UPDATE SET turn_id=excluded.turn_id,provider=excluded.provider,
+          model=excluded.model,daily_limit=excluded.daily_limit,remaining=excluded.remaining
+        """)
+    int schedule(String owner,UUID turn,int daily,int total);
+
+    @Update("UPDATE memory_topic_review SET remaining=0 WHERE owner_id=#{owner}")
+    void pause(String owner);
+
     record Unindexed(String owner,UUID item,int revision,String statement) {}
 
     @Select("""
@@ -54,10 +95,76 @@ interface MemoryOrganizerMapper {
         """)
     int index(Unindexed row,String vector);
 
-    record Member(UUID itemId,int revision,UUID topicId,String statement,String title) {}
+    // Seed the comparison with the same episode even when pronouns leave no searchable names.
+    @Select("""
+        WITH origin AS (
+            SELECT e.source_id FROM memory_evidence e WHERE e.item_id=#{item} AND e.revision=#{revision}
+            UNION
+            SELECT p.source_id FROM memory_context_passage p WHERE p.item_id=#{item} AND p.revision=#{revision} AND p.cited
+        ), nearby AS (
+            SELECT source_id FROM origin
+            UNION
+            SELECT b.id FROM origin o JOIN memory_social_event a ON a.id=o.source_id
+            JOIN memory_social_event b ON b.feed_id=a.feed_id
+              AND b.occurred_at BETWEEN a.occurred_at-interval '15 minutes' AND a.occurred_at+interval '15 minutes'
+        )
+        SELECT DISTINCT t.item_id::text FROM memory_topic_member t
+        JOIN memory_evidence e USING(item_id,revision) JOIN nearby n ON n.source_id=e.source_id
+        WHERE t.owner_id=#{owner} AND NOT e.confirmation ORDER BY 1 LIMIT 8
+        """)
+    List<String> episode(String owner,UUID item,int revision);
 
     @Select("""
-        SELECT t.item_id,t.revision,t.topic_id,r.statement,t.topic
+        SELECT s.source_name AS name,true AS speaker,
+               NOT s.owner_speaker AND NOT s.assistant_speaker AND r.collaboration_basis='direct' AS eligible
+        FROM memory_revision r JOIN memory_social_context s ON s.source_id=r.basis_source_id
+        WHERE s.owner_id=#{owner} AND r.item_id=#{item} AND r.revision=#{revision}
+        UNION
+        SELECT p.mention,false,false FROM memory_social_participant p JOIN memory_social_actor a ON a.id=p.actor_id
+        WHERE a.owner_id=#{owner} AND p.item_id=#{item} AND p.revision=#{revision}
+        """)
+    List<Participant> participants(String owner,UUID item,int revision);
+    record Participant(String name,boolean speaker,boolean eligible) {}
+
+    record Anchor(UUID id,String label,String kind,String fact) {}
+
+    @Select("""
+        WITH mentions AS (
+            SELECT owner_id,item_id,revision,entity_id,label,kinds[1] AS kind,mention
+            FROM memory_entity_ref WHERE owner_id=#{owner} AND mention NOT IN (-1,-2)
+            UNION ALL
+            SELECT owner_id,item_id,revision,subject,source_name,'person',0
+            FROM memory_profile_speaker WHERE owner_id=#{owner}
+        ), candidates AS (
+            SELECT DISTINCT ON (x.entity_id) x.entity_id,x.label,x.kind,r.statement,
+                   x.item_id=#{item} AS same,t.organized_at
+            FROM mentions x JOIN memory_supported_revision r USING(owner_id,item_id,revision)
+            JOIN memory_applicability a USING(item_id,revision)
+            LEFT JOIN memory_topic_member t USING(owner_id,item_id,revision)
+            WHERE x.owner_id=#{owner} AND r.state='PUBLISHED' AND a.starts<=now() AND (a.ends IS NULL OR a.ends>now())
+              AND (x.item_id=#{item} OR strpos(lower(#{statement}),lower(x.label))>0
+                   OR x.item_id IN (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{ids} AS jsonb))))
+            -- A more recent account nickname must not hide the description being identified.
+            ORDER BY x.entity_id,(strpos(lower(#{statement}),lower(x.label))>0) DESC,
+                     (x.mention<>0) DESC,same DESC,t.organized_at DESC NULLS LAST,x.mention
+        )
+        SELECT entity_id,label,kind,statement FROM candidates
+        ORDER BY same DESC,organized_at DESC NULLS LAST,entity_id LIMIT 16
+        """)
+    List<Anchor> anchors(String owner, UUID item,String statement,String ids);
+
+    record Existing(int mention, UUID id) {}
+
+    @Select("SELECT mention,entity_id FROM memory_entity_ref WHERE owner_id=#{owner} AND item_id=#{item} AND revision=#{revision}")
+    List<Existing> existing(String owner, UUID item,int revision);
+
+    @Select("SELECT episode_id FROM memory_topic_member WHERE item_id=#{item} AND revision=#{revision}")
+    Optional<UUID> episodeId(UUID item,int revision);
+
+    record Member(UUID itemId,int revision,UUID topicId,String statement,String title,UUID episode) {}
+
+    @Select("""
+        SELECT t.item_id,t.revision,t.topic_id,r.statement,t.topic,t.episode_id
         FROM memory_topic_member t JOIN memory_supported_revision r USING(owner_id,item_id,revision)
         JOIN memory_applicability a USING(item_id,revision)
         JOIN jsonb_array_elements_text(CAST(#{related} AS jsonb)) WITH ORDINALITY hits(id,pos)
@@ -74,15 +181,35 @@ interface MemoryOrganizerMapper {
     Optional<UUID> previous(String owner,UUID item,int revision);
 
     @Insert("""
-        INSERT INTO memory_topic_member(owner_id,item_id,revision,topic,cues,prominence,topic_id)
-        VALUES(#{owner},#{item},#{revision},#{topic},#{cues},#{prominence},#{id})
+        INSERT INTO memory_topic_member(owner_id,item_id,revision,topic,cues,prominence,topic_id,experience,related,entities_reviewed,episode_id,speaker_entity_id)
+        VALUES(#{owner},#{item},#{revision},#{topic},#{cues},#{prominence},#{id},nullif(#{experience},''),CAST(#{related} AS jsonb),true,#{episode},#{speakerEntity})
         ON CONFLICT (item_id,revision) DO UPDATE SET topic=excluded.topic,cues=excluded.cues,
-            prominence=excluded.prominence,organized_at=now(),topic_id=excluded.topic_id
+            prominence=excluded.prominence,organized_at=now(),topic_id=excluded.topic_id,
+            experience=excluded.experience,related=excluded.related,
+            entities_reviewed=true,episode_id=excluded.episode_id,speaker_entity_id=excluded.speaker_entity_id
         """)
-    void organize(String owner, UUID item, int revision, String topic, String cues, int prominence, UUID id);
+    void organize(String owner, UUID item, int revision, String topic, String cues, int prominence, UUID id,
+                  String experience,String related,UUID episode,UUID speakerEntity);
+
+    @org.apache.ibatis.annotations.Delete("DELETE FROM memory_entity_ref WHERE owner_id=#{owner} AND item_id=#{item} AND revision=#{revision}")
+    void clearMentions(String owner, UUID item, int revision);
+
+    @Insert("""
+        WITH refs AS MATERIALIZED (
+            SELECT * FROM jsonb_to_recordset(CAST(#{entities} AS jsonb))
+                x(mention integer,id uuid,label text,kinds text[],role text,basis text)
+            WHERE EXISTS (SELECT FROM memory_item i JOIN memory_revision r ON r.item_id=i.id
+                WHERE i.owner_id=#{owner} AND i.id=#{item} AND r.revision=#{revision})
+        ), created AS (
+            INSERT INTO memory_entity SELECT DISTINCT #{owner},id FROM refs ON CONFLICT DO NOTHING
+        )
+        INSERT INTO memory_entity_ref(owner_id,item_id,revision,mention,entity_id,label,kinds,role,basis)
+        SELECT #{owner},#{item},#{revision},mention,id,label,kinds,role,basis FROM refs
+        """)
+    int insertMentions(String owner, UUID item, int revision,String entities);
 
     @Update("""
-        UPDATE memory_topic_member t SET topic_id=#{id},organized_at=now()
+        UPDATE memory_topic_member t SET topic_id=#{id}
         WHERE owner_id=#{owner} AND item_id=#{member.itemId} AND revision=#{member.revision}
           AND topic_id=#{member.topicId} AND EXISTS (
             SELECT FROM memory_supported_revision r JOIN memory_applicability a USING(item_id,revision)
@@ -95,6 +222,8 @@ interface MemoryOrganizerMapper {
 
     int copyEvidence(String owner, UUID item, int revision, UUID target);
 
+    boolean missingEvidence(UUID item, int revision, UUID target);
+
     Integer readableTarget(String owner, UUID target);
 
     int redirectRevision(UUID item, int revision, UUID target);
@@ -105,11 +234,39 @@ interface MemoryOrganizerMapper {
 
     int bumpOwnerVersion(@Param("owner") String owner);
 
-    int finish(UUID item, int revision, UUID claim);
+    int finish(UUID item, int revision, UUID claim, String reason);
+
+    @Select("""
+        SELECT EXISTS (SELECT FROM memory_topic_member t JOIN memory_supported_revision r USING(owner_id,item_id,revision)
+          WHERE t.owner_id=#{owner} AND t.item_id=#{item} AND t.revision=#{revision} AND t.topic_id=#{topic}
+            AND t.topic=#{title} AND t.cues=#{cues} AND t.prominence=#{prominence}
+            AND coalesce(t.experience,'')=#{experience} AND t.related=CAST(#{related} AS jsonb)
+            AND t.entities_reviewed AND t.episode_id=#{episode}
+            AND t.speaker_entity_id IS NOT DISTINCT FROM #{speakerEntity,jdbcType=OTHER}
+            AND coalesce((SELECT jsonb_agg(jsonb_build_object('mention',x.mention,'id',x.entity_id,'label',x.label,
+                   'kinds',x.kinds,'role',x.role,'basis',x.basis) ORDER BY x.mention)
+                FROM memory_entity_ref x JOIN memory_entity e USING(owner_id,entity_id)
+                WHERE x.owner_id=t.owner_id AND x.item_id=t.item_id AND x.revision=t.revision),
+                '[]'::jsonb)=CAST(#{entities} AS jsonb)
+            AND r.state='PUBLISHED')
+        """)
+    boolean indexed(String owner,UUID item,int revision,UUID topic,String title,String cues,
+                    int prominence,String experience,String related,String entities,UUID episode,UUID speakerEntity);
+
+    @Update("""
+        <script>
+        UPDATE memory_job j SET completed_at=now(),claim_id=NULL,last_failure='ANALYSIS_STOPPED'
+        FROM memory_job d WHERE d.kind='ANALYZE' AND d.stopped_at IS NOT NULL
+          AND d.owner_id=j.owner_id AND d.turn_id=j.turn_id AND j.kind='ORGANIZE'
+          AND j.completed_at IS NULL AND j.owner_id IN
+          <foreach collection="owners" item="owner" open="(" separator="," close=")">#{owner}</foreach>
+        </script>
+        """)
+    int settleStopped(Set<String> owners);
 
     int retry(UUID item, int revision, UUID claim, String reason);
 
     record ClaimedJob(UUID item, int revision, String owner, UUID claim, String provider, String model,
-                      String configuration, boolean topicOnly) {}
+                      String configuration, boolean topicOnly, boolean observed) {}
     record Entry(UUID itemId, String statement) {}
 }

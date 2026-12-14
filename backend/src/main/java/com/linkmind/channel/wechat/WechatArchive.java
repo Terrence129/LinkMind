@@ -54,15 +54,18 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
 
     @Override public ChannelEndpoint.Picture portrait(ChannelMapper.Connection account, Query q) {
         verify(account);
-        if (q.thread()==null) return avatar(account,account.ownUsername());
-        if (q.author()==null) {
-            contact(account.accountId(),q.thread());
-            return avatar(account,q.thread());
+        String subject=account.ownUsername(), room=null;
+        if (q.author()!=null) {
+            room=q.thread();
+            subject=q.author();
+            verifyMember(account.accountId(),room,subject);
+        } else if (q.thread()!=null) {
+            subject=q.thread();
+            contact(account.accountId(),subject);
         }
-        var lookup=client.read(account.accountId(),"/groups/"+segment(q.thread())+"/members/"+segment(q.author()));
-        checkAccount(lookup,account.accountId());
-        if (!WechatDispatch.present(lookup,q.thread(),q.author())) throw new IllegalArgumentException();
-        return avatar(account,q.author());
+        var image=client.portrait(account.accountId(),subject,room);
+        verify(account);
+        return image;
     }
 
     @Override public ChannelEndpoint.Picture avatar(ChannelMapper.Connection account, String subject) {
@@ -243,6 +246,13 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
                           Map<String,String> names,Map<String,String> publicNames) {}
     private volatile Roster roster;
 
+    @Override public Map<String,String> memberLabels(ChannelMapper.Connection account,String room) {
+        verify(account);
+        var labels=memberNames(account,room,false);
+        verify(account);
+        return labels;
+    }
+
     Map<String, String> memberNames(ChannelMapper.Connection account, String room,boolean publicOnly) {
         var saved = roster;
         if (saved != null && saved.account().equals(account.accountId()) && saved.username().equals(account.ownUsername())
@@ -392,6 +402,12 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         return contact;
     }
 
+    private void verifyMember(String account,String room,String subject) {
+        var lookup=client.read(account,"/groups/"+segment(room)+"/members/"+segment(subject));
+        checkAccount(lookup,account);
+        if (!WechatDispatch.present(lookup,room,subject)) throw new IllegalArgumentException();
+    }
+
     private ObjectNode social(ChannelMapper.Connection c,Query q) {
         String account=c.accountId();
         if (!q.privateAudience() || q.thread()==null) throw new IllegalArgumentException();
@@ -400,10 +416,12 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
             if (credential(profile)) throw new IllegalArgumentException();
             return profile.put("author",q.thread()).put("coverage","saved contact, may be outdated");
         }
-        if (!c.ownUsername().equals(q.thread())) contact(account,q.thread());
+        String author=q.author()==null ? q.thread() : q.author();
+        if (q.author()!=null) verifyMember(account,q.thread(),author);
+        else if (!c.ownUsername().equals(author)) contact(account,author);
         if (q.kind()==Kind.POST_IMAGE) return post(account,q);
         if (q.cursor()!=null && !postId(q.cursor())) throw new IllegalArgumentException();
-        var data=client.read(account,"/moments?author="+segment(q.thread())+"&limit=10&refresh=true"
+        var data=client.read(account,"/moments?author="+segment(author)+"&limit=10&refresh=true"
                 +(q.cursor()==null?"":"&before="+q.cursor()));
         checkAccount(data,account);
         if (!data.path("items").isArray() || data.path("items").size()>10) throw new IllegalArgumentException();
@@ -411,7 +429,7 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         var posts=result.putArray("items");
         for (var row:data.path("items")) {
             checkAccount(row,account);
-            if (!q.thread().equals(field(row,"author")) || !postId(field(row,"id"))
+            if (!author.equals(field(row,"author")) || !postId(field(row,"id"))
                     || row.path("deleted").asBoolean(true)) continue;
             posts.add(summary(row));
         }
@@ -434,7 +452,7 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         if (!postId(q.message())) throw new IllegalArgumentException();
         var row=client.read(account,"/moments/"+q.message()+"?refresh=true");
         checkAccount(row,account);
-        if (!q.thread().equals(field(row,"author")) || !q.message().equals(field(row,"id"))
+        if (!(q.author()==null ? q.thread() : q.author()).equals(field(row,"author")) || !q.message().equals(field(row,"id"))
                 || row.path("deleted").asBoolean(true) || !"images".equals(field(row,"kind"))
                 || q.offset()<0 || q.offset()>=row.path("media").size()) throw new IllegalArgumentException();
         return summary(row);

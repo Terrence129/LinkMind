@@ -77,6 +77,8 @@ public class MemoryOperations {
         if (canWrite(step)) {
             base.add(new Input("system", """
                     Recall only missing context. Clarify consequential uncertainty.
+                    Report a lasting change only when a successful receipt or a fresh read confirms that exact change.
+                    Distinguish separate facts from an established connection. Ask for missing evidence only when needed.
                     Change memory here only on request. Preserve speaker, language, scope, dates and uncertainty.
                     """));
             String selectedReader = drafts.selectedReader(work, step);
@@ -255,7 +257,9 @@ public class MemoryOperations {
         }
         long before = memory.version(work.owner());
         var args=memoryArguments(work,step,row,arguments);
-        if (args==null) return journal.settle(row,new Outcome("SKIPPED","MEMORY_SOURCE_REQUIRED",null));
+        if (args==null) return journal.settle(row,new Outcome("SKIPPED","MEMORY_SOURCE_REQUIRED",
+                json.createObjectNode().put("status","MEMORY_SOURCE_REQUIRED").put("instruction",
+                        "Nothing was saved. Only the current user input can support this write. Do not retry with historical source IDs.")));
         if (!args.isObject()) return journal.settle(row,new Outcome("FAILED","INVALID",null));
         if (Set.of("memory_import","memory_import_status","memory_import_stop").contains(row.tool())) {
             JsonNode result;
@@ -302,6 +306,9 @@ public class MemoryOperations {
                         json.writeValueAsString(step.operations()));
             dreaming.enqueueOrganization(work.owner(),work.turnId(),item,revision);
         }
+        if (!success && "NOT_AVAILABLE".equals(status) && receipt instanceof tools.jackson.databind.node.ObjectNode rejected
+                && Set.of("memory_save","memory_revise").contains(row.tool()))
+            rejected.put("instruction","Not saved. Check the current user quote. For older facts inspect existing records and report any missing link.");
         long version = MemoryTools.READS.contains(row.tool()) ? before : memory.version(work.owner());
         var window = receipt.path("revisionWindow");
         dependencies.markTool(row.operationId(), version, "requested".equals(window.path("basis").asString("")) ? window.toString() : null);
