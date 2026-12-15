@@ -8,6 +8,7 @@ import com.linkmind.conversation.turn.Turn.WebSearch;
 import com.linkmind.conversation.turn.Turn.ToolProgress;
 import com.linkmind.memory.draft.AudienceDraft;
 import com.linkmind.model.ModelCatalog.Choice;
+import com.linkmind.model.chat.DeepSeekText;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
@@ -43,6 +44,8 @@ public record Session(UUID id, String entry, String title, OffsetDateTime update
     public record Message(UUID id, UUID turnId, long sequence, String role, String text, Integer modelStep, UUID clientMessageId) {
         @com.fasterxml.jackson.annotation.JsonProperty
         public String revision() { return digest(text); }
+        // Keep the persisted revision and tool evidence intact when reading pre-filter replies.
+        public String text() { return "assistant".equals(role) ? DeepSeekText.history(text) : text; }
         public String reference() { return "S" + sequence; }
     }
     public record History(Session conversation, List<Message> messages, List<Snapshot> turns, List<ToolProgress> tools,

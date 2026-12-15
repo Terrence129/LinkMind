@@ -70,10 +70,12 @@ public final class ChatProtocol implements ModelClient.Protocol {
         private final StringBuilder content = new StringBuilder();
         private final StringBuilder reasoning = new StringBuilder();
         private String finish;
+        private final DeepSeekText visible;
 
         ChatStream(Predicate<String> delta, ModelClient.Reasoning preview, boolean supportsTools) {
             super(delta, preview);
             this.supportsTools = supportsTools;
+            this.visible = supportsTools ? new DeepSeekText() : null;
         }
 
         @Override
@@ -106,6 +108,7 @@ public final class ChatProtocol implements ModelClient.Protocol {
                 }
             }
             String next = delta.path("content").asString("");
+            if (visible != null) next = visible.accept(next, false);
             content.append(next);
             if (supportsTools) {
                 String thought = delta.path("reasoning_content").asString("");
@@ -119,6 +122,12 @@ public final class ChatProtocol implements ModelClient.Protocol {
         protected Result done() {
             if (finish == null) {
                 return Result.failure("STREAM_CLOSED", usage);
+            }
+            if (visible != null) {
+                String tail = visible.accept("", true);
+                content.append(tail);
+                var interrupted = text(tail);
+                if (interrupted != null) return interrupted;
             }
             return switch (finish) {
                 case "length" -> Result.failure("OUTPUT_TRUNCATED", usage);
