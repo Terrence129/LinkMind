@@ -2,7 +2,7 @@
 
 [文档导航](docs/README.md) · [产品决策](docs/product-decisions.md) · [跨模块验收](docs/acceptance.md) · [Dots 能力清单与技术调研](docs/agent/dots.md)
 
-侧栏 **What's New** 提供产品更新和创建者技术档案。参见[版本维护与验收](docs/releases.md)。
+当前版本 [1.3.9 · 从一个人，找到一起做过的事](backend/src/main/resources/releases/1.3.9/whats-new.md)。侧栏 **What's New** 提供产品更新和创建者技术档案。参见[版本维护与验收](docs/releases.md)。
 
 LinkMind 本机工作区支持固定的私人助手会话和独立的普通对话。页面通过 Vite 同源代理访问 Spring Boot，消息、轮次、工具回执和可重放的流事件保存在 PostgreSQL。登录后可选择模型、发送消息，在生成期间补充要求，从历史中继续对话。`GET /api/health` 继续用 MyBatis 检查 PostgreSQL 连通性。
 

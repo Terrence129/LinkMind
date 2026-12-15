@@ -3078,7 +3078,7 @@ def run(backend, fixture, web, restart):
         assert current == req(f"/api/releases/{version}")
         assert "runtime" in {c["id"] for c in req("/api/releases/1.1.0/engineering")}
         assert "ConversationScheduler" not in json.dumps(req("/api/releases/1.1.0"))
-        proof = "SpeechCloud.speak"
+        proof = "MemoryOrganizer.processNext"
         assert proof not in json.dumps(current)
         req(f"/api/releases/{version}/dismiss", method="PUT")
         assert req("/api/releases")["readings"] == [dict(version=version, viewed=False, dismissed=True)]
@@ -3090,20 +3090,20 @@ def run(backend, fixture, web, restart):
         reply(public, "Version " + version, include=(current["header"]["title"],))
         web_turn(public)
         private = "get_engineering_notes"
-        answer = "Voice selection is validated before synthesis."
+        answer = "Profile evidence is checked against its source."
         def expect_private(question):
-            tool(question, private, args | dict(section="voice"))
+            tool(question, private, args | dict(section="memory"))
             reply(question, answer, include=(proof,))
         expect_private("Engineering details for Web")
         view = web_turn("Engineering details for Web")
         assert view["tools"][0]["state"] == "SUCCEEDED" and proof not in json.dumps(view)
         for thread in ("friend", "group-a"):
-            q = "Explain the voice in " + thread
+            q = "Explain profile evidence in " + thread
             expect_private(q)
             event(thread,"release-"+thread,q,sender="friend",mention=True)
             wait(lambda: item(thread,q,sendState="ACCEPTED"), "No creator reply in "+thread)
             assert sends[-1] == dict(threadId=thread,text=answer)
-            assert prior_receipt(q,private)["chapter"]["id"] == "voice"
+            assert prior_receipt(q,private)["chapter"]["id"] == "memory"
             last=req("/control/records",side=True)[-1]["request"]
             assert {d["function"]["name"] for d in last.get("tools",[])} <= {private}
         event("group-a","plain-owner","@assistant not a native mention",sender="friend")
