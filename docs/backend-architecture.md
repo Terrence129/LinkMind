@@ -173,7 +173,7 @@ OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-ca
 
 # 记忆设计优先
 
-[记忆数据库表结构与关系图](memory/schema.md)列出 V113 的全部记忆表、字段、主键和读取视图。
+[记忆数据库表结构与关系图](memory/schema.md)列出 V119 的全部记忆表、字段、主键和读取视图。整理任务记录覆盖关系和已审阅版本。发言人、结构化提及与正文提及分别核验，具体作者引用随原修订失效。
 
 **三层记忆。** 记忆模块从获准经历和事实修订维护主题知识与精简基本认识，随材料记录可复核的依赖。共享 Runtime 在已核验的本人私聊首个回答请求中默认提供有效的基本认识，主题与原话由模型按需查询。账号和证据归属独立于模型。群聊、Worker、外部好友和对外草稿按实际读者另组材料。每次交付前复核来源、适用时间、版本和授权。过期或无法验证的部分立即排除，后台重建不阻塞正常交流。详见[首轮契约](memory/README.md#提示词与-runtime-的职责)。
 
@@ -231,7 +231,7 @@ V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analy
 
 ## 现有实现与迁移边界
 
-[V90](../backend/src/main/resources/db/migration/V90__channel_delivery_reports.sql) 复用 `channel_work_notice` 回传本人 Channel 文字直发的结果。适配器核验平台凭证，统一交给 [DeliveryReceipt](../backend/src/main/java/com/linkmind/channel/DeliveryReceipt.java) 和 `conversation_notice`。新请求由服务端登记 `reportToOrigin`。消费状态变化和登记回传在同一事务提交，按原操作与状态去重。入队和派发都通过 `channel_delivery_origin` 复核来源。迟到结果不覆盖已确定的结论，已过时的待核对通知不能再领取。原操作与回传各有独立的幂等标识。
+[V90](../backend/src/main/resources/db/migration/V90__channel_delivery_reports.sql) 复用 `channel_work_notice` 回传本人 Channel 文字直发的结果。适配器核验平台凭证，统一交给 [DeliveryReceipt](../backend/src/main/java/com/linkmind/channel/DeliveryReceipt.java) 和 `conversation_notice`。新请求由服务端登记 `reportToOrigin`。消费状态变化和登记回传在同一事务提交，按原操作与状态去重。入队和派发都通过 `channel_delivery_origin` 复核来源。迟到结果不覆盖已确定的结论，已过时的待核对通知不能再领取。原操作与回传各有独立的幂等标识。[V118](../backend/src/main/resources/db/migration/V118__channel_quote_digest.sql) 在本人群指令的进度答复派发时清除引用原文，保留 SHA-256 摘要。微信回传结果时用摘要核对引用，仍须校验原消息、作者和会话。
 
 [V54](../backend/src/main/resources/db/migration/V54__conversation_instructions.sql) 增加 `conversation_notice`、`notice_attempt` 和 `work_alarm`。指令 ID 关联原操作、来源消息和获准目标，目标重排保留历次轮次。派发声明按版本提交，声明后只能回查。指令不占用微信入站 ID。模型可见历史只投影平台已接受的正文。定时唤醒将消费标记和输入登记放在同一事务。详见 [Agent Runtime](agent/README.md#跨会话指令如何执行) 和 [微信](channel/README.md#如何发起纠正和核对)。
 
@@ -263,7 +263,7 @@ V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analy
 
 [V71](../backend/src/main/resources/db/migration/V71__channel_group_replies.sql) 在会话资源保存自然接话开关，默认关闭。入站事件保留触发方式和所关联的公开发言标识。微信适配器核对直接引用，Channel 按当前连接和本群已接受的回执核验发言。单独引用和自然接话先在 EXTERNAL 判断，复用普通文本回复，协作记忆另按来源授权处理。`ACK` 仅对本条保持沉默。只有模型通过 `decide_reply` 选择 `IGNORE` 并成功完成轮次才结束接话。[接续查询](../backend/src/main/java/com/linkmind/channel/ChannelMapper.java)排除旧版误记为略过的失败轮次。
 
-[V89](../backend/src/main/resources/db/migration/V89__verified_group_follow_up.sql) 将收件时核实的本人身份与点名分开。自然追问转交 MAIN 需同时满足本人配对、逐群本人指令、自然接话、有效接待与原发言校验，不允许事项限定的回复转交。模型可通过 `decide_reply(OWNER)` 提议由 MAIN 处理。后端在连接锁内复核条件，沿用原事件和作者原话，绑定唯一原群回送。未点名的另发文字必须审核。
+[V89](../backend/src/main/resources/db/migration/V89__verified_group_follow_up.sql) 将收件时核实的本人身份与点名分开。自然追问转交 MAIN 需同时满足本人配对、逐群本人指令、自然接话、有效接待与原发言校验，不允许事项限定的回复转交。模型可通过 `decide_reply(OWNER)` 提议由 MAIN 处理。后端在连接锁内复核条件，沿用原事件和作者原话，绑定唯一原群回送。[NoticeMapper](../backend/src/main/java/com/linkmind/conversation/notice/NoticeMapper.java) 对各渠道的本人文字指令采用同一来源校验。原生引用和有效自然接话可沿用发送账号的直发授权，审核答复和事项续办不产生新授权。周期任务的群内授权仍需真实点名。
 
 [模型上下文](../backend/src/main/resources/com/linkmind/conversation/ConversationMapper.xml)在本次自然追问旁附上对应的公开答复。已撤回、授权过期或本人调用个人工具取得的内容不会通过这条路径复用。带引用的本人点名单列 `untrustedQuote`。两种补充都只在本轮生效，保留原始消息，引用不授予权限。
 
