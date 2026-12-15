@@ -59,6 +59,7 @@ class ConnectorOAuthTest {
         Response override;
         boolean mismatchedIssuer;
         boolean pkce=true;
+        boolean registration=true;
         int registrations;
         int exchanges;
         String verifier;
@@ -83,9 +84,10 @@ class ConnectorOAuthTest {
                 case "https://login.example/.well-known/oauth-authorization-server/users":
                     return ok("""
                             {"issuer":"%s","authorization_endpoint":"https://login.example/authorize",
-                             "registration_endpoint":"https://login.example/register","token_endpoint":"https://login.example/token",
+                             %s"token_endpoint":"https://login.example/token",
                              "code_challenge_methods_supported":["%s"],"authorization_response_iss_parameter_supported":true}
-                            """.formatted(mismatchedIssuer ? ISSUER+"/" : ISSUER, pkce ? "S256" : "plain"));
+                            """.formatted(mismatchedIssuer ? ISSUER+"/" : ISSUER,
+                                    registration ? "\"registration_endpoint\":\"https://login.example/register\"," : "", pkce ? "S256" : "plain"));
                 case "https://login.example/register":
                     assertEquals("POST",method);
                     registrations++;
@@ -343,6 +345,31 @@ class ConnectorOAuthTest {
         assertEquals(0,http.registrations);
         assertEquals(REF,oauth.finish("a",query.get("state"),"code+with spaces",ISSUER));
         assertNull(http.authorization);
+    }
+
+    @Test void manualRegistrationIsCheckedAgainAfterConfigChanges(@TempDir Path temp) throws IOException {
+        http.registration=false;
+        var path=temp.resolve("clients.json");
+        Files.writeString(path,"[]");
+        var oauth=client(path.toString());
+        var required=java.util.Set.of(URL,URL+"/other");
+        assertEquals(required,oauth.missingClients(required));
+        var failure=assertThrows(ConnectorOAuth.SetupFailure.class,()->oauth.start("a",URL,REF));
+        assertTrue(failure.getMessage().contains("不提供动态注册"));
+        assertNull(store.record);
+        Files.writeString(path, """
+                [{"endpoint":"https://tools.example/mcp","issuer":"https://login.example/users",
+                  "clientId":"local","clientSecret":"never-return","method":"client_secret_post","scope":"read:user"}]
+                """);
+        assertEquals(java.util.Set.of(URL+"/other"),oauth.missingClients(required));
+        var url=oauth.start("a",URL,REF);
+        assertFalse(url.contains("never-return"));
+        assertEquals("local",fields(URI.create(url).getRawQuery()).get("client_id"));
+        assertEquals(0,http.registrations);
+        Files.writeString(path,"never-return");
+        assertEquals(required,oauth.missingClients(required));
+        var bad=assertThrows(ConnectorOAuth.SetupFailure.class,()->oauth.start("b",URL,REF));
+        assertFalse(bad.getMessage().contains("never-return"));
     }
 
     @Test void pinnedClientSecretOnlyReachesTokenEndpoint(@TempDir Path temp) throws IOException {

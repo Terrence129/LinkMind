@@ -38,6 +38,28 @@ class ConnectorGrantTest {
             });
     private final Connections connections=new Connections(mapper,null,null,null,null,null,json,null);
 
+    @Test void failedLoginStartNeverCreatesOrRetiresAGrant() throws Exception {
+        var http=new ConnectorHttp("");
+        try {
+            var oauth=new ConnectorOAuth(null,http,null,null,json,"https://example.org") {
+                @Override public String start(String owner,String endpoint,String ref) {
+                    throw new IllegalArgumentException("unavailable");
+                }
+            };
+            var service=new Connections(mapper,null,http,null,oauth,null,json,null);
+            var setup=new Connections.Setup(null,"App","team","https://example.org/mcp","OAUTH",null,null,null);
+            assertThrows(IllegalArgumentException.class,()->service.add("user",setup));
+            assertTrue(rows.isEmpty());
+            var id=UUID.randomUUID();
+            var original=new Account(id,"user","App","team",setup.endpoint(),"OAUTH","old",null,
+                    "READY",1,"[]","[]","[]",null,false);
+            rows.put(id,original);
+            var change=new Connections.Change(1,null,null,null,null,true);
+            assertThrows(IllegalArgumentException.class,()->service.change("user",id,"authorize",change));
+            assertSame(original,rows.get(id));
+        } finally { http.close(); }
+    }
+
     @Test void firstSuccessfulDiscoveryEnablesAllAndOnlyAutomatesReadsOnce() throws Exception {
         var http=new ConnectorHttp("");
         try {

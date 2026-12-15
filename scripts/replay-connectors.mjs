@@ -25,7 +25,7 @@ async function review(viewport, colorScheme) {
         kind: 'MCP', status:'READY', tools, version: 1, allowed: tools.map(t=>t.name), automatic: tools.filter(t=>t.readOnly).map(t=>t.name)};
     const request = {id:'r1', conversationId:'main', kind:'CONNECT', name:app.name, reason:'需要核对项目', appId:app.id,
         endpoint:app.endpoint, createdAt:'2026-12-12T12:00:00Z'};
-    const state = {requests:[request], history:[], watches:[], connections:[]};
+    const state = {missingOAuthClients:['https://manual.invalid/mcp'], requests:[request], history:[], watches:[], connections:[]};
     const posts = [];
     let remote = 0;
     await page.route('**/*', async route => {
@@ -40,7 +40,8 @@ async function review(viewport, colorScheme) {
         if (path === '/api/session') return ok({owner:'test-owner', username:'demo', role:'USER'});
         if (path.startsWith('/api/voice/web/')) return ok({messages:[],choice:{enabled:false,mode:'OFF'}});
         if (path === '/api/models') return ok([{provider:'local', model:'synthetic'}]);
-        if (path === '/api/health') return ok({status:'UP'});
+        if (path === '/api/assistant/profile') return ok({deleted:false,revision:1,displayName:'私人助手',avatar:'',style:'',instructions:'',introduced:true});
+        if (path === '/api/health') return ok({status:'up'});
         if (path === '/api/conversations/main') return ok(main);
         if (path === '/api/conversations/main/messages') return ok({conversation:main, turns:[], messages:[
             {id:'msg-1', sequence:1, turnId:'t1', clientMessageId:'normal', role:'user', text:'【应用连接回执】用户消息'},
@@ -55,7 +56,7 @@ async function review(viewport, colorScheme) {
         if (path === '/api/connectors') return ok(state);
         if (path === '/api/connectors/catalog') {
             if (url.searchParams.get('remote') === 'true') remote++;
-            return ok({apps:[app], warning:remote ? '公共目录不可用，保留本地匹配。' : undefined});
+            return ok({apps:[app,{...app,id:'manual',name:'需预配置',endpoint:'https://manual.invalid/mcp'}], warning:remote ? '公共目录不可用，保留本地匹配。' : undefined});
         }
         if (path.startsWith('/api/connectors/') && r.method() === 'POST') {
             const fields = r.postDataJSON();
@@ -187,7 +188,8 @@ async function review(viewport, colorScheme) {
     assert.equal(await manage.getAttribute('aria-expanded'), 'true');
     assert(await button('调整权限').isVisible());
     assert(await button('添加应用').isVisible());
-    await page.keyboard.press('Space');
+    await manage.press('Space');
+    await button('调整权限').waitFor({state:'hidden'});
     assert.equal(await manage.getAttribute('aria-expanded'), 'false');
     assert.equal(await button('调整权限').count(), 0);
     assert(await manage.evaluate(el => el === document.activeElement));
@@ -195,7 +197,7 @@ async function review(viewport, colorScheme) {
     await page.getByLabel('搜索应用目录').fill('项目工具');
     await button('连接 项目工具').waitFor();
     const grid = page.locator('.service-grid');
-    assert.equal(await grid.getByRole('button').count(), 2);
+    assert.equal(await grid.getByRole('button').count(), 3);
     assert.deepEqual(await grid.evaluate(el => {
         const tile = el.querySelector('.service-tile');
         const css = getComputedStyle(tile);
@@ -206,6 +208,12 @@ async function review(viewport, colorScheme) {
     await page.getByText(/公共目录不可用/).waitFor();
     assert.equal(remote, 1);
     await noOverflow();
+    await button('连接 需预配置').click();
+    await page.getByText(/后端配置 OAuth 客户端/).waitFor();
+    assert.equal(await page.locator('select').last().inputValue(), 'TOKEN');
+    assert.ok(await page.locator('option[value=OAUTH]').evaluate(option => option.disabled));
+    await noOverflow();
+    await button('选择其他服务').click();
     await button('自定义连接').click();
     await button('OpenAPI').click();
     assert.equal(await button('OpenAPI').getAttribute('aria-pressed'), 'true');
@@ -243,10 +251,17 @@ async function review(viewport, colorScheme) {
     const launch = page.getByRole('link', {name:/打开授权页/});
     assert.equal(await launch.getAttribute('href'), 'https://auth.invalid/authorize');
     assert.equal(await launch.getAttribute('rel'), 'noopener noreferrer');
+    state.missingOAuthClients.push(app.endpoint);
+    Object.assign(state.connections[0], {version:2,status:'INVALID'});
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.getByText(/后端配置 OAuth 客户端/).waitFor();
+    assert.ok(await button('重新认证').isDisabled());
+    state.missingOAuthClients.pop();
     Object.assign(state.connections[0], {version:3,status:'REVIEW',tools:tools.slice(0,2)});
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await page.getByText('待核对权限', {exact:true}).waitFor();
     assert.equal(await launch.count(),0);
+    assert.ok(await button('重新认证').isEnabled());
     assert.equal(posts.length,7);
     const probe = page.getByText('验证只读接口', {exact:true});
     assert.equal(await probe.count(),0);

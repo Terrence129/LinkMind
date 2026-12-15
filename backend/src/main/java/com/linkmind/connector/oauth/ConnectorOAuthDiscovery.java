@@ -12,6 +12,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import com.linkmind.connector.oauth.ConnectorOAuth.SetupFailure;
 import java.util.Map;
 import java.util.regex.Pattern;
 import java.util.stream.StreamSupport;
@@ -70,7 +72,7 @@ class ConnectorOAuthDiscovery {
 
     Server discover(String endpoint, String redirect) {
         URI uri = http.endpoint(endpoint);
-        var preset = configured(endpoint);
+        var preset = configured().get(endpoint);
         String challenge = "";
         String resourceScopes = "";
         String issuer;
@@ -88,14 +90,16 @@ class ConnectorOAuthDiscovery {
             var resource = resourceMetadata(uri, challenge);
             resourceScopes = scopes(resource.path("scopes_supported"));
             issuer = resource.path("authorization_servers").path(0).asString("");
-            if (issuer.isBlank() || preset!=null && !issuer.equals(preset.path("issuer").asString(""))) throw invalid();
+            if (issuer.isBlank()) throw invalid();
+            if (preset!=null && !issuer.equals(preset.path("issuer").asString("")))
+                throw new SetupFailure("OAuth 客户端配置的签发方与服务声明不一致，请核对 issuer");
             server = serverMetadata(http.endpoint(issuer));
         }
         if (!issuer.equals(server.path("issuer").asString(""))) throw invalid();
         var methods = server.path("code_challenge_methods_supported");
         if (!methods.isArray() || StreamSupport.stream(methods.spliterator(), false)
                 .noneMatch(m -> "S256".equals(m.asString(""))))
-            throw new IllegalArgumentException("服务未声明支持 PKCE S256，请改用服务提供的访问令牌");
+            throw new SetupFailure("服务未声明支持 PKCE S256，请改用服务提供的访问令牌");
         String authorize = http.endpoint(server.path("authorization_endpoint").asString("")).toString();
         String token = http.endpoint(server.path("token_endpoint").asString("")).toString();
         // Only the protected resource describes this app. Issuer-wide scopes can cover unrelated services.
@@ -166,32 +170,53 @@ class ConnectorOAuthDiscovery {
         throw invalid();
     }
 
-    private JsonNode configured(String endpoint) {
-        if (config.isBlank()) return null;
+    private Map<String,JsonNode> configured() {
+        if (config.isBlank()) return Map.of();
         try (var input = Files.newInputStream(Path.of(config))) {
             var clients = json.readTree(input);
             if (!clients.isArray()) throw invalid();
+            var result = new java.util.HashMap<String,JsonNode>();
             for (var entry : clients) {
-                if (!endpoint.equals(entry.path("endpoint").asString(""))) continue;
-                return entry;
+                String endpoint = entry.path("endpoint").asString("");
+                if (endpoint.isBlank() || result.put(endpoint,entry)!=null) throw invalid();
             }
-            return null;
+            return result;
         } catch (IOException | RuntimeException e) {
-            throw new IllegalArgumentException("请核对 OAuth 客户端配置文件和签发方");
+            throw new SetupFailure("无法读取 OAuth 客户端配置，请检查文件路径、JSON 格式和重复的服务地址");
         }
+    }
+
+    Set<String> missingClients(Set<String> required) {
+        var missing = new LinkedHashSet<>(required);
+        try {
+            var clients = configured();
+            missing.removeIf(endpoint -> {
+                var entry = clients.get(endpoint);
+                if (entry == null || entry.path("issuer").asString("").isBlank()) return false;
+                try {
+                    client(entry);
+                    return true;
+                } catch (SetupFailure invalid) {
+                    return false;
+                }
+            });
+        } catch (SetupFailure unreadable) {
+            return required;
+        }
+        return missing;
     }
 
     private Client register(JsonNode server, String redirect) {
         String registration = server.path("registration_endpoint").asString("");
         if (registration.isBlank())
-            throw new IllegalArgumentException("服务不提供动态注册，请预配置 OAuth 客户端，或使用服务提供的访问令牌");
+            throw new SetupFailure("服务不提供动态注册，请先在 LinkMind 后端配置 OAuth 客户端。若服务支持，也可选择「使用 Bearer 令牌」");
         String body = json.writeValueAsString(Map.of("client_name","LinkMind", "redirect_uris",List.of(redirect),
                 "response_types",List.of("code"), "token_endpoint_auth_method","none",
                 "grant_types",List.of("authorization_code","refresh_token")));
         var response = http.send("POST", http.endpoint(registration).toString(),
                 Map.of("Content-Type","application/json", "Accept","application/json"), body);
         if (response.status()!=201 && response.status()!=200)
-            throw new IllegalArgumentException("OAuth 动态注册未完成，请核对回调地址或预配置客户端");
+            throw new SetupFailure("OAuth 动态注册未完成，请核对回调地址或预配置客户端");
         var result = parse(response.body());
         var id = result.path("client_id").asString("");
         if (id.isBlank() || id.length()>1024 || !"none".equals(result.path("token_endpoint_auth_method").asString("none")))
@@ -204,7 +229,8 @@ class ConnectorOAuthDiscovery {
         String secret = preset.path("clientSecret").asString("");
         String method = preset.path("method").asString(secret.isBlank() ? "none" : "client_secret_basic");
         if (id.isBlank() || id.length() > 1024 || !List.of("none","client_secret_post","client_secret_basic").contains(method)
-                || "none".equals(method)!=secret.isBlank()) throw invalid();
+                || "none".equals(method)!=secret.isBlank())
+            throw new SetupFailure("请核对 OAuth 客户端 ID、密钥和认证方式");
         return new Client(id,secret,method);
     }
 
@@ -217,6 +243,6 @@ class ConnectorOAuthDiscovery {
     }
 
     private static IllegalArgumentException invalid() {
-        return new IllegalArgumentException("无法确认 OAuth 服务地址、签发方或认证能力，请核对连接信息");
+        return new SetupFailure("无法确认 OAuth 服务地址、签发方或认证能力，请核对连接信息");
     }
 }

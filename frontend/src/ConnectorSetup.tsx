@@ -97,20 +97,24 @@ function Secret() {
     </Field>;
 }
 
-type SetupProps = {app?: App; request?: Request; connect: (body: Record<string, unknown> & {auth: string}) => void};
+const missingClientNote = '此服务需要在 LinkMind 后端配置 OAuth 客户端。配置后请刷新页面。';
 
-export function Setup({app, request, connect}: SetupProps) {
-    const [auth, setAuth] = useState<Auth>(request?.spec ? 'TOKEN' : 'OAUTH');
-    const [customApi, setCustomApi] = useState(!!request?.spec);
-    const [issue, setIssue] = useState('');
-    const spec = useRef<HTMLTextAreaElement>(null);
+type SetupProps = {missingClients?: string[]; app?: App; request?: Request; connect: (body: Record<string, unknown> & {auth: string}) => void};
+
+export function Setup({app, request, connect, missingClients}: SetupProps) {
     const target = app ?? request;
     const appId = app?.id ?? request?.appId;
     const [endpoint, setEndpoint] = useState(target?.endpoint ?? '');
+    const [customApi, setCustomApi] = useState(!!request?.spec);
+    const missing = !customApi && missingClients?.includes(endpoint.trim());
+    const [auth, setAuth] = useState<Auth>(customApi || missing ? 'TOKEN' : 'OAUTH');
+    const [issue, setIssue] = useState('');
+    const spec = useRef<HTMLTextAreaElement>(null);
     const addressLabel = customApi ? 'API 基础地址（含路径前缀）' : 'MCP 服务地址';
 
     function submit(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
+        if (auth === 'OAUTH' && missing) return;
         const data = new FormData(event.currentTarget);
         const json = spec.current?.value.trim();
         if (json) {
@@ -163,9 +167,9 @@ export function Setup({app, request, connect}: SetupProps) {
             <Field name="账号或工作区备注" note="用来区分同一应用的不同连接。授权时请核对实际账号。">
                 <input type="text" name="account" required maxLength={160} pattern=".*\S.*" placeholder="例如 团队工作区"/>
             </Field>
-            <Field name="认证方式">
+            <Field name="认证方式" note={missing ? missingClientNote : undefined}>
                 <select value={auth} onChange={e => setAuth(e.target.value as Auth)}>
-                    {!customApi && <option value="OAUTH">使用 OAuth 登录</option>}
+                    {!customApi && <option value="OAUTH" disabled={missing}>使用 OAuth 登录{missing && "（未配置）"}</option>}
                     <option value="TOKEN">使用 Bearer 令牌</option>
                     <option value="NONE">无需凭据</option>
                 </select>
@@ -177,19 +181,21 @@ export function Setup({app, request, connect}: SetupProps) {
             <span>我信任上述服务地址，允许 LinkMind 向它{auth === 'TOKEN' ? '提交此令牌并' : ''}查询可用能力。{auth === 'OAUTH' && '默认申请该服务公布的全部权限，请在授权页核对。'}连接后默认启用全部工具。服务声明为只读的工具可自动读取，无需逐次确认，查询参数不限，数据可能返回给模型。本人明确委托的低风险写入可直接执行，高风险或风险不明时先确认。</span>
         </label>
         <div className="settings-actions">
-            <button className="settings-button ink">{auth === 'OAUTH' ? '开始登录' : '连接并启用全部工具'}</button>
+            <button className="settings-button ink" disabled={auth === 'OAUTH' && missing}>{auth === 'OAUTH' ? '开始登录' : '连接并启用全部工具'}</button>
         </div>
     </form>;
 }
 
 type ManageProps = {
+    missingClient?: boolean;
     connection: Connection; authorizationUrl?: string; forRequest: boolean;
     change: (action: string, fields?: object) => void;
 };
 
-export function Manage({connection, authorizationUrl, forRequest, change}: ManageProps) {
+export function Manage({connection, authorizationUrl, forRequest, change, missingClient}: ManageProps) {
     const [edit, setEdit] = useState(false);
     const [confirm, setConfirm] = useState<'authorize' | 'disconnect'>();
+    const blocked = connection.auth === 'OAUTH' && missingClient;
     const pending = connection.status === 'DRAFT';
     const paused = connection.status === 'PAUSED';
     const ready = connection.status === 'READY';
@@ -201,6 +207,7 @@ export function Manage({connection, authorizationUrl, forRequest, change}: Manag
             <small><bdi className="cx-address">{connection.endpoint}</bdi></small>
             {(ready || paused) && <small>暂停、重新认证或修改权限会终止相关关注和待确认的操作。</small>}
         </div>
+        {blocked && <p role="status">{missingClientNote}若服务支持访问令牌，也可通过「添加应用」另建令牌连接。</p>}
         {connection.error && <p role="alert">{connection.error}</p>}
         {pending && <div className="cx-row">
             <p role="status">请在新标签页完成登录后返回。若未自动打开，请点击授权链接。</p>
@@ -226,7 +233,7 @@ export function Manage({connection, authorizationUrl, forRequest, change}: Manag
             </label>
             {connection.auth === 'TOKEN' && <div className="settings-card"><Secret/></div>}
             <div className="cx-row">
-                <button className="settings-button ink">确认重新认证</button>
+                <button className="settings-button ink" disabled={blocked}>确认重新认证</button>
                 <button type="button" className="settings-button" onClick={() => setConfirm(undefined)}>取消</button>
             </div>
         </form> : <>
@@ -236,7 +243,7 @@ export function Manage({connection, authorizationUrl, forRequest, change}: Manag
                     {edit ? '放弃修改' : paused ? '核对并恢复' : '调整权限'}
                 </button>}
                 {!pending && <button className="settings-button" onClick={() => change('refresh')}>重新检查工具</button>}
-                {connection.auth !== 'NONE' && <button className="settings-button" onClick={() => setConfirm('authorize')}>重新认证</button>}
+                {connection.auth !== 'NONE' && <button className="settings-button" disabled={blocked} onClick={() => setConfirm('authorize')}>重新认证</button>}
                 <button className="settings-button danger" onClick={() => setConfirm('disconnect')}>断开连接</button>
             </div>
             {review || edit || (ready && forRequest) ? <Permissions connection={connection} change={change} forRequest={forRequest}/> :

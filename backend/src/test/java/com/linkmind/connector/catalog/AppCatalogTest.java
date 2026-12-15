@@ -54,6 +54,9 @@ class AppCatalogTest {
 
     @Test void workspaceCatalogResolvesLocally() {
         var catalog=new AppCatalog(http,json,"");
+        for (var id : java.util.List.of("github","gmail","google-calendar","google-drive","slack","asana"))
+            assertTrue(catalog.requiredClients().contains(catalog.require(id).endpoint()));
+        assertFalse(catalog.requiredClients().contains(catalog.require("linear").endpoint()));
         var calendar=catalog.require("google-calendar");
         var drive=catalog.require("google-drive");
         assertEquals("https://calendarmcp.googleapis.com/mcp/v1",calendar.endpoint());

@@ -155,17 +155,9 @@ public class Connections {
         UUID id=UUID.randomUUID();
         var account=new Account(id,owner,name,required(input.account(),160),endpoint,auth,secret(owner,id,auth,input.token()),
                 spec,"DRAFT",1,"[]","[]","[]",null,true);
+        String url=auth.equals("OAUTH") ? oauth.start(owner,endpoint,account.secret()) : null;
         db.create(account);
-        return start(account);
-    }
-
-    private Result start(Account a) {
-        if (!a.auth().equals("OAUTH")) return discover(a);
-        try {
-            return new Result(view(a),oauth.start(a.owner(),a.endpoint(),a.secret()));
-        } catch (RuntimeException e) {
-            return invalidate(a,"无法启动授权，请检查服务的 OAuth 支持或客户端配置");
-        }
+        return url==null ? discover(account) : new Result(view(account),url);
     }
 
     public void complete(String owner,String state,String code,String issuer) {
@@ -238,11 +230,14 @@ public class Connections {
                 boolean remove=action.equals("disconnect");
                 check(remove || !a.auth().equals("NONE"));
                 String ref=remove?null:secret(owner,id,a.auth(),change.token());
+                // Complete discovery before retiring a working grant. Unclaimed attempts expire in ten minutes.
+                String url=!remove && a.auth().equals("OAUTH") ? oauth.start(owner,a.endpoint(),ref) : null;
                 // Only an explicit new consent can turn automatic discovery back on.
                 var next=save(a,remove?"DISCONNECTED":"DRAFT","[]","[]","[]",ref,null,
                         !remove && Boolean.TRUE.equals(change.enableAll()));
                 if (a.auth().equals("OAUTH")) oauth.revoke(owner,a.secret());
-                return remove?null:start(next);
+                if (remove) return null;
+                return url==null ? discover(next) : new Result(view(next),url);
             }
             default -> throw missing();
         }

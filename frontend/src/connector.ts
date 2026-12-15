@@ -20,6 +20,7 @@ type Watch = {
     followPages?: boolean; checkedAt?: string; gapStart?: string; gapEnd?: string;
 };
 export type Snapshot = {
+    missingOAuthClients?: string[];
     delivery?: {email: string; revision: string | null};
     connections: Connection[]; requests: Request[]; watches: Watch[];
     history: {id: string; connectionId: string | null; tool: string; status: string; createdAt: string; detail?: string}[];

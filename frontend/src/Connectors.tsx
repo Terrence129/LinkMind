@@ -428,7 +428,7 @@ export function Connectors({children, initialRequest, finish}: {
                     review={() => open({page: 'review', requestId: item.id})}/>)}
                 {view.page === 'catalog' && <Directory add={app => open({page: 'add', app})}/>}
                 {requestId && !request ? <p role="status">该请求已失效或已处理。请查看原对话中的最新进展。</p> : <>
-                    {view.page === 'add' && <Setup connect={body => body.auth === 'OAUTH'
+                    {view.page === 'add' && <Setup missingClients={data.missingOAuthClients} connect={body => body.auth === 'OAUTH'
                         ? void startLogin('/connect', body) : void submit('/connect', body, show)} app={view.app} request={request}/>}
                     {view.page === 'review' && request && <Review key={request.id} request={request} data={data} act={act} open={open}/>}
                     {view.page === 'detail' && !detail && <p role="status">此连接已断开或不可用。</p>}
@@ -454,7 +454,7 @@ export function Connectors({children, initialRequest, finish}: {
                         {accounts.map(item => <AccountRow key={item.id} item={item} active={item === detail}
                             ref={item === detail ? expanded : null}
                             toggle={() => item === detail ? back() : open({page: 'detail', id: item.id})}>
-                            <Manage key={item.version} connection={item} change={update} forRequest={!!request}
+                            <Manage key={item.version} missingClient={data.missingOAuthClients?.includes(item.endpoint)} connection={item} change={update} forRequest={!!request}
                                 authorizationUrl={view.page === 'detail' ? view.authorizationUrl : undefined}/>
                             <Activity data={data} connectionId={item.id} stop={stop} acknowledge={acknowledge}/>
                         </AccountRow>)}

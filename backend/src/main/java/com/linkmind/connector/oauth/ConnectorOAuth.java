@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
@@ -63,8 +64,26 @@ public class ConnectorOAuth {
         redirect = origin.replaceFirst("/$", "") + "/api/connectors/oauth/callback";
     }
 
+    /** Only fixed local diagnostics may cross the HTTP boundary. */
+    public static final class SetupFailure extends IllegalArgumentException {
+        SetupFailure(String message) { super(message); }
+    }
+
+    public Set<String> missingClients(Set<String> required) {
+        return discovery.missingClients(required);
+    }
+
     public String start(String owner, String endpoint, String returnId) {
-        Server server = discovery.discover(endpoint, redirect);
+        Server server;
+        try {
+            server = discovery.discover(endpoint, redirect);
+        } catch (SetupFailure known) {
+            throw known;
+        } catch (ConnectorHttp.InterruptedRequest unavailable) {
+            throw new SetupFailure("无法访问 OAuth 服务，请检查网络和服务地址后重试");
+        } catch (RuntimeException invalid) {
+            throw new SetupFailure("无法确认 OAuth 服务信息，请检查服务地址和认证方式");
+        }
         String state = nonce();
         String verifier = nonce();
         String secret = vault.seal(context(owner, returnId, 0), json.writeValueAsString(new Pending(server, redirect, verifier)));

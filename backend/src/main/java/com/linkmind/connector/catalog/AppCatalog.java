@@ -17,6 +17,8 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Set;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
@@ -35,6 +37,10 @@ public class AppCatalog {
     private final ConnectorHttp http;
     private final ObjectMapper json;
     private final String file;
+    private final Set<String> requiredClients = new LinkedHashSet<>();
+
+    public Set<String> requiredClients() { return Set.copyOf(requiredClients); }
+
     private final Map<String, App> bundled = new LinkedHashMap<>();
     private record Directory(Map<String,App> apps, FileTime updated, String warning) {}
     private Directory current;
@@ -46,7 +52,12 @@ public class AppCatalog {
         this.json = json;
         this.file = file;
         try (var in = new ClassPathResource("connectors/applications.json").getInputStream()) {
-            load(bundled, json.readTree(in), "预置目录");
+            var rows = json.readTree(in);
+            load(bundled, rows, "预置目录");
+            for (var row : rows) {
+                if (row.path("requiresOAuthClient").asBoolean(false))
+                    requiredClients.add(row.path("endpoint").asString());
+            }
         } catch (IOException | RuntimeException invalid) {
             bundled.clear();
         }

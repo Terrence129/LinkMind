@@ -250,6 +250,26 @@ export LINKMIND_CONNECTOR_CATALOG=/existing-directory/public-mcp.json
 - **OAuth。** 支持服务发现、PKCE S256、动态注册及刷新。登录时默认申请受保护资源声明的全部 OAuth 范围，未声明时沿用 Bearer 挑战。显式配置的 scope 优先。实际授权以服务商同意页和授权结果为准。未开放动态注册的服务，可用 `LINKMIND_CONNECTOR_OAUTH_CLIENTS` 指向本机受保护的 JSON 数组文件。每项填写 `endpoint`、`issuer`、`clientId`，按需提供 `clientSecret`、`scope` 和 `method`（`none`、`client_secret_basic`、`client_secret_post`）。默认回调为 `http://127.0.0.1:5173/api/connectors/oauth/callback`，前缀与 `LINKMIND_WEB_ORIGIN` 一致。服务仍需提供兼容的授权元数据。回调只使用一次，有效期十分钟。范围以显式配置或本次授权挑战为准。
 - **密钥。** Bearer 和 OAuth 凭据经 AES-GCM 加密后存储。默认首次用到时生成仅本人可读写的 `~/Library/Application Support/LinkMind/connectors.key`。可用 `LINKMIND_CONNECTOR_KEY_FILE` 指定位置，或用 `LINKMIND_CONNECTOR_KEY` 提供 32 字节随机密钥的 Base64 编码。密钥丢失后需要重新认证。客户端密钥文件和本机加密密钥均应留在版本库之外。
 
+预置目录用 `requiresOAuthClient` 声明需要提前注册的服务。设置页按完整服务地址检查本机配置，缺少配置时提示并禁用对应的 OAuth 登录。此检查不访问外部服务，也不能验证密钥是否有效。所有连接在启动 OAuth 时重新读取配置并核对服务声明。启动失败不会新增连接或撤销旧授权。授权页成功打开后仍需本人完成登录。
+
+### 连接 GitHub
+
+1. 用自己的 GitHub 账号[注册 OAuth App](https://github.com/settings/applications/new)。本机开发可填写名称 `LinkMind Local`、主页 `http://127.0.0.1:5173` 和回调 `http://127.0.0.1:5173/api/connectors/oauth/callback`。使用浏览器授权，无需启用 Device Flow。
+2. 在应用详情页复制 Client ID，点击 Generate a new client secret。将下列对象加入 `LINKMIND_CONNECTOR_OAUTH_CLIENTS` 指向的本机 JSON 数组，保留其他服务。替换两处占位值，限制文件为仅本人可读写。不要将密钥粘贴到聊天、访问令牌栏或提交到 Git。
+
+```json
+{
+  "endpoint": "https://api.githubcopilot.com/mcp/",
+  "issuer": "https://github.com/login/oauth",
+  "clientId": "<Client ID>",
+  "clientSecret": "<Client Secret>",
+  "method": "client_secret_post",
+  "scope": "read:user"
+}
+```
+
+3. 修改配置文件内容后刷新页面。若首次设置或更换配置文件路径，先重启后端。使用上述主页地址登录 LinkMind，在「设置 → 应用连接」展开 GitHub 并重新认证，或新增 GitHub 连接。核对 GitHub 账号和权限，返回检查工具列表，用读取本人资料验证。示例仅申请读取个人资料，私有仓库等操作需另行核对 [GitHub 授权范围](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps)，修改范围后重新认证。
+
 ### OAuth 自动续期与重连
 
 后端在使用前按需续期，同一账号的同一次授权并发刷新时共用结果。服务未返回新的刷新令牌时保留原令牌。临时故障保留授权，下次请求重新尝试。授权过期且没有续期凭据，或刷新时收到 `invalid_grant`，请在「设置 → 应用连接」重新认证。不会自动重放已经提交的业务操作。

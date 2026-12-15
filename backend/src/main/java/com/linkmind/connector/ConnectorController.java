@@ -1,6 +1,7 @@
 package com.linkmind.connector;
 
 import com.linkmind.connector.catalog.AppCatalog;
+import com.linkmind.connector.oauth.ConnectorOAuth;
 import com.linkmind.connector.execution.ConnectorActions;
 import com.linkmind.account.AccountAccess;
 import jakarta.servlet.http.HttpServletRequest;
@@ -13,7 +14,7 @@ import static com.linkmind.connector.Connections.*;
 @RestController
 @RequestMapping("/api/connectors")
 public record ConnectorController(AccountAccess access, ConnectorMapper db,
-                                  Connections connections, ConnectorActions actions, AppCatalog catalog,
+                                  Connections connections, ConnectorActions actions, AppCatalog catalog, ConnectorOAuth oauth,
                                   TransactionTemplate tx) {
     @PostMapping("/delivery-preference")
     ConnectorMapper.Preference preference(HttpServletRequest req,@RequestBody ConnectorMapper.Preference input) {
@@ -39,6 +40,7 @@ public record ConnectorController(AccountAccess access, ConnectorMapper db,
         String user=access.requireWorkspace(req);
         boolean activity=req.getRequestURI().endsWith("/activity");
         return Map.of("connections",activity ? db.identities(user) : connections.list(user),
+                "missingOAuthClients",activity ? Set.of() : oauth.missingClients(catalog.requiredClients()),
                 "delivery",activity ? Map.of() : db.preference(user).orElse(new ConnectorMapper.Preference("",null)),
                 "requests",actions.requests(user,null),
                 "history",db.history(user).stream().map(actions::log).toList(),
@@ -128,6 +130,11 @@ public record ConnectorController(AccountAccess access, ConnectorMapper db,
     Map<String,?> authorize(HttpServletRequest req,@RequestBody Grant grant) {
         connections.complete(access.requireWorkspace(req),grant.state(),grant.code(),grant.issuer());
         return Map.of();
+    }
+
+    @ExceptionHandler(ConnectorOAuth.SetupFailure.class)
+    ResponseEntity<Map<String,String>> setupFailure(ConnectorOAuth.SetupFailure error) {
+        return ResponseEntity.badRequest().body(Map.of("message",error.getMessage()));
     }
 
     @ExceptionHandler({IllegalArgumentException.class,tools.jackson.core.JacksonException.class,IllegalStateException.class})
