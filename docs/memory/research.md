@@ -4,9 +4,38 @@
 
 [记忆首页](README.md) · [探索设计](exploration.md) · [身份设计](identity.md) · [开源对照](#开源实现能借什么) · [渠道核查](#渠道源码能证明什么) · [全模块验收](acceptance.md)
 
-**核查于 2026-12-14。** 下列研究帮助选择可被反例推翻的设计假设。论文、模拟社会、产品说明、开源代码和本项目测试各自能支持的结论不同。这里没有对真人与模型进行同场实验，也没有引入新依赖。
+**初查于 2026-12-14，持续整理补查于 2026-12-15。** 下列研究帮助选择可被反例推翻的设计假设。论文、模拟社会、产品说明、开源代码和本项目测试各自能支持的结论不同。这里没有对真人与模型进行同场实验，也没有引入新依赖。
 
 **怎样核对借鉴结果。** 研究用来提出可检验的问题。工作流、身份与分类、渠道观察分别见[整理实现](organization.md)、[档案迁移](entities.md#迁移与兼容)和[接入范围](exploration.md#完成度与证据)。来源公开了某种方法，不代表 LinkMind 已达到同等质量。
+
+## 从一次群聊看持续整理
+
+**2026-12-15 补查。** [真实运行样本](acceptance.md#真实运行样本)同时出现漏认、误认和过多建档。最重要的区分是 **一件事可以有多条证据、一份当前认识、多个查找入口**。三者的数量不要求相等。下面是选择[升级方案](organization.md#按一件事维护资料)的依据，未做各产品同题实测。
+
+### 能直接借的工程方法
+
+| 公开依据 | 具体做法与取舍 |
+| --- | --- |
+| [Claude Cookbook 工作流](https://platform.claude.com/cookbook/managed-agents-cma-dreaming-with-a-dynamic-workflow) · [Analyzer](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/managed_agents/example_data/memory_distill/prompts/analyzer_system.md#L19-L38) · [Organizer](https://github.com/anthropics/claude-cookbooks/blob/8ad5de647d4f0f50c95d74aabc8aa20a3f70cdd3/managed_agents/example_data/memory_distill/prompts/organizer_system.md#L1-L23) | 一份完整记录对照相关旧资料，一批分析后统一整理一次。先读回目标再退役旧项。示例保留所有事实行，所以**值得写什么要在发布前决定**。LinkMind 的持续会话没有天然结束点，改用获准的关联片段，保留分页与迟到补充。 |
+| [Anthropic Dreams](https://platform.claude.com/docs/en/managed-agents/dreams) · [OpenAI Codex 两步维护](https://github.com/openai/codex/blob/main/codex-rs/memories/README.md) · [Codex 增量整理](https://github.com/openai/codex/blob/main/codex-rs/memories/write/templates/memories/consolidation.md) | 托管 Dreams 产出新存储，Cookbook 原地维护，两者可分别借给存量试排和日常增量。Codex 把变化与上次成功结果对照，允许没有有用变化就不写。借“不动也是成功”，不复制编程任务的长指令。 |
+| [Graphiti 节点判同](https://github.com/getzep/graphiti/blob/d34b01a4c3931ee320ced9ac72756075f970d3d1/graphiti_core/prompts/dedupe_nodes.py#L68-L83) · [事实比对](https://github.com/getzep/graphiti/blob/d34b01a4c3931ee320ced9ac72756075f970d3d1/graphiti_core/prompts/dedupe_edges.py#L45-L89) · [时间处理](https://github.com/getzep/graphiti/blob/d34b01a4c3931ee320ced9ac72756075f970d3d1/graphiti_core/utils/maintenance/edge_operations.py#L775-L845) | “同一对象”“同一事实”“旧事实何时停止适用”分开判断。更新晚到或时间不重叠时保留独立历史。复用本库的对象引用和适用期，无须切换图数据库。 |
+| [Hindsight 的观察与依据](https://github.com/vectorize-io/hindsight/blob/main/skills/hindsight-docs/references/developer/observations.md) · [上游问题报告 #1725](https://github.com/vectorize-io/hindsight/issues/1725) | 综合认识可追到来源。问题报告提出一个反例，正文更新后沿用历次来源的全部实体会扩大误召回。把它变成回归题，保留历史来源，但按目前仍适用的引用重算当前对象。该报告不能证明上游现版仍有问题。 |
+| [Mem0 的不同来源提炼模板](https://github.com/mem0ai/mem0/blob/cae3d8cda89437863e047a311688d7f44cceef60/mem0/configs/prompts.py#L110-L177) · [ChatGPT Dreaming](https://openai.com/index/chatgpt-memory-dreaming/) · [Dots](https://openai.com/business/dots/) | 模板展示区分用户与助手来源的价值。完全排除助手会丢掉自己的承诺。以“下次能接上、按照偏好配合、随时间变化、持续跟进”为产品验收，不能由公开说明推断 Dots 的数据库或后台提示词。 |
+
+本地核对了 `../reference/` 下 Claude Cookbook（MIT）、Graphiti、Mem0（均 Apache-2.0）上述固定提交。Codex 和 Hindsight 的 `main` 是查阅当日可变链接。本次只借鉴机制，未引入运行时依赖。
+
+### 哪些论文改变了选择
+
+| 问题 | 证据及局限 | 对本项目的检验 |
+| --- | --- | --- |
+| 多长算一件事 | [事件边界综述](https://pubmed.ncbi.nlm.nih.gov/29270446/)讨论人在经历变化中更新情境。[SeCom](https://arxiv.org/abs/2502.05589)对比轮次、会话、摘要与按话题分段的检索 | 用两件事交错、隔天续办测分段。分段只决定材料怎么送给模型，时间窗口和主题都不直接判同一经历。人类研究没有给出聊天切分阈值。 |
+| 怎么少写又不漏 | [MemReader 预印本](https://arxiv.org/abs/2604.07877)研究主动补查、暂缓和选择性写入。[记住与选取的对照实验](https://arxiv.org/abs/2610.00366)将保留策略和读取策略分测 | 固定检索器只改写入，再固定资料只改读取。一次正式介绍和一次长篇查询对测。论文里的专用训练效果不能直接外推到 DeepSeek。 |
+| 怎样避免张冠李戴 | [来源监控](https://pubmed.ncbi.nlm.nih.gov/8346328/)区分亲历、听说与想象。[GroupMemBench 预印本](https://arxiv.org/abs/2605.14498)在合成多人交流中测提问者身份、术语歧义和更新，简单原文检索也有竞争力。[实体解析综述](https://pmc.ncbi.nlm.nih.gov/articles/PMC11636688/)区分候选生成、匹配与规范化 | 保留作者和目标信息，以获准原话直接检索作对照。分别统计候选缺失、选错对象、读取时错误归并。不能拿压缩后的自述重复支持自己。 |
+| 改口后还要改什么 | [Memora，ACL Findings](https://aclanthology.org/2026.findings-acl.1337/)把使用已失效资料计为错误。[StateGraph 预印本](https://arxiv.org/abs/2611.02912)用失去前提后是否仍能成立区分依赖与相关 | 隔离回放中撤掉一条证据，检查直接事实、下游判断与独立资料。复用现有依赖，先不为每对相关条目追加模型验证。 |
+| 怎样防止改坏旧档案 | [HaluMem](https://aclanthology.org/2026.emnlp-main.220/)分开测提炼、更新和问答。[TrustMem](https://aclanthology.org/2026.findings-emnlp.2419/)对照变化前后检查遗漏、破坏和无依据新增 | 用三类差异检查存量试排和离线回归。评测有用并不意味着线上必须增加一个评审 Agent。 |
+| 记住后何时用 | [OP-Bench](https://aclanthology.org/2026.emnlp-main.1168/)分析无关引用、重复和迎合。[复用时的澄清边界](https://aclanthology.org/2026.nora-1.2/)通过改变证据比较沿用、核实和追问 | 同一段经历分别用于相关提问、无关聊天和对外行动。评估答对、安静、该问时问，以及能否说清依据。 |
+
+**取舍。** 先比较已有能力重新组合的效果。只换更强模型无法补回丢失的账号或原话，只加向量索引无法区分转述和自述。若固定证据后仍频繁误判，再用相同样本对照模型或检索策略，按误差和总成本决定是否增加复杂度。
 
 ## 只知道一点，怎样开始建档
 

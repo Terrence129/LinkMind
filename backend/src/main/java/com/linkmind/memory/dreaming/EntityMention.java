@@ -7,22 +7,22 @@ import tools.jackson.databind.JsonNode;
 
 /** A mention is local to one immutable statement. Types and names can change without changing its identity. */
 record EntityMention(int mention, UUID id, String label, List<String> kinds, String role, String basis) {
-    static List<EntityMention> resolve(String owner, String source, JsonNode record, JsonNode matches,
+    static List<EntityMention> resolve(String owner, String source, JsonNode record,
                                        List<MemoryOrganizerMapper.Anchor> candidates,
-                                       List<MemoryOrganizerMapper.Existing> existing) {
-        var ids = new HashMap<Integer, UUID>();
-        for (var old : existing) ids.put(old.mention(), old.id());
-        for (var match : matches) {
-            int position = position(source, match);
-            if (position <= 0) continue;
-            var selected = match.path("id").asString("");
-            if (selected.equals("new")) ids.remove(position);
-            else for (var candidate : candidates)
-                if (candidate.id().toString().equals(selected)) ids.put(position, candidate.id());
-        }
+                                       List<EntityMention> existing) {
+        return resolve(owner,source,record,candidates,existing,new HashMap<>());
+    }
+
+    static List<EntityMention> resolve(String owner,String source,JsonNode record,
+                                       List<MemoryOrganizerMapper.Anchor> candidates,
+                                       List<EntityMention> existing,Map<String,UUID> subjects) {
+        var available = new HashMap<String,MemoryOrganizerMapper.Anchor>();
+        for (var candidate : candidates) available.put(candidate.id().toString(),candidate);
+        // The statement is immutable within a revision. Omission on review is not a retraction.
+        var result = new TreeMap<Integer, EntityMention>();
+        for (var old : existing) if (old.mention()>0) result.put(old.mention(),old);
         String basis = record.path("basis").asString("note");
         if (!Set.of("direct", "reported", "observed", "inferred").contains(basis)) basis = "note";
-        var result = new TreeMap<Integer, EntityMention>();
         for (var row : record.path("entities")) {
             String name = row.path("name").asString("").strip();
             String role = row.path("role").asString("").strip();
@@ -41,7 +41,23 @@ record EntityMention(int mention, UUID id, String label, List<String> kinds, Str
             } else {
                 position = position(source, row);
                 if (position <= 0) continue;
-                id = ids.computeIfAbsent(position, ignored -> UUID.randomUUID());
+                // A mention is not a request to mint an ID. A retry of "new" is still the same mention.
+                String choice = row.path("id").asString("");
+                var prior = result.get(position);
+                id = prior==null ? null : prior.id();
+                var anchor=available.get(choice);
+                if (anchor!=null && (!anchor.author() || anchor.label().equals(name))) id=anchor.id();
+                else if ("defer".equals(choice)) {
+                    result.remove(position);
+                    continue;
+                }
+                else if (id == null && "new".equals(choice)) {
+                    String key=row.path("key").asString("").strip();
+                    id=key.isEmpty() ? UUID.randomUUID() : subjects.computeIfAbsent(key,k->UUID.randomUUID());
+                }
+                else if (id != null && "split".equals(choice) && id.toString().equals(row.path("from").asString("")))
+                    id = UUID.randomUUID();
+                if (id == null) continue;
                 var labels = new LinkedHashSet<String>();
                 labels.add(row.path("kind").asString("").strip());
                 for (var value : row.path("kinds")) labels.add(value.asString("").strip());

@@ -56,6 +56,11 @@
             AND c.confirmation AND NOT EXISTS (SELECT FROM memory_fragment f WHERE f.owner_id=r.owner_id
                 AND f.source_id=c.source_id AND f.source_version=c.source_version AND strpos(f.quote,c.quote)>0))
     </sql>
+    <sql id="quoteSpeaker">
+        CASE WHEN ${actor}.assistant_speaker THEN 'assistant'
+             WHEN ${actor}.source_id IS NULL OR ${actor}.owner_speaker THEN 'owner'
+             ELSE 'participant' END
+    </sql>
     <sql id="revisionReceipt">
         jsonb_strip_nulls(jsonb_build_object('itemId',r.item_id,'revision',r.revision,
           'topicId',(SELECT t.topic_id FROM memory_topic_member t WHERE t.owner_id=r.owner_id
@@ -64,13 +69,17 @@
                    AND t.item_id=r.item_id AND t.revision=r.revision),
           'expectedRevision',r.current_revision,'baseRevision',r.base_revision,'statement',r.statement,
           'fields',r.fields,'validFrom',r.starts,'validUntil',r.ends,
-          'state',r.state,'sourceId',r.source_id,'quote',r.quote,'occurredAt',r.occurred_at,
+          'state',r.state,'sourceId',r.source_id,'sourceVersion',r.source_version,'occurredAt',r.occurred_at,
+          'quoteSpeaker',coalesce((SELECT <include refid="quoteSpeaker"><property name="actor" value="q"/></include>
+              FROM memory_social_context q WHERE q.owner_id=r.owner_id AND q.source_id=r.source_id),'owner'),
+          'quote',r.quote,
           'collaboration',CASE WHEN r.basis_source_id IS NOT NULL THEN
             memory_social_roles(r.item_id,r.revision) || (
               SELECT jsonb_build_object('speaker',s.source_name,'confirmedName',s.person_name,
                 'assistantSpeaker',s.assistant_speaker,'ownerSpeaker',s.owner_speaker,'application',s.application,
                 'additionalEvidence',(SELECT jsonb_agg(cite) FROM (
-                    SELECT p.source_id AS "sourceId",v.source_name AS speaker,p.quote
+                    SELECT p.source_id AS "sourceId",v.source_name AS speaker,
+                        <include refid="quoteSpeaker"><property name="actor" value="v"/></include> AS "quoteSpeaker",p.quote
                     FROM memory_context_passage p JOIN memory_social_context v ON v.source_id=p.source_id
                     WHERE p.item_id=r.item_id AND p.revision=r.revision AND p.cited AND v.owner_id=r.owner_id
                     ORDER BY v.occurred_at,p.source_id,p.quote LIMIT 4) cite))
@@ -139,11 +148,12 @@
     </select>
 
     <select id="profiles">
-        WITH refs AS MATERIALIZED (SELECT * FROM memory_entity_members(#{owner},
-            <choose><when test="items != null"><include refid="directoryItems"/></when><otherwise>NULL</otherwise></choose>,
-            #{entity,jdbcType=OTHER})),
+        WITH refs AS MATERIALIZED (SELECT * FROM memory_entity_members(#{owner},<include refid="directoryItems"/>)),
+        <include refid="profileRows"/>
+    </select>
+    <sql id="profileRows">
         known AS (
-            SELECT DISTINCT m.entity_id,m.actor FROM refs m WHERE m.actor IS NOT NULL
+            SELECT DISTINCT m.entity_id,m.actor FROM refs m WHERE m.actor IS NOT NULL AND m.kind!='owner'
         ), accounts AS (
             SELECT * FROM known
             UNION
@@ -151,6 +161,14 @@
             WHERE a.owner_id=#{owner}
             UNION
             SELECT k.entity_id,l.peer FROM known k JOIN memory_private_links(#{owner}) l ON l.actor=k.actor
+            UNION
+            SELECT m.entity_id,a.id FROM refs m
+            JOIN channel_owner_link l ON l.owner_id=#{owner} AND l.subject_id IS NOT NULL
+            JOIN channel_route c ON c.id=l.connection_id AND c.owner_id=l.owner_id
+            JOIN memory_social_actor a ON a.owner_id=l.owner_id AND a.application=c.application
+                AND a.account_key=c.account_id AND a.speaker_key=l.subject_id
+            WHERE m.kind='owner' AND EXISTS (
+                SELECT FROM memory_social_presence p WHERE p.owner_id=a.owner_id AND p.actor_id=a.id AND p.owner_speaker)
         ), visible AS (
             SELECT k.entity_id,jsonb_agg(jsonb_build_object('application',a.application,'id',a.speaker_key,
                 'name',a.source_name) ORDER BY a.application,a.id) AS accounts
@@ -158,11 +176,11 @@
             WHERE EXISTS (SELECT FROM memory_social_presence s WHERE s.owner_id=#{owner} AND s.actor_id=k.actor)
             GROUP BY k.entity_id
         )
-        SELECT jsonb_build_object('id',m.entity_id,'name',(array_agg(m.label ORDER BY r.created_at DESC,m.label))[1],
+        SELECT jsonb_build_object('id',m.entity_id,'name',(array_agg(m.label ORDER BY (m.actor IS NOT NULL) DESC,r.created_at DESC,m.label))[1],
           'kind',(array_agg(m.kind ORDER BY r.created_at DESC,m.item_id) FILTER (WHERE m.kind IS NOT NULL))[1],
           'kinds',coalesce(array_agg(DISTINCT tag ORDER BY tag) FILTER (WHERE tag IS NOT NULL),'{}'),
           'aliases',array_remove(array_agg(DISTINCT m.label ORDER BY m.label),
-              (array_agg(m.label ORDER BY r.created_at DESC,m.label))[1]),
+              (array_agg(m.label ORDER BY (m.actor IS NOT NULL) DESC,r.created_at DESC,m.label))[1]),
           'size',count(DISTINCT m.item_id),
           'episodes',count(DISTINCT m.episode_id) FILTER (WHERE t.experience IS NOT NULL),
           'accounts',coalesce((SELECT accounts FROM visible WHERE entity_id=m.entity_id),'[]'))::text
@@ -170,20 +188,27 @@
         LEFT JOIN LATERAL unnest(m.kinds) AS types(tag) ON true
         LEFT JOIN memory_topic_member t USING(item_id,revision)
         GROUP BY m.entity_id ORDER BY max(r.created_at) DESC,m.entity_id
-    </select>
+    </sql>
 
     <select id="memberships">
-        SELECT jsonb_build_object('item',item_id,'revision',revision,'entities',jsonb_agg(DISTINCT
-            jsonb_strip_nulls(jsonb_build_object('id',entity_id,'name',label,'role',role,'kind',kind,'kinds',kinds,
-                'basis',basis,'episodeId',episode_id))))::text
-        FROM memory_entity_members(#{owner},ARRAY(SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{items} AS jsonb))))
-        GROUP BY item_id,revision
+        SELECT jsonb_build_object('item',m.item_id,'revision',m.revision,'entities',jsonb_agg(DISTINCT
+            jsonb_strip_nulls(jsonb_build_object('id',m.entity_id,'name',m.label,'role',m.role,'kind',m.kind,
+                'kinds',m.kinds,'basis',m.basis,'episodeId',m.episode_id,'via',CASE
+                    WHEN m.actor IS NULL THEN 'subject'
+                    WHEN m.actor=s.actor_id THEN 'speaker'
+                    WHEN EXISTS (SELECT FROM memory_social_participant p WHERE p.item_id=m.item_id
+                      AND p.revision=m.revision AND p.actor_id=m.actor) THEN 'participant'
+                    ELSE 'evidence' END))))::text
+        FROM memory_entity_members(#{owner},ARRAY(SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{items} AS jsonb)))) m
+        JOIN memory_revision b USING(item_id,revision)
+        LEFT JOIN memory_social_context s ON s.source_id=b.basis_source_id AND s.owner_id=#{owner}
+        GROUP BY m.item_id,m.revision
     </select>
 
-    <select id="experiences">
+    <sql id="experienceRows">
         WITH members AS MATERIALIZED (
             <choose><when test="entity != null">
-            SELECT DISTINCT item_id,revision FROM memory_entity_members(#{owner},NULL,#{entity})
+            SELECT DISTINCT item_id,revision FROM refs
             </when><otherwise>
             SELECT DISTINCT r.item_id,r.revision FROM memory_topic_member t
             JOIN memory_supported_revision r ON r.item_id=t.item_id AND r.owner_id=t.owner_id
@@ -213,9 +238,23 @@
         LEFT JOIN memory_social_context s ON s.owner_id=f.owner_id AND s.source_id=f.source_id
         WHERE f.owner_id=#{owner} AND memory_origin_passage_visible(f.owner_id,p.source_id,p.source_version,p.quote)
         ORDER BY f.occurred_at DESC,p.source_id,p.quote LIMIT 51 OFFSET #{offset}
-    </select>
+    </sql>
 
-    <select id="listRevisions">
+    <!-- Resolve this profile once for counts, notes and experiences in one authorized snapshot. -->
+    <select id="page">
+        <if test="entity != null">
+            WITH refs AS MATERIALIZED (SELECT * FROM memory_entity_members(#{owner},NULL,#{entity}))
+        </if>
+        SELECT jsonb_build_object('revisions',ARRAY(<include refid="revisionRows"/>)::jsonb[]
+            <if test="offset != null and entity != null">
+                ,'profiles',ARRAY(WITH <include refid="profileRows"/>)::jsonb[]
+            </if>
+            <if test="offset != null and (topic != null or entity != null)">
+                ,'experiences',ARRAY(<include refid="experienceRows"/>)::jsonb[]
+            </if>
+        )::text
+    </select>
+    <sql id="revisionRows">
         <bind name="items" value="null"/>
         <bind name="subject" value="null"/>
         <bind name="named" value="null"/>
@@ -231,7 +270,7 @@
                           AND t.item_id=r.item_id AND t.revision=r.revision)
             </if>
             <if test="entity != null">
-              AND (r.item_id,r.revision) IN (SELECT item_id,revision FROM memory_entity_members(#{owner},NULL,#{entity}))
+              AND (r.item_id,r.revision) IN (SELECT item_id,revision FROM refs)
             </if>
             <if test="after != null">AND i.id>#{after}</if>
         ), verified AS (
@@ -248,7 +287,7 @@
             </when>
             <otherwise><include refid="revisionReceipt"/></otherwise>
         </choose> FROM verified r ORDER BY r.item_id
-    </select>
+    </sql>
     <select id="semantic">
         WITH nearest AS MATERIALIZED (
             SELECT r.*,i.owner_id,i.current_revision,a.starts,a.ends,
@@ -367,7 +406,8 @@
             WHERE p.owner_id=#{owner} AND NOT p.owner_speaker AND NOT p.assistant_speaker
             GROUP BY l.actor,l.basis,l.source_id,l.corroboration
         ), lexical AS MATERIALIZED (
-        SELECT f.*, rank.score, CASE WHEN s.source_id IS NOT NULL THEN
+        SELECT f.*, rank.score, <include refid="quoteSpeaker"><property name="actor" value="s"/></include> AS speaker_role,
+                              CASE WHEN s.source_id IS NOT NULL THEN
                                   jsonb_strip_nulls(jsonb_build_object('application',s.application,'matterId',s.matter_id,
                                   'matter',s.matter_label,'actorId',s.actor_id,'speaker',s.source_name,
                                   'personId',s.person_id,'confirmedName',s.person_name,'originalBasis',s.original_basis,'aliases',linked.aliases,
@@ -402,7 +442,7 @@
                 SELECT DISTINCT ON (source_id,ordinal) enriched.* FROM (
                     SELECT * FROM lexical
                     UNION ALL
-                    SELECT f.*,anchor.score,anchor.collaboration FROM (
+                    SELECT f.*,anchor.score,anchor.speaker_role,anchor.collaboration FROM (
                         SELECT * FROM lexical WHERE collaboration IS NOT NULL
                         ORDER BY score DESC,occurred_at DESC,source_id,ordinal LIMIT 3
                     ) anchor JOIN memory_search_fragment f ON f.owner_id=anchor.owner_id AND f.source_id=anchor.source_id
@@ -424,7 +464,8 @@
                 CASE WHEN NOT has_collaboration OR overall&lt;=3 THEN 0 WHEN within_source=1 THEN 1 ELSE 2 END,
                 score DESC,occurred_at DESC,source_id,ordinal LIMIT 8)
         SELECT jsonb_strip_nulls(jsonb_build_object('sourceId',m.source_id,'sourceVersion',m.source_version,
-          'fragment',m.ordinal,'quote',substr(m.quote,w.start_at+1,2000),'offset',w.start_at,
+          'fragment',m.ordinal,'quoteSpeaker',m.speaker_role,
+          'quote',substr(m.quote,w.start_at+1,2000),'offset',w.start_at,
           'nextOffset',CASE WHEN length(m.quote)>w.start_at+2000 THEN w.start_at+2000 END,
           'occurredAt',m.occurred_at,'collaboration',m.collaboration,'laterApplicableRevisions',updates.rows))::text
         FROM matches m CROSS JOIN LATERAL (

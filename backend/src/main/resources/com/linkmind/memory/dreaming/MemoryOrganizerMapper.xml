@@ -22,7 +22,29 @@
         UPDATE memory_job j SET claim_id=#{claim},attempt=attempt+1,
             available_at=now()+interval '2 minutes'
         FROM next WHERE j.id=next.id
-        RETURNING j.item_id,j.item_revision,j.owner_id,j.claim_id,next.provider,next.model,next.configuration,j.topic_only,next.observed
+        RETURNING j.item_id,j.item_revision,j.owner_id,j.claim_id,next.provider,next.model,next.configuration,j.topic_only,next.observed,j.attempt&gt;1 AS retrying
+    </select>
+
+    <!-- Same single primary source, route and claim. A failed batch retries as singles. -->
+    <select id="claimSiblings" affectData="true" flushCache="true">
+        WITH siblings AS (
+            SELECT j.id,root.available_at
+            FROM memory_job root JOIN memory_job j USING(owner_id,turn_id,kind)
+            JOIN memory_revision r ON r.item_id=j.item_id AND r.revision=j.item_revision
+            JOIN memory_revision b ON b.item_id=root.item_id AND b.revision=root.item_revision
+            WHERE root.owner_id=#{owner} AND root.kind='ORGANIZE' AND root.item_id=#{item}
+              AND root.item_revision=#{revision} AND root.claim_id=#{claim} AND root.completed_at IS NULL
+              AND b.basis_source_id=root.turn_id AND r.basis_source_id=b.basis_source_id
+              AND j.completed_at IS NULL AND j.attempt=0 AND NOT j.topic_only AND j.available_at&lt;=now()
+              AND EXISTS (SELECT FROM memory_supported_revision v JOIN memory_applicability a USING(item_id,revision)
+                WHERE v.owner_id=j.owner_id AND v.item_id=j.item_id AND v.revision=j.item_revision
+                  AND v.state='PUBLISHED' AND (a.ends IS NULL OR a.ends>now()))
+            ORDER BY j.item_id LIMIT 3 FOR UPDATE OF j SKIP LOCKED
+        )
+        UPDATE memory_job j SET claim_id=#{claim},attempt=1,available_at=s.available_at
+        FROM siblings s WHERE j.id=s.id
+        RETURNING j.item_id,j.item_revision,j.owner_id,j.claim_id,CAST(#{provider} AS text) AS provider,
+            CAST(#{model} AS text) AS model,CAST(#{configuration} AS text) AS configuration,false AS topic_only,true AS observed,false AS retrying
     </select>
 
     <select id="sourceStatement">
@@ -92,7 +114,9 @@
     </update>
 
     <update id="finish">
-        UPDATE memory_job SET completed_at=now(),claim_id=NULL,last_failure=#{reason,jdbcType=VARCHAR}
+        UPDATE memory_job SET completed_at=now(),claim_id=NULL,last_failure=#{reason,jdbcType=VARCHAR},
+            covered_by=(SELECT root.id FROM memory_job root WHERE root.kind='ORGANIZE' AND root.claim_id=#{claim}
+                AND root.item_id=#{root} AND root.item_id!=#{item})
         WHERE kind='ORGANIZE' AND item_id=#{item} AND item_revision=#{revision} AND claim_id=#{claim}
     </update>
 

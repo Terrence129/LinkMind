@@ -79,7 +79,9 @@ public class MemoryOperations {
                     Recall only missing context. Clarify consequential uncertainty.
                     Report a lasting change only when a successful receipt or a fresh read confirms that exact change.
                     Distinguish separate facts from an established connection. Ask for missing evidence only when needed.
-                    Change memory here only on request. Preserve speaker, language, scope, dates and uncertainty.
+                    quoteSpeaker identifies who supplied each quote (owner = user, assistant = you), not who it concerns.
+                    Preserve independent relationships when correcting a detail. Do not infer authorship from a shared profile.
+                    Change memory here only on request. Preserve language, scope, dates and uncertainty.
                     """));
             String selectedReader = drafts.selectedReader(work, step);
             if (!selectedReader.isEmpty()) base.add(new Input("system", selectedReader));
@@ -307,8 +309,8 @@ public class MemoryOperations {
             dreaming.enqueueOrganization(work.owner(),work.turnId(),item,revision);
         }
         if (!success && "NOT_AVAILABLE".equals(status) && receipt instanceof tools.jackson.databind.node.ObjectNode rejected
-                && Set.of("memory_save","memory_revise").contains(row.tool()))
-            rejected.put("instruction","Not saved. Check the current user quote. For older facts inspect existing records and report any missing link.");
+                && Set.of("memory_save","memory_revise").contains(row.tool()) && !rejected.has("instruction"))
+            rejected.put("instruction","Not saved. No eligible evidence for this operation. Do not retry the same change this turn or infer an outage.");
         long version = MemoryTools.READS.contains(row.tool()) ? before : memory.version(work.owner());
         var window = receipt.path("revisionWindow");
         dependencies.markTool(row.operationId(), version, "requested".equals(window.path("basis").asString("")) ? window.toString() : null);

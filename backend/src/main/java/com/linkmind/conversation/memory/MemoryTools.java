@@ -44,7 +44,7 @@ public class MemoryTools {
         tools = List.of(
             request("memory_search", "Recall relevant facts and original messages. Defaults to the user's own context.",
                 List.of("query"), "namedSubject", "scopeBasis", "asOf", "until"),
-            request("memory_get", "Read by itemId, or sourceId with quote or sourceVersion and fragment. Continue at nextOffset.",
+            request("memory_get", "Read a fact with itemId alone. For a passage use sourceId with its exact quote, or sourceId + sourceVersion + fragment. For an entityId use memory_list.",
                 List.of(), "itemId", "sourceId", "quote", "sourceVersion", "fragment", "offset", "asOf", "until"),
             tool("memory_list", "List current memories or open one entityId (entities[].id across topics) or topicId from recall. Reconstruct shared experiences from dated quotes and their speakers. Follow nextAfterItemId for more.", "afterItemId","topicId","entityId"),
             tool("memory_import", "Import a user-supplied document or batch on request. Call alone for a direct receipt, without separate saves.", "sourceId"),

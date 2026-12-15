@@ -1,13 +1,14 @@
 import {ChannelAvatar} from './ChannelAvatar';
-import {lazy, Suspense, useState} from 'react';
+import {Icon} from './WorkspaceControls';
+import {lazy, Suspense, useContext, useRef, useState} from 'react';
 import {errorMessage, post} from './api';
-import {usePolling} from './usePolling';
+import {PollingEnabled, usePolling} from './usePolling';
 
 const basis = {note: '笔记', direct: '直接陈述', reported: '转述', observed: '观察', inferred: '推测'};
 type Fact = {
-    itemId: string; revision: number; statement: string; conflictsWith?: string[];
-    entities?: {id:string; name:string; role:string; basis:keyof typeof basis; episodeId?:string}[];
-    collaboration?: {basis: keyof typeof basis; speaker?: string;
+    itemId: string; revision: number; statement: string; occurredAt?:string; conflictsWith?: string[];
+    entities?: {via?:'subject'|'participant'|'speaker'|'evidence'; id:string; name:string; role:string; kind?:string; kinds?:string[]; basis:keyof typeof basis; episodeId?:string}[];
+    collaboration?: {basis: keyof typeof basis; speaker?: string; assistantSpeaker?:boolean; application?:string;
         additionalEvidence?: {speaker: string; quote: string}[]};
 };
 type Experience = {experience?:string; occurredAt:string; quote:string; sourceId:string; application?:string; speaker?:string; ownerSpeaker?:boolean; assistantSpeaker?:boolean};
@@ -25,14 +26,20 @@ type Overview = {
 const Markdown = lazy(() => import('react-markdown'));
 
 // Only our template supplies markup. Quotes and names are untrusted text.
-function readingPage(title: string, page: Overview) {
+function readingPage(page: Overview, entity: string) {
     const text = (value: string) => value.trim().replaceAll(/\s+/g, ' ').replaceAll(/[!-/:-@[-`{-~]/g, '\\$&');
-    const lines = ['## ' + text(title), '### 当前认识'];
+    const lines: string[] = [];
+    const profile = page.profiles?.find(p=>p.id===entity);
+    lines.push('### 当前认识');
     for (const fact of page.revisions) {
-        const label = fact.collaboration?.basis ?? fact.entities?.[0]?.basis ?? 'note';
+        const subject = fact.entities?.find(e=>e.id===entity);
+        const label = fact.collaboration?.basis ?? subject?.basis ?? fact.entities?.[0]?.basis ?? 'note';
         const author = fact.collaboration?.speaker;
-        lines.push('**' + basis[label] + (author ? ' · ' + text(author) : '') +
+        lines.push('**' + basis[label] + (author ? ' · ' + text(author) : '') + (subject?.role ? ' · '+text(subject.role) : '') +
             (fact.conflictsWith?.length ? ' · 待核实' : '') + '**　' + text(fact.statement));
+        const parties = fact.entities?.filter(e=>e.id!==entity && e.via!=='speaker' && e.via!=='evidence');
+        if (profile && parties?.length)
+            lines.push(parties.map(e=>text(e.name+(e.role?' · '+e.role:''))).join('、'));
         if (fact.quote) lines.push('> ' + text(fact.quote));
         for (const extra of fact.collaboration?.additionalEvidence ?? [])
             lines.push('> ' + text(extra.speaker + ' · ' + extra.quote));
@@ -46,6 +53,42 @@ function readingPage(title: string, page: Overview) {
     return lines.join('\n\n');
 }
 
+function MemoryRow({f,entity,inTopic,openTopic}: {
+    f:Overview['revisions'][number]; entity:string; inTopic:boolean; openTopic:(id:string,person?:string)=>void;
+}) {
+    const subject=f.entities?.find(e=>e.id===entity);
+    const label=f.collaboration?.basis ?? subject?.basis ?? f.entities?.[0]?.basis ?? 'note';
+    const links=f.entities?.filter(e=>e.id!==entity && e.via!=='evidence' && e.via!=='speaker');
+    const sources=f.entities?.filter(e=>e.id!==entity && (e.via==='evidence' || e.via==='speaker'));
+    return <div className="settings-row memory-fact">
+        <div className="settings-label">
+            <div className="memory-meta">
+                {!inTopic && (f.topicId ? <button className="memory-topic" onClick={()=>openTopic(f.topicId ?? '')}>{f.topic || '查看主题'}</button> : <span>未归类</span>)}
+                {f.occurredAt && <time dateTime={f.occurredAt}>{new Date(f.occurredAt).toLocaleDateString('zh-CN')}</time>}
+                {f.collaboration?.assistantSpeaker && <span>助手发言</span>}
+                {subject?.role && <span>{subject.role}</span>}
+                {(label==='inferred' || label==='reported') && <span>{basis[label]}</span>}
+                {!!f.conflictsWith?.length && <strong>说法不一，待核实</strong>}
+            </div>
+            {f.statement}
+            {!!links?.length && <div className="memory-links">
+                {links
+                    .map((e,i)=><button key={e.id+i} className="memory-tag" title={e.role} onClick={()=>openTopic('',e.id)}>{e.name}{entity && e.role && ` · ${e.role}`}</button>)}
+            </div>}
+            {f.quote && <details>
+                <summary>查看依据</summary>
+                <small>{[f.collaboration?.application && platformName(f.collaboration.application),f.collaboration?.speaker,
+                    basis[label]].filter(Boolean).join(' · ')}</small>
+                {!!sources?.length && <div className="memory-links">{sources.map((e,i)=>
+                    <button key={e.id+i} onClick={()=>openTopic('',e.id)}>{e.name} · {e.role}</button>)}</div>}
+                <blockquote>{f.quote}</blockquote>
+                {f.collaboration?.additionalEvidence?.map((e,i)=><blockquote key={i}>{e.speaker} · {e.quote}</blockquote>)}
+                {f.entities?.map((e,i)=><small key={e.id+i}>{e.name}{e.role && ' · '+e.role}</small>)}
+            </details>}
+        </div>
+    </div>;
+}
+
 export function MemorySettings() {
     const [cursors, setCursors] = useState<string[]>([]);
     const [entity,setEntity] = useState('');
@@ -55,121 +98,127 @@ export function MemorySettings() {
     const [directory,setDirectory] = useState<string[]>([]);
     const [filter,setFilter] = useState('');
     const [search,setSearch] = useState('');
+    const [view,setView] = useState<'全部记忆' | '档案与主题' | '管理'>('全部记忆');
+    const polling=useContext(PollingEnabled);
+    const top = useRef<HTMLDivElement>(null);
+    const detail = !!(entity || subject);
+    const browsing = view==='档案与主题' && !detail;
     const after = cursors.at(-1);
     const params = new URLSearchParams();
     if (after) params.set('after',after);
-    if (!entity && directory.length) params.set('cursor',directory.at(-1)!);
-    if (!entity && filter) params.set('filter',filter);
+    if (browsing && directory.length) params.set('cursor',directory.at(-1)!);
+    if (browsing && filter) params.set('filter',filter);
     if (entity) params.set('entity',entity);
     if (subject) params.set('topic',subject);
     if (offset) params.set('offset',String(offset));
-    const {data: page, error, refresh} = usePolling<Overview>('/memory/overview?' + params);
-    if (error) return <div role="alert">{error} <button onClick={refresh}>重试</button></div>;
+    const {data: page, error, refresh} = usePolling<Overview>('/memory/overview?' + params,view!=='管理');
     const profile=page?.profiles?.find(p=>p.id===entity);
+    const selected=page?.topics.find(t=>t.id===subject);
+    const title=profile?.name || selected?.title;
+    function returnToTop() {
+        top.current?.closest('.settings-page')?.scrollTo(0,0);
+        top.current?.focus({preventScroll:true});
+    }
     function openTopic(id:string,person='') {
-        setEntity(person); setSubject(id); setCursors([]); setOffset(0);
+        setEntity(person); setSubject(id); setCursors([]); setOffset(0); setReading(false);
+        returnToTop();
     }
-    const related=page?.topics?.find(t=>t.id===subject)?.related ?? [];
-    const title = profile?.name || page?.topics.find(t=>t.id===subject)?.title;
     const next = page?.nextAfterItemId;
-    const topics = new Map<string, Overview['revisions']>();
-    for (const fact of page?.revisions ?? []) {
-        const topic = fact.topicId || '未归类';
-        topics.set(topic, [...(topics.get(topic) ?? []), fact]);
-    }
-    return <div className="memory-overview">
-        <h3>基本认识</h3>
-        <p>本人私聊默认带上这些背景，只在相关时使用。群聊和对外草稿另按授权取用。</p>
-        <div className="settings-card">
-            {!page && <p role="status">正在读取记忆…</p>}
-            {page?.background.map(f => <div key={f.itemId} className="settings-row">{f.statement}</div>)}
-            {page && !page.background.length && <p className="settings-empty">暂时没有默认背景</p>}
+    return <div className="memory-overview" ref={top} tabIndex={-1}>
+        <div className="settings-segments" role="group" aria-label="记忆视图">
+            {(['全部记忆','档案与主题','管理'] as const).map(name=>
+                <button key={name} className="settings-segment" aria-pressed={view===name}
+                    onClick={()=>{setView(name);openTopic('');}}>{name}</button>)}
         </div>
-        <ExplorationSettings/>
-        <IdentitySettings onChange={refresh}/>
-        <OrganizationSettings onChange={refresh}/>
-        {!entity && <form className="memory-directory" onSubmit={e=>{
-            e.preventDefault();
-            setFilter(search.trim());
-            setDirectory([]);
-            openTopic('');
+        <div className="memory-controls" hidden={view!=='管理'}>
+            <PollingEnabled.Provider value={polling && view==='管理'}>
+                <OrganizationSettings onChange={refresh}/>
+                <IdentitySettings onChange={refresh}/>
+                <ExplorationSettings/>
+            </PollingEnabled.Provider>
+        </div>
+        {view!=='管理' && <>
+        {detail && <div className="memory-tools">
+            <button className="memory-action" onClick={()=>openTopic('')}><Icon name="back"/>返回{view}</button>
+            {title && <button className="settings-button" aria-pressed={reading} onClick={()=>setReading(!reading)}>
+                <Icon name="book"/>{reading ? '返回列表' : '连续阅读本页'}
+            </button>}
+        </div>}
+        {browsing && <form className="memory-directory" onSubmit={e=>{
+            e.preventDefault(); setFilter(search.trim()); setDirectory([]);
         }}>
-            <h3>档案与主题目录</h3>
             <footer>
-                <input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="查找称呼、主题或记忆正文" aria-label="搜索档案与主题" maxLength={160}/>
-                <button type="submit">查找</button>
-                {filter && <button type="button" onClick={()=>{
-                    setSearch(''); setFilter(''); setDirectory([]); openTopic('');
-                }}>清除</button>}
+                <label><Icon name="search"/><input type="search" value={search} onChange={e=>setSearch(e.target.value)}
+                    placeholder="按名称或记忆内容查找" aria-label="搜索档案与主题" maxLength={160}/></label>
+                <button className="settings-button ink" type="submit">查找</button>
+                {filter && <button type="button" onClick={()=>{setSearch('');setFilter('');setDirectory([]);}}>清除</button>}
             </footer>
-            {page && (directory.length>0 || page.nextDirectory) && <>
-                <p>目录每页按 48 条认识归组。同一对象可能出现在多页，选中后可查看完整档案。</p>
+        </form>}
+        {error ? <p role="alert">{error} <button className="settings-button" onClick={refresh}>重试</button></p>
+        : !page ? <p role="status">正在读取记忆…</p> : browsing ? <>
+            {filter && <p role="status">与「{filter}」相关的档案和主题</p>}
+            {!!page.profiles?.length && <>
+                <h3>对象档案</h3>
+                <div className="settings-card">
+                    {page.profiles.map(p=><button key={p.id} className="settings-row memory-link" onClick={()=>openTopic('',p.id)}>
+                        <Icon name="archive"/><span className="settings-label"><strong>{p.name}</strong>
+                            <small>{p.accounts.length ? p.accounts.map(a=>[platformName(a.application),a.name!==p.name && a.name,a.id].filter(Boolean).join(' · ')).join('、')
+                                : p.kinds?.join(' · ')}</small>
+                        </span><Icon name="chevron"/>
+                    </button>)}
+                </div>
+            </>}
+            {!!page.topics.length && <>
+                <h3>主题</h3>
+                <div className="settings-card">
+                    {page.topics.map(t=><button key={t.id} className="settings-row memory-link" onClick={()=>openTopic(t.id)}>
+                        <Icon name="book"/><span className="settings-label">{t.title}</span><Icon name="chevron"/>
+                    </button>)}
+                </div>
+            </>}
+            {!page.profiles?.length && !page.topics.length && <p className="settings-empty">{filter?'没有匹配的档案或主题':'这组记忆还没有档案或主题'}</p>}
+            {(directory.length>0 || page.nextDirectory) && <>
+                <p>目录按记忆分组，同一档案可能在多组出现。打开即可查看完整档案。</p>
                 <footer>
-                    <button type="button" disabled={!directory.length} onClick={()=>setDirectory(directory.slice(0,-1))}>上一组</button>
-                    <button type="button" disabled={!page.nextDirectory} onClick={()=>setDirectory([...directory,page.nextDirectory!])}>下一组</button>
+                    <button disabled={!directory.length} type="button" onClick={()=>{setDirectory(directory.slice(0,-1));returnToTop();}}>上一组</button>
+                    <button disabled={!page.nextDirectory} type="button" onClick={()=>{setDirectory([...directory,page.nextDirectory!]);returnToTop();}}>下一组</button>
                 </footer>
             </>}
-            {filter && page && !page.profiles?.length && !page.topics.length && <p role="status">这组没有匹配的档案或主题。</p>}
-        </form>}
-        <h3>对象档案</h3>
-        <p>从不同话题中查看同一个人、宠物或项目的近况和经历。关联账号不会改变分享权限。</p>
-        <select aria-label="选择对象档案" value={entity} onChange={e=>openTopic('',e.target.value)}>
-            <option value="">全部对象</option>
-            {page?.profiles?.map(p=><option key={p.id} value={p.id}>{p.name}{entity ? ' · '+p.size+' 条' : ''}{p.accounts.length?' · '+p.accounts[0].id:''}</option>)}
-            {entity && !profile && <option value={entity}>{page?'档案已变更或失效':'正在读取…'}</option>}
-        </select>
-        {profile && <div className="settings-card">
-            <h4>{profile.name} · {profile.size} 条认识 · {profile.episodes} 段经历</h4>
-            {!!profile.aliases?.length && <p>也叫 {profile.aliases.join('、')}</p>}
+        </> : <>
+        {!detail && !after && !!page.background.length && <details className="settings-disclosure">
+            <summary><Icon name="person"/>基本认识 · {page.background.length}</summary>
+            <div className="memory-body">
+                <p>本人私聊默认带上这些背景。群聊和对外草稿另按授权取用。</p>
+                {page.background.map(f=><p key={f.itemId}>{f.statement}</p>)}
+            </div>
+        </details>}
+        {detail && !title && <p role="status">这份资料已变更或失效，请返回重新选择。</p>}
+        {profile && <div className="memory-profile">
+            <h3>{profile.name}</h3>
+            <p>{profile.size} 条认识 · {profile.episodes} 段经历</p>
+            {!!profile.aliases?.length && <p>其他提法 · {profile.aliases.join('、')}</p>}
             {!!profile.kinds?.length && <p>分类 · {profile.kinds.join(' · ')}</p>}
-            {profile.accounts.map(a=><div key={a.application+a.id} className="settings-row">
-                {platformName(a.application)} · {a.name} · {a.id}
-            </div>)}
-            <footer><button onClick={()=>openTopic('')}>返回全部记忆</button></footer>
+            {profile.accounts.map(a=><p key={a.application+a.id}>{platformName(a.application)} · {a.name} · {a.id}</p>)}
         </div>}
-        {!entity && <><h3>主题资料</h3>
-        <p>选择一个主题，查看当前认识和一起经历过的事。可以在私聊中纠正或要求忘记。</p>
-        <select aria-label="选择记忆主题" value={subject} onChange={e=>openTopic(e.target.value)}>
-            <option value="">全部记忆</option>
-            {page?.topics?.map(t=><option key={t.id} value={t.id}>{t.title}{t.id===subject ? '（'+t.size+'）' : ''}</option>)}
-            {subject && !page?.topics?.some(t=>t.id===subject) && <option value={subject}>{page?'主题已变更或失效':'正在读取…'}</option>}
-        </select>
-        {!!related.length && <footer>{page?.topics.filter(t=>related.includes(t.id)).map(t=>
-            <button key={t.id} onClick={()=>openTopic(t.id)}>相关 · {t.title}</button>)}</footer>}
+        {selected && <>
+            <h3>{selected.title}</h3>
+            {!!selected.related.length && <footer>{page.topics.filter(t=>selected.related.includes(t.id)).map(t=>
+                <button className="settings-button" key={t.id} onClick={()=>openTopic(t.id)}>相关 · {t.title}</button>)}</footer>}
         </>}
-        {title && <footer><button aria-pressed={reading} onClick={()=>setReading(!reading)}>
-            {reading ? '返回列表' : '连续阅读本页'}
-        </button></footer>}
-        {reading && title && page ? <article className="memory-reading">
+        {!detail && <div className="memory-tools"><h3>长期记忆</h3>
+            <button className="memory-action" onClick={refresh}><Icon name="rewind"/>刷新</button></div>}
+        {reading && title ? <article className="memory-reading">
             <Suspense fallback="正在排版…">
-                <Markdown skipHtml allowedElements={['h2','h3','strong','blockquote','p']}>{readingPage(title,page)}</Markdown>
+                <Markdown skipHtml allowedElements={['h2','h3','strong','blockquote','p']}>{readingPage(page,entity)}</Markdown>
             </Suspense>
-        </article> : [...topics].map(([topic, facts]) => <section key={topic} className="settings-card">
-            <h4>{subject?'当前认识':page?.topics?.find(t=>t.id===topic)?.title || facts[0]?.topic || '未归类'}</h4>
-            {facts.map(f => <div className="settings-row" key={f.itemId}>
-                <div className="settings-label">{f.statement}
-                    {!!f.conflictsWith?.length && <small> · 另有不同说法，待核实</small>}
-                    {f.collaboration && <small> · {basis[f.collaboration.basis]}</small>}
-                    {!f.collaboration && f.entities?.length ? <small> · {basis[f.entities[0].basis]}</small> : null}
-                    {!!f.entities?.length && <footer>{f.entities.map((e,i)=>
-                        <button key={e.id+i} aria-pressed={e.id===entity} onClick={()=>openTopic('',e.id)}>
-                            {e.name}{e.role && ' · '+e.role}
-                        </button>)}</footer>}
-                    {f.quote && <details><summary>查看依据</summary>
-                        <small>{f.collaboration?.speaker && f.collaboration.speaker + ' · '}{f.quote}</small>
-                        {f.collaboration?.additionalEvidence?.map((e, i) =>
-                            <small key={i}>{e.speaker} · {e.quote}</small>)}
-                    </details>}
-                </div>
-            </div>)}
-        </section>)}
-        {page && !topics.size && <p className="settings-empty">当前没有更多有效记忆</p>}
+        </article> : page.revisions.length ? <div className="settings-card">
+            {page.revisions.map(f=><MemoryRow key={f.itemId} f={f} entity={entity} inTopic={!!subject} openTopic={openTopic}/>)}
+        </div> : <p className="settings-empty">当前没有更多有效记忆</p>}
         <footer>
-            <button onClick={after ? () => setCursors([]) : refresh}>刷新</button>
-            {cursors.length > 0 && <button onClick={() => setCursors(cursors.slice(0,-1))}>上一页</button>}
-            {next && <button onClick={() => setCursors([...cursors,next])}>下一页</button>}
+            {after && <button onClick={()=>{setCursors(cursors.slice(0,-1));returnToTop();}}>上一页</button>}
+            {next && <button onClick={()=>{setCursors([...cursors,next]);returnToTop();}}>下一页</button>}
         </footer>
-        {(subject || entity) && page && <>
+        {detail && <>
             {!(reading && title) && <>
             <h3>共同经历与依据</h3>
             <p>按时间倒序，显示仍有依据的原话。助手的说法与本人陈述分开标注。</p>
@@ -188,6 +237,8 @@ export function MemorySettings() {
                 {offset>0 && <button onClick={()=>setOffset(offset-50)}>较新经历</button>}
                 {page.moreExperiences && <button onClick={()=>setOffset(offset+50)}>更早经历</button>}
             </footer>
+        </>}
+        </>}
         </>}
     </div>;
 }
@@ -216,9 +267,19 @@ function OrganizationSettings({onChange}:{onChange:()=>void}) {
         finally { setBusy(false); }
     }
     const stats=data?.coverage;
-    return <details onToggle={e=>setOpen(e.currentTarget.open)}>
-        <summary>整理进度与历史复查</summary>
-        {stats && <p role="status">当前有效 {stats.total} 条，已归入主题 {stats.organized} 条，已分析对象 {stats.reviewed} 条。待处理 {stats.pending} 条，失败 {stats.failed} 条。</p>}
+    return <details className="settings-disclosure" onToggle={e=>setOpen(e.currentTarget.open)}>
+        <summary><Icon name="activity"/>整理进度与历史复查</summary>
+        <div className="memory-body">
+        {open && !data && !error && <p role="status">正在读取整理进度…</p>}
+        {stats && <div role="status">
+            <h4>当前有效 {stats.total} 条</h4>
+            <label>已归入主题 <span>{stats.organized} / {stats.total}</span>
+                <progress max={stats.total || 1} value={stats.organized}/></label>
+            <label>已分析对象 <span>{stats.reviewed} / {stats.total}</span>
+                <progress max={stats.total || 1} value={stats.reviewed}/></label>
+            <p>待处理 {stats.pending} 条 · 失败 {stats.failed} 条</p>
+            <p>分析过的记忆不一定需要建档。待处理只统计已排队的任务。</p>
+        </div>}
         {data && !data.enabled && <p>后台整理已关闭。</p>}
         {data?.plan && <p>{data.plan.provider} · {data.plan.model} 每天最多 {data.plan.daily} 条，剩余 {data.plan.remaining} 条。</p>}
         {data?.enabled && !data.plan?.remaining && (data.routes.length ?
@@ -235,7 +296,8 @@ function OrganizationSettings({onChange}:{onChange:()=>void}) {
         {!!data?.plan?.remaining && <><p>停止后不再安排新任务，已排队的任务仍会完成。</p>
             <button className="settings-button" disabled={busy} onClick={()=>change()}>停止安排复查</button></>}
         {(error || failure) && <p role="alert">{failure || error}</p>}
-        <footer><button onClick={()=>{refresh();onChange();}}>刷新进度和资料</button></footer>
+        <footer><button className="settings-button" onClick={()=>{refresh();onChange();}}>刷新进度和资料</button></footer>
+        </div>
     </details>;
 }
 
@@ -297,8 +359,9 @@ function IdentitySettings({onChange}: {onChange: () => void}) {
         }
     }
 
-    return <details onToggle={event => setOpen(event.currentTarget.open)}>
-        <summary>核对跨平台身份</summary>
+    return <details className="settings-disclosure" onToggle={event => setOpen(event.currentTarget.open)}>
+        <summary><Icon name="group"/>核对跨平台身份</summary>
+        <div className="memory-body">
         <section className="identity-picker" aria-label="跨平台账号">
             <p>先选一个账号，再切换平台选择同一个人。关联不会改变分享权限。</p>
             <div className="identity-platforms" role="group" aria-label="平台">
@@ -363,6 +426,7 @@ function IdentitySettings({onChange}: {onChange: () => void}) {
             {error && <button onClick={refresh}>重新加载</button>}
         </section>
         {(failure || error) && <p role="alert">{failure || error}</p>}
+        </div>
     </details>;
 }
 
@@ -407,8 +471,9 @@ function ExplorationSettings() {
         }
     }
 
-    return <details onToggle={e => setOpen(e.currentTarget.open)}>
-        <summary>主动探索与预算</summary>
+    return <details className="settings-disclosure" onToggle={e => setOpen(e.currentTarget.open)}>
+        <summary><Icon name="sliders"/>主动探索与预算</summary>
+        <div className="memory-body">
         <p>在好友会话配置里同时允许查看资料和从私聊中学习，助手才能在后台查看并记住可见内容。平台可能保留访问记录。不会主动发消息。</p>
         {p && usage && <form onSubmit={e => {e.preventDefault(); void save(p);}}>
             <div className="settings-card">
@@ -458,5 +523,6 @@ function ExplorationSettings() {
             {stale && <p role="alert">其他窗口已更新偏好，请放弃修改后重新核对。</p>}
         </form>}
         {(failure || error) && <p role="alert">{failure || error}</p>}
+        </div>
     </details>;
 }

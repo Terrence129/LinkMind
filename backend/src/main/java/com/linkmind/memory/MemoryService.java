@@ -19,6 +19,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
 /** Storage, provenance and visibility. Natural-language relationships and proposals belong to the model. */
@@ -188,7 +189,10 @@ public class MemoryService {
                 if (!args.hasNonNull("targetPeriod")) attachEntities(owner,result);
                 return result;
             }
-            if ("memory_list".equals(tool)) return list(owner,args);
+            if ("memory_list".equals(tool)) return list(owner,
+                    args.hasNonNull("afterItemId") ? uuid(args,"afterItemId") : null,
+                    args.hasNonNull("topicId") ? uuid(args,"topicId") : null,
+                    args.hasNonNull("entityId") ? uuid(args,"entityId") : null,null);
             if ("memory_list_grants".equals(tool)) {
                 var item=args.hasNonNull("itemId") ? uuid(args,"itemId") : null;
                 var reader=args.hasNonNull("audienceId") ? uuid(args,"audienceId") : null;
@@ -279,40 +283,34 @@ public class MemoryService {
     }
 
     public JsonNode overview(String owner,UUID after,UUID topic,UUID entity,int offset,UUID cursor,String filter) {
-        var args=json.createObjectNode();
-        if (after!=null) args.put("afterItemId",after.toString());
-        if (topic!=null) args.put("topicId",topic.toString());
-        if (entity!=null) args.put("entityId",entity.toString());
-        var page=list(owner,args);
+        var page=list(owner,after,topic,entity,Math.max(0,offset));
         if (entity!=null) {
-            add(page,"profiles",db.profiles(owner,entity,null));
             page.putArray("topics");
         } else {
             var ids=db.directory(owner,cursor,filter.strip());
             if (ids.size()>48) page.put("nextDirectory",ids.get(47).toString());
             String items=json.writeValueAsString(ids.stream().limit(48).toList());
-            add(page,"profiles",db.profiles(owner,null,items));
+            add(page,"profiles",db.profiles(owner,items));
             add(page,"topics",db.topicIndex(owner,items,topic));
         }
-        if (topic!=null || entity!=null) {
-            var events=db.experiences(owner,topic,entity,Math.max(0,offset));
-            add(page,"experiences",events.stream().limit(50).toList());
+        if (page.get("experiences") instanceof ArrayNode events) {
             page.put("moreExperiences",events.size()>50);
+            if (events.size()>50) events.remove(50);
         }
         page.set("background",json.valueToTree(background(owner).facts()));
         return page;
     }
 
-    private ObjectNode list(String owner, JsonNode args) {
-        UUID after = args.hasNonNull("afterItemId") ? uuid(args,"afterItemId") : null;
-        UUID topic=args.hasNonNull("topicId") ? uuid(args,"topicId") : null;
-        UUID entity=args.hasNonNull("entityId") ? uuid(args,"entityId") : null;
+    private ObjectNode list(String owner,UUID after,UUID topic,UUID entity,Integer offset) {
         if (entity!=null && topic!=null) return status("INVALID");
-        var rows = db.listRevisions(owner, after, OffsetDateTime.now(zone),topic,entity);
-        var result = status("SUCCEEDED");
-        add(result, "revisions", rows.stream().limit(12).toList());
+        var result=(ObjectNode)json.readTree(db.page(owner,after,OffsetDateTime.now(zone),topic,entity,offset));
+        result.put("status","SUCCEEDED");
+        var rows=(ArrayNode)result.get("revisions");
+        if (rows.size()>12) {
+            rows.remove(12);
+            result.put("nextAfterItemId",rows.get(11).path("itemId").asString());
+        }
         attachEntities(owner,result);
-        if (rows.size()>12) result.put("nextAfterItemId", result.path("revisions").get(11).path("itemId").asString());
         return result;
     }
 
@@ -352,7 +350,8 @@ public class MemoryService {
         UUID item = args.hasNonNull("itemId") ? uuid(args,"itemId") : null;
         String selector = args.path("kind").asString("");
         if (!Set.of("","all","revisions","history").contains(selector)) return status("INVALID");
-        if (byId && item==null && !args.hasNonNull("sourceId")) return status("INVALID");
+        if (byId && item==null && !args.hasNonNull("sourceId"))
+            return status("INVALID").put("instruction","Use itemId for a fact, or memory_list for an entityId or topicId.");
         if (!byId && args.hasNonNull("subject") && !Set.of("owner","other","everyone").contains(args.path("subject").asString("")))
             return status("INVALID").put("instruction","Use owner, other, everyone, or null for the personal default.");
         if (audience==null && item!=null) item=db.mergedItem(owner,item);
@@ -511,7 +510,8 @@ public class MemoryService {
             String version = byId && args.hasNonNull("sourceVersion") ? text(args,"sourceVersion",32) : null;
             Integer fragment = byId && args.hasNonNull("fragment") ? integer(args,"fragment") : null;
             Integer offset = byId && args.hasNonNull("offset") ? integer(args,"offset") : null;
-            if ((offset != null || (byId && quote == null)) && (version == null || fragment == null)) return status("INVALID");
+            if ((offset != null || (byId && quote == null)) && (version == null || fragment == null))
+                return status("INVALID").put("instruction","Use sourceId with the exact quote. Paging requires sourceVersion and fragment.");
             var history=db.history(owner,source,quote,version,fragment,offset,keywords,
                     date(target,"from",null),target.hasNonNull("from") || target.hasNonNull("until") ? until : null,subject,named,from,until);
             add(result,"history",byId ? history : ranking.select(query,history,List.of(),8));

@@ -46,6 +46,8 @@ public interface DreamingJobsMapper {
 
     List<Map<String,Object>> observations(String owner, UUID turn, UUID claim);
 
+    List<Map<String,Object>> previousMessages(String owner,UUID turn);
+
     int settleNeighbors(UUID turn, UUID claim, boolean finished);
 
     List<Map<String,Object>> affected(String owner,UUID turn);
@@ -62,8 +64,14 @@ public interface DreamingJobsMapper {
 
     Integer lockClaim(UUID turn, UUID claim);
 
+    int reuseObservation(String owner, UUID turn, UUID claim);
+
+    int reviewedSources(UUID claim);
+
+    int appendUsage(UUID turn, UUID claim, String usage);
+
     int advance(UUID turn, UUID claim, UUID key, int source, int offset, boolean finished, boolean limited,
-                int proposals, String usage, boolean reflect);
+                int proposals, boolean reflect);
 
     int retry(UUID turn, UUID claim, String reason);
 
@@ -71,7 +79,7 @@ public interface DreamingJobsMapper {
 
     int retryImport(UUID turn, UUID claim, String reason, int delay);
 
-    int settleImport(UUID turn, UUID claim, int covered, String usage, String failure);
+    int settleImport(UUID turn, UUID claim, int covered, String failure);
 
     int updateRange(UUID turn, int lo, int hi, String state, String reason);
 

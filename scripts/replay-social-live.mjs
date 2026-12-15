@@ -41,9 +41,38 @@ export async function verifySocial({post,setOutputBudget,sourceCitations,sql,sch
     const profile=process.env.LINKMIND_SOCIAL_CASE==='profile';
     const portrait=process.env.LINKMIND_SOCIAL_CASE==='portrait';
     const progressive=process.env.LINKMIND_SOCIAL_CASE==='progressive';
-    const bootstrap=extraction || profile || portrait || discernment || judgment || attribution || progressive ? await fixtureRoute() : await chat('你好。',continuity ? {reasoningEffort:'high'} : {});
+    const quote=process.env.LINKMIND_SOCIAL_CASE==='quote';
+    const bootstrap=quote || extraction || profile || portrait || discernment || judgment || attribution || progressive ? await fixtureRoute() : await chat('你好。',continuity ? {reasoningEffort:'high'} : {});
     results.schemaVersion=value('select version from flyway_schema_history where success order by installed_rank desc limit 1');
     console.log('Live social schema version',results.schemaVersion);
+    if (quote) {
+        const chatId=value(`select conversation_id from conversation_turn where id='${bootstrap.id}'`);
+        const messageId=randomUUID(), prior='你的账号在用那张照片。';
+        value(`begin;
+            insert into conversation_message(id,conversation_id,turn_id,sequence,role,text,model_step)
+            values('${messageId}','${chatId}','${bootstrap.id}',1,'assistant','${prior}',1);
+            update conversation set last_sequence=1 where id='${chatId}';
+            commit;`);
+        const correction='请记住这项纠正。雾灯是我家的猫，用它照片作头像的是助手的微信账号。';
+        const turn=await chat(correction,{chatId,reasoningEffort:'high',
+            quote:{messageId,revision:createHash('sha256').update(prior).digest('hex'),start:0,end:5}});
+        const saved=rows(`select r.statement,e.quote from memory_revision r join memory_evidence e using(item_id,revision)
+            join memory_user_source u using(source_id,source_version) where u.turn_id='${turn.id}' and r.state='PUBLISHED'`);
+        console.log(turn.terminal,turn.tools.map(t=>[t.tool,t.state]),turn.answer,saved);
+        assert.equal(turn.terminal.state,'COMPLETED');
+        assert.ok(saved.length && saved.every(row=>row.quote && correction.includes(row.quote)));
+        assert.ok(turn.tools.some(t=>t.tool==='memory_save' && t.state==='SUCCEEDED'));
+        assert.ok(!turn.tools.some(t=>t.state==='FAILED'));
+        assert.ok(!turn.answer.includes('DSML'));
+        const recall=await chat('雾灯是谁养的，谁在用它的照片当头像？请分别说明。',{reasoningEffort:'high'});
+        console.log(recall.terminal,recall.answer);
+        assert.equal(recall.terminal.state,'COMPLETED');
+        assert.ok(recall.tools.some(t=>t.receipt?.revisions?.some(r=>r.quoteSpeaker==='owner')));
+        const efforts=(await readFile(path.join(dir,'requests.ndjson'),'utf8')).trim().split('\n').map(r=>JSON.parse(r).reasoning_effort);
+        assert.ok(efforts.length<=8 && efforts.every(x=>x==='high'));
+        console.log('PASS quoted correction, owner evidence and fresh chat recall',efforts);
+        return;
+    }
     if (judgment) {
         // Independent conversations, one owner. Never seed the expected revisions.
         const samples=['以后每次交付校样，请默认寄到青枫路工作室。',
@@ -60,7 +89,10 @@ export async function verifySocial({post,setOutputBudget,sourceCitations,sql,sch
             await until(()=>value(`select bool_and(completed_at is not null or failed_at is not null) from memory_job where turn_id='${id}'`)==='t','private review');
             const notes=rows(`select distinct r.statement from memory_supported_revision r join memory_applicability a using(item_id,revision)
                 where r.state='PUBLISHED' and a.starts<=now() and (a.ends is null or a.ends>now())`);
-            console.log('current notes',index,notes);
+            console.log('current notes',index,notes,rows(`select j.kind,j.attempt,j.proposal_count,j.last_retry_reason,
+                jsonb_array_length(j.usage) as metered,j.last_failure,
+                (select string_agg(coalesce(o.reason,o.outcome),',') from memory_operation o where o.analysis_turn_id=j.turn_id) as outcomes
+                from memory_job j where j.turn_id='${id}'`));
             assert.equal(value(`select count(*) from memory_search_fragment where turn_id='${id}'`)!=='0',true);
             assert.equal(value("select count(*) from memory_job where last_failure is not null or failed_at is not null"),'0');
             assert.ok(notes.some(n=>n.statement.includes(index<3?'青枫路':'云杉路')));

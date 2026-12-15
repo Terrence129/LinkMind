@@ -36,7 +36,7 @@ const pages: SettingsPage[] = [
     {id: 'context', title: '上下文', description: '设置当前模型的输出上限，以及长对话如何压缩较早的历史。'},
     {id: 'connections', title: '应用连接', group: '工具', description: '连接应用，管理账号、工具权限和持续关注的范围。'},
     {id: 'usage', title: '用量与费用', group: '数据', description: '按本地日期核对模型调用、已知估算和缺少计价依据的记录。'},
-    {id: 'memory', title: '记忆', description: '查看私人助手对你的基本认识和当前有效的长期记忆。'},
+    {id: 'memory', title: '记忆', description: '查看助手记住的事。需要纠正或忘记时，直接在私聊中告诉助手。'},
     {id: 'audiences', title: '草稿受众', description: '登记名称后，可在私聊中指定允许写进草稿的内容。'},
 ];
 

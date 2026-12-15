@@ -118,17 +118,21 @@ const model = createServer(async (req, res) => {
         content=JSON.stringify({checks:rows.map(row=>({id:row.id,supported:true,
             parts:[{detail:row.statement,quote:row.quotes[0]}]}))});
     } else if (request.messages[0]?.content?.startsWith('Organize these memory records')) {
-        const input=JSON.parse(last);
-        const workshop=s=>introductions.some(i=>s.includes(i)) || s==='阿宁经引荐后负责预约工作室。';
-        const matches=workshop(input.source) ? workshop : text=>text.includes('多福') && input.source.includes('多福');
-        const sameTopic=(input.members??[]).filter(m=>matches(m.statement)).map(m=>m.itemId);
-        const pet=input.source.includes('多福');
-        const entities=pet?[{kinds:input.source===meeting?['animal','dog']:['pet'],name:'多福',role:'宠物'},{self:'owner',role:'主人'},
-            ...(input.source===meeting?[{self:'assistant',role:'头像使用者'}]:[])]:[];
-        const reuse=(input.anchors??[]).filter(x=>pet && x.label==='多福').map(x=>({name:x.label,id:x.id}));
-        if (input.source.endsWith(described)) entities.push({name:'白帆站的夜班站长',role:'交接'});
-        const speakerEntity=input.source.endsWith(identified) ? input.anchors?.find(a=>a.label==='白帆站的夜班站长')?.id : undefined;
-        content=JSON.stringify({itemId:null,sameTopic,entities,reuse,speakerEntity,experience:input.source===meeting?meeting:null,topic:workshop(input.source)?'工作室预约':input.source.includes('多福')?'多福':'Notes',cues:'',prominence:workshop(input.source)?2:0});
+        const rows=JSON.parse(last);
+        const organize=input=>{
+            const workshop=s=>introductions.some(i=>s.includes(i)) || s==='阿宁经引荐后负责预约工作室。';
+            const matches=workshop(input.source) ? workshop : text=>text.includes('多福') && input.source.includes('多福');
+            const sameTopic=(input.members??[]).filter(m=>matches(m.statement)).map(m=>m.itemId);
+            const pet=input.source.includes('多福');
+            const entities=pet?[{kinds:input.source===meeting?['animal','dog']:['pet'],name:'多福',role:'宠物'},{self:'owner',role:'主人'},
+                ...(input.source===meeting?[{self:'assistant',role:'头像使用者'}]:[])]:[];
+            if(pet) entities[0].id=input.anchors.find(x=>x.label==='多福')?.id ?? 'new';
+            if (input.source.endsWith(described)) entities.push({name:'白帆站的夜班站长',id:'new',role:'交接'});
+            const speakerEntity=input.source.endsWith(identified) ? input.anchors?.find(a=>a.label==='白帆站的夜班站长')?.id : undefined;
+            return {duplicateOf:null,sameTopic,entities,speakerEntity,speakerQuote:speakerEntity ? identified : undefined,experience:input.source===meeting?meeting:null,topic:workshop(input.source)?'工作室预约':input.source.includes('多福')?'多福':'Notes',cues:'',prominence:workshop(input.source)?2:0};
+        };
+        content=JSON.stringify(rows.source ? organize(rows) :
+            Object.fromEntries(Object.entries(rows).filter(([key])=>key!=='shared').map(([key,row])=>[key,{...organize({...rows.shared,...row}),sameEpisode:key==='b0'?null:'b0'}])));
     } else if (last.startsWith('{') && JSON.parse(last).sources) {
         const input = JSON.parse(last);
         reviews.push(input);
@@ -258,7 +262,7 @@ const model = createServer(async (req, res) => {
         content = JSON.stringify({proposals});
     }
     res.writeHead(200, {'content-type': 'text/event-stream'});
-    res.end('data: ' + JSON.stringify({choices: [{delta: {content}, finish_reason: 'stop'}]})
+    res.end('data: ' + JSON.stringify({choices: [{delta: {content}, finish_reason: 'stop'}],usage:{prompt_tokens:15,completion_tokens:8,total_tokens:23}})
         + '\n\ndata: [DONE]\n\n');
 });
 await new Promise(resolve => model.listen(0, '127.0.0.1', resolve));
@@ -315,6 +319,12 @@ try {
             assert.equal(liveProvider,'DeepSeek');
             assert.equal(id,'deepseek-flash');
             Object.assign(env,{LINKMIND_MEMORY_USE_ROUTE_EFFORT:'true',LINKMIND_REPLAY_REQUEST_LIMIT:['judgment','progressive'].includes(process.env.LINKMIND_SOCIAL_CASE)?'12':'6',LINKMIND_MAX_STEPS:'2',LINKMIND_OUTPUT_TOKENS:'1600'});
+        }
+        if (process.env.LINKMIND_SOCIAL_CASE==='quote') {
+            assert.equal(liveProvider,'DeepSeek');
+            assert.equal(id,'deepseek-flash');
+            Object.assign(env,{LINKMIND_DREAMING_ENABLED:'false',LINKMIND_REPLAY_REQUEST_LIMIT:'8',
+                LINKMIND_MAX_STEPS:'5',LINKMIND_OUTPUT_TOKENS:'4096'});
         }
         if (process.env.LINKMIND_SOCIAL_CASE==='extraction') {
             assert.equal(liveProvider,'DeepSeek');
@@ -461,6 +471,8 @@ try {
         sql(`insert into conversation_tool_call(turn_id,step,batch_index,call_id,tool,access_version,argument_hash,operation_id,state,receipt)
             values('${question.id}',1,0,'portrait','read_channel',1,'test',gen_random_uuid(),'SUCCEEDED',
             '{"kind":"AVATAR","subject":"SELF","application":"微信","contentEvidence":{"imagesProvided":1}}')`);
+        const pause=await turn('先聊点别的，今天星期几？',question.chat);
+        await until(()=>status(pause.id)==='0','unrelated question produced no claims');
         const answer=await turn(introduction,question.chat);
         await until(()=>status(answer.id)==='2','linked introduction');
         await until(()=>sql('select count(*) from memory_topic_member')==='2','profile organized');
@@ -500,12 +512,24 @@ try {
         assert.deepEqual(surviving.profiles.find(e=>e.id===animal.id).kinds,['pet']);
         assert.ok(!surviving.profiles.some(e=>e.id===assistant.id));
         assert.deepEqual(surviving.experiences.map(e=>e.quote),[introduction]);
-        console.log('PASS two-turn pet introduction, cross-chat profile, revoked episode and independent fact');
+        console.log('PASS interrupted pet introduction, cross-chat profile, revoked episode and independent fact');
+        const coverage=async()=> (await (await fetch(base+'/api/memory/organization',{headers:{cookie}})).json()).coverage;
+        const complete={total:1,organized:1,reviewed:1,pending:0,failed:0};
+        assert.deepEqual(await coverage(),complete);
+        sql('update memory_topic_member set entities_reviewed=false');
+        assert.deepEqual(await coverage(),{...complete,reviewed:0});
         sql('delete from memory_topic_member');
+        const unorganized={...complete,organized:0,reviewed:0};
+        sql("update memory_job set completed_at=null,available_at=now()+interval '1 hour' where kind='ORGANIZE'");
+        assert.deepEqual(await coverage(),{...unorganized,pending:1});
+        sql("update memory_job set completed_at=now(),last_failure='ORGANIZATION_FAILED' where kind='ORGANIZE'");
+        assert.deepEqual(await coverage(),{...unorganized,failed:1});
         await post('memory/organization',{turn:answer.id,daily:1,total:1});
         assert.equal(sql('select memory_schedule_reviews(array[(select owner_id from memory_owner limit 1)])'),'1');
         await until(()=>sql('select count(*) from memory_topic_member')==='1','old completed job recovered');
         assert.equal(sql('select remaining from memory_topic_review'),'0');
+        assert.deepEqual(await coverage(),complete);
+        console.log('PASS independent organization totals, topic, entity, pending and failure counts');
         console.log('PASS historical repair within the selected total budget');
     } else if (process.env.LINKMIND_REVIEW_PASSAGE_TEST==='1') {
         await post('session',{username:'replay-a',password});
@@ -689,6 +713,11 @@ try {
     const organized=()=>sql(`select count(*) from memory_topic_member t join memory_revision r using(item_id,revision)
         where r.basis_source_id in (${both})`);
     await until(()=>organized()==='3','social revisions read back from organizer');
+    assert.equal(sql(`select count(distinct t.episode_id) from memory_topic_member t join memory_revision r using(item_id,revision)
+        where r.basis_source_id in (${both})`),'2','same occurrence, distinct source episodes');
+    assert.equal(sql(`select count(*) from memory_job j join memory_job root on root.id=j.covered_by
+        where j.kind='ORGANIZE' and j.turn_id in (${both}) and root.turn_id=j.turn_id
+          and jsonb_array_length(root.usage)=1 and coalesce(jsonb_array_length(j.usage),0)=0`),'1','one charge per batch');
     assert.equal(sql(`select count(*) from memory_topic_member t join memory_revision r using(item_id,revision)
         where r.basis_source_id in (${both}) and prominence<>0`),'0','social claims remain on demand');
     const profileId=sql(`select distinct t.topic_id from memory_topic_member t join memory_revision r using(item_id,revision)
@@ -709,6 +738,8 @@ try {
     assert.ok(beforeRevoke.experiences.every(e=>e.speaker && e.occurredAt));
     const overview=await fetch(base+'/api/memory/overview',{headers:{cookie}});
     const insight=(await overview.json()).revisions.find(r=>r.collaboration?.basis==='observed');
+    assert.equal(insight.quoteSpeaker,'participant');
+    assert.equal(insight.collaboration.additionalEvidence[0].quoteSpeaker,'participant');
     assert.equal(insight.collaboration.speaker,'小林');
     assert.equal(insight.collaboration.additionalEvidence[0].speaker,'阿宁');
     assert.equal(insight.collaboration.additionalEvidence[0].quote,introductions[1]);

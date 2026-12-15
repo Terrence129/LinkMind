@@ -15,6 +15,14 @@ import java.util.UUID;
 interface MemoryOrganizerMapper {
     Optional<ClaimedJob> claim(Set<String> owners, UUID claim);
 
+    List<ClaimedJob> claimSiblings(ClaimedJob job);
+
+    @Update("""
+        UPDATE memory_job SET usage=coalesce(usage,'[]'::jsonb) || jsonb_build_array(CAST(#{usage} AS jsonb))
+        WHERE kind='ORGANIZE' AND item_id=#{job.item} AND item_revision=#{job.revision} AND claim_id=#{job.claim}
+        """)
+    int appendUsage(ClaimedJob job,String usage);
+
     Optional<String> sourceStatement(String owner, UUID item, int revision);
 
     List<Entry> targets(String owner, UUID item, int revision, String related);
@@ -46,8 +54,11 @@ interface MemoryOrganizerMapper {
     Optional<Plan> plan(String owner);
 
     @Select("""
-        SELECT count(*),count(t.item_id),count(*) FILTER(WHERE t.entities_reviewed),count(j.id) FILTER(WHERE j.completed_at IS NULL),
-               count(j.id) FILTER(WHERE j.completed_at IS NOT NULL AND j.last_failure IN ('ORGANIZATION_FAILED','SOURCE_UNAVAILABLE'))
+        SELECT count(*) AS total,
+               count(t.item_id) AS organized,
+               count(*) FILTER(WHERE t.entities_reviewed) AS reviewed,
+               count(j.id) FILTER(WHERE j.completed_at IS NULL) AS pending,
+               count(j.id) FILTER(WHERE j.completed_at IS NOT NULL AND j.last_failure IN ('ORGANIZATION_FAILED','SOURCE_UNAVAILABLE')) AS failed
         FROM memory_supported_revision r JOIN memory_applicability a USING(item_id,revision)
         LEFT JOIN memory_topic_member t USING(owner_id,item_id,revision)
         LEFT JOIN memory_job j ON j.owner_id=r.owner_id AND j.kind='ORGANIZE'
@@ -95,6 +106,32 @@ interface MemoryOrganizerMapper {
         """)
     int index(Unindexed row,String vector);
 
+    // Only citations still readable by the owner. Quoted assistant prose is not a tool result.
+    record Passage(String speaker,String at,String quote,UUID turn,boolean primarySpeaker,boolean ownerSubject,UUID sourceId,boolean cited) {}
+
+    @Select("""
+        WITH citations AS (
+            SELECT source_id,source_version,quote,subject_scope,false AS cited FROM memory_evidence
+            WHERE item_id=#{item} AND revision=#{revision} AND NOT confirmation
+            UNION
+            SELECT source_id,source_version,quote,NULL,true FROM memory_context_passage
+            WHERE item_id=#{item} AND revision=#{revision} AND cited
+        )
+        SELECT CASE WHEN c.assistant_speaker THEN 'assistant' WHEN c.owner_speaker THEN 'owner'
+                    WHEN c.source_id IS NOT NULL THEN c.source_name
+                    WHEN t.entry IN ('MAIN','CHAT') THEN 'owner' ELSE 'document' END AS speaker,
+               s.occurred_at::text AS at,left(e.quote,800) AS quote,CASE WHEN t.provider=#{provider} AND t.model=#{model} THEN t.id END AS turn,
+               coalesce(e.source_id=b.basis_source_id,false) AS primary_speaker,
+               coalesce(e.subject_scope='owner' AND t.id IS NOT NULL AND b.basis_source_id IS NULL,false) AS owner_subject,e.source_id,e.cited
+        FROM citations e JOIN memory_reference_source s USING(source_id,source_version)
+        JOIN memory_revision b ON b.item_id=#{item} AND b.revision=#{revision}
+        LEFT JOIN memory_social_context c ON c.owner_id=s.owner_id AND c.source_id=e.source_id
+        LEFT JOIN conversation_turn t ON t.id=s.turn_id AND t.entry IN ('MAIN','CHAT')
+        WHERE s.owner_id=#{owner} AND memory_origin_passage_visible(s.owner_id,s.source_id,s.source_version,e.quote)
+        ORDER BY primary_speaker DESC,e.cited,owner_subject DESC,s.occurred_at,e.source_id,e.quote LIMIT 8
+        """)
+    List<Passage> passages(ClaimedJob job);
+
     // Seed the comparison with the same episode even when pronouns leave no searchable names.
     @Select("""
         WITH origin AS (
@@ -102,74 +139,103 @@ interface MemoryOrganizerMapper {
             UNION
             SELECT p.source_id FROM memory_context_passage p WHERE p.item_id=#{item} AND p.revision=#{revision} AND p.cited
         ), nearby AS (
-            SELECT source_id FROM origin
-            UNION
-            SELECT b.id FROM origin o JOIN memory_social_event a ON a.id=o.source_id
+            SELECT source_id,0 AS distance FROM origin
+            UNION ALL
+            SELECT b.id,abs(extract(epoch FROM b.occurred_at-a.occurred_at))+1 FROM origin o JOIN memory_social_event a ON a.id=o.source_id
             JOIN memory_social_event b ON b.feed_id=a.feed_id
               AND b.occurred_at BETWEEN a.occurred_at-interval '15 minutes' AND a.occurred_at+interval '15 minutes'
         )
-        SELECT DISTINCT t.item_id::text FROM memory_topic_member t
+        SELECT t.item_id::text FROM memory_item i JOIN memory_revision t ON i.id=t.item_id AND i.current_revision=t.revision
         JOIN memory_evidence e USING(item_id,revision) JOIN nearby n ON n.source_id=e.source_id
-        WHERE t.owner_id=#{owner} AND NOT e.confirmation ORDER BY 1 LIMIT 8
+        WHERE i.owner_id=#{owner} AND t.item_id<>#{item} AND NOT e.confirmation GROUP BY t.item_id ORDER BY min(n.distance),1 LIMIT 8
         """)
     List<String> episode(String owner,UUID item,int revision);
 
     @Select("""
         SELECT s.source_name AS name,true AS speaker,
-               NOT s.owner_speaker AND NOT s.assistant_speaker AND r.collaboration_basis='direct' AS eligible
+               NOT s.owner_speaker AND NOT s.assistant_speaker AND s.origin_id IS NULL
+               AND e.channel_input->>'observation' IS NULL AS eligible
         FROM memory_revision r JOIN memory_social_context s ON s.source_id=r.basis_source_id
+        JOIN memory_social_event e ON e.id=s.source_id
         WHERE s.owner_id=#{owner} AND r.item_id=#{item} AND r.revision=#{revision}
         UNION
+        SELECT m.source_name,false,false FROM memory_profile_mention m
+        WHERE m.owner_id=#{owner} AND m.item_id=#{item} AND m.revision=#{revision}
+        UNION
         SELECT p.mention,false,false FROM memory_social_participant p JOIN memory_social_actor a ON a.id=p.actor_id
-        WHERE a.owner_id=#{owner} AND p.item_id=#{item} AND p.revision=#{revision}
+        WHERE a.owner_id=#{owner} AND p.item_id=#{item} AND p.revision=#{revision} AND a.mapping_version=p.mapping_version
+        ORDER BY 2 DESC,1,3
         """)
     List<Participant> participants(String owner,UUID item,int revision);
     record Participant(String name,boolean speaker,boolean eligible) {}
 
-    record Anchor(UUID id,String label,String kind,String fact) {}
+    record Anchor(UUID id,String label,String kind,String fact,boolean author) {}
 
     @Select("""
         WITH mentions AS (
             SELECT owner_id,item_id,revision,entity_id,label,kinds[1] AS kind,mention
-            FROM memory_entity_ref WHERE owner_id=#{owner} AND mention NOT IN (-1,-2)
+            FROM memory_entity_ref x WHERE owner_id=#{owner} AND mention NOT IN (-1,-2)
+              AND NOT EXISTS (SELECT FROM memory_profile_speaker s WHERE s.owner_id=x.owner_id
+                  AND s.subject=x.entity_id AND s.subject=md5('author/'||s.item_id||'/'||s.revision)::uuid)
             UNION ALL
-            SELECT owner_id,item_id,revision,subject,source_name,'person',0
-            FROM memory_profile_speaker WHERE owner_id=#{owner}
+            SELECT s.owner_id,s.item_id,s.revision,s.subject,s.source_name,'person',0
+            FROM memory_profile_speaker s
+            JOIN memory_revision original ON original.item_id=s.item_id AND original.revision=s.revision
+            JOIN memory_social_context known ON known.source_id=original.basis_source_id
+            JOIN memory_revision b ON b.item_id=#{item} AND b.revision=#{revision}
+            JOIN memory_social_context current ON current.source_id=b.basis_source_id
+            WHERE s.owner_id=#{owner} AND s.subject=md5('author/'||s.item_id||'/'||s.revision)::uuid
+              AND known.matter_id=current.matter_id AND known.actor_id<>current.actor_id
+              AND s.item_id IN (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{ids} AS jsonb)))
+              AND strpos(#{statement},s.source_name)>0 AND EXISTS (
+                  SELECT FROM memory_evidence e WHERE e.item_id=b.item_id AND e.revision=b.revision
+                  AND e.source_id=current.source_id AND NOT e.confirmation AND strpos(e.quote,s.source_name)>0
+                  AND memory_origin_passage_visible(s.owner_id,e.source_id,e.source_version,e.quote))
+              AND NOT EXISTS (SELECT FROM memory_social_presence other WHERE other.owner_id=s.owner_id
+                  AND other.matter_id=known.matter_id AND other.source_name=s.source_name AND other.actor_id<>known.actor_id)
         ), candidates AS (
             SELECT DISTINCT ON (x.entity_id) x.entity_id,x.label,x.kind,r.statement,
-                   x.item_id=#{item} AS same,t.organized_at
+                   t.organized_at,x.mention=0 AS author
             FROM mentions x JOIN memory_supported_revision r USING(owner_id,item_id,revision)
             JOIN memory_applicability a USING(item_id,revision)
             LEFT JOIN memory_topic_member t USING(owner_id,item_id,revision)
             WHERE x.owner_id=#{owner} AND r.state='PUBLISHED' AND a.starts<=now() AND (a.ends IS NULL OR a.ends>now())
-              AND (x.item_id=#{item} OR strpos(lower(#{statement}),lower(x.label))>0
+              AND x.item_id<>#{item} AND (strpos(lower(#{statement}),lower(x.label))>0
+                   OR x.entity_id IN (SELECT entity_id FROM memory_entity_ref
+                       WHERE owner_id=#{owner} AND item_id=#{item} AND revision=#{revision})
                    OR x.item_id IN (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{ids} AS jsonb))))
             -- A more recent account nickname must not hide the description being identified.
             ORDER BY x.entity_id,(strpos(lower(#{statement}),lower(x.label))>0) DESC,
-                     (x.mention<>0) DESC,same DESC,t.organized_at DESC NULLS LAST,x.mention
+                     (x.mention<>0) DESC,t.organized_at DESC NULLS LAST,x.mention,x.item_id
         )
-        SELECT entity_id,label,kind,statement FROM candidates
-        ORDER BY same DESC,organized_at DESC NULLS LAST,entity_id LIMIT 16
+        SELECT entity_id,label,kind,statement,author FROM candidates
+        ORDER BY (strpos(lower(#{statement}),lower(label))>0) DESC,organized_at DESC NULLS LAST,entity_id LIMIT 16
         """)
-    List<Anchor> anchors(String owner, UUID item,String statement,String ids);
+    List<Anchor> anchors(String owner, UUID item,int revision,String statement,String ids);
 
-    record Existing(int mention, UUID id) {}
-
-    @Select("SELECT mention,entity_id FROM memory_entity_ref WHERE owner_id=#{owner} AND item_id=#{item} AND revision=#{revision}")
-    List<Existing> existing(String owner, UUID item,int revision);
+    @Select("""
+        SELECT jsonb_build_object('mention',mention,'id',entity_id,'label',label,'kinds',kinds,'role',role,'basis',basis)::text
+        FROM memory_entity_ref WHERE owner_id=#{owner} AND item_id=#{item} AND revision=#{revision}
+        ORDER BY mention
+        """)
+    List<String> existing(String owner, UUID item,int revision);
 
     @Select("SELECT episode_id FROM memory_topic_member WHERE item_id=#{item} AND revision=#{revision}")
     Optional<UUID> episodeId(UUID item,int revision);
 
-    record Member(UUID itemId,int revision,UUID topicId,String statement,String title,UUID episode) {}
+    record Member(UUID itemId,int revision,UUID topicId,String statement,String title,UUID episode,String at,String speaker) {}
 
     @Select("""
-        SELECT t.item_id,t.revision,t.topic_id,r.statement,t.topic,t.episode_id
-        FROM memory_topic_member t JOIN memory_supported_revision r USING(owner_id,item_id,revision)
+        SELECT r.item_id,r.revision,t.topic_id,r.statement,t.topic,t.episode_id,
+               coalesce(s.occurred_at,r.valid_from)::text AS at,
+               CASE WHEN s.owner_speaker THEN 'owner' WHEN s.assistant_speaker THEN 'assistant' ELSE s.source_name END AS speaker
+        FROM memory_supported_revision r LEFT JOIN memory_topic_member t USING(owner_id,item_id,revision)
         JOIN memory_applicability a USING(item_id,revision)
+        JOIN memory_revision b USING(item_id,revision)
+        LEFT JOIN memory_social_context s ON s.source_id=b.basis_source_id AND s.owner_id=r.owner_id
         JOIN jsonb_array_elements_text(CAST(#{related} AS jsonb)) WITH ORDINALITY hits(id,pos)
-          ON t.item_id=hits.id::uuid
-        WHERE t.owner_id=#{owner} AND r.state='PUBLISHED' AND a.starts<=now() AND (a.ends IS NULL OR a.ends>now())
+          ON r.item_id=hits.id::uuid
+        WHERE r.owner_id=#{owner} AND r.state='PUBLISHED' AND a.starts<=now() AND (a.ends IS NULL OR a.ends>now())
         ORDER BY hits.pos LIMIT 12
         """)
     List<Member> topics(String owner,String related);
@@ -234,7 +300,7 @@ interface MemoryOrganizerMapper {
 
     int bumpOwnerVersion(@Param("owner") String owner);
 
-    int finish(UUID item, int revision, UUID claim, String reason);
+    int finish(UUID item, int revision, UUID claim, String reason, UUID root);
 
     @Select("""
         SELECT EXISTS (SELECT FROM memory_topic_member t JOIN memory_supported_revision r USING(owner_id,item_id,revision)
@@ -267,6 +333,6 @@ interface MemoryOrganizerMapper {
     int retry(UUID item, int revision, UUID claim, String reason);
 
     record ClaimedJob(UUID item, int revision, String owner, UUID claim, String provider, String model,
-                      String configuration, boolean topicOnly, boolean observed) {}
+                      String configuration, boolean topicOnly, boolean observed, boolean retrying) {}
     record Entry(UUID itemId, String statement) {}
 }

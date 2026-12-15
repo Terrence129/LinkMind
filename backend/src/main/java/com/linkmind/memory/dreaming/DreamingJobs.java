@@ -157,6 +157,10 @@ public class DreamingJobs {
         return mapper.observations(job.owner(),job.turn(),job.claim());
     }
 
+    List<Map<String,Object>> previousMessages(Job job) {
+        return mapper.previousMessages(job.owner(),job.turn());
+    }
+
     void settleNeighbors(Job job, boolean finished) {
         mapper.settleNeighbors(job.turn(),job.claim(),finished);
     }
@@ -198,14 +202,27 @@ public class DreamingJobs {
     }
 
 
+    boolean reuseObservation(Job job) {
+        return !job.observed() && !job.importing() && !job.reflecting() && job.reviewKey()==null
+                && mapper.reuseObservation(job.owner(),job.turn(),job.claim())==1;
+    }
+
+    void reviewedSources(Job job) {
+        mapper.reviewedSources(job.claim());
+    }
+
+    void recordUsage(Job job,Object usage) {
+        mapper.appendUsage(job.turn(),job.claim(),json.writeValueAsString(usage));
+    }
+
     boolean lockClaim(Job job) {
         return mapper.lockClaim(job.turn(), job.claim()) != null;
     }
 
-    void advance(Job job, UUID key, int source, int offset, boolean finished, boolean limited, int proposals, String usage, boolean revised) {
+    void advance(Job job, UUID key, int source, int offset, boolean finished, boolean limited, int proposals, boolean revised) {
         boolean reflect=finished && !job.observed() && !job.reflecting() && (revised || job.nextSource()>0 || job.nextOffset()>0)
                 && !affected(job).isEmpty();
-        mapper.advance(job.turn(), job.claim(), key, reflect ? 0 : source, reflect ? 0 : offset, finished && !reflect, limited, proposals, usage,reflect);
+        mapper.advance(job.turn(), job.claim(), key, reflect ? 0 : source, reflect ? 0 : offset, finished && !reflect, limited, proposals,reflect);
     }
 
     void retry(Job job, String reason) {
@@ -213,16 +230,16 @@ public class DreamingJobs {
         mapper.retry(job.turn(), job.claim(), reason);
     }
 
-    void finishImport(Job job, Range range, String usage) {
+    void finishImport(Job job, Range range) {
         if (range!=null) updateRange(job,range,"DONE",null);
-        settleImport(job,range==null ? 0 : 1,usage,null);
+        settleImport(job,range==null ? 0 : 1,null);
     }
 
     void splitImport(Job job, Range range, int middle, String reason) {
         updateRange(job,range,"SPLIT",reason);
         insertRange(job,new Range(range.start(),middle,range.version(),0),"PENDING");
         insertRange(job,new Range(middle,range.end(),range.version(),0),"PENDING");
-        settleImport(job,0,null,reason);
+        settleImport(job,0,reason);
     }
 
     void pauseImport(Job job,String reason) {
@@ -233,14 +250,14 @@ public class DreamingJobs {
         boolean exhausted=permanent || !"SNAPSHOT_CHANGED".equals(reason) && range.failures()>=2;
         updateRange(job,range,exhausted ? "FAILED" : "PENDING",reason);
         if (exhausted) {
-            settleImport(job,0,null,reason);
+            settleImport(job,0,reason);
             return;
         }
         mapper.retryImport(job.turn(), job.claim(), reason, "SNAPSHOT_CHANGED".equals(reason) ? 1 : 2*(1<<range.failures()));
     }
 
-    private void settleImport(Job job,int covered,String usage,String failure) {
-        mapper.settleImport(job.turn(), job.claim(), covered, usage, failure);
+    private void settleImport(Job job,int covered,String failure) {
+        mapper.settleImport(job.turn(), job.claim(), covered, failure);
     }
 
     private void updateRange(Job job,Range range,String state,String reason) {

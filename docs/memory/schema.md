@@ -2,13 +2,13 @@
 
 [记忆首页](README.md) · [渐进建档](entities.md#先认识再慢慢补全) · [验收总表](acceptance.md#构建和数据核验) · [迁移脚本](../../backend/src/main/resources/db/migration/)
 
-**2026-12-15 · PostgreSQL V113**　以本机 V110 目录为基线，按 V111–V113 迁移和隔离库核对。以下只统计名称以 `memory_` 开头的 27 张普通表和 11 个视图。会话原文、渠道目录、执行回执和 `conversation_background` 等由各自模块维护。
+**2026-12-15 · PostgreSQL V119**　按迁移和本机数据库目录核对。以下只统计名称以 `memory_` 开头的 27 张普通表、220 个字段和 12 个视图。会话原文、渠道目录、执行回执和 `conversation_background` 等由各自模块维护。
 
 **查一个人，从哪里看起？** 档案按需组装。正文存在 `memory_revision`，文字中提到谁看 `memory_entity_ref`，谁说的话看 `memory_social_event.actor_id`，渠道账号看 `memory_social_actor`。主题和经历可以跨人共用。本人、助手有各自的工作区标识。没有为每个人建表，也没有额外保存一份整页评语。
 
 ## 核心关系
 
-箭头表示查找方向。V113 的这 27 张表没有声明外键。跨表查询需核对工作区，读取修订时要同时匹配 `item_id` 和 `revision`。虚线表示读取时组合。
+箭头表示查找方向。V119 的这 27 张表没有声明外键。跨表查询需核对工作区，读取修订时要同时匹配 `item_id` 和 `revision`。虚线表示读取时组合。
 
 ```mermaid
 flowchart TD
@@ -35,7 +35,7 @@ flowchart TD
 
 1. 群友说“阿澄负责灯光”。消息作者记在渠道事件里。若值得长期保留，形成条目、修订和证据。整理时可只记“阿澄”和这次分工，类型可以留空。阿澄与说话者分开记录。
 2. 后来“落雨”说“我就是负责灯光的阿澄”。整理器可从候选中选出旧对象，写入当前修订的 `memory_topic_member.speaker_entity_id`。这一步不会改写旧原话、绑定平台账号或授予分享权限。
-3. 读取时，[V110](../../backend/src/main/resources/db/migration/V110__progressive_profiles.sql) 用 `memory_profile_speaker` 找第三方直接陈述，再核对来源、发布状态和有效期。指向同一旧对象的有效认领只归到一个人时，才将文字资料连到该人。两人认领时保留独立资料。
+3. 读取时，[V110](../../backend/src/main/resources/db/migration/V110__progressive_profiles.sql) 引入的 `memory_profile_speaker` 按 V114 核对第三方主来源引文，再核对来源、发布状态和有效期。指向同一旧对象的有效认领只归到一个人时，才将文字资料连到该人。两人认领时保留独立资料。
 4. 再知道他的抖音账号，手动确认用 `person_id`。自动关联按 [V104](../../backend/src/main/resources/db/migration/V104__private_identity_latest_evidence.sql) 的当前证据计算有效配对。解绑或撤源后按剩余依据重新组装，显示用的档案 ID 可能变化。详见[认人与授权边界](identity.md)。
 
 ## 全部表与字段
@@ -90,7 +90,7 @@ flowchart TD
 | 表与用途 | 键 | 字段及类型 |
 | --- | --- | --- |
 | `memory_operation`<br>按工作区和操作 ID 去重，记录请求指纹、处理结果及对应修订 | 主键 `owner_id, operation_id` | `owner_id text`、`operation_id uuid`、`fingerprint text?`、`result jsonb?`、`analysis_turn_id uuid?`、`source_id uuid?`、`outcome text?`、`reason text?`、`item_id uuid?`、`revision integer?` |
-| `memory_job`<br>提炼和整理共用的持久任务，保留认领、分页、重试、停止、完成和用量 | 主键 `id`<br>唯一 `import_id` | `turn_id uuid`、`owner_id text`、`queued_at timestamptz`、`available_at timestamptz`、`attempt integer`、`claim_id uuid?`、`last_failure text?`、`completed_at timestamptz?`、`source_count integer?`、`proposal_count integer?`、`usage jsonb?`、`review_key uuid?`、`next_source integer`、`next_offset integer`、`reviewed_pages integer`、`limited_context_pages integer`、`import_id uuid?`、`import_source uuid?`、`stopped_at timestamptz?`、`failed_at timestamptz?`、`page_failures integer`、`prepared_page uuid?`、`prepared_version bigint?`、`prepared_analysis jsonb?`、`retry_count integer`、`last_retry_reason text?`、`kind text`、`id uuid`、`item_id uuid?`、`item_revision integer?`、`topic_only boolean`、`reflecting boolean`、`first_failure text?` |
+| `memory_job`<br>提炼和整理共用的持久任务，保留认领、分页、重试、停止、完成和用量 | 主键 `id`<br>唯一 `import_id` | `turn_id uuid`、`owner_id text`、`queued_at timestamptz`、`available_at timestamptz`、`attempt integer`、`claim_id uuid?`、`last_failure text?`、`completed_at timestamptz?`、`source_count integer?`、`proposal_count integer?`、`usage jsonb?`、`review_key uuid?`、`next_source integer`、`next_offset integer`、`reviewed_pages integer`、`limited_context_pages integer`、`import_id uuid?`、`import_source uuid?`、`stopped_at timestamptz?`、`failed_at timestamptz?`、`page_failures integer`、`prepared_page uuid?`、`prepared_version bigint?`、`prepared_analysis jsonb?`、`retry_count integer`、`last_retry_reason text?`、`kind text`、`id uuid`、`item_id uuid?`、`item_revision integer?`、`topic_only boolean`、`reflecting boolean`、`first_failure text?`、`covered_by uuid?`、`reviewed_version text?` |
 | `memory_import_range`<br>一次导入中每个材料区间的版本、进度和失败原因 | 主键 `turn_id, start_offset, end_offset` | `turn_id uuid`、`start_offset integer`、`end_offset integer`、`source_version text`、`state text`、`failures integer`、`reason text?` |
 | `memory_topic_review`<br>本人配置的历史复查计划、模型、每日上限、剩余额度和下次运行时间 | 主键 `owner_id` | `owner_id text`、`turn_id uuid`、`provider text`、`model text`、`daily_limit integer`、`remaining integer`、`next_batch timestamptz` |
 
@@ -101,11 +101,25 @@ flowchart TD
 - 从对象找修订走 `memory_entity_lookup(owner_id, entity_id, item_id, revision)`。反向按修订和提及位置走主键。正的 `mention` 是陈述内从 1 开始的字符位置，隐含或旧数据可用负值。它与来源原文的引文区间分开。
 - `memory_topic_membership` 按工作区和主题找成员，`memory_social_participant_actor` 按参与账号找修订，`memory_grant_lookup` 只索引尚未撤销的授权。到期、用途等仍需核验。
 
+## 同源和同人的核查口径
+
+[同源复用与批量维护](organization.md#按一件事维护资料)沿用现有任务和修订。档案通过同一修订的各处引用连接成[关系图](entities.md#档案之间怎么连接)。不增加整页档案副本、图数据库或第二套队列。
+
+| 核查问题 | 依据与缺口 |
+| --- | --- |
+| 两个入口是否来自同一事件 | 本人入口 `memory_user_source.turn_id → channel_owner_origin.turn_id`，只取初始关联，通过 `event_id → channel_event.id` 核对本人、工作区、连接、会话、消息。经 `channel_resource` 定位相应 `memory_social_feed`，用 `(feed_id, external_message)` 定位社交事件，再查可见来源与作者。真实映射见[只读脚本](../../scripts/audit-memory-quality.sql)。文字相等只做对照。后续复核动作、补充输入和同文不同事件要分开。 |
+| 哪些内容真正支撑了认识 | 按 `(item_id, revision)` 合并 `memory_evidence` 的非确认引文与 `memory_context_passage.cited` 为真的片段，核对来源版本、区间与当前可见性。另查 `confirmation`、`memory_social_context_dependency.premise` 和工具回执。主来源不等于全部依据，见过不等于引用，引用也不自动证明推断成立。 |
+| 被说的人如何对回账号 | `memory_social_presence` 已能区分发言和渠道提供的提及。`memory_social_participant` 可保存经核实的参与者。`memory_entity_ref.mention` 定位整理后的陈述，不能当作原消息里的 @ 位置。`memory_profile_speaker` 与 `memory_entity_members` 负责投影，不可反过来证明原话。 |
+
+**处理回执。** `memory_job.reviewed_version` 记录已完整检查的本人渠道来源版本。`covered_by` 指向覆盖这条 MAIN 回声的渠道任务，或同批整理的主任务。已有条件唯一索引仍分别约束两类任务。任务覆盖不转授证据读取权。来源变化、正文不同、额外材料或未完成的处理不能当成成功覆盖。旧任务保持空。
+
+**计量。** 提炼与整理都在模型返回用量后追加 `usage`，包括有返回用量的失败尝试。复用已准备的结果不再记一次。按实际请求所在的任务求和，勿按合批成员复制。供应商未返回或进程在保存前中断仍可能缺失。旧任务未知用量不补零。[只读审计](../../scripts/audit-memory-quality.sql)从 V117 起可用。
+
 ## 读取视图
 
 | 视图 | 查询用途 |
 | --- | --- |
-| `memory_user_source` | 本人消息原文、轮次、会话和来源版本 |
+| `memory_user_source` | 本人消息原文、轮次、会话和来源版本。引用回复只取用户输入的正文 |
 | `memory_social_context` | 渠道原话、原作者、身份与会话范围 |
 | `memory_social_presence` | 从可见发言或提及定位参与账号 |
 | `memory_reference_source` | 可定位引文的来源及原始依据 |
@@ -115,7 +129,8 @@ flowchart TD
 | `memory_supported_revision` | 找到仍有依据的修订。查询当前认识还需检查发布状态和适用期 |
 | `memory_organizable` | 提供可整理的修订及范围 |
 | `memory_current_background` | 从有效认识中取有背景级别的候选 |
-| `memory_profile_speaker` | 提供第三方直接陈述的发言人与候选对象。认领冲突由档案函数判断 |
+| `memory_profile_speaker` | 提供有原始依据的第三方自述或特定修订的作者引用。认领冲突由档案函数判断 |
+| `memory_profile_mention` | 按当前来源版本和实际引文查询被引用的发言人及渠道元数据支持的提及。角色不授予操作权限 |
 
 [档案查询](../../backend/src/main/resources/com/linkmind/memory/MemoryMapper.xml)使用的 `memory_entity_members()` 和 `memory_private_links()` 是 SQL 函数，不计入表或视图数量。档案访问与对外分享分别核验。
 
@@ -128,6 +143,12 @@ flowchart TD
 [V112](../../backend/src/main/resources/db/migration/V112__snapshot_learning.sql) 在渠道表 `social_exploration` 加入默认关闭的 `learn_snapshots`。开启后新快照沿用普通社交提炼队列。两次迁移后记忆表总数不变，字段从 217 增至 218。
 
 [V113](../../backend/src/main/resources/db/migration/V113__profile_evidence_lookup.sql) 保留全部证据与适用期条件。按候选逐条核验，避免一个档案触发无关修订的证据检查。见[目录和档案实测](entities.md#目录和档案实测)。
+
+[V114](../../backend/src/main/resources/db/migration/V114__profile_self_introduction.sql) 仅替换发言人视图。核对同一工作区、主来源、版本和仍可见的非确认引文，排除转引及观察快照。整条笔记的陈述分类继续保留。关联只影响私人档案展示，账号绑定、动作授权、分享权限和原文都不变。
+
+[V115](../../backend/src/main/resources/db/migration/V115__quoted_reply_evidence.sql) 仅更新 `memory_user_source`。引用回复的选区单独存在 `conversation_quote`，可作为本人证据的内容来自 `conversation_message.text`。仍检查工作区、消息角色、已进入模型的轮次、分支、委托、清空时间和后续来源撤回。视图覆盖仍可见的历史正文，升级不自动重跑旧写入。
+
+[V117](../../backend/src/main/resources/db/migration/V117__review_evidence.sql) 给任务增加两列，增加提及视图并调整档案函数。[V119](../../backend/src/main/resources/db/migration/V119__cited_author.sql) 把作者候选限定到具体修订。未把旧账号的合成标识回填为新的作者依据。
 
 下面的只读查询可在对应数据库复核结构。若回放使用隔离 schema，把 `public` 换成该名称。表和字段按系统目录列出，可另查 `pg_indexes` 获取完整索引定义。
 

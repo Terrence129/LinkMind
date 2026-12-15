@@ -16,7 +16,7 @@ interface MemoryMapper {
         """)
     List<PersonalContext.Fact> background(String owner);
 
-    List<String> listRevisions(String owner, UUID after, OffsetDateTime asOf, UUID topic,UUID entity);
+    String page(String owner, UUID after, OffsetDateTime asOf, UUID topic, UUID entity, Integer offset);
 
     @Select("""
         SELECT EXISTS(SELECT FROM memory_supported_revision r JOIN memory_evidence e USING(item_id,revision)
@@ -27,11 +27,10 @@ interface MemoryMapper {
     boolean published(String owner,UUID item,int revision,String statement,UUID source,String version,String quote);
 
     List<UUID> directory(String owner, UUID cursor, String filter);
-    List<String> profiles(String owner, UUID entity, String items);
+    List<String> profiles(String owner, String items);
     List<String> memberships(String owner,String items);
 
     List<String> topicIndex(String owner, String items, UUID topic);
-    List<String> experiences(String owner, UUID topic, UUID entity,int offset);
 
     @Select("""
         SELECT jsonb_build_object('itemId',i.id,'periods',p.periods)::text
@@ -94,14 +93,14 @@ interface MemoryMapper {
         """)
     List<String> sources(String owner, UUID turn);
 
-    // Only the immediately preceding owner turn, under the same route. A successful image read
+    // Bounded preceding owner turns under the same route. A successful image read
     // proves the action, not the content of the picture or the assistant's interpretation of it.
     @Select("""
         WITH previous AS (
             SELECT prior.id FROM conversation_turn t JOIN conversation_available c ON c.id=t.conversation_id
             CROSS JOIN LATERAL (
                 SELECT id,provider,model,state FROM conversation_turn p WHERE p.conversation_id=t.conversation_id
-                  AND p.first_sequence<t.first_sequence ORDER BY p.first_sequence DESC LIMIT 1
+                  AND p.first_sequence<t.first_sequence ORDER BY p.first_sequence DESC LIMIT 6
             ) prior
             WHERE t.id=#{turn} AND c.owner_id=#{owner} AND t.entry IN ('MAIN','CHAT')
               AND prior.provider=t.provider AND prior.model=t.model AND prior.state='COMPLETED'
@@ -120,7 +119,7 @@ interface MemoryMapper {
         FROM previous p JOIN memory_user_source s ON s.turn_id=p.id
         WHERE s.owner_id=#{owner} AND length(s.original)<=800
           AND memory_origin_passage_visible(s.owner_id,s.source_id,s.source_version,s.original)
-        ORDER BY s.occurred_at DESC LIMIT 1
+        ORDER BY s.occurred_at DESC LIMIT 6
         """)
     List<String> previousEpisode(String owner,UUID turn);
 

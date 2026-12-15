@@ -175,6 +175,23 @@
         ORDER BY (s.source_id=#{turn}) DESC,s.occurred_at,j.queued_at,s.source_id,r.start_offset
     </select>
 
+    <!-- Previous messages stay evidence, not additional work or permission to reopen a snapshot. -->
+    <select id="previousMessages" resultType="java.util.LinkedHashMap">
+        SELECT e.id::text AS "sourceId",s.source_version AS "sourceVersion",e.occurred_at::text AS "occurredAt",
+               e.body AS quote,0 AS "startOffset",length(e.body) AS "endOffset",s.source_name AS speaker,
+               s.owner_speaker AS "ownerSpeaker",s.assistant_speaker AS "assistantSpeaker"
+        FROM memory_social_event root
+        JOIN memory_social_event e ON e.feed_id=root.feed_id AND e.occurred_at&lt;root.occurred_at
+        JOIN memory_job j ON j.turn_id=e.id AND j.owner_id=#{owner} AND j.kind='ANALYZE'
+        JOIN memory_social_context s ON s.source_id=e.id AND s.owner_id=j.owner_id
+        WHERE root.id=#{turn} AND length(e.body)&lt;=800 AND j.completed_at IS NOT NULL
+          AND j.stopped_at IS NULL AND j.failed_at IS NULL AND e.occurred_at>=root.occurred_at-interval '15 minutes'
+          AND (e.channel_input - ARRAY['name','server','owner','assistant','mentions'])
+              IS NOT DISTINCT FROM (root.channel_input - ARRAY['name','server','owner','assistant','mentions'])
+          AND memory_origin_passage_visible(s.owner_id,e.id,s.source_version,e.body)
+        ORDER BY e.occurred_at DESC,e.id LIMIT 6
+    </select>
+
     <update id="settleNeighbors">
         UPDATE memory_job j SET claim_id=NULL,available_at=now(),completed_at=CASE WHEN #{finished} THEN now() END,
           reviewed_pages=CASE WHEN #{finished} THEN 1 ELSE 0 END,
@@ -244,7 +261,9 @@
                memory_social_actor_can_update(s.source_id,r.item_id,r.revision) AS "actorCanUpdate"
         FROM memory_social_context s JOIN memory_item i ON i.owner_id=s.owner_id AND i.matter_id=s.matter_id
         JOIN memory_supported_revision r ON r.item_id=i.id AND r.revision=r.current_revision
+        JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
         WHERE s.owner_id=#{owner} AND s.source_id=#{event} AND r.state='PUBLISHED'
+          AND a.starts&lt;=now() AND (a.ends IS NULL OR a.ends>now())
         ORDER BY r.created_at DESC,r.item_id LIMIT 65
     </select>
 
@@ -264,6 +283,56 @@
          AND completed_at IS NULL FOR UPDATE
     </select>
 
+    <!-- Meter a response once, before validation. Reusing a prepared page adds no usage. -->
+    <!-- Only a complete review of the exact owner event can cover its MAIN echo. -->
+    <update id="reviewedSources">
+        UPDATE memory_job j SET reviewed_version=s.source_version
+        FROM memory_social_context s
+        WHERE j.kind='ANALYZE' AND j.claim_id=#{claim} AND j.completed_at IS NULL
+          AND s.source_id=j.turn_id AND s.owner_id=j.owner_id AND s.owner_speaker
+          AND NOT EXISTS (SELECT FROM memory_operation op WHERE op.owner_id=j.owner_id
+              AND op.source_id=j.turn_id AND op.outcome='UNSAVED')
+    </update>
+
+    <update id="reuseObservation">
+        WITH equivalent AS (
+            SELECT other.id,other.completed_at
+            FROM channel_owner_origin o JOIN channel_event c ON c.id=o.event_id AND c.verified_owner
+            JOIN memory_user_source u ON u.turn_id=o.turn_id AND u.owner_id=c.owner_id
+            JOIN conversation_turn t ON t.id=u.turn_id AND t.entry='MAIN' AND t.state='COMPLETED'
+            JOIN channel_resource r ON (r.owner_id,r.connection_id,r.thread_id)=(c.owner_id,c.connection_id,c.thread_id)
+            JOIN memory_social_feed f ON f.owner_id=c.owner_id AND f.matter_id=r.conversation_id
+                AND f.channel_key=c.thread_id AND f.active
+            JOIN memory_social_event e ON e.feed_id=f.id AND e.external_message=c.message_id
+            JOIN memory_social_context s ON s.source_id=e.id AND s.owner_id=u.owner_id
+                AND s.owner_speaker AND s.origin_id IS NULL AND s.body=u.original
+            JOIN memory_job other ON other.turn_id=e.id AND other.owner_id=u.owner_id AND other.kind='ANALYZE'
+            WHERE o.initial AND o.turn_id=#{turn} AND c.owner_id=#{owner}
+              AND other.failed_at IS NULL AND other.stopped_at IS NULL
+              AND (other.completed_at IS NULL OR other.reviewed_version=s.source_version)
+              AND t.provider=e.channel_input->>'provider' AND t.model=e.channel_input->>'model'
+              AND (t.configuration::jsonb - ARRAY['maxSteps','readLimits','turnSeconds'])
+                = ((e.channel_input->>'configuration')::jsonb - ARRAY['maxSteps','readLimits','turnSeconds'])
+              AND NOT EXISTS (SELECT FROM memory_reference_source v WHERE v.owner_id=u.owner_id
+                  AND v.turn_id=u.turn_id AND v.source_id!=u.source_id)
+              AND NOT EXISTS (SELECT FROM conversation_quote q WHERE q.message_id=u.source_id)
+              AND memory_origin_passage_visible(u.owner_id,u.source_id,u.source_version,u.original)
+              AND memory_origin_passage_visible(s.owner_id,s.source_id,s.source_version,s.body)
+        )
+        UPDATE memory_job j SET claim_id=NULL,attempt=attempt-1,available_at=now()+interval '5 seconds',
+            completed_at=CASE WHEN e.completed_at IS NOT NULL THEN now() END,
+            covered_by=CASE WHEN e.completed_at IS NOT NULL THEN e.id END,
+            source_count=CASE WHEN e.completed_at IS NOT NULL THEN 1 END,
+            proposal_count=CASE WHEN e.completed_at IS NOT NULL THEN 0 END
+        FROM equivalent e WHERE j.owner_id=#{owner} AND j.turn_id=#{turn} AND j.claim_id=#{claim}
+          AND j.kind='ANALYZE' AND j.completed_at IS NULL AND j.review_key IS NULL
+    </update>
+
+    <update id="appendUsage">
+        UPDATE memory_job SET usage=coalesce(usage,'[]'::jsonb) || jsonb_build_array(CAST(#{usage} AS jsonb))
+        WHERE kind='ANALYZE' AND turn_id=#{turn} AND claim_id=#{claim}
+    </update>
+
     <update id="advance">
         UPDATE memory_job SET claim_id=NULL, last_failure=NULL, page_failures=0, available_at=now(),prepared_analysis=NULL,
             reflecting=reflecting OR #{reflect},completed_at=CASE WHEN #{finished} THEN now() END,
@@ -271,7 +340,7 @@
             limited_context_pages=CASE WHEN review_key=#{key} THEN limited_context_pages ELSE 0 END
                 + CASE WHEN #{limited} THEN 1 ELSE 0 END,
             proposal_count=CASE WHEN review_key=#{key} THEN coalesce(proposal_count,0) ELSE 0 END + #{proposals},
-            usage=CAST(#{usage,jdbcType=VARCHAR} AS jsonb),source_count=#{source},next_source=#{source},next_offset=#{offset},review_key=#{key}
+            source_count=#{source},next_source=#{source},next_offset=#{offset},review_key=#{key}
         WHERE kind='ANALYZE' AND turn_id=#{turn} AND claim_id=#{claim}
     </update>
 
@@ -307,7 +376,7 @@
             FROM memory_import_range WHERE turn_id=#{turn}
         )
         UPDATE memory_job SET claim_id=NULL,available_at=now(),prepared_analysis=NULL,
-            reviewed_pages=reviewed_pages+#{covered},usage=coalesce(CAST(#{usage,jdbcType=VARCHAR} AS jsonb),usage),
+            reviewed_pages=reviewed_pages+#{covered},
             completed_at=CASE WHEN coverage.remaining=0 THEN now() END,
             failed_at=CASE WHEN coverage.remaining=0 AND coverage.incomplete IS NOT NULL THEN now() END,
             first_failure=coalesce(first_failure,CAST(#{failure,jdbcType=VARCHAR} AS text),coverage.incomplete),

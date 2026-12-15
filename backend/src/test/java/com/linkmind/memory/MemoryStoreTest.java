@@ -125,9 +125,21 @@ class MemoryStoreTest {
         UUID feedback = say(correction), selection = say(correction);
         jdbc.update("INSERT INTO conversation_feedback VALUES (?,?,?)",feedback,reply,"revision");
         jdbc.update("INSERT INTO conversation_quote VALUES (?,?,?,0,?,?)",selection,reply,"revision",suggestion.length(),suggestion);
-        assertEquals("NOT_AVAILABLE",run("save",source(selection,correction).put("statement",correction)).path("status").asString());
+        assertNotEquals("SUCCEEDED",run("save",source(selection,suggestion).put("statement",suggestion)).path("status").asString());
+        var id=saved(run("save",source(selection,correction).put("statement",correction)));
+        var fact=run("get",item(id)).path("revisions").get(0);
+        assertEquals("owner",fact.path("quoteSpeaker").asString());
+        assertEquals(correction,fact.path("quote").asString());
+        assertEquals(0,run("search",json.createObjectNode().put("query",suggestion).put("kind","history"))
+                .path("history").size());
         assertNotEquals("SUCCEEDED",run("save",source(feedback,suggestion).put("statement",suggestion)).path("status").asString());
-        saved(run("save",source(feedback,correction).put("statement",correction)));
+        UUID original=saved(run("save",source(feedback,correction).put("statement",correction)));
+        String revised="Allow forty minutes instead";
+        var change=say(revised);
+        jdbc.update("INSERT INTO conversation_quote VALUES (?,?,?,0,?,?)",change,reply,"revision",suggestion.length(),suggestion);
+        var result=run("revise",source(change,revised).put("statement",revised).put("itemId",original.toString()).put("expectedRevision",1));
+        assertEquals("SUCCEEDED",result.path("status").asString());
+        assertEquals(revised,run("get",item(original)).path("revisions").get(0).path("quote").asString());
     }
 
     @Test void topicAndBackgroundFollowEvidenceWithoutAnExplicitRead() {
@@ -185,6 +197,12 @@ class MemoryStoreTest {
         assertEquals(1,page.path("profiles").size());
         for (var profile:page.path("profiles")) assertEquals(1,profile.path("episodes").asInt());
         assertEquals(2,page.path("revisions").size());
+        for (var edge:page.path("revisions")) {
+            assertEquals(3,edge.path("entities").size());
+            assertTrue(edge.path("entities").valueStream().allMatch(e->e.path("via").asString().equals("subject")));
+            assertTrue(edge.path("entities").valueStream().allMatch(e->e.path("kinds").size()==1));
+            assertEquals(3,edge.path("entities").valueStream().map(e->e.path("id").asString()).distinct().count());
+        }
         assertEquals(1,page.path("experiences").size());
         assertTrue(service.overview(owner+"-other",null,null,one,0).path("revisions").isEmpty());
         assertEquals("SUCCEEDED",run("revoke_source",source(message,introduction)).path("status").asString());
