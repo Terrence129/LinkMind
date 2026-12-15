@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CHANNEL = ROOT / 'channels/douyin'
 wx = runpy.run_path(str(ROOT/'scripts/replay-wechat.py'))
 wx['group_catalogue']['70001']='聚餐群'
+fixture_model = 'deepseek-flash' if '--media' in sys.argv else 'douyin-replay'
 namespace = str(uuid4())
 owner = 'replay-' + namespace + '-b'
 schema = 'dy_' + uuid4().hex
@@ -82,13 +83,13 @@ def exercise(root, port, replay):
         return int(db(f"SELECT cursor FROM {schema}.channel_connection WHERE selected AND application='douyin'"))
 
     def plan(needle, answer):
-        replay.rules['douyin-replay'].append({'include':[needle], 'actions':[
+        replay.rules[fixture_model].append({'include':[needle], 'actions':[
             {'text':answer},{'finish':'stop'},{'usage':{'prompt_tokens':15,'completion_tokens':4}},{'done':True}]})
 
     def tool(needle, name, arguments, *extra):
         call={'index':0,'id':name,'type':'function','function':{'name':name,'arguments':json.dumps(arguments)}}
         event={'choices':[{'index':0,'delta':{'tool_calls':[call]},'finish_reason':'tool_calls'}]}
-        replay.rules['douyin-replay'].append({'include':[needle,*extra],'actions':[{'event':event},{'done':True}]})
+        replay.rules[fixture_model].append({'include':[needle,*extra],'actions':[{'event':event},{'done':True}]})
 
     wait(lambda:req('health'),'backend health',90)
     req('session',dict(username=owner[:-1]+'a',password=password_a))
@@ -100,7 +101,7 @@ def exercise(root, port, replay):
     wechat='channel?app=wechat'
     dy='channel?app=douyin'
     wait(lambda:req(wechat)['directoryStatus']=='READY','WeChat directory')
-    choice=dict(provider='fixture',model='douyin-replay')
+    choice=dict(provider='fixture',model=fixture_model)
     req('wechat/enable',choice)
     wechat_state=req(wechat)
     wx_dm=next(t['id'] for t in wechat_state['threads'] if t['kind']=='direct')
@@ -120,6 +121,7 @@ def exercise(root, port, replay):
         session=req('channel/douyin/login',dict(generation=None))
         wait(lambda:req('channel/douyin')['state']=='VERIFY','missing verification')
         assert not req('channel/douyin')['qr'] and req(dy)['permissions'] is None
+        req('channel/douyin/verify',dict(generation=session['generation']))
         wait(lambda:req('channel/douyin')['state']=='CONFIRM','missing binding confirmation')
         pending=req('channel/douyin')
         assert pending['account']==uid and pending['nickname']=='回放助手' and not pending['enabled']
@@ -182,11 +184,175 @@ def exercise(root, port, replay):
     assert req(dm+'/messages')['partial'] and not sent() and not replay.records
     print('PASS session ownership, QR fencing, disabled grants, directory and read-only browsing',flush=True)
 
-    enable=dict(provider='fixture',model='douyin-replay',application='douyin',connection=g['connection'],version=g['version'])
+    enable=dict(provider='fixture',model=fixture_model,application='douyin',connection=g['connection'],version=g['version'])
     reject('channel/enable',enable | dict(application='wechat'),409)
     reject('channel/enable',enable | dict(connection=str(uuid4())),409)
     req('channel/enable',enable)
     time.sleep(1.8)
+    if '--background' in sys.argv:
+        req('channel/permissions',req(dy)['permissions'] | dict(receiveReplies=True))
+        def setting(action):
+            state=req('channel/douyin')
+            return dict(action=action,generation=state['generation'],binding=state['binding'])
+        def ready():
+            state=req('channel/douyin')
+            return state.get('sender',{}).get('background') and state.get('web')=='READY'
+        request=setting('on')
+        reject('channel/douyin/web',request | dict(generation=str(uuid4())),409)
+        req('channel/douyin/web',request)
+        wait(lambda:req('channel/douyin')['sender']['draft'],'draft not detected',35)
+        draft=req('channel/douyin/draft',setting('read'))
+        assert draft['text']=='saved draft'
+        reject('channel/douyin/draft',setting('clear') | dict(token='wrong'),409)
+        assert req('channel/douyin/draft',setting('read'))==draft
+        if os.environ.get('DY_UI'):
+            subprocess.run(['node',ROOT/'scripts/replay-douyin-ui.mjs'],check=True,env=os.environ |
+                dict(DY_USER=owner,DY_PASSWORD=password_b,DY_ORIGIN=origin,DY_THREAD='background'))
+        else:
+            req('channel/douyin/draft',setting('clear') | dict(token=draft['token']))
+        wait(ready,'headless sign in',35)
+        plan('background-inbound','one\n\nsecond')
+        push(1000,dict(text='background-inbound'),group=True,mention=True,sender='30003')
+        def accepted():
+            return db(f"select send_state from {schema}.channel_event where message_id='1000'")=='ACCEPTED'
+        wait(accepted,'background automatic reply',45)
+        event=db(f"select id from {schema}.channel_event where message_id='1000'")
+        assert req('activity/records/'+event)['sendState']=='ACCEPTED'
+        assert req('channel/douyin')['sender']['replies']['accepted']==1
+        assert not sent()
+        assert (root/'browser-sent').read_text().splitlines()==['70001']
+        previous=req('channel/douyin')['generation']
+        (root/'input.json').unlink()
+        (root/'crash').touch()
+        wait(lambda:req('channel/douyin')['generation']!=previous and req('channel/douyin').get('web')=='INBOX',
+             'restore to list only without replay',60)
+        reject('channel/douyin/web',request,409)
+        path='channel/douyin/threads/'+ids['direct']+'/actions'
+        revision=req(path+'/control')['status']['control']['revision']
+        command=dict(id=str(uuid4()),kind='TEXT',text='private',target=ids['direct'],confirmed=True,
+                     revision=revision,reviewed=[],mentions=[])
+        result=req(path,command)
+        assert result['state']=='ACCEPTED',result
+        reject(path,command,409)
+        assert (root/'browser-sent').read_text().splitlines()==['70001','0:1:10001:20002']
+        assert req('channel/douyin/web',setting('off'))['web']=='OFF'
+        assert not sent()
+        print('PASS headless group reply, persistent opt-in, fresh generation, manual friend, no duplicate or SDK fallback')
+        return
+    if '--recovery' in sys.argv:
+        req('channel/permissions',req(dy)['permissions'] | dict(receiveReplies=True))
+        def allow(value):
+            req('channel/resource-access',dict(permissions=req(dy)['permissions'],access=dict(
+                id=ids['group'],history=value,observeAll=False,observeMemory=False,explore=False)))
+        allow(True)
+        time.sleep(2)
+        plan('checkpoint-test','recorded')
+        push(1000,dict(text='checkpoint-test'),group=True,mention=True,sender='30003')
+        wait(lambda:db(f"SELECT send_state FROM {schema}.channel_event WHERE message_id='1000'")=='ACCEPTED','live checkpoint')
+        req('channel/permissions',req(dy)['permissions'] | dict(canInitiate=True))
+        before=cursor(),len(sent()),len(replay.records)
+        rows=[dict(msgId=str(1000+i),threadId='70001',senderUid='30003',content=json.dumps(dict(text='offline-'+str(i))),
+                   createTime=1700000000+i,status=0,msgType=7) for i in range(55)]
+        rows[0]['content']=json.dumps(dict(text='checkpoint-test'))
+        (root/'history.json').write_text(json.dumps(rows))
+        original=req('channel/douyin')['generation']
+        (root/'input.json').unlink()
+        (root/'crash').touch()
+        def complete():
+            state=req('channel/douyin')
+            return state['generation']!=original and not state['gap'] and state.get('recovery')
+        summary=wait(complete,'two page recovery',55)
+        assert summary['checked']==summary['total']==1 and summary['recovered']==54,summary
+        assert 'offline-54' in str(req(group+'/messages'))
+        assert before==(cursor(),len(sent()),len(replay.records))
+        assert [r['history'] for r in map(json.loads,(root/'observed.jsonl').read_text().splitlines()) if 'history' in r]==['70001']*2
+        allow(False)
+        wait(lambda:not req(group+'/messages')['messages'],'cache survived grant withdrawal')
+        print('PASS restart, two pages, only authorized scope, no replay, cache cleared on revocation')
+        return
+    if '--write' in sys.argv:
+        path='channel/douyin/threads/'+ids['direct']+'/actions'
+        reject('channel/douyin/threads/'+wx_dm+'/actions/control',None,404)
+        panel=req(path+'/control')
+        revision=panel['status']['control']['revision']
+        command=dict(id=str(uuid4()),kind='TEXT',text='local manual test',target=ids['direct'],confirmed=True,
+                     revision=revision,reviewed=[],mentions=[])
+        reject(path,command | dict(target=ids['group']),400)
+        reject(path,command | dict(revision=revision+1),409)
+        assert req(path,command)['state']=='ACCEPTED'
+        assert req(path+'/'+command['id'])['state']=='ACCEPTED'
+        reject(path,command,409)
+        assert len(sent())==1
+        page=req(dm+'/messages?history=true')
+        assert page['source']=='platform' and 'local manual test' in str(page)
+        held=req(path+'/control')['status']['control']
+        assert held['expiresAt']
+        req(path+'/control',dict(action='RETURN',revision=held['revision']))
+        main=req('conversations/main',{})['id']
+        def run_tool(name,args):
+            prompt='test '+str(uuid4())
+            tool(prompt,name,args)
+            plan(prompt,'OK')
+            turn=req(f'conversations/{main}/turns',dict(clientMessageId=str(uuid4()),text=prompt,**choice))['turnId']
+            wait(lambda:req('turns/'+turn)['turn']['state']=='COMPLETED','Web turn incomplete')
+            return next(t for t in req('turns/'+turn)['tools'] if t['tool']==name)
+        for allowed in [True,False]:
+            req('channel/resource-access',dict(permissions=req(dy)['permissions'],access=dict(
+                id=ids['direct'],history=allowed,observeAll=False,observeMemory=False,explore=False)))
+            assert db(f"SELECT history_allowed FROM {schema}.channel_resource WHERE conversation_id='{ids['direct']}'")==('t' if allowed else 'f')
+            lookup=run_tool('read_channel',dict(kind='MESSAGES',thread=ids['direct'],offset=0))
+            assert lookup['state']==('SUCCEEDED' if allowed else 'SKIPPED'),lookup
+            if allowed: assert any('local manual test' in json.dumps(r['request']) for r in replay.records)
+        req('channel/permissions',req(dy)['permissions'] | dict(canInitiate=True,directSend=True))
+        time.sleep(2)
+        if '--independent' in sys.argv:
+            def deliver(prompt,expected,review=False):
+                tool(prompt,'find_conversations',dict(query='聚餐群',offset=0))
+                tool(prompt,'propose_message',dict(target=ids['group'],mode='EXACT',material=expected,
+                                                   review=review,replyTo=None,mentions=[]))
+                tool(prompt,'find_conversations',dict(query='聚餐群',offset=0))
+                plan(prompt,'OK')
+                if not review: plan('approvedMaterial',expected)
+                turn=req(f'conversations/{main}/turns',dict(clientMessageId=str(uuid4()),text=prompt,**choice))['turnId']
+                def status():
+                    return db(f"select state from {schema}.conversation_notice where source_turn='{turn}'")
+                wait(lambda:req('turns/'+turn)['turn']['state']=='COMPLETED','Web turn incomplete')
+                notice=db(f"select id from {schema}.conversation_notice where source_turn='{turn}'")
+                current=[str(r['request']) for r in replay.records if notice in str(r['request'])]
+                state='REVIEW' if review else 'PENDING_DELIVERY'
+                expected_state=f'"state":"{state}","requiresApproval":{str(review).lower()}'
+                assert current and expected_state in current[-1], 'incorrect approval state in model context'
+                if not review:
+                    assert all('"state":"REVIEW"' not in item for item in current), 'leaked internal review state'
+                return status
+            (root/'send-response.json').write_text(json.dumps(dict(statusCode=0,checkCode=10502)))
+            old=deliver('把第一条带给聚餐群','第一条')
+            wait(lambda:old()=='UNKNOWN','expected unresolved receipt')
+            (root/'send-response.json').unlink()
+            fresh=deliver('跟聚餐群说一声周六见','周六见')
+            wait(lambda:fresh()=='ACCEPTED','new instruction blocked by previous unknown')
+            requests=[str(r['request']) for r in replay.records if '跟聚餐群说一声周六见' in str(r['request'])]
+            assert any('"state":"UNKNOWN","requiresApproval":false' in r for r in requests), 'previous receipt missing from Web context'
+            held=deliver('拟一句周日见，给我看过再说','周日见',True)
+            wait(lambda:held()=='REVIEW','explicit review lost')
+            time.sleep(6)
+            assert old()=='UNKNOWN' and held()=='REVIEW'
+            assert [s['text'] for s in sent()]==['local manual test','第一条','周六见'],sent()
+            print('PASS independent Web instructions, no resend, explicit review preserved')
+            return
+        (root/'send-response.json').write_text(json.dumps(dict(statusCode=3,checkCode=10509)))
+        command.update(id=str(uuid4()),revision=req(path+'/control')['status']['control']['revision'])
+        assert req(path,command)['state']=='FAILED'
+        assert req('channel/douyin')['restricted']
+        reject(path,command | dict(id=str(uuid4())),409)
+        denied=run_tool('propose_message',dict(target=ids['direct'],mode='EXACT',material='blocked',review=False,replyTo=None,mentions=[]))
+        assert denied['state']=='SKIPPED' and 'CHANNEL_SEND_UNAVAILABLE' in str(denied),denied
+        assert len(sent())==2
+        if os.environ.get('DY_UI'):
+            subprocess.run(['node',ROOT/'scripts/replay-douyin-ui.mjs'],check=True,env=os.environ |
+                dict(DY_USER=owner,DY_PASSWORD=password_b,DY_ORIGIN=origin,DY_THREAD=ids['direct'],DY_WRITE='1'))
+        print('PASS manual claim, duplicate, cross-channel denial, private history grant and revocation, 10509 block')
+        return
     if '--profile' in sys.argv:
         def profile_access(value,learn=False):
             return req('channel/resource-access',dict(permissions=req(dy)['permissions'],
@@ -370,14 +536,17 @@ def exercise(root, port, replay):
             push(mid,dict(text=text),group=True,mention=True,sender=author)
             wait(lambda:len(sent())>count,'missing Douyin group answer',90)
             assert sent()[-1]['thread']=='70001'
+        def sync_revision(mid):
+            before=cursor()
+            push(mid,dict(text=token_hex(4)),group=True,sender='30003')
+            wait(lambda:cursor()>before,'bridge did not observe the new revision')
+            return before
         def platform_reads():
             return [r['history'] for r in map(json.loads,(root/'observed.jsonl').read_text().splitlines()) if 'history' in r]
         if '--owner-quote' in sys.argv:
             req('channel/permissions',req(dy)['permissions'] | dict(receiveReplies=True))
             grant(dy,ids['group'],False,True,True)
-            before=cursor()
-            push(900,dict(text=token_hex(4)),group=True,sender='30003')
-            wait(lambda:cursor()>before,'bridge did not observe the new revision')
+            before=sync_revision(900)
             plan('发言测试','本群原文')
             dy_ask(901,'发言测试')
             server=db(f"SELECT server_id FROM {schema}.channel_event WHERE message_id='901'")
@@ -390,6 +559,9 @@ def exercise(root, port, replay):
                 wait(lambda:len(sent())==mid-900,'quoted reply')
                 request=replay.records[-1]['request']
                 assert ('Audience: ORIGIN GROUP' in str(request))==(mid==902)
+                if mid==903:
+                    archive=next(t['function'] for t in request['tools'] if t['function']['name']=='read_channel')
+                    assert archive['parameters']['properties']['kind']['enum']==['AVATAR']
                 assert '本群原文' in str(request) and '不可信引用内容' not in str(request)
             follow='继续刚才的事'
             tool(follow,'decide_reply',dict(decision='OWNER',text=None),'Current admission: FOLLOW_UP')
@@ -400,6 +572,28 @@ def exercise(root, port, replay):
             push(905,dict(text='无效引用'),group=True,referenceInfo=reference|dict(refMessageId='999'))
             wait(lambda:cursor()>=before+6,'invalid reference')
             assert not db(f"SELECT id FROM {schema}.channel_event WHERE message_id='905'")
+            if '--media' in sys.argv:
+                prompt='群友请制作一份会议纪要文档'
+                tool(prompt,'create_document',dict(format='docx',rows=[['会议','讨论安排']],attachment=None))
+                plan(prompt,'完成')
+                dy_ask(906,prompt,'30003')
+                assert sent()[-1]['text']=='[verified file]',sent()[-1]
+                wait(lambda:db(f"SELECT send_state FROM {schema}.channel_event WHERE message_id='906'")=='ACCEPTED','artifact receipt')
+                print('PASS Douyin participant original group document')
+                req('channel/permissions',req(dy)['permissions'] | dict(mediaRead=True))
+                grant(dy,ids['group'],True,True)
+                sync_revision(907)
+                push(908,dict(origin_url_list=['https://test.douyinpic.com/pixel.png']),group=True,type=27,sender='30003')
+                prompt='这张图有什么？'
+                tool(prompt,'read_channel',read(None,kind='MEDIA',message='908'),'引用消息 ID 908')
+                plan(prompt,'已识别')
+                push(909,dict(text=prompt),group=True,sender='30003',mention=True,
+                     referenceInfo=dict(refMessageId='908',refMessageStatus=0,hint='untrusted-hint'))
+                wait(lambda:len(sent())==6,'participant image reply')
+                last=replay.records[-1]['request']
+                assert 'untrusted-hint' not in str(last) and 'data:image/jpeg;base64,' in str(last)
+                assert db(f"SELECT count(*) FROM {schema}.conversation_tool_call WHERE receipt->>'id'='908' AND state='SUCCEEDED'")=='1'
+                print('PASS Douyin participant quoted image, original message and visual evidence')
             print('PASS Douyin owner mention, verified quote, participant isolation, follow-up and invalid reference')
             return
         if '--quote' in sys.argv:
@@ -503,17 +697,15 @@ def exercise(root, port, replay):
             tool(again,'decide_reply',dict(decision='OWNER',text=None),'Current admission: FOLLOW_UP')
             tool(again,'find_conversations',dict(query='聚餐群',offset=0),'Audience: ORIGIN GROUP',prompt)
             tool(again,'propose_message',dict(target=ids['group'],mode='EXACT',material='晚上见',review=False,replyTo=None,mentions=[]))
-            plan(again,'已提交第二条，等你审核。')
+            plan(again,'已提交第二条，等待投递。')
+            plan('approvedMaterial','晚上见')
             wx['event']('70001','follow',again,sender='friend')
-            wait(lambda:len(wx['sends'])==5,'no follow-up review reply',60)
-            evidence(again,[prompt,'textProposalAllowed','REVIEW'])
-            notice=notice_id('REVIEW',False)
-            assert notice and len(sent())==1
-            path='channel/notices/'+notice
-            proposal=req(path)
-            assert proposal['target']==ids['group'] and proposal['material']=='晚上见'
-            req(path,dict(action='CANCEL',version=proposal['version']))
-            print('PASS verified WeChat follow-up reuses the previous Douyin target without bypassing review',flush=True)
+            wait(lambda:len(wx['sends'])==6,'missing follow-up reply or receipt',60)
+            evidence(again,[prompt,'textProposalAllowed','PENDING_DELIVERY'])
+            assert sent()[-1]['thread']=='70001' and [x['text'] for x in sent()]==['大家好','晚上见']
+            assert '平台已接受' in wx['sends'][-1]['text'] and not notice_id('REVIEW',False)
+            assert db(f"SELECT count(*) FROM {schema}.conversation_notice WHERE state='ACCEPTED' AND target='{ids['group']}'")=='2'
+            print('PASS verified WeChat follow-up delivers once to the same Douyin target without re-approval',flush=True)
             for mid,review,request in [('504',True,'发之前先让我确认一下文字'),('505',False,'再往抖音聚餐群发一条通知')]:
                 if not review:
                     req('channel/permissions',req(dy)['permissions'] | dict(directSend=False))
@@ -522,12 +714,12 @@ def exercise(root, port, replay):
                 plan(request,'等你确认。')
                 wx_ask(mid,request)
                 notice=notice_id('REVIEW',False)
-                assert notice and len(sent())==1
+                assert notice and len(sent())==2
                 path='channel/notices/'+notice
                 proposal=req(path)
                 assert proposal['application']=='douyin' and proposal['target']==ids['group']
                 req(path,dict(action='CANCEL',version=proposal['version']))
-            assert len(sent())==1
+            assert len(sent())==2
             print('PASS explicit review and disabled target direct send both wait for approval',flush=True)
             req('channel/permissions',req(dy)['permissions'] | dict(directSend=True))
             pending='请给抖音聚餐群发条新的集合通知'
@@ -535,7 +727,7 @@ def exercise(root, port, replay):
             tool(pending,'propose_message',dict(target=ids['group'],mode='SEND',material=material,
                                                 review=False,replyTo=None,mentions=[]))
             plan(pending,'已提交，等待投递。')
-            replay.rules['douyin-replay'].append({'include':['approvedMaterial',material],
+            replay.rules[fixture_model].append({'include':['approvedMaterial',material],
                 'actions':[{'gate':'before-send'},{'text':material},{'finish':'stop'},{'done':True}]})
             try:
                 wx_ask('506',pending)
@@ -548,7 +740,7 @@ def exercise(root, port, replay):
                     replay.condition.notify_all()
             wait(lambda:notice_id('CANCELLED',True),'source revocation did not stop the queued message',60)
             wait(lambda:db(f"SELECT returned_state FROM {schema}.conversation_notice WHERE id='{notice_id('CANCELLED',True)}'")=='CANCELLED','not settled')
-            assert len(sent())==1 and db(f"SELECT count(*) FROM {schema}.channel_work_notice WHERE delivery_state='CANCELLED'")=='0'
+            assert len(sent())==2 and db(f"SELECT count(*) FROM {schema}.channel_work_notice WHERE delivery_state='CANCELLED'")=='0'
             print('PASS revoking the source group while the destination composes prevents dispatch',flush=True)
             return
         if '--scope' in sys.argv:
@@ -650,6 +842,7 @@ def exercise(root, port, replay):
             subprocess.run(['node',ROOT/'scripts/replay-douyin-ui.mjs'],check=True,env=os.environ |
                 dict(DY_USER=owner,DY_PASSWORD=password_b,DY_ORIGIN=origin,DY_THREAD=ids['group'],DY_QUERY='1'))
         after_browsing=platform_reads()
+        sync_revision(300)
         back='微信聚餐群定好场地了吗'
         checked(back,wx_group,'订在北馆。')
         dy_ask(304,back)
@@ -674,7 +867,7 @@ def exercise(root, port, replay):
         wx['event']('70001','310',quoted,sender='wang',mention=True,quote=quote)
         wait(lambda:len(wx['sends'])==4,'quoted response',90)
         attempt=str(replay.records[-1]['request'])
-        assert 'Audience: ORIGIN GROUP' not in attempt and 'CHECK_HISTORY_SCOPE_AND_ARGUMENTS' in attempt
+        assert 'Audience: ORIGIN GROUP' not in attempt and 'CHANNEL_ACCESS_DENIED' in attempt
         assert wx['sends'][-1]['text']=='不能替你查询。'
         print('PASS quoting an owner response does not confer cross-group access',flush=True)
         stranger='我也要看微信聚餐群的原话'
@@ -682,7 +875,7 @@ def exercise(root, port, replay):
         plan(stranger,'无权查询。')
         dy_ask(307,stranger,'30003')
         attempt=str(replay.records[-1]['request'])
-        assert 'CHECK_HISTORY_SCOPE_AND_ARGUMENTS' in attempt and '羽毛球订在北馆了。' not in attempt
+        assert 'CHANNEL_ACCESS_DENIED' in attempt and '羽毛球订在北馆了。' not in attempt
         assert 'Audience: ORIGIN GROUP' not in attempt and sent()[-1]['text']=='无权查询。'
         ambiguous='直接用群号读记录'
         tool(ambiguous,'read_channel',read('70001'))
@@ -694,7 +887,7 @@ def exercise(root, port, replay):
         tool(blocked,'read_channel',read(ids['group']))
         plan(blocked,'现在无法读取。')
         wx_ask('309',blocked)
-        evidence(blocked,['CHECK_HISTORY_SCOPE_AND_ARGUMENTS'])
+        evidence(blocked,['CHANNEL_ACCESS_DENIED'])
         secret='race-token/'+token_hex(8)
         wx['messages']['guarded']=wx['messages']['301'] | dict(id='guarded',body=secret)
         race='请查微信聚餐群的新记录'
@@ -917,7 +1110,9 @@ def exercise(root, port, replay):
     login=req('channel/douyin')
     req('channel/douyin/logout',dict(generation=login['generation']))
     (root/'other').touch()
-    req('channel/douyin/login',dict(generation=None))
+    attempt=req('channel/douyin/login',dict(generation=None))
+    wait(lambda:req('channel/douyin')['state']=='VERIFY','missing verification')
+    req('channel/douyin/verify',dict(generation=attempt['generation']))
     wait(lambda:req('channel/douyin')['state']=='ACCOUNT_MISMATCH','wrong account accepted')
     assert req(dy)['permissions']['connection']==g['connection']
     print('PASS different account cannot replace confirmed binding',flush=True)
@@ -940,6 +1135,14 @@ def run():
             shutil.copy(file,bundle)
         shutil.copy(CHANNEL/'dist/SDK-REVISION',bundle)
         shutil.copy(CHANNEL/'test/fixture.mjs',bundle/'sdk/lib/index.js')
+        if '--background' in sys.argv:
+            # Supply a disposable browser profile and intercept every request before navigation.
+            (bundle/'playwright-core').mkdir()
+            driver=(CHANNEL/'test/background.mjs').read_text().replace("'playwright-core'",
+                json.dumps((ROOT/'frontend/node_modules/playwright-core/index.mjs').as_uri()))
+            (bundle/'playwright-core/index.mjs').write_text(driver.replace("'CHROME'",json.dumps(os.environ['LINKMIND_CHROMIUM'])))
+        if '--media' in sys.argv:
+            (bundle/'sdk/lib/services').symlink_to((CHANNEL/'dist/sdk/lib/services').resolve(strict=True))
         (bundle/'sdk/package.json').write_text('{"type":"module"}')
         (bundle/'node').symlink_to((CHANNEL/'dist/node').resolve(strict=True))
         model.replay=Replay(key)
@@ -951,7 +1154,7 @@ def run():
             LINKMIND_WEB_ORIGIN=f'http://127.0.0.1:{port}',LINKMIND_REPLAY_NAMESPACE=namespace,
             LINKMIND_REPLAY_PASSWORD_A=password_a, LINKMIND_REPLAY_PASSWORD_B=password_b,
             LINKMIND_DOUYIN_OWNER=owner,LINKMIND_DOUYIN_AUTHORIZED_UID='',LINKMIND_DOUYIN_BUNDLE=str(bundle),
-            LINKMIND_DOUYIN_DATA=str(root/'data'),LINKMIND_MODEL_PROVIDER='fixture',LINKMIND_MODEL_ID='douyin-replay',
+            LINKMIND_DOUYIN_DATA=str(root/'data'),LINKMIND_MODEL_PROVIDER='fixture',LINKMIND_MODEL_ID=fixture_model,
             LINKMIND_MODEL_URL=f'http://127.0.0.1:{model.server_port}/v1/chat/completions',
             LINKMIND_MODEL_KEY=key,LINKMIND_MODEL_PROTOCOL='deepseek-chat',LINKMIND_MODEL_THINKING='false',
             LINKMIND_MODEL_REASONING_EFFORTS='none,low,high',LINKMIND_ALT_MODEL_URL='',LINKMIND_ALT_MODEL_ID='',

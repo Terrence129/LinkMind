@@ -26,8 +26,8 @@ record ChannelCapabilities(ChannelMapper channel, ChannelTools channels, Archive
             result.add(AgentTool.local(definition, Policy.CLOSE, operations::decideChannel));
             result.add(AgentTool.local(ChannelTools.QUESTION, Policy.CLOSE, operations::decideChannel));
         }
-        if (archives.readable(turn.owner(),turn.conversationId(),scope.entry())) {
-            result.add(new AgentTool(archives.definition(scope.entry()), Policy.READ, c -> {
+        archives.definition(turn.owner(),turn.conversationId(),scope.entry()).ifPresent(read ->
+            result.add(new AgentTool(read, Policy.READ, c -> {
                 var request = operations.beginArchive(turn, c.step(), c.id(), c.arguments(), c.budget().stopped());
                 if (request.grant() == null) return request.status();
                 JsonNode response;
@@ -40,8 +40,7 @@ record ChannelCapabilities(ChannelMapper channel, ChannelTools channels, Archive
                 }
                 return operations.finishArchive(turn, c.step(), c.id(), c.arguments(),
                         request.grant(), response, c.budget().stopped()).withImages(images);
-            }));
-        }
+            })));
         return result;
     }
 }

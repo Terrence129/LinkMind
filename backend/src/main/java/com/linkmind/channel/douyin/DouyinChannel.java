@@ -47,18 +47,21 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
     }
 
     @Bean
-    static ChannelTools.Features douyinFeatures() {
-        return new ChannelTools.Features("douyin",Set.of("TEXT"),Set.of(),ChannelText.PLAIN_TEXT);
+    static ChannelTools.Features douyinFeatures(DouyinProcess child) {
+        return new ChannelTools.Features("douyin",Set.of("TEXT"),Set.of(),ChannelText.PLAIN_TEXT,child::sendBlock);
     }
 
     public String application() { return "douyin"; }
     public String label() { return "抖音"; }
     public Reader reader() { return this; }
     public boolean supports(ChannelMapper.Permissions grants, ChannelMapper.Access access) {
-        return grants!=null && !grants.archiveRead() &&
-                (access==null || (!access.history() && !Boolean.TRUE.equals(access.naturalReplies()))
-                        || mapper.ownedThread(child.owner,access.id())
-                            .filter(t->t.available() && t.connectionId().equals(grants.connection()) && t.kind().equals("group")).isPresent());
+        if (grants==null || grants.archiveRead()) return false;
+        if (access==null) return true;
+        boolean natural=Boolean.TRUE.equals(access.naturalReplies());
+        if (!access.history() && !natural) return true;
+        return mapper.ownedThread(child.owner,access.id())
+                .filter(t->t.available() && t.connectionId().equals(grants.connection()))
+                .filter(t->!natural || "group".equals(t.kind())).isPresent();
     }
     public boolean configuredFor(String owner) {
         return child.authorised(owner) && child.installed() && mapper.application(owner,application()).filter(session::matches).isPresent();
@@ -127,6 +130,10 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
                         cache=new Cache(c.id(),Instant.now().plusSeconds(8),"UNAVAILABLE",NO_DIRECTORY,Map.of());
                     }
                 }
+                synchronized (child) {
+                    child.call(Map.of("op","restoreWeb","account",c.accountId(),"identity",c.ownUsername(),
+                            "enabled",c.enabled() && Boolean.TRUE.equals(session.accounts().background(c.id()))));
+                }
                 if (c.enabled()) drain(c);
                 else configure(c);
                 mapper.application(child.owner,application()).filter(current->c.id().equals(current.id()) && current.version()==c.version())
@@ -139,8 +146,13 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
     }
 
     private void configure(Connection c) {
-        child.call(Map.of("op","configure","account",c.accountId(),"identity",c.ownUsername(),
+        var result=child.call(Map.of("op","configure","account",c.accountId(),"identity",c.ownUsername(),
                 "cursor",c.cursor(),"revision",c.enabled()?c.version():0));
+        if (c.enabled() && result.path("needsScope").asBoolean(false)) {
+            var scope=session.accounts().checkpoints(c.ownerId(),c.id(),c.version());
+            child.call(Map.of("op","recover","account",c.accountId(),"identity",c.ownUsername(),
+                    "revision",c.version(),"scope",scope));
+        }
     }
 
     private void drain(Connection c) {
@@ -249,7 +261,7 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
     }
 
     public Page history(Connection c,ChannelMapper.Thread thread,String cursor,String anchor) {
-        return page(c,thread,cursor,anchor,c.enabled() && "group".equals(thread.kind()));
+        return page(c,thread,cursor,anchor,c.enabled());
     }
 
     private Page page(Connection c,ChannelMapper.Thread thread,String cursor,String anchor,boolean platform) {

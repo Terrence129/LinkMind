@@ -5,6 +5,24 @@ import java.util.*;
 
 @Mapper
 public interface MediaMapper {
+    record Artifact(String name,String kind,byte[] payload) {}
+
+    @Select("SELECT EXISTS(SELECT FROM message_media a JOIN conversation_message m ON m.id=a.message_id WHERE m.turn_id=#{turn} AND m.role='assistant')")
+    boolean produced(UUID turn);
+
+    // A reply can only carry the artifact of its own successful generation, never a supplied file ID.
+    @Select("""
+        SELECT a.name,a.kind,a.payload FROM channel_event e
+        LEFT JOIN channel_owner_origin o ON o.event_id=e.id AND o.initial
+        JOIN conversation_tool_call t ON t.turn_id=coalesce(e.private_turn_id,o.turn_id,e.turn_id)
+        JOIN conversation_message m ON m.turn_id=t.turn_id AND m.role='assistant'
+        JOIN message_media a ON a.message_id=m.id AND a.id::text=t.receipt->>'id'
+        WHERE e.id=#{event} AND e.decision IN ('REPLY','OWNER','PRIVATE')
+          AND t.state='SUCCEEDED' AND t.tool IN ('create_image','create_document')
+          AND t.receipt->>'delivery'='ORIGIN_REPLY'
+        """)
+    Optional<Artifact> reply(UUID event);
+
     record Info(UUID id, UUID messageId, UUID turnId, String name, String kind, int size, boolean generated) {}
     record File(String kind, byte[] payload) {}
 

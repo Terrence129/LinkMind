@@ -1,7 +1,12 @@
-// Loaded only in the disposable replay bundle. The real SDK is not present there.
+// Loaded only in the disposable replay bundle. The SDK client and network are simulated.
 import {EventEmitter} from 'node:events'
 import {appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync} from 'node:fs'
 import {randomUUID} from 'node:crypto'
+
+globalThis.fetch=async url=>{
+  if (String(url)!=='https://test.douyinpic.com/pixel.png') throw Error('Unexpected network request')
+  return new Response(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aZkAAAAASUVORK5CYII=','base64'))
+}
 
 export function configureLogger() {}
 export function createClient(options) {
@@ -11,8 +16,13 @@ export function createClient(options) {
   const contact = fields => {
     const rows=[]
     return {...fields, rows, getCachedHistory:n=>fields.groupId && existsSync('../remote-only') ? [] : rows.slice(-n),
+      getCachedMessageByClientId:id=>rows.find(row=>row.clientMessageId===id),
       async sendMsg(text) {
         const id=randomUUID()
+        if (text.type==='file-upload') {
+          if (!text.name.endsWith('.docx') || text.data.slice(0,2).toString()!=='PK') throw Error('Bad file')
+          text='[verified file]'
+        }
         log({thread:fields.threadId, text, sent:id})
         if (text.includes('timeout-answer')) throw Error('lost response')
         if (existsSync('../send-response.json')) {
@@ -39,6 +49,8 @@ export function createClient(options) {
       const until=Date.now()+15000
       while (existsSync('../pause-history') && Date.now()<until)
         await new Promise(resolve=>setTimeout(resolve,40))
+      if (q.threadId===friend.threadId && q.conversationShortId===friend.conversationShortId && q.conversationType===1)
+        return {statusCode:0,messages:friend.rows.slice().reverse(),hasMore:false}
       if (q.threadId!==group.threadId || q.conversationShortId!==group.conversationShortId || q.conversationType!==2)
         throw Error('Unexpected history scope')
       if (existsSync('../history-down')) throw Error('platform unavailable')

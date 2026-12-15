@@ -96,10 +96,10 @@ export function ChannelSettings({models, threadId, account, directory, applicati
             <h3>会话配置</h3>
             {error && <p className="settings-error" role="alert">{error}</p>}
             {grants && access && !thread.ownerLinked && <div className="settings-card">
-                {(wechat || thread.kind === 'group') && <Permission name="授权此会话读取历史" checked={access.history} disabled={working}
+                <Permission name="授权此会话读取历史" checked={access.history} disabled={working}
                     hint={wechat ? '允许私人助手及本会话回看记录。接待群消息时会带上最近的讨论。你在其他已授权群点名查询时，助手可在那里答复。关闭后仍保留账号级授权。'
-                        : '本群接待只读本机缓存。你主动查询时，私人助手可向抖音只读查询本群历史，并在你发起查询的已授权群回复。'}
-                    onChange={() => updateAccess({history: !access.history})}/>}
+                        : thread.kind === 'direct' ? '允许助手按此会话回看私信。本人查询时可读取抖音历史。' : '本群接待只读本机缓存。你主动查询时，私人助手可向抖音只读查询本群历史，并在你发起查询的已授权群回复。'}
+                    onChange={() => updateAccess({history: !access.history})}/>
                 {thread.kind === 'direct' && <Permission name="允许查看个人资料"
                     checked={!!access.explore} disabled={working}
                     hint={wechat ? "控制个人资料和后台探索。你主动要求查看可见头像或朋友圈时无需开启。后台保存仍需开启私聊学习和自动探索。" : "控制个人资料和后台探索。你主动要求查看头像时无需开启。"}
@@ -118,7 +118,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
                     hint={!status.ownerSubject ? '先在与 Agent 的好友私聊里完成本人配对。' :
                         (access.ownerRequests ? '' : '当前仅普通接待。查询其他群需开启此项，并授权目标群历史。') +
                         '你 @ 助手或原生引用本群助手的发言时，可使用已授权的个人工具，另发文字按发送账号的直发设置处理。' +
-                        '同时开启自然接话后，交谈中你不用再 @ 也能交代任务。未点名时另发消息需审核。' +
+                        '同时开启自然接话后，交谈中你不用再 @，另发文字也沿用同一设置。' +
                         '回答直接发到本群，包括你要求查看的头像、朋友圈、邮件和其他群消息，所有成员可见。解绑后关闭。'}
                     onChange={() => updateAccess({ownerRequests: !access.ownerRequests})}/>}
                 {thread.kind === 'group' && <Permission name="让关注事项接收普通群消息" checked={access.observeAll} disabled={working}
@@ -215,10 +215,12 @@ export function ChannelSettings({models, threadId, account, directory, applicati
         {grants && <h3 className="channel-permissions">账号权限</h3>}
         {grants && <div className="settings-card">
             {wechat && grant('archiveRead', '读取账号全部聊天记录', '私人助手可按需查找此账号已保存的记录，包括接入前的消息。关闭后仍可逐个授权会话。')}
+            {!wechat && grant('mediaRead', '读取消息图片', '允许在已授权的抖音群聊中读取本机消息对应的可用图片。')}
             {wechat && grant('mediaRead', '读取媒体和文章', '按授权读取聊天附件和文章。启用云端语音后，接待、事项观察和获准回查的语音可送往百炼转写。你主动查询的头像和朋友圈按账号可见范围读取。')}
-            {grant('receiveReplies', '接待新消息', wechat ? '接待好友私聊、群内 @ 和引用助手的消息。自然接话按群开启。本人配对和事项另按各自范围生效。' : '接待好友私信、群内原生 @ 和引用助手的消息。自然接话按群开启。本人配对与事项另按各自权限处理。')}
+            {grant('receiveReplies', wechat ? '接待新消息' : '自动回复新消息', wechat ? '接待好友私聊、群内 @ 和引用助手的消息。自然接话按群开启。本人配对和事项另按各自范围生效。' : '接待好友私信、群内原生 @ 和引用助手的消息。自然接话按群开启。本人配对与事项另按各自权限处理。')}
             {grant('canInitiate', '主动联系好友和群', '允许助手提出对外操作，默认每次由你核对。')}
-            {grants.canInitiate && grant('directSend', '按本人指示直接执行', wechat ? '你可以私下交代，也可以在已授权群里 @ 助手，直接用本账号发文字。私下交代时还可直接转发和收藏。要求先看稿、全体提醒、撤回和新发附件仍需确认。' : '你可以私下交代，也可以在已授权群里 @ 助手，直接用本账号发纯文字。要求先看稿时仍会等待审核。')}
+            {grants.canInitiate && grant('directSend', '按本人指示直接执行', '你在私聊或已授权群里明确要求发文字时，助手直接发送，无需再次确认。要求先看稿时会等你审核。' +
+                (wechat ? '私下交代时还可直接转发和收藏。全体提醒、撤回和新发附件仍需确认。' : ''))}
             {grant('recordMemory', '允许从群聊提炼记忆', '可记住群内接待。日常交流需在对应群开启学习。关闭后停用这些来源。')}
         </div>}
         {wechat && status?.enabled && grants?.canInitiate && <Upload key={grants.connection} connection={grants.connection}/>}

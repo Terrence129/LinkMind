@@ -13,7 +13,7 @@ import java.time.Instant;
 
 /** Ordinary context stays local. Only an authorized owner lookup can request a platform page. */
 @Component
-record DouyinArchive(DouyinProcess child, ObjectMapper json) implements ChannelArchive {
+record DouyinArchive(DouyinProcess child, ObjectMapper json, com.linkmind.media.MediaReader reader) implements ChannelArchive {
     public String application() { return "douyin"; }
 
     @Override public com.linkmind.channel.ChannelEndpoint.Picture portrait(Connection c,Query q) {
@@ -55,6 +55,12 @@ record DouyinArchive(DouyinProcess child, ObjectMapper json) implements ChannelA
             case MESSAGES -> platform
                     ? HistoryWindow.read(json,q,1,(cursor,limit)->page(q,read(c,q,cursor,true)))
                     : HistoryWindow.read(json,q,(cursor,limit)->page(q,read(c,q,cursor,false)));
+            case MEDIA -> {
+                var anchor=read(c,q,null,false).path("anchor");
+                if (!q.message().equals(anchor.path("id").asString("")) || !q.thread().equals(anchor.path("thread").asString(""))
+                        || !"image".equals(anchor.path("media").asString("")) || q.offset()!=0) throw new IllegalArgumentException();
+                yield json.createObjectNode().put("threadId",q.thread()).put("id",q.message()).put("kind","image");
+            }
             case MESSAGE -> {
                 var data=read(c,q,null,platform);
                 var anchor=data.path("anchor");
@@ -64,6 +70,22 @@ record DouyinArchive(DouyinProcess child, ObjectMapper json) implements ChannelA
             }
             default -> throw new IllegalArgumentException();
         };
+    }
+
+    public java.util.List<String> inspect(Connection c,Query q,ObjectNode result,boolean vision) {
+        if (!vision) {
+            result.put("visual","MODEL_DOES_NOT_SUPPORT_IMAGES");
+            return java.util.List.of();
+        }
+        if (!child.authorised(c.ownerId()) || !child.accepts(c.accountId())) throw new IllegalArgumentException();
+        var data=child.call(java.util.Map.of("op","media","thread",q.thread(),"message",q.message(),
+                "account",c.accountId(),"identity",c.ownUsername()));
+        String kind=data.path("kind").asString("");
+        if (!q.thread().equals(data.path("thread").asString("")) || !q.message().equals(data.path("id").asString(""))
+                || !com.linkmind.media.MediaReader.IMAGES.contains(kind)) throw new IllegalArgumentException();
+        var image=reader.read(c.ownerId(),kind,java.util.Base64.getDecoder().decode(data.path("data").asString()),0,true,false);
+        result.set("contentEvidence",image.evidence());
+        return image.images();
     }
 
     private JsonNode read(Connection c,Query q,String cursor,boolean platform) {
@@ -89,7 +111,8 @@ record DouyinArchive(DouyinProcess child, ObjectMapper json) implements ChannelA
     }
 
     private boolean visible(JsonNode row,Query q) {
-        if (!q.thread().equals(row.path("thread").asString("")) || !"group".equals(row.path("kind").asString("")))
+        String kind=q.thread().startsWith("0:1:") ? "direct" : "group";
+        if (!q.thread().equals(row.path("thread").asString("")) || !kind.equals(row.path("kind").asString("")))
             throw new IllegalArgumentException();
         String text=row.path("text").asString("");
         if (text.isBlank() || row.path("incomplete").asBoolean(false) || ChannelInbox.linkCode(text.strip())) return false;
@@ -108,6 +131,7 @@ record DouyinArchive(DouyinProcess child, ObjectMapper json) implements ChannelA
                 .put("id",row.path("id").asString()).put("senderId",row.path("sender").asString())
                 .put("direction",row.path("outgoing").asBoolean()?"outgoing":"incoming")
                 .put("createdAt",row.path("createdAt").asString()).put("body",text.substring(offset,end));
+        if ("image".equals(row.path("media").asString(""))) item.put("media",true);
         if (row.hasNonNull("senderName")) item.put("senderName",row.get("senderName").asString());
         if (end<text.length()) item.put("truncated",true).put("nextOffset",end);
         return item;

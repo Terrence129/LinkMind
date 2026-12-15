@@ -22,6 +22,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -529,6 +530,52 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
     }
 
     @Override
+    public Optional<MediaReader.Result> quotedMedia(ChannelMapper.Connection c, Query current,
+                                                     JsonNode background, boolean vision) {
+        verify(c);
+        var row=original(c.accountId(),current.thread(),current.message());
+        var quote=row.path("quote");
+        String kind=WechatMessage.mediaKind(quote);
+        if (kind==null || row.path("appMessageType").asInt(0)!=57
+                || !field(background,"quote").equals(WechatMessage.quoteText(quote))) return Optional.empty();
+        String server=field(quote,"serverId");
+        String source=null;
+        for (var line:background.path("recent")) {
+            if (!line.path("quoted").asBoolean(false) || !current.thread().equals(field(line,"threadId"))) continue;
+            if (source!=null || server.isBlank()) throw new IllegalArgumentException();
+            source=field(line,"id");
+        }
+        boolean embedded=quote.path("type").asInt(0)==3 && quote.path("embeddedImage").asBoolean(false);
+        if (source==null && !embedded) return Optional.empty();
+        var query=source==null ? current : new Query(Kind.MEDIA,current.thread(),null,null,source,0,null,null,null,current.privateAudience());
+        var data=detail(c,query);
+        if (data.has("unavailable") || (source!=null && (!server.equals(field(data,"serverId"))
+                || !kind.equals(WechatMessage.mediaKind(data))))) throw new IllegalArgumentException();
+        if (embedded && source!=null && !hasAvailableImage(data)) {
+            query=current;
+            data=detail(c,current);
+        }
+        var images=inspect(c,query,data,vision);
+        var evidence=json.createObjectNode();
+        for (String key:List.of("contentEvidence","transcript","visual"))
+            if (data.has(key)) evidence.set(key,data.get(key));
+        for (var asset:data.path("assets")) {
+            if (asset.has("text")) { evidence.set("text",asset.get("text")); break; }
+        }
+        if (evidence.isEmpty()) return Optional.empty();
+        verify(c);
+        if (!fingerprint(row).equals(fingerprint(original(c.accountId(),current.thread(),current.message()))))
+            throw new IllegalArgumentException();
+        return Optional.of(new MediaReader.Result(evidence,images));
+    }
+
+    private static boolean hasAvailableImage(JsonNode data) {
+        for (var asset:data.path("assets"))
+            if ("available".equals(field(asset,"state")) && field(asset,"contentType").startsWith("image/")) return true;
+        return false;
+    }
+
+    @Override
     public List<String> inspect(ChannelMapper.Connection c,Query q,ObjectNode result,boolean vision) {
         if (q.kind()==Kind.POST_IMAGE) {
             if (!vision) {
@@ -650,6 +697,10 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         } else {
             for (String key:List.of("quote","media","chatHistory","link"))
                 if (row.hasNonNull(key) && !row.path(key).isEmpty()) out.put(key,true);
+            if (WechatMessage.mediaKind(row)!=null) out.put("media",true);
+            var quote=row.path("quote");
+            if (!"recalled".equals(field(quote,"state")) && field(quote,"serverId").matches("[1-9][0-9]{0,19}"))
+                out.put("quotedServerId",field(quote,"serverId"));
         }
         return out;
     }

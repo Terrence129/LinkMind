@@ -1,14 +1,25 @@
 import {ContactDirectory,eligible,restoreFriend} from './directory.mjs'
 import {accountId, envelope, receipt, threadId} from './content.mjs'
+import {WebSender} from './web.mjs'
 import {Profiles,label} from './profiles.mjs'
 
 // Same wire format as ChannelInbox.linkCode. Exclude codes from both preview and unread IDs.
 const pairingCode = m => /^LinkMind-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(m.text.trim())
 
+function transient(error) {
+  const code=error?.cause?.code ?? error?.code
+  return ['ECONNRESET','ECONNABORTED','ETIMEDOUT','EAI_AGAIN','ENOTFOUND','UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_SOCKET','UND_ERR_HEADERS_TIMEOUT'].includes(code) ||
+    (error?.kind==='http' && [502,503,504].includes(error.status))
+}
+
 export class Bridge {
   state = 'STARTING'
   revision = 0
   gap = false
+  incomplete = false
+  recovered = new Map()
+  recovery = null
   qr = null
   lastReceived = null
   restricted = false
@@ -19,35 +30,64 @@ export class Bridge {
     this.account = client.createAccount(restore ? {accountId: expected} : {login:{method:'qr'}})
     const a = this.account
     let challenge
-    const fail = () => {
+    // Never forward raw errors, login URLs or challenge tokens.
+    let polling=false
+    const fail = error => {
       challenge = null
-      if (this.state==='VERIFY') this.state = 'VERIFY_FAILED'
-      else if (!['ACCOUNT_MISMATCH','VERIFY_FAILED'].includes(this.state)) this.state = 'LOGIN_REQUIRED'
+      this.verifyLogin=null
       this.qr = null
+      if (['VERIFY','VERIFYING'].includes(this.state)) this.state = 'VERIFY_FAILED'
+      else if (this.state==='STARTING' && !restore) {
+        if (error?.name==='PassportRequestError') this.state='QR_REJECTED'
+        else if (error?.name==='DouyinResponseError') this.state='QR_RESPONSE'
+        else if (transient(error)) this.state='QR_NETWORK'
+        else this.state='QR_FAILED'
+      } else if (this.state==='SCAN' || this.state==='SCANNED') this.state='QR_INTERRUPTED'
+      else if (['STARTING','QR_RETRY','AUTHENTICATING','ONLINE','RECONNECTING'].includes(this.state)) this.state='LOGIN_REQUIRED'
     }
+    // The account emits the specific error before Client.login rejects with an AggregateError.
+    let loginError
+    client.on('system.login.error',({account,error})=>{ if (account===a) loginError=error })
+    client.on('system.login.qrcode.status',({account,status})=>{
+      if (account!==a || !['SCAN','SCANNED'].includes(this.state)) return
+      if (['scanned','2'].includes(status)) { this.state='SCANNED'; this.qr=null }
+      if (['refused','5'].includes(status)) { this.state='QR_REFUSED'; this.qr=null }
+      if (['expired','4'].includes(status)) { this.state='EXPIRED'; this.qr=null }
+    })
     client.on('system.login.qrcode', ({account, qrcodeBase64}) => {
-      if (account !== a || restore) return fail()
+      if (account !== a) return
+      if (restore || typeof qrcodeBase64!=='string' || !qrcodeBase64 || qrcodeBase64.length>=500000 ||
+          !/^[A-Za-z0-9+/]+=*$/.test(qrcodeBase64)) return fail()
       this.state = 'SCAN'
       this.qr = qrcodeBase64
-      account.continueLogin().catch(fail)
+      // A refreshed code belongs to the SDK's current poll loop.
+      if (!polling) {
+        polling=true
+        account.continueLogin().catch(fail)
+      }
     })
     client.on('system.login.verification', async ({verification}) => {
       if (challenge === verification) return
       challenge = verification
       this.state = 'VERIFY'
       this.qr = null
-      try {
-        // The SDK owns the loopback page and its short-lived challenge token.
-        await verification.open()
-        if (challenge !== verification || this.state !== 'VERIFY') return
-        challenge = null
-        this.state = this.readyAccount() ? 'ONLINE' : 'AUTHENTICATING'
-      } catch {
-        if (challenge === verification && this.state === 'VERIFY') fail()
+      this.verifyLogin=async()=>{
+        if (this.state!=='VERIFY' || challenge!==verification) return
+        this.verifyLogin=null
+        this.state='VERIFYING'
+        try {
+          // The SDK owns the loopback page and its short-lived challenge token.
+          await verification.open()
+          if (challenge !== verification || this.state !== 'VERIFYING') return
+          challenge = null
+          this.state = this.readyAccount() ? 'ONLINE' : 'AUTHENTICATING'
+        } catch {
+          if (challenge === verification && this.state === 'VERIFYING') fail()
+        }
       }
     })
     client.on('system.offline', fail)
-    client.on('system.reconnecting', () => { this.gap = true; this.state = 'RECONNECTING' })
+    client.on('system.reconnecting', () => { this.interrupted(); this.state = 'RECONNECTING' })
     client.on('system.online', ({account}) => {
       challenge = null
       this.qr = null
@@ -63,6 +103,7 @@ export class Bridge {
       this.uid = a.uid
       this.imUid = a.imUid
       this.journal ??= openJournal(this.uid)
+      this.restricted ||= this.journal.sdkRestricted?.() ?? false
       this.state = 'ONLINE'
     })
     client.on('message', event => {
@@ -72,8 +113,11 @@ export class Bridge {
       const m = envelope(a, c, {msgId:event.serverMessageId, threadId:event.threadId,
         senderUid:event.senderUid, content:event.rawContent, status:event.status,
         createTime:event.createTime, msgType:event.messageType, referenceInfo:event.referenceInfo})
-      if (!m || m.incomplete) { this.gap = true; return }
-      if (m.outgoing) return
+      if (!m || m.incomplete) { this.incomplete = this.gap = true; return }
+      if (m.outgoing) {
+        this.journal.confirmEcho?.(m,event.clientMessageId)
+        return
+      }
       this.lastReceived = new Date().toISOString()
       this.journal.remember(m,event.clientMessageId)
       this.journal.append(this.revision, {op:'message', ...m, title:label(c),
@@ -86,18 +130,79 @@ export class Bridge {
     client.on('notice.message.update', event => this.updated(event.message))
     client.on('notice.message.batch-update', event => {
       // A catch-up page is not evidence that the entire offline interval was read.
-      this.gap = true
+      if (!this.gap) this.interrupted()
       if (!this.journal) return
       for (const update of event.updates) for (const row of update.messages) this.updated(row)
       for (const key of event.deletedClientMessageIds) {
         for (const saved of this.journal.byClient(key)) this.invalidate(saved.thread,saved.id)
       }
     })
-    client.login().catch(fail)
+    // Retry only a transient failure before a code was issued. After that the SDK owns polling.
+    const login=async retry=>{
+      loginError=null
+      try { await client.login() }
+      catch (failure) {
+        const error=loginError ?? failure?.errors?.[0] ?? failure
+        if (!retry || this.state!=='STARTING' || !transient(error)) return fail(error)
+        this.state='QR_RETRY'
+        await new Promise(resolve=>setTimeout(resolve,1500))
+        if (this.state!=='QR_RETRY') return
+        this.state='STARTING'
+        await login(false)
+      }
+    }
+    void login(!restore)
+  }
+
+  interrupted() {
+    this.gap=true
+    this.recovery=null
+  }
+
+  // One bounded page per configuration refresh. Never feed history to the live event queue.
+  async recoverPage(job) {
+    if (!job?.queue.length || job.busy || !this.ready()) return
+    const item=job.queue[0]
+    if (item.retryAt>Date.now()) return
+    job.busy=true
+    try {
+      const page=await this.history({thread:item.thread,before:item.cursor,recover:true})
+      if (this.recovery!==job || !this.ready()) return
+      if (page.source!=='platform') throw Error('History unavailable')
+      const boundary=page.messages.findIndex(m=>m.id===item.anchor)
+      const fresh=boundary<0 ? page.messages : page.messages.slice(0,boundary)
+      const saved=this.recovered.get(item.thread) ?? new Map()
+      const cached=new Set(this.contact(item.thread).getCachedHistory(500).map(m=>m.msgId))
+      for (const m of fresh) {
+        if (cached.has(m.id) || saved.has(m.id)) continue
+        if (saved.size>=500) { item.partial=true; break }
+        saved.set(m.id,m)
+        job.recovered++
+      }
+      this.recovered.set(item.thread,saved)
+      job.queue.shift()
+      item.partial ||= page.filtered
+      if (boundary>=0) {
+        if (!item.partial) job.checked++
+      } else if (item.anchor && page.nextCursor && item.seen.size<9 && !item.seen.has(page.nextCursor)) {
+        item.seen.add(page.nextCursor)
+        item.cursor=page.nextCursor
+        job.queue.push(item)
+      }
+      if (job.checked===job.total && !this.incomplete) this.gap=false
+    } catch {
+      if (this.recovery!==job) return
+      job.queue.shift()
+      if (++item.failures<4) {
+        item.retryAt=Date.now()+2000*2**item.failures
+        job.queue.push(item)
+      }
+    } finally { job.busy=false }
   }
 
   updated(row) {
     if (!this.journal || !threadId(row.threadId) || !accountId(row.msgId)) return
+    this.recovered.get(row.threadId)?.delete(row.msgId)
     const current = envelope(this.account,{threadId:row.threadId,groupId:row.conversationType===2,
       uid:row.senderUid},row)
     if (this.journal.changed(row.threadId,row.msgId,current)) this.invalidate(row.threadId,row.msgId)
@@ -105,6 +210,8 @@ export class Bridge {
 
   invalidate(thread, id) {
     if (!this.journal || !threadId(thread)) return
+    if (id) this.recovered.get(thread)?.delete(id)
+    else this.recovered.delete(thread)
     this.journal.append(0,{op:'change', thread, id:accountId(id)})
   }
 
@@ -126,7 +233,12 @@ export class Bridge {
   }
 
   snapshot(c, count=500) {
-    return this.normalize(c,c.getCachedHistory(count))
+    const rows=this.normalize(c,c.getCachedHistory(count))
+    const saved=this.recovered.get(c.threadId)
+    if (!saved?.size) return rows
+    const merged=new Map(saved)
+    for (const m of rows) merged.set(m.id,m)
+    return [...merged.values()].sort((a,b)=>a.createdAt.localeCompare(b.createdAt)).slice(-count)
   }
 
   normalize(c, rows) {
@@ -148,11 +260,12 @@ export class Bridge {
       anchor:anchor ? rows.find(m => m.id === anchor) : null}
   }
 
-  // Only the owner archive operation calls this. Use the inbox query directly:
+  // Owner browsing and authorized recovery use the inbox query directly:
   // opening a conversation or importing its history would change local state.
-  async history({thread,before,anchor}) {
+  async history({thread,before,anchor,recover=false}) {
     const c = this.contact(thread)
-    if (!c?.groupId || c.groupId !== thread || c.isParticipant !== true) throw Error('Unavailable group')
+    if (!c || !eligible(c) || (c.groupId && (c.groupId !== thread || c.isParticipant !== true))) throw Error('Unavailable conversation')
+    const type = c.groupId ? 2 : 1
     const short = c.conversationShortId
     const pages = this.historyPages
     const page = anchor ? pages.get(thread+'/'+anchor) : before
@@ -163,23 +276,29 @@ export class Bridge {
     const im = this.account.im
     let result
     try {
-      result = await im.getMessages({threadId:thread,conversationShortId:short,conversationType:2,
+      result = await im.getMessages({threadId:thread,conversationShortId:short,conversationType:type,
         inboxType:c.inboxType ?? 0,count:50,direction:'older',cursor:cursor || undefined})
     } catch { /* Network failures can only fall back on the initial page. */ }
     const current = this.contact(thread)
     if (!this.ready() || pages !== this.historyPages || this.account.im !== im ||
-        current?.groupId !== thread || current.isParticipant !== true || current.conversationShortId !== short)
-      throw Error('Group changed')
+        !current || !eligible(current) || current.conversationShortId !== short ||
+        (type===2 ? current.groupId !== thread || current.isParticipant !== true : current.groupId || current.uid !== c.uid))
+      throw Error('Conversation changed')
     if (result?.statusCode !== 0 || !Array.isArray(result.messages)) {
       if (cursor) throw Error('Platform page unavailable')
       return local()
     }
     const messages = this.normalize(current,result.messages.filter(row => {
-      if (row.threadId !== thread || (row.conversationType != null && row.conversationType !== 2) ||
+      if (row.threadId !== thread || (row.conversationType != null && row.conversationType !== type) ||
           (row.conversationShortId && row.conversationShortId !== short) || !accountId(row.msgId)) return false
       const cached = current.getCachedMessage?.(row.msgId)
       return !cached?.deleted && cached?.status !== 1
     })).filter(m => !m.incomplete && !pairingCode(m)).sort((a,b)=>b.createdAt.localeCompare(a.createdAt))
+    if (recover) {
+      const next=result.hasMore && accountId(result.cursor)
+      return {source:'platform',messages,filtered:messages.length!==result.messages.length,
+        nextCursor:next && next!==cursor ? 'platform:'+next : null}
+    }
     // Long-message details re-read their original page. Retain only keys, never message bodies.
     for (const m of messages) {
       const key = thread+'/'+m.id
@@ -202,25 +321,86 @@ export class Bridge {
     if (!s) return true
     const original = this.contact(s.thread)
     if (!original) return false
-    return this.snapshot(original).some(m => !m.outgoing && !m.incomplete && m.id===s.id &&
+    return this.normalize(original,original.getCachedHistory(500)).some(m => !m.outgoing && !m.incomplete && m.id===s.id &&
       m.sender===s.sender && m.text===s.text && !this.journal.changed(m.thread,m.id,m))
   }
 
-  async handle(r) {
-    if (r.op === 'status') return {state:this.state, uid:this.uid, imUid:this.imUid, qr:this.qr,
-      nickname:this.account.nickname?.slice(0,80),
-      gap:this.gap, restricted:this.restricted, lastReceived:this.lastReceived}
+  async handle(r,authorize) {
+    if (r.op==='verifyLogin') {
+      if (!this.verifyLogin || this.state!=='VERIFY') throw Error('Inactive challenge')
+      void this.verifyLogin()
+      return {}
+    }
+    if (r.op === 'status') {
+      const verified=this.web && this.ready() && !this.web.visible && await this.web.surface(this.uid,this.imUid).catch(()=>{this.web.issue="READ"; return null})
+      if (this.web?.visible) this.web.issue='VERIFYING'
+      const webQr=!verified && ['PAGE','ROWS','IDENTITY'].includes(this.web?.issue) && this.ready()
+          ? await this.web.loginCode().catch(()=>null) : null
+      if (webQr) this.web.issue='LOGIN'
+      const web = !this.web ? 'OFF' : !verified ? 'UNVERIFIED' : this.web.inbox ? 'INBOX' : 'READY'
+      const job=this.recovery
+      const recovery=job && {total:job.total,unanchored:job.unanchored,checked:job.checked,pending:job.queue.length,
+        recovered:job.recovered,incomplete:this.incomplete}
+      return {webQr,visible:this.web?.visible,recovery,state:this.state, uid:this.uid, imUid:this.imUid, qr:this.qr,
+        nickname:this.account.nickname?.slice(0,80),
+        gap:this.gap, web, webIssue:this.web?.issue, restricted:this.web ? !verified : this.restricted, lastReceived:this.lastReceived}
+    }
     if (!this.uid || this.uid!==r.account || this.imUid!==r.identity) throw Error('Wrong account')
-    if (r.op === 'receipt') return this.journal.lookup(r.operation, r.thread)
+    if (r.op === 'receipt') {
+      let old=this.journal.lookup(r.operation,r.thread)
+      if (old.state!=='UNKNOWN' || !this.ready() || old.send!==r.operation) return old
+      const contact=this.contact(r.thread)
+      if (contact && (old.client || r.since>0)) {
+        const cached=old.client ? [contact.getCachedMessageByClientId(old.client)] : contact.getCachedHistory(500)
+        const rows=cached.flatMap(row=>{
+          if (row?.status!==0 || !row.clientMessageId || row.threadId!==r.thread) return []
+          const m=envelope(this.account,contact,row)
+          return m?.outgoing ? [{...m,client:row.clientMessageId}] : []
+        })
+        old=this.journal.reconcile(r.operation,r.thread,r.since,rows)
+      }
+      if (!old.client || old.state!=='UNKNOWN' || !this.web) return old
+      const server=await this.web.lookup(this.uid,this.imUid,r.thread,old.client).catch(()=>null)
+      return this.journal.confirm(r.operation,r.thread,old.client,server)
+    }
     if (r.op === 'configure') {
       this.revision = 0
       try { this.journal.ack(r.cursor) }
       catch (error) { this.gap = true; throw error }
+      if (this.scopeRevision!==r.revision) {
+        this.scopeRevision=r.revision
+        this.recovered.clear()
+        this.recovery=null
+      }
       this.revision = r.revision
-      return {}
+      if (this.revision && this.ready()) void this.recoverPage(this.recovery)
+      return {needsScope:Boolean(this.gap && !this.recovery && this.revision && this.ready())}
     }
     if (!this.ready()) throw Error('Offline')
     switch (r.op) {
+      case 'recover': {
+        if (!this.revision || this.revision!==r.revision || this.recovery || !this.gap) return {}
+        const queue=r.scope.map(({thread,anchor})=>({thread,anchor,seen:new Set(),failures:0}))
+        this.recovery={total:queue.length,unanchored:queue.filter(item=>!item.anchor).length,checked:0,recovered:0,queue}
+        void this.recoverPage(this.recovery)
+        return {}
+      }
+      case 'draft': return this.web?.draft(this.uid,this.imUid,r.clear,r.token) ?? {}
+      case 'restoreWeb':
+      case 'web': {
+        if (this.web && (!r.enabled || r.op==='web')) {
+          await this.web.close()
+          this.web=undefined
+        }
+        if (r.enabled) {
+          if (!this.web) {
+            this.web=new WebSender()
+            this.web.visible=r.op==='web' && !!r.visible
+          }
+          if (r.op==='web' || !this.web.visible) this.web.start()
+        }
+        return {}
+      }
       case 'next': return {event:this.journal.next(r.cursor)}
       case 'directory': {
         const d = this.directory
@@ -232,6 +412,32 @@ export class Bridge {
             incoming:rows.filter(m=>!m.outgoing && !m.incomplete).map(m=>m.id)}
         })
         return {self:this.profiles.self(),peers,status:d.status(peers.length),group:d.groups.complete,direct:d.friends.complete}
+      }
+      case 'media': {
+        const c=this.contact(r.thread)
+        const row=c?.getCachedHistory(500).find(x=>x.msgId===r.message)
+        if (!row || !eligible(c) || !envelope(this.account,c,row)?.media) throw Error('Missing media')
+        const {parseMessageContent}=await import('./sdk/lib/services/im/content.js')
+        const {pickImageUrl,decryptImage,sniffImageFormat}=await import('./sdk/lib/services/im/media.js')
+        const {image}=parseMessageContent(row.content,row.msgType)
+        const url=new URL(pickImageUrl(image))
+        if (url.protocol!=='https:' || url.port || url.username || url.password ||
+            !['.douyinpic.com','.byteimg.com'].some(domain=>url.hostname.endsWith(domain))) throw Error('Unsupported host')
+        const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(8000)})
+        if (!response.ok) throw Error('Media unavailable')
+        const chunks=[]
+        let length=0
+        for await (const part of response.body) {
+          if ((length+=part.length)>6000000) throw Error('Media too large')
+          chunks.push(part)
+        }
+        const raw=Buffer.concat(chunks)
+        const bytes=image.skey ? decryptImage(raw,image.skey) : raw
+        const kind=sniffImageFormat(bytes)
+        if (!['jpeg','png','gif','webp'].includes(kind) || !this.ready() || this.contact(r.thread)!==c ||
+            !c.getCachedHistory(500).some(x=>x.msgId===row.msgId && x.content===row.content && !x.deleted))
+          throw Error('Unavailable image')
+        return {id:r.message,thread:r.thread,kind,data:bytes.toString('base64')}
       }
       case 'members': {
         const group = this.contact(r.thread)
@@ -268,7 +474,7 @@ export class Bridge {
             const profiles = await this.account.im.resolveUsers([member.secUid])
             avatar = profiles.find(p=>p.uid===uid && p.secUid===member.secUid)?.avatarThumb
           }
-          if (!this.ready() || c !== this.contact(r.thread) || !eligible(c)) throw Error('Group changed')
+          if (!this.ready() || c !== this.contact(r.thread) || !eligible(c)) throw Error('Conversation changed')
           return {author:uid,avatar}
         }
         if (r.op === 'avatar' && r.author) throw Error('Unexpected member')
@@ -294,19 +500,35 @@ export class Bridge {
         if (!this.ready() || this.contact(r.thread)!==c) throw Error('Contact changed')
         return page
       }
-      case 'verify': return {ok:!this.restricted && await this.verify(r), restricted:this.restricted}
+      case 'verify': {
+        const restricted=this.web ? this.web.visible || !await this.web.surface(this.uid,this.imUid).catch(()=>{this.web.issue="READ"; return null}) : this.restricted
+        return {ok:!restricted && await this.verify(r),restricted,web:Boolean(this.web)}
+      }
       case 'send': {
-        if (!r.operation || !r.text || !this.revision || this.revision!==r.revision || this.restricted)
+        if (!r.operation || (!r.text && !r.artifact) || !this.revision || this.revision!==r.revision || (!this.web && this.restricted))
           throw Error('Inactive')
-        return this.journal.submit(r.operation, r.thread, r.text, async () => {
+        const file=r.artifact
+        const message=!file ? r.text : file.kind==='png'
+          ? {type:'image',data:Buffer.from(file.payload,'base64')}
+          : {type:'file-upload',name:file.name,data:Buffer.from(file.payload,'base64')}
+        return this.journal.submit(r.operation, r.thread, file ? JSON.stringify(file) : r.text, async () => {
           const c = this.contact(r.thread)
           if (!c || !this.ready()) return {state:'FAILED'}
+          if ((r.background!==undefined && !!this.web!==r.background) || this.web?.visible)
+            return {state:'FAILED',send:r.operation,webBlocked:true,webIssue:'AUTH'}
+          if (this.web) {
+            if (file) return {state:'FAILED',send:r.operation,webBlocked:true,webIssue:'MEDIA'}
+            return this.web.send(this.uid,r.thread,r.text,r.operation,this.imUid,
+                async()=>this.revision===r.revision && await this.verify(r) && !!authorize && await authorize(),
+                client=>this.journal.pending(r.operation,r.thread,client),
+                before=>this.journal.submitting(r.operation,r.thread,before),accountId(c.conversationShortId))
+          }
           let response
-          try { response = await c.sendMsg(r.text) } catch (error) { response = error.response }
+          try { response = await c.sendMsg(message) } catch (error) { response = error.response }
           const result = receipt(response)
           if (result.restricted) this.restricted = true
           return result
-        })
+        },Boolean(this.web))
       }
       default: throw Error('Unsupported operation')
     }

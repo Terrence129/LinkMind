@@ -23,6 +23,8 @@ import java.util.UUID;
 public record ConversationContext(List<Source> sources, MemoryService memory, MemoryOperations operations, ObjectMapper json) {
     public interface Source {
         String instructions(AgentTool.Scope scope, Optional<Assignment> worker);
+        /** Resolve transient evidence outside the conversation lock, for the current request only. */
+        default Input attach(Step step, Input request) { return request; }
     }
 
     public record Assignment(UUID id, String title, String goal) {}

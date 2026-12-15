@@ -64,6 +64,8 @@ public class ChannelOperations {
                 if (!archives.eligible(work.turnId(),grant)) throw new IllegalArgumentException();
                 mapper.dispatchTool(row.operationId()).orElseThrow();
                 return new ArchiveRequest(grant,null);
+            } catch (ArchiveTools.AccessDenied deniedRead) {
+                denied="CHANNEL_ACCESS_DENIED";
             } catch (IllegalArgumentException | java.util.NoSuchElementException unavailable) {
                 denied="CHECK_HISTORY_SCOPE_AND_ARGUMENTS";
             }

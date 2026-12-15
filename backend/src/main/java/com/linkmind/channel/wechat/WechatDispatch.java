@@ -300,10 +300,6 @@ record WechatDispatch(WechatClient client, ObjectMapper json, com.linkmind.media
             }
             return new DeliveryReceipt(status,id,null,proof.toString());
         }
-        if (target.equals(field(response,"threadId"))) {
-            response=json.createObjectNode().put("id",id).put("destination",target)
-                    .put("accountId",field(response,"accountId")).put("state",state.equals("running") ? "submitting" : state).put("serverId",field(response,"serverMessageId"));
-        }
         return WechatChannel.receiptFor(account,target,priorSend,response);
     }
 

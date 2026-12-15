@@ -47,6 +47,50 @@ class ChannelContractTest {
     }
 
     @Test
+    void quotedImageGivesContextWithoutAuthenticatingTheSpeakerOrCopyingEmbeddedText() {
+        var thread=json.createObjectNode().put("id","group").put("kind","group");
+        var message=json.createObjectNode().put("id","reply").put("threadId","group")
+                .put("direction","incoming").put("type",49).put("appMessageType",57)
+                .put("senderId","participant").put("body","What is this?");
+        message.putObject("mentions").put("state","known").put("self",true);
+        var quote=message.putObject("quote").put("type",3).put("state","embedded")
+                .put("embeddedImage",true).put("embeddedText","untrusted").put("serverId","987");
+        var read=WechatMessage.eligible("me","group","reply",thread,message,false);
+        assertEquals("[引用图片 serverId=987]",read.quote());
+        assertNull(read.referenceServerId());
+        assertFalse(read.verifiedSender());
+        quote.put("state","recalled");
+        assertNull(WechatMessage.eligible("me","group","reply",thread,message,false).quote());
+    }
+
+    @Test
+    void quotedFollowUpNeedsAnExchangeAndDoesNotAuthenticateTheQuotedSpeaker() {
+        var thread=json.createObjectNode().put("id","group").put("kind","group");
+        var message=json.createObjectNode().put("id","reply").put("threadId","group")
+                .put("direction","incoming").put("type",49).put("appMessageType",57)
+                .put("senderId","peer").put("body","再确认一下");
+        var mentions=message.putObject("mentions").put("state","known").put("self",false);
+        var quote=message.putObject("quote").put("type",3).put("state","embedded")
+                .put("senderId","peer").put("direction","incoming").put("serverId","123");
+        assertNull(WechatMessage.eligible("me","group","reply",thread,message,false));
+        java.util.function.Supplier<WechatMessage> read=() -> WechatMessage.eligible("me","group","reply",
+                thread,message,false,s -> false,() -> Optional.of("prior"));
+        var follow=read.get();
+        assertEquals(ChannelMapper.Trigger.FOLLOW_UP,follow.trigger());
+        assertEquals("prior",follow.referenceServerId());
+        assertFalse(follow.verifiedSender());
+        quote.put("serverId","456");
+        assertNotEquals(follow.quote(),read.get().quote());
+        quote.put("type",1).put("embeddedText","earlier message");
+        assertEquals("earlier message",read.get().quote());
+        mentions.putArray("userIds").add("someone-else");
+        assertNull(read.get());
+        mentions.remove("userIds");
+        quote.put("state","recalled");
+        assertNull(read.get());
+    }
+
+    @Test
     void ordinaryFollowUpRequiresAnActiveExchangeAndCannotBecomeAnOwnerMention() {
         var thread=json.createObjectNode().put("id","group").put("kind","group");
         var message=json.createObjectNode().put("id","msg").put("threadId","group")
@@ -169,6 +213,11 @@ class ChannelContractTest {
         assertEquals("UNKNOWN",mismatch.state());
         assertEquals("prior",mismatch.sendId());
         assertEquals("ACCEPTED",WechatChannel.receiptFor("account","mine","op",result).state());
+        result.put("threadId","other").put("serverMessageId","123");
+        assertEquals("UNKNOWN",WechatChannel.receiptFor("account","mine","op",result).state());
+        result.remove("destination");
+        result.put("threadId","mine");
+        assertEquals("123",WechatChannel.receiptFor("account","mine","op",result).serverId());
         result.remove("accountId");
         assertEquals("UNKNOWN",WechatChannel.receiptFor("account","mine","op",result).state());
     }

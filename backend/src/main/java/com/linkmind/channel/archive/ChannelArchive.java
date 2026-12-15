@@ -11,6 +11,10 @@ public interface ChannelArchive {
     default JsonNode fetchForOwner(Connection connection, Query query) { return fetch(connection,query); }
     default java.util.List<String> inspect(Connection connection, Query query, tools.jackson.databind.node.ObjectNode data,
                                                boolean vision) { return java.util.List.of(); }
+    default java.util.Optional<com.linkmind.media.MediaReader.Result> quotedMedia(
+            Connection connection, Query current, JsonNode background, boolean vision) {
+        return java.util.Optional.empty();
+    }
     default com.linkmind.channel.ChannelEndpoint.Picture portrait(Connection connection, Query query) {
         throw new IllegalArgumentException();
     }

@@ -43,6 +43,19 @@ class RecentDiscussionTest {
     }
 
     @Test
+    void quoteIdentifiesTheOriginalAttachmentNotTheLatestOne() {
+        var rows=json.readTree("""
+                [{"threadId":"here","id":"anchor","quotedServerId":"81"},
+                 {"threadId":"elsewhere","id":"wrong","serverId":"81","media":true,"createdAt":"2026-12-13T01:02:02Z"},
+                 {"threadId":"here","id":"latest","serverId":"82","media":true,"createdAt":"2026-12-13T01:02:02Z"},
+                 {"threadId":"here","id":"original","serverId":"81","media":true,"createdAt":"2026-12-13T01:02:01Z"}]
+                """);
+        var lines=RecentDiscussion.before(rows,message,true);
+        assertEquals(List.of("original"),lines.stream().filter(RecentDiscussion.Line::quoted).map(RecentDiscussion.Line::id).toList());
+        assertTrue(RecentDiscussion.before(rows,message,false).isEmpty());
+    }
+
+    @Test
     void boundedByCountAndUnicodeCodePoints() {
         var page = json.createArrayNode();
         page.addObject().put("threadId","here").put("id","anchor");

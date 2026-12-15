@@ -78,7 +78,9 @@ public interface ChannelMapper {
     String INBOUND = """
             SELECT id, owner_id, thread_id, message_id, sender_id, turn_id, grant_version, text, decision,
                    decision_text, decision_at, send_state, send_id, server_id, checked_at, owner_turn, reply_work_id, reply_subscription_id, owner_addressed, private_turn_id, private_thread_id,
-                   trigger_kind,reference_server_id,quoted_text,connection_id,verified_owner
+                   trigger_kind,reference_server_id,
+                   coalesce(quote_digest,encode(sha256(convert_to(quoted_text,'UTF8')),'hex')) AS quote_digest,
+                   connection_id,verified_owner
             FROM channel_event WHERE connection_id IN (SELECT id FROM channel_route)
             """;
 
@@ -728,8 +730,10 @@ public interface ChannelMapper {
     boolean replyMemoryCurrent(UUID turn);
 
     @Select("""
-        SELECT jsonb_build_object('thread',h.conversation_id,'message',e.message_id)::text
+        SELECT jsonb_build_object('thread',h.conversation_id,'message',e.message_id,
+            'mediaAllowed',c.media_read AND (h.history_allowed OR (c.archive_read AND (e.owner_turn OR e.turn_id<>#{turn}))))::text
         FROM channel_event e JOIN channel_thread h USING(connection_id,thread_id)
+        JOIN channel_route c ON c.id=e.connection_id
         WHERE e.turn_id=#{turn} OR e.id=(SELECT event_id FROM channel_owner_origin WHERE turn_id=#{turn})
         """)
     Optional<String> mediaOrigin(UUID turn);
@@ -921,7 +925,9 @@ public interface ChannelMapper {
     int checkReply(UUID id, String state);
 
     @Update("""
-            UPDATE channel_event SET send_state='DISPATCHED', recent_messages=NULL, quoted_text=NULL, checked_at=now()
+            UPDATE channel_event SET send_state='DISPATCHED', recent_messages=NULL, quoted_text=NULL, checked_at=now(),
+                quote_digest=CASE WHEN verified_owner AND decision='OWNER'
+                    THEN encode(sha256(convert_to(quoted_text,'UTF8')),'hex') END
             WHERE id=#{id} AND connection_id=#{c.id} AND grant_version=#{c.version} AND send_state='QUEUED'
             """)
     int claimReply(UUID id, Connection c);
@@ -934,11 +940,16 @@ public interface ChannelMapper {
 
     @Update("""
             UPDATE channel_event SET send_state=#{state}, send_id=coalesce(send_id,#{sendId}),
-                server_id=coalesce(#{serverId},server_id), checked_at=now()
+                server_id=coalesce(#{serverId},server_id), checked_at=now(),
+                send_detail=CASE WHEN #{state}='ACCEPTED' THEN NULL ELSE coalesce(CAST(#{detail} AS text),send_detail) END
             WHERE id=#{id} AND send_state IN ('DISPATCHED','UNKNOWN')
               AND (send_id IS NULL OR CAST(#{sendId} AS text) IS NULL OR send_id=#{sendId})
             """)
-    int sendState(UUID id, String state, String sendId, String serverId);
+    int recordSend(UUID id, String state, String sendId, String serverId,String detail);
+
+    default int sendState(UUID id,String state,String sendId,String serverId) {
+        return recordSend(id,state,sendId,serverId,null);
+    }
 
     @Insert("""
             INSERT INTO channel_work_destination(work_id,connection_id,thread_id,subject_id,grant_version,origin_event)
@@ -1214,7 +1225,7 @@ public interface ChannelMapper {
                    long grantVersion, String text, String decision, String decisionText, OffsetDateTime decisionAt,
                    String sendState, String sendId, String serverId, OffsetDateTime checkedAt, boolean ownerTurn,
                    UUID workId, UUID watchId, boolean ownerAddressed, UUID privateTurnId, String privateThreadId,
-                   Trigger trigger, String referenceServerId, String quotedText, UUID connectionId, boolean verifiedOwner) {
+                   Trigger trigger, String referenceServerId, String quoteDigest, UUID connectionId, boolean verifiedOwner) {
         public String destination() { return privateThreadId == null ? threadId : privateThreadId; }
     }
     record Watch(UUID id, UUID workId, UUID conversationId, String accountId, String replyScope) {}

@@ -41,6 +41,7 @@ record WechatActions(AccountAccess access, ConversationSchema schema, ChannelMap
     @GetMapping("/control")
     Panel panel(HttpServletRequest request,@PathVariable UUID source) {
         var c=account(request);
+        thread(c.ownerId(),source);
         return new Panel(controls.change(c.ownerId(),source,null,null),actions.unresolved(c.ownerId(),source));
     }
 
@@ -48,6 +49,7 @@ record WechatActions(AccountAccess access, ConversationSchema schema, ChannelMap
     ChannelControl.Status handoff(HttpServletRequest request,@PathVariable UUID source,@RequestBody Handoff input) {
         if (input.action()==null) throw invalid();
         var c=account(request);
+        thread(c.ownerId(),source);
         return controls.change(c.ownerId(),source,input.action(),input.revision());
     }
 
@@ -190,13 +192,8 @@ record WechatActions(AccountAccess access, ConversationSchema schema, ChannelMap
             if (current.version()!=account.version() || !access.active(owner) || !channel.configuredFor(owner)
                     || actions.find(owner,source,id).isPresent()) throw conflict();
             if (!favorite) {
-                var state=controls.change(owner,to.conversationId(),null,null);
-                var next=controls.change(owner,to.conversationId(),state.control().expiresAt()==null?"TAKE":"EXTEND",revision);
-                if (!next.uncertain().isEmpty()) {
-                    var ids=next.uncertain().stream().map(ChannelMapper.PendingSend::id).toList();
-                    if (state.control().expiresAt()==null || !ids.equals(reviewed)) return false;
-                    ((tools.jackson.databind.node.ObjectNode)options).set("reviewed",json.valueToTree(ids));
-                }
+                if (!controls.take(owner,to.conversationId(),revision,reviewed,
+                        (tools.jackson.databind.node.ObjectNode)options)) return false;
             }
             if (actions.claim(id,account,source,to.conversationId(),options.toString(),hash)!=1) throw conflict();
             return true;

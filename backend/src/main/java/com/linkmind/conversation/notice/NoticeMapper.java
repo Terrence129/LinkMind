@@ -3,6 +3,7 @@ package com.linkmind.conversation.notice;
 import com.linkmind.channel.DeliveryReceipt;
 import org.apache.ibatis.annotations.*;
 
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -12,13 +13,13 @@ public interface NoticeMapper {
     record Notice(UUID id, UUID mainId, UUID sourceTurn, UUID workId, UUID target, String title,
                   String threadId, String mode, String material, String state, long version, UUID targetTurn,
                   String output, String sendId, String serverId, String kind, String application, String label,
-                  String composition,String failureReason) {}
+                  String composition,String failureReason,OffsetDateTime createdAt) {}
 
     String ROW = """
             SELECT n.id,n.main_id,n.source_turn,n.work_id,n.target,n.title,h.thread_id,
                    n.mode,n.material,n.state,n.version,n.target_turn,n.output,n.send_id,n.server_id,h.kind,c.application,c.label,
                    CASE WHEN EXISTS(SELECT FROM channel_stale_read x WHERE x.turn_id=n.source_turn)
-                     THEN (n.composition-'preview'-'sources')::text ELSE n.composition::text END,n.failure_reason
+                     THEN (n.composition-'preview'-'sources')::text ELSE n.composition::text END,n.failure_reason,n.created_at
             FROM conversation_notice n JOIN channel_thread h ON h.connection_id=n.connection_id AND h.conversation_id=n.target AND h.owner_id=n.owner_id
             JOIN channel_route c ON c.id=n.connection_id
             """;
@@ -83,11 +84,41 @@ public interface NoticeMapper {
             + OWNER_DM + "#{turn}")
     Optional<OwnerDm> ownerDm(UUID turn);
 
-    record Delivery(UUID noticeId, String state) {}
+    // REVIEW is also the internal staging state until the originating turn commits.
+    static String deliveryState(String state, boolean automatic) {
+        return automatic && "REVIEW".equals(state) ? "PENDING_DELIVERY" : state;
+    }
+
+    record Delivery(UUID noticeId, String state, boolean requiresApproval, boolean matchingOutgoing, String failureReason) {
+        public Delivery {
+            state=deliveryState(state,!requiresApproval);
+        }
+    }
+
+    String DELIVERY = """
+            SELECT n.id,n.state,
+              n.state='REVIEW' AND n.composition->>'auto' IS DISTINCT FROM 'true' AS requires_approval,
+              n.state='UNKNOWN' AND n.composition @> '{"evidence":{"matchingOutgoing":true}}'::jsonb AS matching_outgoing,
+              CASE WHEN n.state='FAILED' THEN coalesce(n.failure_reason,n.composition#>>'{evidence,detail}') END AS failure_reason
+            FROM conversation_notice n
+            """;
+
+    // Web receipts update in place. Only carry the current / immediately preceding turn's status.
+    @Select(DELIVERY + """
+            JOIN channel_route c ON c.id=n.connection_id AND c.owner_id=n.owner_id
+            WHERE n.main_id=#{main} AND n.work_id IS NULL AND n.mode IN ('SEND','EXACT')
+              AND n.source_turn IN (
+                SELECT t.id FROM conversation_turn t JOIN conversation_turn now_turn ON now_turn.id=#{turn}
+                WHERE t.conversation_id=#{main} AND now_turn.conversation_id=t.conversation_id
+                  AND t.execution_sequence<=now_turn.execution_sequence
+                ORDER BY t.execution_sequence DESC LIMIT 2)
+              AND NOT EXISTS (SELECT FROM channel_owner_entry e WHERE e.turn_id=n.source_turn)
+            ORDER BY n.created_at DESC LIMIT 3
+            """)
+    List<Delivery> webDeliveries(UUID main,UUID turn);
 
     // Follow-up status is scoped to the original channel audience. Never copy the payload.
-    @Select("""
-            SELECT n.id,n.state FROM conversation_notice n
+    @Select(DELIVERY + """
             JOIN channel_delivery_origin d ON d.id=n.id
             JOIN channel_event e ON e.connection_id=d.connection_id AND e.thread_id=d.thread_id
                 AND e.grant_version=d.grant_version
@@ -97,7 +128,8 @@ public interface NoticeMapper {
             """)
     List<Delivery> deliveries(UUID main,UUID turn);
 
-    // Only the initial input of a live, verified group mention can authorize a direct text send.
+    // The owner request view checks pairing, group grants, natural follow-up and source validity.
+    // Only the current owner's original words can authorize a send, never a confirmation or a resumed task.
     String DIRECT_INPUT = """
             AND m.role='user'
             AND NOT EXISTS(SELECT FROM delegated_work_message d WHERE d.id=m.client_message_id)
@@ -107,15 +139,27 @@ public interface NoticeMapper {
                     JOIN channel_owner_request r ON r.id=o.event_id
                     JOIN channel_event e ON e.id=r.id
                     WHERE o.turn_id=m.turn_id AND o.initial AND o.event_id=m.client_message_id
-                      AND e.trigger_kind='MENTION' AND NOT e.review_only))
+                      AND NOT e.review_only AND e.verified_owner
+                      AND e.trigger_kind IN ('MENTION','QUOTE','FOLLOW_UP')))
             """;
 
-    @Select("""
+    String INPUT_QUERY = """
             SELECT EXISTS(SELECT FROM conversation_message m
               WHERE m.turn_id=#{turn} AND (CAST(#{origin} AS uuid) IS NULL OR m.id=#{origin})
-            """ + DIRECT_INPUT + ")")
+            """ + DIRECT_INPUT;
+
+    @Select(INPUT_QUERY + ")")
+    boolean directTextInput(UUID turn, UUID origin);
+
+    // Standing changes such as recurring work still require a mention in a group.
+    @Select(INPUT_QUERY + """
+              AND NOT EXISTS (SELECT FROM channel_owner_origin o JOIN channel_event e ON e.id=o.event_id
+                  WHERE o.turn_id=m.turn_id AND e.trigger_kind<>'MENTION'))
+            """)
     boolean directInput(UUID turn, UUID origin);
 
+    // An unresolved receipt does not lock a different owner instruction.
+    // Keep the guard for retries, delegated work and non-text actions.
     @Insert("""
             INSERT INTO conversation_notice(id,owner_id,main_id,source_turn,source_message,work_id,watch_id,
                 target,title,account_id,grant_version,main_version,mode,material,state,connection_id,composition)
@@ -130,11 +174,12 @@ public interface NoticeMapper {
                     #{turn})))
                 AND m.id=#{main} AND h.conversation_id=#{target}
                 AND NOT EXISTS (SELECT FROM conversation_notice old WHERE old.target=h.conversation_id
-                    AND old.state IN ('UNKNOWN','DISPATCHED','RUNNING','READY','QUESTION','REVIEW'))
+                    AND (old.state IN ('DISPATCHED','RUNNING','READY','QUESTION','REVIEW')
+                      OR (old.state='UNKNOWN' AND (NOT #{independent} OR old.source_turn=#{turn}))))
             ON CONFLICT DO NOTHING
             """)
     int propose(UUID id, String owner, UUID main, UUID turn, UUID origin, UUID work, UUID watch,
-                UUID target, String mode, String material, String composition);
+                UUID target, String mode, String material, String composition, boolean independent);
 
     @Select("""
             SELECT EXISTS(SELECT FROM conversation_notice n
@@ -256,7 +301,7 @@ public interface NoticeMapper {
 
     @Select("""
             SELECT id,owner_id,work_id,state,(SELECT label FROM channel_connection WHERE id=n.connection_id) AS label,
-                composition->'evidence'->>'detail' AS detail
+                coalesce(failure_reason,composition->'evidence'->>'detail') AS detail
             FROM conversation_notice n WHERE owner_id=#{owner} AND
             """ + RETURNABLE + " ORDER BY n.created_at LIMIT 12")
     List<Pending> pending(String owner);

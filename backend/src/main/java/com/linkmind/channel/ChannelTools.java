@@ -18,7 +18,11 @@ public class ChannelTools {
             + "Resolve routine details within the existing grant. A question never authorizes an action.",
             key -> tools.jackson.databind.node.JsonNodeFactory.instance.objectNode().put("type","string"),"question");
 
-    public record Features(String application,Set<String> outgoing,Set<String> nativeReplies,ChannelText format) {
+    public record Features(String application,Set<String> outgoing,Set<String> nativeReplies,ChannelText format,
+                           java.util.function.Supplier<String> sendBlock) {
+        public Features(String application,Set<String> outgoing,Set<String> nativeReplies,ChannelText format) {
+            this(application,outgoing,nativeReplies,format,()->null);
+        }
         public Features {
             outgoing=Set.copyOf(outgoing);
             nativeReplies=Set.copyOf(nativeReplies);
@@ -69,6 +73,11 @@ public class ChannelTools {
         text.putArray("type").add("string").add("null");
         schema.putArray("required").add("decision").add("text");
         return new Definition(DECIDE,instructions.toString(),schema,1);
+    }
+
+    public String sendBlock(String application) {
+        var features=capabilities.get(application);
+        return features==null ? null : features.sendBlock().get();
     }
 
     public ChannelText format(String application) {

@@ -33,12 +33,25 @@ public class ChannelControl {
 
     // Use the same lock as the inbox and every outbox claim, including split voice replies.
     private Control current(String owner,UUID resource) {
-        channels.lockThreadRoute(owner,resource).filter(c->"wechat".equals(c.application())).orElseThrow(ChannelInbox::missing);
+        channels.lockThreadRoute(owner,resource).filter(c->"wechat".equals(c.application()) || "douyin".equals(c.application())).orElseThrow(ChannelInbox::missing);
         var state=channels.control(resource).orElse(new Control(0,"AUTO",null,null));
         if (state.expiresAt()==null || state.expiresAt().isAfter(OffsetDateTime.now())) return state;
         var next=new Control(state.revision()+1,"EXPIRE",state.expiresAt(),null);
         channels.controlChange(resource,owner,next);
         return next;
+    }
+
+    // The caller holds the connection lock until the manual action has been claimed.
+    public boolean take(String owner,UUID target,long revision,java.util.List<UUID> reviewed,
+                        tools.jackson.databind.node.ObjectNode options) {
+        boolean held=change(owner,target,null,null).control().expiresAt()!=null;
+        var next=change(owner,target,held?"EXTEND":"TAKE",revision);
+        if (next.uncertain().isEmpty()) return true;
+        var ids=next.uncertain().stream().map(PendingSend::id).toList();
+        if (!held || !ids.equals(reviewed)) return false;
+        var array=options.putArray("reviewed");
+        ids.forEach(id->array.add(id.toString()));
+        return true;
     }
 
     public Status change(String owner,UUID resource,String action,Long expected) {

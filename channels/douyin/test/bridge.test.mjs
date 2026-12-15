@@ -70,6 +70,73 @@ function connected(t) {
   t.after(()=>bridge.journal.db.close())
   return {account,client,bridge}
 }
+test('read-only receipt lookup finds a delayed acknowledgement outside recent history',async t=>{
+  const {bridge}=connected(t)
+  const thread='70001'
+  const query={...who,op:'receipt',operation:'op',thread}
+  await bridge.journal.submit('op',thread,'hello',async()=>{
+    bridge.journal.submitting('op',thread,{})
+    bridge.journal.pending('op',thread,'client')
+    throw Error('lost acknowledgement')
+  },true)
+  const row={msgId:'1001',senderUid:who.account,threadId:thread,msgType:7,clientMessageId:'client',
+    content:'{"text":"hello"}',createTime:Date.now(),status:1}
+  bridge.contact=()=>({threadId:thread,groupId:thread,getCachedMessageByClientId:id=>{
+    assert.equal(id,row.clientMessageId)
+    return row
+  }})
+  assert.equal((await bridge.handle(query)).state,'UNKNOWN')
+  row.status=0
+  assert.deepEqual(await bridge.handle(query),{state:'ACCEPTED',send:'op',server:'1001'})
+})
+
+test('QR refresh retains one poll loop and hides the code after a scan',async()=>{
+  let polls=0
+  const account={continueLogin:async()=>{polls++}}
+  const client=Object.assign(new EventEmitter(),{createAccount:()=>account,login:async()=>{}})
+  const bridge=new Bridge(client,'',()=>assert.fail('no binding'))
+  const status=value=>client.emit('system.login.qrcode.status',{account,status:value})
+  const code=value=>client.emit('system.login.qrcode',{account,qrcodeBase64:value})
+  code('YWJj')
+  status('expired')
+  assert.equal(bridge.qr,null)
+  code('ZGVm')
+  assert.equal(bridge.qr,'ZGVm')
+  assert.equal(polls,1)
+  status('scanned')
+  assert.equal(bridge.state,'SCANNED')
+  assert.equal(bridge.qr,null)
+  status('refused')
+  assert.equal(bridge.state,'QR_REFUSED')
+})
+
+test('QR acquisition retries a temporary outage once and never retries a platform refusal',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const flush=()=>new Promise(resolve=>setImmediate(resolve))
+  for(const [failure,expected,attempts] of [
+    [{code:'ECONNRESET'},'QR_NETWORK',2],
+    [{name:'PassportRequestError'},'QR_REJECTED',1],
+    [{name:'DouyinResponseError',kind:'captcha'},'QR_RESPONSE',1]
+  ]) {
+    let count=0
+    const account={}
+    const client=Object.assign(new EventEmitter(),{createAccount:()=>account,login:async()=>{
+      count++
+      const error=Object.assign(new Error('private-token'),failure)
+      client.emit('system.login.error',{account,error})
+      throw new AggregateError([error])
+    }})
+    const bridge=new Bridge(client,'',()=>assert.fail('no binding'))
+    await flush()
+    if (attempts===2) assert.equal(bridge.state,'QR_RETRY')
+    t.mock.timers.tick(2000)
+    await flush()
+    assert.equal(bridge.state,expected)
+    assert.equal(count,attempts)
+    assert.ok(!JSON.stringify(await bridge.handle({op:'status'})).includes('private-token'))
+  }
+})
+
 test('extra verification opens once, hides QR and waits for a verified online identity',async t=>{
   const account={state:'offline',continueLogin:async()=>{}}
   const client=Object.assign(new EventEmitter(),{createAccount:()=>account,login:async()=>{}})
@@ -79,8 +146,10 @@ test('extra verification opens once, hides QR and waits for a verified online id
   const verification={open:()=>new Promise(resolve=>{finish=resolve;opens++})}
   client.emit('system.login.verification',{account,verification})
   client.emit('system.login.verification',{account,verification})
+  assert.equal(opens,0)
+  await bridge.handle({op:'verifyLogin'})
   assert.equal(opens,1)
-  assert.equal(bridge.state,'VERIFY')
+  assert.equal(bridge.state,'VERIFYING')
   assert.equal(bridge.qr,null)
   assert.equal(bridge.ready(),false)
   finish()
@@ -98,6 +167,7 @@ test('cancelled verification reports failure without passing the challenge to th
   client.emit('system.login.verification',{account,verification:{
     async open(){throw Error('private-challenge')}
   }})
+  await bridge.handle({op:'verifyLogin'})
   await Promise.resolve()
   client.emit('system.offline',{account})
   assert.equal(bridge.state,'VERIFY_FAILED')
@@ -181,6 +251,23 @@ test('only acknowledged rows are discarded, including on restart',t=>{
   after.append(3,{id:'125'})
   assert.equal(after.next(0).seq,3)
   after.db.close()
+})
+
+test('original chat gets one binary image or file even after a duplicate',async t=>{
+  const {bridge}=connected(t)
+  await bridge.handle({...who,op:'configure',revision:4,cursor:0})
+  const delivered=[]
+  bridge.contact=thread=>({sendMsg:async message=>{
+    delivered.push([thread,message])
+    return {statusCode:0,clientMessageId:'a',requestClientId:'a',echoedClientId:'a',serverMessageId:'987'}
+  }})
+  for (const kind of ['png','docx']) {
+    const request={...who,op:'send',thread:'70001',revision:4,operation:kind,artifact:{kind,name:'sample.'+kind,payload:'AQI='}}
+    await bridge.handle(request)
+    await bridge.handle(request)
+  }
+  assert.deepEqual(delivered,[['70001',{type:'image',data:Buffer.from([1,2])}],
+    ['70001',{type:'file-upload',name:'sample.docx',data:Buffer.from([1,2])}]])
 })
 
 test('one external submission on timeout, duplicate, crash and conflicting replay',async t=>{
@@ -466,11 +553,11 @@ test('history reports partial cache on failure, never mixes cursors or returns d
   im.getMessages=async()=>({statusCode:0,messages:[]})
   assert.deepEqual((await bridge.handle(request)).messages,[])
   im.getMessages=async()=>{group.updateMetadata({isParticipant:false});return {statusCode:0,messages:[]}}
-  await assert.rejects(bridge.handle(request),/Group changed/)
-  await assert.rejects(bridge.handle(request),/Unavailable group/)
+  await assert.rejects(bridge.handle(request),/Conversation changed/)
+  await assert.rejects(bridge.handle(request),/Unavailable conversation/)
 })
 
-test('group history rejects a direct chat and omits recalled rows, pairing codes and raw card fields',async t=>{
+test('history isolates a direct chat and omits recalled rows, pairing codes and raw card fields',async t=>{
   const row={threadId:'701',senderUid:'3001',msgType:7,content:'{"text":"old"}',createTime:1700000000}
   const calls=[]
   const {bridge,request}=historyGroup(t,{async getMessages(q){
@@ -483,10 +570,10 @@ test('group history rejects a direct chat and omits recalled rows, pairing codes
   const friend={threadId:'0:1:10001:3001',uid:'3001',conversationShortId:'802'}
   bridge.account.fl.set(friend.uid,friend)
   assert.ok(bridge.contact(friend.threadId))
-  await assert.rejects(bridge.handle({...request,thread:friend.threadId}),/Unavailable group/)
+  assert.deepEqual((await bridge.handle({...request,thread:friend.threadId})).messages,[])
   bridge.account.cachedMessage=(_,id)=>id==='41' ? {status:1} : undefined
   const page=await bridge.handle(request)
-  assert.deepEqual(calls,['701'])
+  assert.deepEqual(calls,[friend.threadId,'701'])
   assert.deepEqual(page.messages.map(m=>m.id),['43'])
   assert.equal(page.messages[0].share.id,'7391234567890123456')
   assert.ok(!JSON.stringify(page).includes('not-for-model'))
@@ -508,4 +595,69 @@ test('a profile follows the bound direct contact and keeps private display metad
   await assert.rejects(bridge.handle(request),/Contact changed/)
   friend.blocked=true
   await assert.rejects(bridge.handle(request),/Unavailable/)
+})
+
+test('verified web route can replace a restricted SDK without fallback or duplicate submission',async t=>{
+  const {bridge}=connected(t)
+  await bridge.handle({...who,op:'configure',revision:4,cursor:0})
+  bridge.restricted=true
+  let count=0
+  bridge.contact=()=>({sendMsg:()=>{count+=100}})
+  bridge.web={surface:async()=>true,send:async(uid,thread,text,send)=>{
+    count++
+    assert.deepEqual([uid,thread,text],[who.account,'70001','hello'])
+    return {state:'UNKNOWN',send}
+  }}
+  const request={...who,op:'send',thread:'70001',revision:4,operation:'web-id',text:'hello'}
+  assert.equal((await bridge.handle({op:'status'})).web,'READY')
+  for (const op of ['send','send','receipt'])
+    assert.equal((await bridge.handle({...request,op})).state,'UNKNOWN')
+  assert.equal(count,1)
+  bridge.web=undefined
+  await assert.rejects(bridge.handle({...request,operation:'new'}),/Inactive/)
+  assert.equal(count,1)
+})
+
+test('recovery keeps unproven gaps and discards pages after revocation',async t=>{
+  let release
+  const im={getMessages:()=>new Promise(resolve=>{release=resolve})}
+  const {bridge,group}=historyGroup(t,im)
+  const configure=revision=>bridge.handle({...who,op:'configure',revision,cursor:0})
+  const row={threadId:'701',msgId:'99',senderUid:'3001',msgType:7,content:'{"text":"offline"}',createTime:1700000000}
+  bridge.interrupted()
+  assert.ok((await configure(1)).needsScope)
+  const scope=[{thread:'701',anchor:'80'}]
+  await bridge.handle({...who,op:'recover',revision:1,scope})
+  await configure(0)
+  release({statusCode:0,messages:[row]})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(bridge.snapshot(group).length,0)
+  assert.equal(bridge.gap,true)
+  await configure(2)
+  await bridge.handle({...who,op:'recover',revision:2,scope})
+  release({statusCode:0,messages:[row],hasMore:false})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(bridge.gap,true)
+  assert.equal(bridge.snapshot(group)[0].id,'99')
+  assert.equal(bridge.journal.next(0),null)
+  bridge.invalidate('701','99')
+  assert.equal(bridge.snapshot(group).length,0)
+})
+
+test('without a prior message recovery checks one page and leaves coverage unknown',async t=>{
+  let calls=0
+  const {bridge}=historyGroup(t,{getMessages:async()=>{
+    calls++
+    return {statusCode:0,messages:[],hasMore:true,nextCursor:'100'}
+  }})
+  bridge.interrupted()
+  await bridge.handle({...who,op:'configure',revision:1,cursor:0})
+  await bridge.handle({...who,op:'recover',revision:1,scope:[{thread:'701'}]})
+  await new Promise(resolve=>setImmediate(resolve))
+  const status=await bridge.handle({op:'status'})
+  assert.equal(status.recovery.unanchored,1)
+  assert.equal(status.recovery.checked,0)
+  assert.equal(status.recovery.pending,0)
+  assert.equal(status.gap,true)
+  assert.equal(calls,1)
 })

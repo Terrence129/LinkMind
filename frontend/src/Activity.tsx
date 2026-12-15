@@ -353,6 +353,9 @@ function RecordDetail({id, close, open, onChanged, onChannel}: {id: string; clos
             <p className="activity-body">{item.text}</p>
             {item.threadId !== null && <>
                 <h2>{recordState(item)}</h2>
+                {item.sendDetail && <p className="muted">{item.sendDetail}</p>}
+                {item.sendState==='UNKNOWN' && !item.sendDetail &&
+                    <p className="muted">回执尚未确认，系统会核对原操作，无需审批，不会自动重发。</p>}
                 {!!item.retries && <p className="muted">模型重试了 {item.retries} 次</p>}
                 {item.reason && ['FAILED','INTERRUPTED'].includes(item.turnState) &&
                     <p className="muted">{item.turnState === 'INTERRUPTED' ? '已中断，进度已保留' : '未完成'} · {reasons[item.reason] ?? item.reason}</p>}

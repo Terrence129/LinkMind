@@ -47,6 +47,8 @@ final class DouyinProcess {
     private Instant expires;
     private int failures;
     private Instant onlineSince;
+    private volatile String sendBlock="抖音尚未连接";
+    String sendBlock() { return sendBlock; }
     private Instant restartAfter = Instant.MIN;
 
     DouyinProcess(ObjectMapper json, AccountAccess access,
@@ -159,6 +161,27 @@ final class DouyinProcess {
             if (Instant.now().isAfter(onlineSince.plusSeconds(60))) failures=0;
             if (pending==null) expires=null;
         } else onlineSince=null;
+        sendBlock=!"ONLINE".equals(status.path("state").asString("")) ? "抖音尚未连接"
+                : !status.path("restricted").asBoolean(false) ? null
+                : "UNVERIFIED".equals(status.path("web").asString("")) ? switch (status.path("webIssue").asString("")) {
+                    case "VERIFYING" -> "验证期间发送已暂停，完成后请返回后台";
+                    case "DRAFT" -> "有未发送的草稿、引用或附件，请先处理，旧回复不会自动重发";
+                    case "CLOSED" -> "发送服务已停止，请重新连接";
+                    case "STARTING" -> "正在恢复发信登录";
+                    case "LOGIN" -> "请扫码验证发信账号";
+                    case "UNAVAILABLE" -> "后台发送启动失败，请检查本机 Chrome 后重试";
+                    case "PAGE" -> "需要验证发信账号，请检查登录状态";
+                    case "ROWS" -> "未加载发信会话列表，请打开验证窗口检查登录或加载提示";
+                    case "INBOX_FIELDS" -> "会话列表已加载，但无法读取会话编号，已暂停发送";
+                    case "INBOX_IDENTITY" -> "会话列表已加载，但无法核实发信账号，请打开验证窗口检查账号";
+                    case "FIELDS" -> "网页消息缺少可核验的会话或发送者标识";
+                    case "ACCOUNT" -> "网页发件账号与绑定账号不一致";
+                    case "CONFLICT" -> "网页消息方向与账号信息冲突";
+                    case "MULTIPLE" -> "检测到多个会话，无法唯一定位";
+                    case "IDENTITY" -> "已识别聊天消息，但无法核实本人发言身份";
+                    default -> "暂时无法读取专用网页的账号信息";
+                }
+                : "抖音拒绝了当前客户端发信（10509），请在抖音设置中启用后台发送";
         return status;
     }
 
@@ -169,7 +192,9 @@ final class DouyinProcess {
                 "display",display,"thread",thread,"before",java.util.Objects.toString(cursor,""),"anchor",java.util.Objects.toString(anchor,"")));
     }
 
-    synchronized JsonNode call(Object request) {
+    synchronized JsonNode call(Object request) { return call(request,()->false); }
+
+    synchronized JsonNode call(Object request,java.util.function.BooleanSupplier current) {
         if (child==null) throw new IllegalStateException("抖音服务未启动");
         Process instance=child;
         var timeout=deadlines.schedule(instance::destroyForcibly,35,TimeUnit.SECONDS);
@@ -180,6 +205,16 @@ final class DouyinProcess {
             output.flush();
             var line=input.readLine();
             if (line==null || line.length()>8_388_608) throw new IOException();
+            // The bridge can request one final check after composing and before pressing Enter.
+            if (line.equals("{\"authorize\":true}")) {
+                boolean allowed=false;
+                try { allowed=current.getAsBoolean(); }
+                catch (RuntimeException ignored) { /* fail closed and release the waiting editor */ }
+                output.write(allowed ? "true\n" : "false\n");
+                output.flush();
+                line=input.readLine();
+                if (line==null || line.length()>8_388_608) throw new IOException();
+            }
             result=json.readTree(line);
             if (result==null || !result.isObject()) throw new IOException();
         } catch (IOException | RuntimeException failure) {
@@ -208,6 +243,7 @@ final class DouyinProcess {
             } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
             if (child.isAlive()) child.destroyForcibly();
         }
+        sendBlock="抖音尚未连接";
         child=null;
         input=null;
         output=null;

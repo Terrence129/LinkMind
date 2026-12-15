@@ -5,7 +5,7 @@ import type {Destination} from './ChannelActions';
 
 type Control = {revision:number; action:string; expiresAt?:string; effectiveAt?:string};
 export type Status = {control:Control; uncertain:{id:string;state:string;text?:string}[]; history:Control[]};
-type Panel = {status:Status; unresolved:string[]};
+type Panel = {status:Status; unresolved:string[];sendBlock?:string};
 type Member = {id:string; name:string};
 type Receipt = {state:string};
 const time=(date:string)=>new Date(date).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
@@ -25,8 +25,8 @@ export function staleDraft(revision:number, status?:Status) {
     return newer.length!==status.control.revision-revision || newer.some(h=>h.action!=='EXTEND');
 }
 
-export function useHandoff(id:string,active:boolean) {
-    const path='/wechat/threads/'+id+'/actions';
+export function useHandoff(id:string,active:boolean,wechat=true) {
+    const path=(wechat?'/wechat':'/channel/douyin')+'/threads/'+id+'/actions';
     const panel=usePolling<Panel>(path+'/control',active,3000);
     const state=panel.data?.status.control;
     const [problem,setProblem]=useState('');
@@ -45,7 +45,7 @@ export function useHandoff(id:string,active:boolean) {
         setBusy(true);
         try {
             const status=await post<Status>(path+'/control',{revision,action});
-            panel.setData(old=>({status,unresolved:old?.unresolved ?? []}));
+            panel.setData(old=>({...old,status,unresolved:old?.unresolved ?? []}));
             latest.current=status.control;
             setProblem('');
             return status.control;
@@ -67,13 +67,13 @@ export function useHandoff(id:string,active:boolean) {
         if (Date.parse(current.expiresAt)-Date.now()<10000) void change('EXTEND',current.revision);
         else timer.current=window.setTimeout(()=>void change('EXTEND',current.revision),400);
     }
-    return {state,change,edit,path,panel,busy,problem};
+    return {state,change,edit,path,panel,busy,problem,wechat};
 }
 
 export function WechatComposer({account,thread,handoff,refresh}:{
     account:string; thread:Destination; handoff:ReturnType<typeof useHandoff>; refresh:()=>void;
 }) {
-    const {path,panel,busy,state,change,edit,problem}=handoff;
+    const {path,panel,busy,state,change,edit,problem,wechat}=handoff;
     const [text,setText]=useState('');
     const [file,setFile]=useState<File>();
     const [members,setMembers]=useState<Member[]>([]);
@@ -145,7 +145,7 @@ export function WechatComposer({account,thread,handoff,refresh}:{
                     draft.current=null;
                     if (input.current) input.current.value='';
                 }
-                setHint('微信已接受，请在对端核对。');
+                setHint((wechat?'微信':'抖音')+'已接受，请在对端核对。');
                 refresh();
             } else if (['FAILED','CANCELLED'].includes(result.state)) {
                 if (!check || check===pending) setPending(undefined);
@@ -174,12 +174,13 @@ export function WechatComposer({account,thread,handoff,refresh}:{
             {!!status?.history.length && <details><summary>交接记录</summary><div>{status.history.map(h=>
                 <p key={h.revision}>{h.effectiveAt && new Date(h.effectiveAt).toLocaleString()} · {actions[h.action]}</p>)}</div></details>}
         </div>
+        {panel.data?.sendBlock && <small role="status">{panel.data.sendBlock}</small>}
         {held && Date.parse(held)-clock<120000 && <small role="status">即将自动交还，仍在协调时可继续接管。</small>}
         {status?.uncertain.map(item=><small key={item.id} role="alert">助手{item.state==='UNKNOWN'?'结果待核对':'已提交'} · {item.text || '请查看活动记录'} · {item.id.slice(0,8)}</small>)}
-        <textarea id={draftKey} rows={2} maxLength={16384} aria-label="微信消息" disabled={working || !!pending || !!file}
-            value={text} onChange={e=>{setText(e.target.value); edited();}} placeholder={'以'+(account||'助手微信号')+'发送到「'+thread.title+'」'}/>
+        <textarea id={draftKey} rows={2} maxLength={wechat?16384:16000} aria-label={wechat?"微信消息":"抖音消息"} disabled={working || !!pending || !!file}
+            value={text} onChange={e=>{setText(e.target.value); edited();}} placeholder={'以'+(account||'助手账号')+'发送到「'+thread.title+'」'}/>
         <div className="wx-buttons">
-            {thread.kind==='group' && !file && <>
+            {wechat && thread.kind==='group' && !file && <>
                 {(!members.length || cursor) && <button type="button" disabled={working || !!pending} onClick={()=>void loadMembers()}>
                     {cursor?'更多成员':'@ 成员'}</button>}
                 {!!members.length && <select aria-label="提及成员" value={mention} disabled={working || !!pending}
@@ -188,12 +189,12 @@ export function WechatComposer({account,thread,handoff,refresh}:{
                     {members.map(m=><option key={m.id} value={m.id}>{m.name} · {m.id}</option>)}
                 </select>}
             </>}
-            <input hidden ref={input} type="file" aria-label="上传微信附件" disabled={working || !!pending}
+            {wechat && <><input hidden ref={input} type="file" aria-label="上传微信附件" disabled={working || !!pending}
                 onChange={e=>{setFile(e.target.files?.[0]);edited();}}/>
             <button type="button" disabled={!!text || !!mention || working || !!pending} onClick={()=>{
                 if (file && input.current) {setFile(undefined);input.current.value='';} else input.current?.click();
-            }}>{file?'移除 '+file.name:'图片或文件'}</button>
-            <button type="button" className="channel-confirm" disabled={blocked || !pending && (!text.trim() && !file)}
+            }}>{file?'移除 '+file.name:'图片或文件'}</button></>}
+            <button type="button" className="channel-confirm" disabled={blocked || !pending && (!!panel.data?.sendBlock || (!text.trim() && !file))}
                 onClick={()=>void send(pending)}>{working?'处理中…':pending?'核对状态':held?'发送':'接管并发送'}</button>
         </div>
         {panel.data?.unresolved.filter(id=>id!==pending).map(id=><button type="button" key={id} disabled={blocked}

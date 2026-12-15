@@ -18,7 +18,7 @@ import java.util.UUID;
 @Component
 public record RecentDiscussion(ChannelMapper channels, ArchiveTools archives, ObjectMapper json) {
     public record Window(UUID resource, boolean ownerOnly, List<Line> lines) {}
-    public record Line(String id, String threadId, String sender, String time, String text, boolean media) {}
+    public record Line(String id, String threadId, String sender, String time, String text, boolean media, boolean quoted) {}
 
     public Window read(Connection connection, Incoming message) {
         if (message == null || !message.addressed() || !"group".equals(message.kind())) return null;
@@ -64,10 +64,12 @@ public record RecentDiscussion(ChannelMapper channels, ArchiveTools archives, Ob
         var seen = new HashSet<String>();
         int remaining = 2000;
         boolean anchored = false;
+        String quoted = null;
         for (var row : rows) {
             String id = row.path("id").asString("");
             if (!message.thread().equals(row.path("threadId").asString("")) || id.isBlank() || !seen.add(id)) continue;
             if (id.equals(message.id())) {
+                if (!row.path("unavailable").asBoolean(false)) quoted=row.path("quotedServerId").asString(null);
                 anchored = true;
                 continue;
             }
@@ -82,7 +84,8 @@ public record RecentDiscussion(ChannelMapper channels, ArchiveTools archives, Ob
             boolean media = mediaRead && row.path("media").asBoolean(false);
             if (text.isEmpty() && !media) continue;
             int length = Math.min(remaining, text.codePointCount(0, text.length()));
-            lines.add(new Line(id, message.thread(), row.path("senderId").asString(""), time, text.substring(0, text.offsetByCodePoints(0, length)), media));
+            lines.add(new Line(id, message.thread(), row.path("senderId").asString(""), time, text.substring(0, text.offsetByCodePoints(0, length)),
+                    media, media && quoted!=null && quoted.equals(row.path("serverId").asString(null))));
             remaining -= length;
             if (lines.size() == 10 || remaining == 0) break;
         }

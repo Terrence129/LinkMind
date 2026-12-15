@@ -28,8 +28,8 @@
 
 - **现场** `c53e98fa` 是已验证本人的 FOLLOW_UP，非真实 @。propose_message 返回 TARGET_UNAVAILABLE_OR_NOTICE_PENDING，随后连接器 send_message 返回 RETURNED，不能推定邮件送达。原调用表仅保留参数散列，无法从该错误单独断定当时选中哪个目标。
 - **修复方式** 原目录和提案 SQL 都排除了配对私聊。[NoticeTools](../../backend/src/main/java/com/linkmind/conversation/notice/NoticeTools.java) 单独提供 ownerDm，[NoticeMapper](../../backend/src/main/java/com/linkmind/conversation/notice/NoticeMapper.java) 从有效群请求解析同连接的本人，提案和派发前复核。仅开放文字，不给 Worker 或群友新增权限。选定其他好友仍走原目录。微信提案跳过、失败或未知后，[同轮连接器写入](../../backend/src/main/java/com/linkmind/connector/ConnectorMapper.java) 需审核，默认邮箱不能代替换渠道授权。
-- **回放通过** 本人点名后，模拟端仅在配对私聊收到一次正文。未点名另发进入审核。模拟微信提案跳过后，连接器未自动发信。
-- **验收** 本人真实 @、目标明确、主动联系和直发均开启时应直接发往配对私聊，原群只报进度。自然续聊、关闭直发或要求先看稿时保留审核。实机分测“私聊我”和指定好友，核对目标、内容、次数、撤权和邮箱零意外写入。
+- **回放通过** 本人点名后，模拟端仅在配对私聊收到一次正文。原生引用和自然追问各直发一次，原群只收到进度和结果。已修复进度答复清理引用原文后回执复核失败的问题，后续按引用摘要复核。模拟微信提案跳过后，连接器未自动发信。
+- **验收** 本人点名、原生引用或有效自然追问，目标明确、主动联系和直发均开启时应直接发往配对私聊，原群只报进度。关闭直发或要求先看稿时保留审核。实机分测“私聊我”和指定好友，核对目标、内容、次数、撤权和邮箱零意外写入。
 
 ## 03 · 图三｜准确说明权限
 

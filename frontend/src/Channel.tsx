@@ -10,7 +10,7 @@ export type ChannelReplies = {connection: string; revision: number; provider: st
 export type ChannelStatus = {application?: string; label: string; replies: ChannelReplies | null; status: string; enabled: boolean; directoryStatus: 'LOADING' | 'READY' | 'PARTIAL' | 'UNAVAILABLE' | 'UNCONFIGURED';
     permissions: Grants | null; overrides: ResourceAccess[]; account: string | null; ownerSubject: string | null; questionMode?: 'AUTO' | 'PREFER' | 'MUTE' | null; threads: ChannelThread[]};
 export type ChannelRecord = {id: string; turn: string; text: string; decision: string | null; decisionText: string | null;
-    reason?: string | null; retries?: number; voiceVerified?: number | null; voiceTotal?: number | null; sendState: string | null; turnState: string; canAnswer: boolean; receivedAt: string; application: string; label: string;
+    sendDetail?: string | null; reason?: string | null; retries?: number; voiceVerified?: number | null; voiceTotal?: number | null; sendState: string | null; turnState: string; canAnswer: boolean; receivedAt: string; application: string; label: string;
     threadId: string; threadTitle: string; threadKind: ChannelThread['kind']; workId: string | null; workTitle: string | null};
 
 const receipts: Record<string, string> = {

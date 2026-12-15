@@ -41,9 +41,9 @@ record WechatMessage(String thread, String kind, String title, String id, String
         var quote = message.path("quote");
         int type = message.path("type").asInt(0);
         String body = field(message, "body");
+        String media=mediaKind(message);
         if (type==34) body=null;
-        else if (type==3 || type==43 || (type==49 && message.path("appMessageType").asInt(0)==6))
-            body=switch(type) { case 3 -> "[图片]"; case 43 -> "[视频]"; default -> "[文件]"; };
+        else if (media!=null) body="["+media+"]";
         else if ((type != 1 && (type != 49 || !quote.isObject())) || !valid(body, 12000)) return null;
         String visibleQuote = quoteText(quote);
         Trigger trigger;
@@ -60,12 +60,16 @@ record WechatMessage(String thread, String kind, String title, String id, String
             for (var member : mentions.path("userIds")) {
                 if (!ownUsername.equals(member.asString(""))) others = true;
             }
-            if (visibleQuote != null && type == 49 && message.path("appMessageType").asInt(0) == 57)
-                reference = ownReference(quote,ownUsername,sentHere);
+            boolean nativeQuote = visibleQuote != null && type == 49 && message.path("appMessageType").asInt(0) == 57;
+            if (nativeQuote) reference = ownReference(quote,ownUsername,sentHere);
             if (mentioned) trigger = Trigger.MENTION;
             else if (reference != null) trigger = Trigger.QUOTE;
             else {
-                var prior = type == 1 && !message.hasNonNull("quote") && !others
+                // A native quote can continue an exchange without authenticating its author.
+                boolean followable = type == 1 && !message.hasNonNull("quote")
+                        || nativeQuote && "known".equals(field(mentions,"state"))
+                        && !ownUsername.equals(field(quote,"senderId")) && !"outgoing".equals(field(quote,"direction"));
+                var prior = followable && !others
                         ? continuation.get().orElse(null) : null;
                 if (prior == null && !observe) return null;
                 trigger = prior == null ? Trigger.OBSERVE : Trigger.FOLLOW_UP;
@@ -80,8 +84,25 @@ record WechatMessage(String thread, String kind, String title, String id, String
                 trigger, field(message,"serverId"), false, reference, others, type==34,WechatArchive.name(message,"senderName"),Map.of());
     }
 
-    private static String quoteText(JsonNode quote) {
+    static String mediaKind(JsonNode row) {
+        return switch(row.path("type").asInt(0)) {
+            case 3 -> "图片";
+            case 34 -> "语音";
+            case 43 -> "视频";
+            case 49 -> row.path("appMessageType").asInt(0)==6 ? "文件" : null;
+            default -> null;
+        };
+    }
+
+    static String quoteText(JsonNode quote) {
         int type = quote.path("type").asInt(0);
+        if ("recalled".equals(field(quote,"state"))) return null;
+        String media=mediaKind(quote);
+        if (media!=null) {
+            String server=field(quote,"serverId");
+            String source=server.matches("[1-9][0-9]{0,19}") ? " serverId="+server : "";
+            return "[引用"+media+source+"]";
+        }
         if (type!=1 && !(type==49 && quote.path("appMessageType").asInt(0)==57)) return null;
         String text = field(quote,"embeddedText");
         if (!"embedded".equals(field(quote,"state")) || !valid(text,16384) || ChannelInbox.linkCode(text.strip())) return null;

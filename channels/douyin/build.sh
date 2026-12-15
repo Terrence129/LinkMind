@@ -24,6 +24,8 @@ cp "$node" bundle/node
 cp "$node_license" bundle/NODE-LICENSE
 cp -R lib package.json LICENSE THIRD_PARTY_NOTICES.md pnpm-lock.yaml bundle/sdk/
 cp "$here"/src/*.mjs bundle/
+# Reuse the exact Playwright runtime pinned by the frontend lockfile.
+cp -R "$here/../../frontend/node_modules/playwright-core" bundle/playwright-core
 cd bundle/sdk
 pnpm install --prod --ignore-scripts --frozen-lockfile
 # Keep correlation evidence before the SDK fills in a missing echo. Wire format is unchanged.

@@ -183,7 +183,7 @@ public class ChannelInbox {
                 boolean privateEntry = owner && "direct".equals(selected.kind()) && selected.threadId().equals(link.threadId());
                 boolean groupOwner=owner && "group".equals(selected.kind());
                 boolean candidate=(privateEntry || groupOwner) && message.share()==null && !message.mentionsOthers()
-                        && (message.quote()==null || message.referenceServerId()!=null);
+                        && (message.quote()==null || ownQuote);
                 var sent=recorded!=null ? recorded : message.occurredAt();
                 var prompts=candidate && sent!=null && mapper.hasPrompt(current.ownerId(),current.id(),message.thread(),message.sender())
                         ? mapper.prompts(current.ownerId(),current.id(),message.thread(),
@@ -272,7 +272,7 @@ public class ChannelInbox {
                         String items = json.writeValueAsString(recent.lines());
                         if (!archive.changedSince(grants.connection(), cursor, items)) background = items;
                     }
-                    String quote = ownerRequest || privateEntry || ownQuote ? message.quote() : null;
+                    String quote = message.quote();
                     if (background != null || quote != null) mapper.saveBackground(id, quote, background);
                 }
                 if (ownerRequest) {
@@ -366,8 +366,11 @@ public class ChannelInbox {
     }
 
     @Transactional
-    public void receipt(UUID id,DeliveryReceipt result) {
-        if (mapper.sendState(id,result.state(),result.sendId(),result.serverId())!=1 || !"ACCEPTED".equals(result.state())) return;
+    public void receipt(UUID id,DeliveryReceipt result) { receipt(id,result,null); }
+
+    @Transactional
+    public void receipt(UUID id,DeliveryReceipt result,String detail) {
+        if (mapper.recordSend(id,result.state(),result.sendId(),result.serverId(),detail)!=1 || !"ACCEPTED".equals(result.state())) return;
         mapper.acceptedSpeech(id).filter(s->s.speaker().length()<=256 && !s.text().isBlank()).ifPresent(s->
             sources.observe(s.owner(),s.feed(),new CollaborationSources.Event(
                     "reply/"+id,s.speaker(),"LinkMind",s.at(),s.text(),null),s.input()));

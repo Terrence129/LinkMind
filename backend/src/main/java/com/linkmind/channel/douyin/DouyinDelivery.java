@@ -21,8 +21,8 @@ import java.util.Map;
 import java.util.UUID;
 
 @Service
-record DouyinDelivery(OwnerContact contact, ChannelMapper mapper, ChannelInbox inbox, NoticeMapper notices,
-                      NoticeService instructions, DouyinProcess child, ObjectMapper json) {
+record DouyinDelivery(DouyinAccounts accounts, OwnerContact contact, ChannelMapper mapper, ChannelInbox inbox, NoticeMapper notices,
+                      NoticeService instructions, DouyinProcess child, ObjectMapper json, com.linkmind.media.MediaMapper media) {
     void run(Connection c) {
         for (var e:mapper.unsettled(c)) {
             if (mapper.checkReply(e.id(),e.sendState())==1) finish(e,submit(c,e.id(),e.destination(),null));
@@ -38,10 +38,18 @@ record DouyinDelivery(OwnerContact contact, ChannelMapper mapper, ChannelInbox i
         }
     }
 
-    private void finish(Inbound e,DeliveryReceipt r) { inbox.receipt(e.id(),r); }
+    private void finish(Inbound e,DeliveryReceipt r) {
+        String detail=r.evidence()==null ? null : json.readTree(r.evidence()).path("detail").asString(null);
+        inbox.receipt(e.id(),r,detail);
+    }
 
     private void reply(Connection c,Inbound e) {
         String text=e.privateTurnId()==null ? e.decisionText() : mapper.privateReply(e.id()).orElse(null);
+        var blocked=child.sendBlock();
+        if (blocked!=null) {
+            accounts.blocked(e.id(),blocked);
+            return;
+        }
         if (text==null || text.isBlank() || !verify(c,e.destination(),source(e))) {
             mapper.stopQueuedReply(e.id(),"CANCELLED");
             return;
@@ -51,7 +59,8 @@ record DouyinDelivery(OwnerContact contact, ChannelMapper mapper, ChannelInbox i
             mapper.stopQueuedReply(e.id(),"CANCELLED");
             return;
         }
-        if (inbox.claimSend(c,e.id())) finish(e,submit(c,e.id(),e.destination(),body));
+        if (inbox.claimSend(c,e.id())) finish(e,submit(c,e.id(),e.destination(),body,
+                media.reply(e.id()).orElse(null),()->inbox.currentReply(c,e.id(),false),source(e)));
     }
 
     private static Map<String,String> source(Inbound e) {
@@ -72,7 +81,8 @@ record DouyinDelivery(OwnerContact contact, ChannelMapper mapper, ChannelInbox i
             var verification=verification(c,n.threadId(),null);
             if (!verification.path("ok").asBoolean(false)) {
                 if (verification.path("restricted").asBoolean(false))
-                    notices.invalid(n.id(),n.version(),"平台先前拒绝发送，本次连接已暂停自动发信");
+                    notices.invalid(n.id(),n.version(),verification.path("web").asBoolean(false)
+                            ? "发信暂不可用，请检查抖音设置" : "平台先前拒绝发送，本次连接已暂停自动发信（10509）");
                 else notices.cancel(n.id(),n.version());
                 return;
             }
@@ -80,7 +90,8 @@ record DouyinDelivery(OwnerContact contact, ChannelMapper mapper, ChannelInbox i
             var payload=json.writeValueAsString(Map.of("thread",n.threadId(),"text",text));
             if (!instructions.claim(c,n,payload)) return;
         }
-        var r=submit(c,n.id(),n.threadId(),text);
+        var r=text==null ? lookup(c,n.id(),n.threadId(),n.createdAt().toInstant().toEpochMilli())
+                : submit(c,n.id(),n.threadId(),text,null,()->mapper.automatic(c.id(),n.id()) && notices.current(n.id(),n.version()+1),null);
         notices.receipt(n.id(),r);
     }
 
@@ -103,7 +114,7 @@ record DouyinDelivery(OwnerContact contact, ChannelMapper mapper, ChannelInbox i
             text=ChannelText.PLAIN_TEXT.render(n.text(),16000);
             if (!inbox.claimWorkNotice(c,n.id())) return;
         }
-        var r=submit(c,n.id(),n.threadId(),text);
+        var r=submit(c,n.id(),n.threadId(),text,null,()->inbox.currentReply(c,n.id(),true),null);
         mapper.workNoticeState(n.id(),r.state(),r.sendId(),r.serverId());
     }
 
@@ -111,7 +122,7 @@ record DouyinDelivery(OwnerContact contact, ChannelMapper mapper, ChannelInbox i
         return verify(c,event.threadId(),source(event));
     }
 
-    private boolean verify(Connection c,String thread,Map<String,String> source) {
+    boolean verify(Connection c,String thread,Map<String,String> source) {
         return verification(c,thread,source).path("ok").asBoolean(false);
     }
 
@@ -126,18 +137,40 @@ record DouyinDelivery(OwnerContact contact, ChannelMapper mapper, ChannelInbox i
         return child.call(request);
     }
 
+    private DeliveryReceipt lookup(Connection c,UUID operation,String thread,long since) {
+        if (!child.authorised(c.ownerId())) return DeliveryReceipt.UNKNOWN;
+        try {
+            var response=child.call(Map.of("op","receipt","account",c.accountId(),"identity",c.ownUsername(),
+                    "operation",operation.toString(),"thread",thread,"since",since));
+            return result(response,operation,c.accountId(),thread);
+        } catch (RuntimeException interrupted) { return DeliveryReceipt.UNKNOWN; }
+    }
+
     // A null body can only look up the original operation, never submit it again.
-    private DeliveryReceipt submit(Connection c,UUID operation,String thread,String text) {
+    DeliveryReceipt submit(Connection c,UUID operation,String thread,String text) {
+        return submit(c,operation,thread,text,null,()->false,null);
+    }
+
+    DeliveryReceipt submit(Connection c,UUID operation,String thread,String text,com.linkmind.media.MediaMapper.Artifact file,
+                           java.util.function.BooleanSupplier current, Map<String,String> source) {
+        if (text==null) return lookup(c,operation,thread,0);
         if (!child.authorised(c.ownerId())) return DeliveryReceipt.UNKNOWN;
         var request=new HashMap<String,Object>();
-        request.put("op",text==null?"receipt":"send");
+        request.put("op","send");
         request.put("operation",operation.toString());
         request.put("account",c.accountId());
         request.put("identity",c.ownUsername());
         request.put("thread",thread);
         request.put("revision",c.version());
-        if (text!=null) request.put("text",text);
-        try { return result(child.call(request),operation,c.accountId(),thread); }
+        if (file!=null) request.put("artifact",file);
+        else request.put("text",text);
+        if (source!=null) request.put("source",source);
+        request.put("background",Boolean.TRUE.equals(accounts.background(c.id())));
+        try {
+            return result(child.call(request,()->child.authorised(c.ownerId()) &&
+                    mapper.application(c.ownerId(),"douyin").filter(a->a.enabled() && a.id().equals(c.id())
+                            && a.version()==c.version()).isPresent() && current.getAsBoolean()),operation,c.accountId(),thread);
+        }
         catch (RuntimeException interrupted) { return DeliveryReceipt.UNKNOWN; }
     }
 
@@ -155,10 +188,32 @@ record DouyinDelivery(OwnerContact contact, ChannelMapper mapper, ChannelInbox i
             if (code.isIntegralNumber() && code.canConvertToInt()) codes.put(key,code.intValue());
         }
         if ("FAILED".equals(state)) {
-            if (response.path("restricted").asBoolean(false)) codes.put("detail","平台拒绝发送，本次连接已暂停自动发信");
+            if (response.path("webBlocked").asBoolean(false)) codes.put("detail",switch(response.path("webIssue").asString("")) {
+                case "PREPARE" -> "准备发送时中断，未提交，请检查草稿";
+                case "COMPOSE" -> "输入后内容、焦点或会话发生变化，未提交，请检查草稿";
+                case "DRAFT" -> "会话有草稿、引用或附件，请先处理";
+                case "TARGET" -> "未找到可核实的目标会话，未提交";
+                case "NOT_LISTED" -> "在已加载的抖音列表中未找到目标会话，未提交";
+                case "AMBIGUOUS" -> "多个抖音列表项匹配目标会话，未提交";
+                case "CLICK" -> "抖音列表项被遮挡或已变化，未能打开，未提交";
+                case "NO_CHAT", "ROWS", "INBOX_FIELDS", "INBOX_IDENTITY" -> "已定位抖音列表项，未识别到可核实的聊天面板，未提交";
+                case "WRONG_CHAT" -> "抖音当前会话编号与目标不符，未提交";
+                case "SWITCH" -> "打开会话后未能核实目标编号，未提交";
+                case "IDENTITY", "ACCOUNT", "CONFLICT" -> "无法核实当前抖音发信账号，未提交";
+                case "FIELDS", "MULTIPLE" -> "抖音会话信息缺失或冲突，未提交";
+                case "EDITOR" -> "未找到可用的输入框，未提交";
+                case "AUTH" -> "授权、接管状态或原消息已变化，未提交";
+                case "MEDIA" -> "后台发送仅支持文字";
+                default -> "未能核实发信账号或目标，未提交，请检查抖音设置";
+            });
+            else if (response.path("restricted").asBoolean(false)) codes.put("detail","平台拒绝发送，本次连接已暂停自动发信");
             else if (response.path("contentRejected").asBoolean(false)) codes.put("detail","消息未通过平台内容检查");
         } else if (response.path("pendingReview").asBoolean(false)) {
             codes.put("detail","消息可能仍在审核中");
+        }
+        if ("UNKNOWN".equals(state) && response.path("matchingOutgoing").asBoolean(false)) {
+            codes.put("matchingOutgoing",true);
+            codes.put("detail","已查到本账号在该会话发出的同文消息，缺少原操作编号关联，不会重发");
         }
         String evidence=codes.isEmpty() ? null : codes.toString();
         if ("FAILED".equals(state)) return new DeliveryReceipt("FAILED",send,null,evidence);

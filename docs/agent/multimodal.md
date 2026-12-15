@@ -4,7 +4,7 @@
 
 助手把两张图分别标成 A、B，指出报价单第 3 页的小字和语音中改日期的位置。你点开就能核对。隔天你追问“第二张右下角是不是还要加服务费？”，它能放大原图复核，改算差价，并保留前后两版表格。原图已撤回时，它会告诉你哪项无法复核。
 
-**2026-12-14 · 实现与验收记录。** 上面是目标场景。本文扩展 [Dots 候选 C13–C18](dots.md#怎样读材料并交付能用的文件)，沿用[产品决策](../product-decisions.md)和[语音设计](../voice/README.md)。竞品依据公开资料和源码，未登录实测。LinkMind 的实际覆盖见[当前实现](#当前实现)，后文设计目标仍有未完成项。
+**2026-12-15 · 实现与验收记录。** 上面是目标场景。本文扩展 [Dots 候选 C13–C18](dots.md#怎样读材料并交付能用的文件)，沿用[产品决策](../product-decisions.md)和[语音设计](../voice/README.md)。竞品依据公开资料和源码，未登录实测。LinkMind 的实际覆盖见[当前实现](#当前实现)，后文设计目标仍有未完成项。
 
 [已确认范围](#已确认范围) · [主流做法](#主流做法) · [模型分工](#模型分工) · [当前实现](#当前实现) · [发送与追问](#发送与追问) · [读取与核对](#读取与核对) · [权限和恢复](#权限和恢复) · [验收](#验收) · [待确认](#待确认)
 
@@ -99,13 +99,13 @@
 | [读取工具](../../backend/src/main/java/com/linkmind/media/MediaTools.java) | read_material 支持图片、PDF、Word、Excel、PPT、TXT、Markdown、CSV、录音和录屏。PDF 按页返回文字与页图，Office 提取正文、单元格或幻灯片文字 | offset 从 0 起。音视频从指定秒开始，最多 30 秒音频，按 0、5、10 秒取可用帧。Web 音轨转写沿用已有语音开关。未进行整段逐帧分析 |
 | [执行与制作](../../backend/media/process.py) | run_python 可使用指定附件的字节、计算数据、裁图并把 PIL 图片交给模型检查。create_document 可制作并重新打开 DOCX、XLSX、PPTX，支持 Word、PPT 图片封面，Excel 数值和 SUM 区间 | 代码输出仅用于当轮分析。暂未接入 Office 页面渲染、复杂公式重算和版式自动检查 |
 | [生图与编辑](../../backend/src/main/java/com/linkmind/media/ImageCreation.java) | 配置后可生成 PNG，或将指定图片的标准化预览作为编辑来源，保存为新文件 | 默认关闭。未实测云端生图，未接入选区编辑。生成费用另计 |
-| [Channel](../../backend/src/main/java/com/linkmind/channel/wechat/WechatArchive.java) | 微信收到图片、文件或视频时保留消息来源。read_channel 的 MEDIA 在历史与媒体读取授权内按需读取，检查账号、线程、消息、资产及摘要。已有原生微信语音仍走独立转写 | 一次读取首个支持的可用资产，渠道视频仅取画面。外部联系人无私人 Python、文件制作或生图权限。抖音未接原件 |
-| [个人头像](../channel/README.md#个人头像) | 微信和抖音共用 read_channel 的 AVATAR。好友按私聊定位，群成员按群和成员 ID 定位 | 本人可按登录账号可见范围查询本人、助手和他人头像及微信朋友圈图文。群里仅已授权的本人指令可查 |
-| [渠道交付](../../backend/src/main/java/com/linkmind/conversation/notice/NoticeTools.java) | 本人从 Web 私人助手或已配对的本人入口提出需求，生成成果保存在私人助手。可通过 propose_channel_action 提议将生成文件或图片发到受支持的微信目标。审批后才上传，发送沿用原通知回执 | 不自动转发，平台受理不能证明对端实收。后台事项可按已有订阅读渠道材料，尚未贯通跨事项文件版本与完整持续交付 |
+| [Channel](../../backend/src/main/java/com/linkmind/channel/wechat/WechatArchive.java) | 所有参与者都可对已授权的会话附件提问。微信引用图片时保留随消息附带的图片线索，近期记录用同会话原消息标识匹配。抖音引用保留原消息 ID。read_channel 的 MEDIA 在历史与媒体读取授权内按需读取，检查账号、线程、消息、资产及摘要。已有原生微信语音仍走独立转写 | 一次读取首个支持的可用资产，渠道视频仅取画面。所有参与者可以使用隔离计算、文档和图片创作。抖音已授权群的缓存图片按需读取，限受支持的图片域名及格式。抖音文件、语音、视频原件尚未接通 |
+| [个人头像](../channel/README.md#个人头像) | 微信和抖音共用 read_channel 的 AVATAR。好友按私聊定位，群成员按群和成员 ID 定位 | 参与者可询问当前渠道助手的头像，无需历史授权。本人和其他联系人头像、微信朋友圈图文仍只接受已授权的本人请求 |
+| 渠道交付 | 微信、抖音本人和普通接待共用创作工具。本轮成功生成的一份图片或文档替代文字回复，走原会话发送队列，派发前复核来源与权限 | 群里交付全群可见。另发到其他会话仍走原有提案与审批。平台受理不证明对端实收 |
 
 ### 运行与验证
 
-在仓库根目录构建本机镜像，随后启动或重启后端。后端启动时需要能找到 Docker 命令和本机引擎。缺失时不向模型开放本地执行工具。生图和改图共用 [OpenAI Images API](https://developers.openai.com/api/docs/guides/image-generation)。设置 `LINKMIND_IMAGE_MODEL` 后默认复用 `OPENAI_API_KEY`，非空的 `LINKMIND_IMAGE_KEY` 优先。模型名或有效配置的密钥缺失时不提供工具。
+本地开发启动时自动检查媒体镜像，缺失且存在构建目录时后台构建，运行中按需复查。也可在仓库根目录手工构建。后端启动时需要能找到 Docker 命令和本机引擎。缺失时本地计算与文档工具不可用，云端生图仍可交付原图。图片生成和编辑共用 quality，支持 auto、low、medium、high，GPT Image 2.5 和 2.6 系列还可选 xhigh、max。生图和改图共用 [OpenAI Images API](https://developers.openai.com/api/docs/guides/image-generation)。设置 `LINKMIND_IMAGE_MODEL` 后默认复用 `OPENAI_API_KEY`，非空的 `LINKMIND_IMAGE_KEY` 优先。模型名或有效配置的密钥缺失时不提供工具。
 
 ```sh
 docker build -t linkmind-media:1 backend/media

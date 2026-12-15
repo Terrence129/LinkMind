@@ -244,7 +244,7 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
                             </div>}
                             <div className="channel-feed" hidden={configuring && !!configurable}>
                                 <Suspense fallback={<p role="status">正在打开会话…</p>}>
-                                    <ChannelMessages wechat={wechat} remoteHistory={douyin && selected.kind === 'group'} key={selected.id + (entry ?? '')} thread={selected} entry={entry}
+                                    <ChannelMessages wechat={wechat} remoteHistory={douyin} key={selected.id + (entry ?? '')} thread={selected} entry={entry}
                                         active={!settings && !configuring} account={account} destinations={data.threads} refreshInbox={refresh} updatePreview={updatePreview}/>
                                 </Suspense>
                             </div>

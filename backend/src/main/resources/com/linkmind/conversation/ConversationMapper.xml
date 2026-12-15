@@ -506,7 +506,10 @@
                     SELECT x.*,row_number() OVER (ORDER BY issue DESC,step DESC,batch_index DESC) AS priority
                     FROM (
                         SELECT tc.step,tc.batch_index,tc.tool,tc.state,tc.reason,
-                               op.state AS connector,n.state AS outbound,w.state AS work,w.id AS work_id,
+                               op.state AS connector,
+                               CASE WHEN n.state='REVIEW' AND n.composition->>'auto'='true'
+                                    THEN 'PENDING_DELIVERY' ELSE n.state END AS outbound,
+                               w.state AS work,w.id AS work_id,
                                tc.state IN ('FAILED','UNKNOWN','DISPATCHED')
                                OR coalesce(op.state IN ('FAILED','UNKNOWN','DISPATCHED','RETRYING'),false)
                                OR coalesce(n.state IN ('FAILED','UNKNOWN','DISPATCHED'),false) AS issue

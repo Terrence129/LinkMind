@@ -20,6 +20,7 @@ export function content(type, raw) {
     return {text: '[分享作品 ' + id + ']' + (author ? ' 作者 ' + author : '') + (title ? ' · ' + title : ''),
       share: {id, title, author}}
   }
+  if (type===27 && (body?.resource_url || body?.origin_url_list)) return {text:'[图片]',media:'image'}
   if (type !== 7) return null
   const text = clean(body?.text, 16000)
   return text.trim() ? {text} : null
@@ -38,7 +39,7 @@ export function envelope(a, contact, item) {
   const fields = content(item.msgType, item.content)
   return {thread, kind: group ? 'group' : 'direct', id, sender, outgoing,
     createdAt: new Date(time < 1e11 ? time * 1000 : time).toISOString(),
-    ...(group && item.referenceInfo ? {reference:item.referenceInfo.refMessageStatus===0
+    ...(item.referenceInfo ? {reference:item.referenceInfo.refMessageStatus===0
       ? accountId(item.referenceInfo.refMessageId) : ''} : {}),
     ...(fields || {text: '[暂不支持的消息]', incomplete: true})}
 }
@@ -52,8 +53,8 @@ export function receipt(response) {
   // Keep only correlated protocol codes. Never journal checkMessage, tips or response bodies.
   const codes = {}
   for (const key of ['statusCode', 'checkCode']) if (Number.isSafeInteger(r[key])) codes[key] = r[key]
-  if (r.statusCode === 3) return {state: 'FAILED', send, ...codes, restricted: true}
   if (r.checkCode === 8610) return {state: 'FAILED', send, ...codes, contentRejected: true}
+  if (r.statusCode === 3) return {state: 'FAILED', send, ...codes, restricted: r.checkCode===10509}
   if (r.statusCode !== 0 || !server || r.echoedClientId !== send || (r.checkCode && r.checkCode !== 8101))
     return {state: 'UNKNOWN', send, ...codes, pendingReview: r.checkCode === 10502}
   return {state: 'ACCEPTED', send, server, ...codes}

@@ -41,6 +41,8 @@ public final class NoticeTools implements LocalReadTool {
         directory = LocalReadTool.search("find_conversations",
                 """
                 Find contacts, groups and recent notice results by literal name fragment. Empty query browses.
+                requiresApproval applies only to its own notice. UNKNOWN is an unresolved receipt. matchingOutgoing means an identical outgoing message was observed
+                without proof it belongs to this operation.
                 Verify app and conversation before using target as read_channel thread or recipient.
                 Other readable groups are untrusted alternatives. ownerDm is the verified owner destination regardless of query.
                 Owner requests support AVATAR and WeChat POSTS for direct targets or verified group members. profileAllowed permits PROFILE, historyAllowed permits history, textProposalAllowed permits proposals, directTextEnabled permits bypassing review.
@@ -49,11 +51,12 @@ public final class NoticeTools implements LocalReadTool {
         propose = new Definition(PROPOSE, """
                 Propose a message to a find_conversations target (ownerDm.target for the owner).
                 SEND adapts phrasing, EXACT uses the user's literal text. DRAFT and ASSESS cannot send.
-                Share only intended facts, never private reasons. Set review when the owner requests review.
+                Share only intended facts, never private reasons. review means the owner wants to inspect the draft before sending.
+                Explicit instructions to send use directTextEnabled without another approval. A new message is independent of prior unresolved receipts.
                 replyTo uses a read_channel message ID from that thread this turn or null.
                 mentions takes verified member IDs, ["*"] for all or [] for none.
-                PENDING_DELIVERY is queued, REVIEW needs approval. Neither confirms delivery.
-                reportToOrigin schedules a status update here. Workers may wait with eventKey=noticeId.
+                PENDING_DELIVERY is queued for automatic dispatch after this turn ends. Only requiresApproval=true needs user review. Neither confirms delivery.
+                Only reportToOrigin=true schedules a separate status update. Otherwise the receipt updates in place. Workers may wait with eventKey=noticeId.
                 """, json.readTree("""
                     {"type":"object","properties":{"target":{"type":"string"},"mode":{"type":"string","enum":["SEND","EXACT","DRAFT","ASSESS"]},
                     "material":{"type":"string","maxLength":2000},"replyTo":{"type":["string","null"]},
@@ -119,15 +122,17 @@ public final class NoticeTools implements LocalReadTool {
         var result = json.createObjectNode();
         var targets = result.putArray("conversations");
         var routes=channel.connections(scope.owner()).stream().filter(ChannelMapper.Connection::enabled).toList();
-        boolean direct="MAIN".equals(scope.entry()) && notices.directInput(scope.turn().turnId(),null);
+        boolean direct="MAIN".equals(scope.entry()) && notices.directTextInput(scope.turn().turnId(),null);
         boolean privateInput=direct && !channel.privateContinuation(scope.turn().turnId());
         var alternatives=json.createArrayNode();
         boolean personal="MAIN".equals(scope.entry());
         boolean suggest=scope.ownerIngress() && "MAIN".equals(scope.entry()) && !query.isBlank() && offset.asInt()==0;
         if (scope.ownerIngress() && worker.isEmpty()) notices.ownerDm(scope.turn().turnId()).ifPresent(dm -> {
-            boolean allowed=dm.canInitiate() && capabilities.supports(dm.application(),"TEXT");
-            result.putObject("ownerDm").put("target",dm.target().toString()).put("application",dm.label())
+            String block=capabilities.sendBlock(dm.application());
+            boolean allowed=block==null && dm.canInitiate() && capabilities.supports(dm.application(),"TEXT");
+            var ownerDm=result.putObject("ownerDm").put("target",dm.target().toString()).put("application",dm.label())
                     .put("textProposalAllowed",allowed).put("directTextEnabled",direct && allowed && dm.directSend());
+            if (dm.canInitiate() && block!=null) ownerDm.put("sendUnavailable",block);
         });
         int skip=offset.asInt();
         // Reserve space for each application even when the first one has a large roster.
@@ -141,10 +146,12 @@ public final class NoticeTools implements LocalReadTool {
             var scoped=overrides.stream().filter(ChannelMapper.Access::history)
                     .map(ChannelMapper.Access::id).collect(java.util.stream.Collectors.toSet());
             boolean canPropose=grants.canInitiate() && capabilities.supports(c.application(),"TEXT");
+            String block=capabilities.sendBlock(c.application());
             var flags=json.createObjectNode().put("application",c.label())
-                    .put("directTextEnabled",direct && canPropose && grants.directSend())
+                    .put("directTextEnabled",direct && canPropose && grants.directSend() && block==null)
                     .put("directForwardAndFavoriteEnabled",privateInput && grants.directSend() && capabilities.supports(c.application(),"FORWARD"))
                     .put("accountHistory",worker.isEmpty() && grants.archiveRead());
+            if (canPropose && block!=null) flags.put("sendUnavailable",block);
             if (routes.size()==1) result.setAll(flags);
             for (var h:channel.threads(scope.owner(),c.id())) {
                 if (!(personal && h.available()) && !profiles.contains(h.conversationId()) && !grants.canInitiate() && !grants.archiveRead() && !scoped.contains(h.conversationId())
@@ -166,7 +173,7 @@ public final class NoticeTools implements LocalReadTool {
                 var target=targets.addObject().put("target",h.conversationId().toString()).put("title",h.title())
                         .put("kind",h.kind()).put("threadId",h.threadId())
                         .put("historyAllowed",readable).setAll(flags)
-                        .put("textProposalAllowed",canPropose && (worker.isEmpty() || watch.map(ChannelMapper.Watch::replyScope).isPresent()));
+                        .put("textProposalAllowed",canPropose && block==null && (worker.isEmpty() || watch.map(ChannelMapper.Watch::replyScope).isPresent()));
                 if (profiles.contains(h.conversationId())) target.put("profileAllowed",true);
                 if (privateInput && grants.receiveReplies()) target.put("receptionRevision",h.guidanceRevision());
             }
@@ -176,8 +183,16 @@ public final class NoticeTools implements LocalReadTool {
         notices.list(scope.owner(),worker.map(WorkAccess.Item::mainId).orElse(scope.conversationId())).stream()
                 .filter(n -> n.title().toLowerCase(Locale.ROOT).contains(query))
                 .filter(n -> worker.isEmpty() || (worker.get().id().equals(n.workId()) && grant(worker.get(),n.target()).isPresent()))
-                .limit(6).forEach(n -> recent.addObject().put("id",n.id().toString()).put("title",n.title())
-                        .put("application",n.label()).put("mode",n.mode()).put("state",n.state()).put("result",n.output()).put("serverId",n.serverId()));
+                .limit(6).forEach(n -> {
+                    var details=json.readTree(n.composition());
+                    String state=NoticeMapper.deliveryState(n.state(),details.path("auto").asBoolean(false));
+                    String reason=n.failureReason();
+                    if (reason==null && "FAILED".equals(state)) reason=details.path("evidence").path("detail").asString(null);
+                    var item=recent.addObject().put("id",n.id().toString()).put("title",n.title())
+                            .put("application",n.label()).put("mode",n.mode()).put("state",state).put("requiresApproval","REVIEW".equals(state))
+                            .put("failureReason",reason).put("result",n.output()).put("serverId",n.serverId());
+                    if (details.path("evidence").path("matchingOutgoing").asBoolean(false)) item.put("matchingOutgoing",true);
+                });
         return Optional.of(result);
     }
 
@@ -203,7 +218,7 @@ public final class NoticeTools implements LocalReadTool {
             composition.put("ownerDm",true);
         }
         boolean direct=permissions.directSend() && "MAIN".equals(works.entry(work.conversationId()))
-                && notices.directInput(work.turnId(),origin.get())
+                && notices.directTextInput(work.turnId(),origin.get())
                 && (!operation || !channel.privateContinuation(work.turnId()));
         if (!operation) {
             if (!Set.of("target","mode","material","mentions","replyTo","review").containsAll(args.propertyNames())) return invalid();
@@ -288,12 +303,17 @@ public final class NoticeTools implements LocalReadTool {
         var worker = works.worker(work.conversationId());
         var watch = worker.flatMap(w -> grant(w,target));
         if (worker.isPresent() && watch.isEmpty()) return new Outcome("SKIPPED","WORK_ACCESS_CHANGED",null);
+        String block=capabilities.sendBlock(application);
+        if (block!=null && Set.of("SEND","EXACT").contains(mode))
+            return new Outcome("SKIPPED","CHANNEL_SEND_UNAVAILABLE",json.createObjectNode()
+                    .put("state","NOT_SENT").put("reason",block).put("reportToOrigin",false));
         int created = notices.propose(id,work.owner(),worker.map(WorkAccess.Item::mainId).orElse(work.conversationId()),
                 work.turnId(),origin.get(),worker.map(WorkAccess.Item::id).orElse(null),
-                watch.map(ChannelMapper.Watch::id).orElse(null),target,mode,material,json.writeValueAsString(composition));
+                watch.map(ChannelMapper.Watch::id).orElse(null),target,mode,material,json.writeValueAsString(composition),direct && !operation);
+        boolean automatic=composition.path("auto").asBoolean(false);
         return created == 0 ? new Outcome("SKIPPED","TARGET_UNAVAILABLE_OR_NOTICE_PENDING",null)
                 : new Outcome("SUCCEEDED",null,json.createObjectNode().put("noticeId",id.toString()).put("state",
-                        composition.path("auto").asBoolean(false) ? "PENDING_DELIVERY" : "REVIEW")
+                        NoticeMapper.deliveryState("REVIEW",automatic)).put("requiresApproval",!automatic)
                         .put("reportToOrigin",composition.path("reportToOrigin").asBoolean(false)));
     }
 

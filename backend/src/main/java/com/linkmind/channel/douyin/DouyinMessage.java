@@ -33,19 +33,20 @@ record DouyinMessage(String thread, String kind, String title, String id, String
                 share==null && event.path("mentioned").asBoolean(false) ? ChannelMapper.Trigger.MENTION : ChannelMapper.Trigger.OBSERVE;
         String reference=null,quote=null;
         boolean others=event.path("mentionsOthers").asBoolean(false);
-        if ("group".equals(kind) && share==null) {
-            if (event.has("reference")) {
-                String server=event.path("reference").asString("");
-                if (server.matches("[1-9][0-9]{0,39}"))
-                    quote=mapper.groupSpeech(connection.ownerId(),connection.id(),thread,server).orElse(null);
-                if (quote!=null) {
+        boolean group="group".equals(kind) && share==null;
+        if (event.has("reference")) {
+            String server=event.path("reference").asString("");
+            if (server.matches("[1-9][0-9]{0,39}")) {
+                if (group) quote=mapper.groupSpeech(connection.ownerId(),connection.id(),thread,server).orElse(null);
+                if (quote==null) quote="[引用消息 ID "+server+"]";
+                else {
                     reference=server;
                     if (trigger!=ChannelMapper.Trigger.MENTION) trigger=ChannelMapper.Trigger.QUOTE;
                 }
-            } else if (!others && trigger==ChannelMapper.Trigger.OBSERVE) {
-                reference=mapper.continuation(connection.ownerId(),connection.id(),thread,null).orElse(null);
-                if (reference!=null) trigger=ChannelMapper.Trigger.FOLLOW_UP;
             }
+        } else if (group && !others && trigger==ChannelMapper.Trigger.OBSERVE) {
+            reference=mapper.continuation(connection.ownerId(),connection.id(),thread,null).orElse(null);
+            if (reference!=null) trigger=ChannelMapper.Trigger.FOLLOW_UP;
         }
         return new DouyinMessage(thread,kind,title,id,sender,text,OffsetDateTime.parse(event.path("createdAt").asString()),trigger,share,
                 event.path("displayName").asString(""),reference,quote,others);

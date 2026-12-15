@@ -82,7 +82,7 @@ export function ChannelMessages({wechat, remoteHistory, thread, entry, active, a
     const params = new URLSearchParams();
     if (remoteHistory) params.set('history','true');
     if (entry) params.set('entry',entry);
-    // Only opening, refreshing or paging a group requests platform history. Poll the local feed for arrivals.
+    // Only opening, refreshing or paging a conversation requests platform history. Poll the local feed for arrivals.
     const {data, error, refresh} = usePolling<Page>(path + (params.size ? '?' + params : ''),
         active && (!remoteHistory || visible), remoteHistory ? 0 : 5000);
     const live = usePolling<Page>(path, active && remoteHistory && !!data && !error, 5000);
@@ -91,7 +91,7 @@ export function ChannelMessages({wechat, remoteHistory, thread, entry, active, a
     const wasTyping = useRef(false);
     // Older servers lack both manual receipts and the handoff endpoint.
     const supportsHandoff = Array.isArray(data?.manual);
-    const handoff=useHandoff(thread.id,active && wechat && supportsHandoff);
+    const handoff=useHandoff(thread.id,active && supportsHandoff,wechat);
     const {toolbar, panel, composing} = useChannelActions(thread, account.name, destinations, () => { refresh(); refreshInbox(); },handoff);
     const [find,setFind]=useState('');
     const [hit,setHit]=useState(0);
@@ -214,7 +214,7 @@ export function ChannelMessages({wechat, remoteHistory, thread, entry, active, a
     const matches=find.trim()?rows.filter(m=>m.text.toLowerCase().includes(find.trim().toLowerCase())).reverse():[];
     return <div className="channel-history">
         {remoteHistory && <div className="channel-hint" role="status">
-            {data.source === 'platform' ? '已读取群聊历史，仅显示可解析的消息。'
+            {data.source === 'platform' ? (thread.kind==='direct'?'已读取私信历史，仅显示可解析的消息。':'已读取群聊历史，仅显示可解析的消息。')
                 : data.source === 'fallback' ? '历史暂不可用，仅显示本机缓存。' : '当前仅显示本机缓存。'}
             <button type="button" className="channel-action" onClick={refresh}>刷新消息</button>
         </div>}
@@ -261,7 +261,7 @@ export function ChannelMessages({wechat, remoteHistory, thread, entry, active, a
         </div>
         {panel(messages)}
         {wechat && !supportsHandoff && <p className="channel-hint" role="status">接管和手动发送需要新版后端。</p>}
-        {wechat && supportsHandoff && <div hidden={composing}><WechatComposer account={account.name} thread={thread} handoff={handoff}
+        {supportsHandoff && <div hidden={composing}><WechatComposer account={account.name} thread={thread} handoff={handoff}
             refresh={()=>{refresh();refreshInbox();}}/></div>}
     </div>;
 }

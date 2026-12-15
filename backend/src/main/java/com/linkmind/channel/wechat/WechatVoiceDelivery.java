@@ -91,6 +91,29 @@ record WechatVoiceDelivery(VoiceService voices, WechatClient client, ChannelMapp
                 p.choice().voice(),p.mode().name(),Session.digest(text),source,hash,text,"READY",null,null);
     }
 
+    boolean startArtifact(Connection c,Reply r,WechatDispatch.Request text,com.linkmind.media.MediaMapper.Artifact file,
+                          BooleanSupplier sourceCurrent) {
+        try {
+            boolean image="png".equals(file.kind());
+            var upload=client.upload(c.accountId(),file.name(),image?"image/png":"application/octet-stream",file.payload());
+            String source=upload.path("id").asString("");
+            if (source.isBlank() || !sourceCurrent.getAsBoolean()) { stopQueued(r,"FAILED"); return true; }
+            var prepared=new ArrayList<Part>();
+            String body=text.body().toString();
+            if (!text.body().path("text").asString("").isBlank())
+                prepared.add(new Part(r.id(),0,c.id(),r.thread(),"-","ARTIFACT",Session.digest(body),null,null,body,"READY",null,null));
+            String kind=image?"image":"file";
+            prepared.add(new Part(r.id(),prepared.size(),c.id(),r.thread(),"-","ARTIFACT",Session.digest(kind),source,kind,kind,"READY",null,null));
+            boolean claimed=Boolean.TRUE.equals(tx.execute(status->{
+                if (!inbox.currentReply(c,r.id(),false) || !inbox.claimSend(c,r.id())) return false;
+                prepared.forEach(parts::add);
+                return true;
+            }));
+            if (claimed) resume(c,r,sourceCurrent);
+        } catch (WechatClient.Unavailable failure) { stopQueued(r,"FAILED"); }
+        return true;
+    }
+
     private void render(Connection c,Reply r,Plan plan,String text,List<Segment> target) {
         if (!allowed(c,r,plan) || target.size()>=16) throw new IllegalArgumentException();
         var wave=voices.render(c.ownerId(),plan,text);
@@ -110,6 +133,15 @@ record WechatVoiceDelivery(VoiceService voices, WechatClient client, ChannelMapp
             if ("ACCEPTED".equals(part.state())) continue;
             boolean submit="READY".equals(part.state());
             if (submit) {
+                if ("ARTIFACT".equals(part.mode())) {
+                    if (!sourceCurrent.getAsBoolean() || !inbox.currentReply(c,r.id(),false)) {
+                        if (parts.cancel(r.id(),part.part())!=1) return true;
+                        parts.stop(r.id());
+                        finish(r,part.part()==0 ? "CANCELLED":"UNKNOWN",null,null);
+                        return true;
+                    }
+                    if (!Boolean.TRUE.equals(tx.execute(status->inbox.currentReply(c,r.id(),false) && parts.claim(r.id(),part.part())==1))) return true;
+                } else {
                 var p=plan(c,r);
                 if (!p.spoken() || !p.choice().voice().equals(part.voice()) || !p.mode().name().equals(part.mode())
                         || !sourceCurrent.getAsBoolean() || !allowed(c,r,p)) {
@@ -120,6 +152,7 @@ record WechatVoiceDelivery(VoiceService voices, WechatClient client, ChannelMapp
                 }
                 if (!Boolean.TRUE.equals(tx.execute(status->allowed(c,r,p) && parts.claim(r.id(),part.part())==1)))
                     return true;
+                }
             } else if (!Set.of("DISPATCHED","UNKNOWN").contains(part.state())) {
                 finish(r,part.part()==0 ? part.state() : "UNKNOWN",list.size()==1 ? part.job() : null,null);
                 return true;
@@ -142,13 +175,16 @@ record WechatVoiceDelivery(VoiceService voices, WechatClient client, ChannelMapp
     private DeliveryReceipt exchange(String account,Part part,boolean submit) {
         String key=UUID.nameUUIDFromBytes((part.operation()+"/"+part.part()).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
         try {
-            var body=json.createObjectNode().put("threadId",part.thread());
-            if (part.source()==null) body.put("text",part.body());
-            else body.put("kind","voice").put("sourceId",part.source());
+            var body="ARTIFACT".equals(part.mode()) && part.source()==null
+                    ? (tools.jackson.databind.node.ObjectNode) json.readTree(part.body())
+                    : json.createObjectNode().put("threadId",part.thread());
+            if ("ARTIFACT".equals(part.mode()) && part.source()!=null) body.put("kind",part.digest()).put("sourceId",part.source());
+            else if (!"ARTIFACT".equals(part.mode()) && part.source()==null) body.put("text",part.body());
+            else if (!"ARTIFACT".equals(part.mode())) body.put("kind","voice").put("sourceId",part.source());
             var response=submit ? client.submit(account,new WechatDispatch.Request("/sends",body),key)
-                    : client.read(account,part.job()!=null && part.source()!=null ? "/media-jobs/"+segment(part.job())
+                    : client.read(account,part.job()!=null && part.source()!=null && !"ARTIFACT".equals(part.mode()) ? "/media-jobs/"+segment(part.job())
                     : "/sends/by-idempotency-key?key="+key);
-            if (part.source()!=null) return WechatVoiceReceipt.check(client,json,account,part.thread(),part.source(),
+            if (part.source()!=null && !"ARTIFACT".equals(part.mode())) return WechatVoiceReceipt.check(client,json,account,part.thread(),part.source(),
                     part.job(),response,part.evidence()==null ? null : json.readTree(part.evidence()));
             return WechatChannel.receiptFor(account,part.thread(),part.job(),response);
         } catch (WechatClient.Unavailable uncertain) {

@@ -12,24 +12,54 @@ import java.io.IOException;
 public final class MediaWorker {
     private final ObjectMapper json;
     private final Semaphore slots=new Semaphore(3);
-    private final boolean available;
+    private volatile boolean ready;
+    private volatile long checkAfter;
+    private boolean building;
 
     public MediaWorker(ObjectMapper json) {
         this.json=json;
-        boolean ready=false;
+        available();
+    }
+
+    // Throttle probes and rebuild asynchronously when local worker sources are available.
+    public synchronized boolean available() {
+        if (!building && System.currentTimeMillis()>=checkAfter) {
+            ready=docker(3,"image","inspect","linkmind-media:1");
+            checkAfter=System.currentTimeMillis()+30_000;
+            var dir=java.nio.file.Path.of("backend/media");
+            if (!java.nio.file.Files.isRegularFile(dir.resolve("process.py"))) dir=java.nio.file.Path.of("media");
+            if (!ready && java.nio.file.Files.isRegularFile(dir.resolve("process.py")) && java.nio.file.Files.isRegularFile(dir.resolve("Dockerfile"))) {
+                building=true;
+                String context=dir.toString();
+                Thread.startVirtualThread(()->{
+                    boolean built=docker(300,"build","-t","linkmind-media:1",context);
+                    synchronized (this) {
+                        ready=built;
+                        building=false;
+                        checkAfter=System.currentTimeMillis()+(built?30_000:120_000);
+                    }
+                });
+            }
+        }
+        return ready;
+    }
+
+    private static boolean docker(int seconds,String... args) {
+        var command=new ArrayList<String>();
+        command.add("docker");
+        Collections.addAll(command,args);
         try {
-            var probe=new ProcessBuilder("docker","image","inspect","linkmind-media:1")
+            var child=new ProcessBuilder(command).redirectErrorStream(true)
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
-            ready=probe.waitFor(3,TimeUnit.SECONDS) && probe.exitValue()==0;
-            if (!ready) probe.destroyForcibly();
+            if (child.waitFor(seconds,TimeUnit.SECONDS)) return child.exitValue()==0;
+            child.destroyForcibly();
         } catch (IOException ignored) {
         } catch (InterruptedException stop) { Thread.currentThread().interrupt(); }
-        available=ready;
+        return false;
     }
-    public boolean available() { return available; }
 
     JsonNode run(Map<String,?> request) {
-        if (!available || !slots.tryAcquire()) throw new IllegalStateException("Media worker unavailable");
+        if (!available() || !slots.tryAcquire()) throw new IllegalStateException("Media worker unavailable");
         String name="linkmind-"+UUID.randomUUID();
 
         try (var pool=Executors.newVirtualThreadPerTaskExecutor()) {

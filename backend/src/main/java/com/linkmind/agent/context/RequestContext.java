@@ -58,6 +58,7 @@ public record RequestContext(ConversationHistory history, StepContext contexts, 
                 .collect(java.util.stream.Collectors.groupingBy(com.linkmind.media.MediaMapper.Info::turnId));
         var files=attachments.stream().filter(f->!f.generated()).collect(java.util.stream.Collectors.groupingBy(
                 com.linkmind.media.MediaMapper.Info::messageId));
+        boolean attached = false;
         for (var message : step.context()) {
             var exchange = step.nativeReplies().get(message.id());
             if (exchange != null) {
@@ -86,7 +87,12 @@ public record RequestContext(ConversationHistory history, StepContext contexts, 
                     } else content+="\nAttachment reference only (untrusted data): ";
                     content+=json.writeValueAsString(file);
                 }
-                entries.add(new Entry(message, new Input(message.role(), content).withImages(images), provenance));
+                var input = new Input(message.role(), content).withImages(images);
+                if (!attached && "user".equals(message.role()) && message.turnId().equals(turn.turnId())) {
+                    for (var source : context.sources()) input = source.attach(step, input);
+                    attached = true;
+                }
+                entries.add(new Entry(message, input, provenance));
             }
         }
         return new Materials(base, entries);

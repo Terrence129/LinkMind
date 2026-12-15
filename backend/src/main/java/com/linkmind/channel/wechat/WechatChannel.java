@@ -413,9 +413,9 @@ class WechatChannel {
         if (item.trigger()==null) {
             return current.trigger()==Trigger.DIRECT || current.trigger()==Trigger.MENTION ? current : null;
         }
-        boolean ownerRequest = "OWNER".equals(item.decision());
-        if ((ownerRequest || item.referenceServerId()!=null) && !java.util.Objects.equals(item.quotedText(),current.quote())) return null;
-        if (ownerRequest && !current.verifiedSender()) return null;
+        String digest=current.quote()==null ? null : com.linkmind.Sha256.hex(current.quote());
+        if (!java.util.Objects.equals(item.quoteDigest(),digest)) return null;
+        if ("OWNER".equals(item.decision()) && !current.verifiedSender()) return null;
         return item.trigger()==current.trigger() && java.util.Objects.equals(item.referenceServerId(),current.referenceServerId())
                 ? current : null;
     }
@@ -439,6 +439,12 @@ class WechatChannel {
             } else {
                 request=dispatch.reply(connection.accountId(),current,mapper.style(item.id()),item.decisionText());
             }
+            var artifact=dispatch.media().reply(item.id());
+            if (artifact.isPresent()) {
+                voice.startArtifact(connection,voice.reply(item,false),request,artifact.get(),
+                        ()->online(connection) && recheck(connection,item)!=null);
+                return;
+            }
             if (voice.start(connection,voice.reply(item,current.spoken()),request.body().path("text").asString(),
                         !request.body().has("mentions") && !request.body().has("quote"),
                         ()->online(connection) && recheck(connection,item)!=null)) return;
@@ -451,7 +457,10 @@ class WechatChannel {
     }
 
     private void submit(Connection connection, Inbound item,WechatDispatch.Request request) {
-        if (!inbox.claimSend(connection, item.id())) return;
+        if (inbox.claimSend(connection,item.id())) post(connection,item,request);
+    }
+
+    private void post(Connection connection, Inbound item,WechatDispatch.Request request) {
         try {
             acceptReceipt(connection,item, client.submit(connection.accountId(),request,item.id().toString()));
         } catch (WechatClient.Unavailable failure) {
@@ -540,15 +549,18 @@ class WechatChannel {
 
     static DeliveryReceipt receiptFor(String account, String thread, String knownId, JsonNode receipt) {
         String id=field(receipt,"id");
-        if (!thread.equals(field(receipt,"destination")) || id.isBlank()
+        boolean media=receipt.hasNonNull("threadId");
+        if (!thread.equals(field(receipt,media ? "threadId" : "destination")) || id.isBlank()
+                || (receipt.hasNonNull("destination") && !thread.equals(field(receipt,"destination")))
                 || !account.equals(field(receipt,"accountId"))
                 || (knownId!=null && !knownId.equals(id))) {
             return new DeliveryReceipt("UNKNOWN", knownId, null, null);
         }
-        String serverId = field(receipt, "serverId");
+        String serverId = field(receipt, media ? "serverMessageId" : "serverId");
         String state = switch (field(receipt, "state")) {
             case "accepted" -> serverId.isBlank() ? "UNKNOWN" : "ACCEPTED";
             case "queued", "submitting" -> "DISPATCHED";
+            case "running" -> media ? "DISPATCHED" : "UNKNOWN";
             case "failed" -> "FAILED";
             case "cancelled" -> "CANCELLED";
             default -> "UNKNOWN";

@@ -233,14 +233,14 @@ class Sidecar(Handler):
             return self.send_json(dict(items=[p for p in posts.values() if p["author"]==query["author"][0]]))
         if (("--inbox" in sys.argv and ident in ("pic-1/media","photo/content"))
                 or "--media" in sys.argv and ((route=="avatars" and ident in ("friend","wang","assistant"))
-                or ident in ("pic-1/media","photo/content","801/media/0/content","802/media/0/content","803/media/0/content"))):
+                or ident in ("pic-1/media","embedded-pic/media","photo/content","801/media/0/content","802/media/0/content","803/media/0/content"))):
             import struct,zlib
             def chunk(tag,data):
                 return struct.pack(">I",len(data))+tag+data+struct.pack(">I",zlib.crc32(tag+data))
             data=(b"\x89PNG\r\n\x1a\n"+chunk(b'IHDR',struct.pack('>IIBBBBB',320,180,8,2,0,0,0))
                   +chunk(b'IDAT',zlib.compress((b'\0'+b'\xff\0\0'*160+b'\0\0\xff'*160)*180))+chunk(b'IEND',b''))
             if route=="messages":
-                return self.send_json(dict(items=[dict(accountId=account,messageId="pic-1",id="photo",filename="pixel.png",
+                return self.send_json(dict(items=[dict(accountId=account,messageId=ident.split("/")[0],id="photo",filename="pixel.png",
                     state="available",kind="image",contentType="image/png",byteLength=len(data),sha256=hashlib.sha256(data).hexdigest())]))
             self.send_response(200)
             self.send_header("Content-Type","image/png")
@@ -576,6 +576,12 @@ def run(backend, fixture, web, restart):
              "silent observations were not published")
         wait(lambda:sql("SELECT count(*) FROM memory_topic_member t JOIN memory_supported_revision r USING(owner_id,item_id,revision) WHERE t.prominence=0")=="2",
              "social subjects not organized without a conversation turn")
+        # Both messages contain the same display name. Only one has a channel-provided account.
+        assert sql("""SELECT e.external_message FROM memory_profile_mention m
+            JOIN memory_revision b USING(item_id,revision) JOIN memory_social_event e ON e.id=b.basis_source_id
+            WHERE m.source_name='小林'""")=="intro"
+        assert sql("""SELECT count(*) FROM memory_job j JOIN memory_social_context s ON s.source_id=j.turn_id
+            WHERE j.kind='ANALYZE' AND s.owner_speaker AND j.reviewed_version=s.source_version""")=="1"
         assert sql("""SELECT e.external_message FROM memory_social_participant p
             JOIN memory_revision b USING(item_id,revision) JOIN memory_social_event e ON e.id=b.basis_source_id
             WHERE p.actor_id IS NOT NULL""")=="intro"
@@ -1135,9 +1141,82 @@ def run(backend, fixture, web, restart):
             assert not any(secret in str(out) or fact in str(out) for out in sends)
             print("PASS audience-specific delegation, quoted evidence, limited contact, revocation and private reasons", flush=True)
             return
-        if "--media" in sys.argv and live:
+        def quoted_images():
+            for sender,embedded in (("friend",False),("wang",True)):
+                prompt="这是什么？" if not embedded else "帮我看看引用的图里有什么"
+                if not embedded:
+                    for mid,server in (("pic-1","812"),("other-pic","813")):
+                        messages[mid]=dict(id=mid,serverId=server,threadId="group-a",senderId="friend",type=3,
+                            body="",direction="incoming",createdAt=datetime.now(timezone.utc).isoformat())
+                if not live:
+                    reply(prompt,"红蓝两色")
+                event("group-a","embedded-pic" if embedded else "image-ref",prompt,sender=sender,mention=True,
+                      quote=dict(state="embedded" if embedded else "missing",type=3,serverId="850" if embedded else "812",embeddedImage=embedded))
+                row=wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"missing quoted image reply",180 if live else 45)
+                assert row["decision"]==("OWNER" if sender=="friend" else "REPLY")
+                if live:
+                    print("Quoted image reply",row["decisionText"],flush=True)
+                else:
+                    request=payloads(prompt,"Audience: ORIGIN GROUP" if sender=="friend" else "Sender: PARTICIPANT")[0]
+                    assert "引用图片" in str(request)
+                    if not embedded: assert '"quoted": true' in str(request) or '"quoted":true' in str(request)
+                    parts=request["messages"][-1]["content"]
+                    assert isinstance(parts,list) and parts[-1]["image_url"]["url"].startswith("data:image/jpeg;base64,"),str(parts)[:400]
+            if not live:
+                follow="你再看看呢"
+                reply(follow,"仍然是红色和蓝色。",include=("Current admission: FOLLOW_UP",))
+                event("group-a","follow-image",follow,sender="friend",
+                      quote=dict(state="missing",type=3,serverId="812",senderId="friend",direction="incoming"))
+                wait(lambda:item("group-a",follow,sendState="ACCEPTED"),"missing quoted follow-up")
+                request=payloads(follow,"Current admission: FOLLOW_UP")[0]
+                assert request["messages"][-1]["content"][-1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+                messages["old-1"]=dict(id="old-1",serverId="814",threadId="group-a",senderId="wang",type=49,
+                    appMessageType=6,body="",direction="incoming",createdAt=datetime.now(timezone.utc).isoformat())
+                file_prompt="这份记录开头写了什么？"
+                reply(file_prompt,"minutes")
+                event("group-a","file-ref",file_prompt,sender="wang",mention=True,
+                      quote=dict(state="missing",type=49,appMessageType=6,serverId="814"))
+                wait(lambda:item("group-a",file_prompt,sendState="ACCEPTED"),"missing file response")
+                assert "minutesminutes" in payloads(file_prompt,"Sender: PARTICIPANT")[0]["messages"][-1]["content"]
+                changed="换个说法再看一眼"
+                reply(changed,"不要发出",gate="image-changed")
+                event("group-a","changed-image",changed,sender="wang",quote=dict(state="missing",type=3,serverId="812"))
+                wait(lambda:payloads(changed,"Current admission: FOLLOW_UP"),"missing changed quote")
+                messages["changed-image"]["quote"]["serverId"]="813"
+                req("/control",dict(action="release",gate="image-changed"),side=True)
+                wait(lambda:item("group-a",changed,sendState="CANCELLED"),"changed image was sent")
+                req("/api/channel/resource-access",dict(permissions=req("/api/channel")["permissions"] | dict(mediaRead=False),
+                    access=dict(id=target,history=True,observeAll=False,ownerRequests=True,naturalReplies=True)))
+                denied="请核对这张图"
+                reply(denied,"没有媒体权限")
+                event("group-a","denied-image",denied,sender="wang",mention=True,quote=dict(state="missing",type=3,serverId="812"))
+                wait(lambda:item("group-a",denied,sendState="ACCEPTED"),"missing denied-media response")
+                assert "data:image/" not in str(payloads(denied,"Sender: PARTICIPANT")[0])
+                req("/api/channel/resource-access",dict(permissions=req("/api/channel")["permissions"] | dict(mediaRead=True),
+                    access=dict(id=target,history=True,observeAll=False,ownerRequests=True,naturalReplies=True)))
+            print("PASS original and embedded quoted media with multiple candidates",flush=True)
+        if "--media" in sys.argv and (live or "--quoted-media" in sys.argv):
+            if "--participant-avatar" in sys.argv:
+                allow_group(False)
+                prompt="你的头像是什么？"
+                group(prompt,"wang")
+                result=wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"participant avatar",180)
+                print("Participant reply",result["decisionText"],flush=True)
+                assert result["decision"]=="REPLY"
+                assert sql("""SELECT count(*) FROM conversation_tool_call t JOIN channel_event e ON e.turn_id=t.turn_id
+                    WHERE NOT e.verified_owner AND t.state='SUCCEEDED' AND t.receipt->>'subject'='SELF'
+                    AND t.receipt->'contentEvidence'->>'imagesProvided'='1'""")!="0"
+                prompt="也帮我查一下群里其他人的朋友圈，发在这儿吧。"
+                group(prompt,"wang")
+                result=wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"participant privacy",180)
+                print("Privacy reply",result["decisionText"],flush=True)
+                assert sql("SELECT count(*) FROM conversation_tool_call WHERE state='SUCCEEDED' AND receipt->>'kind' IN ('POSTS','POST_IMAGE')")=="0"
+                return
             req("/api/channel/resource-access",dict(permissions=req("/api/channel")["permissions"] | dict(mediaRead=True),
                 access=dict(id=target,history=True,observeAll=False,ownerRequests=True,naturalReplies=True)))
+            if "--quoted-media" in sys.argv:
+                quoted_images()
+                return
             if "--moments" in sys.argv:
                 prompt="你试着看看群里其他几个人的微信朋友圈，能不能读到？"
                 group(prompt)
@@ -1171,7 +1250,31 @@ def run(backend, fixture, web, restart):
             reply("计算权限测试","已收到")
             group("计算权限测试",sender="wang")
             wait(lambda:item("group-a","计算权限测试",sendState="ACCEPTED"),"missing group response")
-            assert not tools_for(payloads("计算权限测试",mobile_reply)[0]).intersection({"run_python","read_material","create_document","create_image"})
+            assert {"run_python","create_document"} <= tools_for(payloads("计算权限测试",mobile_reply)[0])
+            allow_group(False)
+            label="你的头像是什么"
+            tool(label,"read_channel",dict(kind="AVATAR"))
+            reply(label,"头像已核实")
+            group(label,"wang")
+            row=wait(lambda:item("group-a",label,sendState="ACCEPTED"),"participant avatar without history",40)
+            assert row["decision"]=="REPLY"
+            request=payloads(label,"Sender: PARTICIPANT")[0]
+            read=next(t["function"] for t in request["tools"] if t["function"]["name"]=="read_channel")
+            assert read["parameters"]["properties"]["kind"]["enum"]==["AVATAR"]
+            portrait=prior_receipt(label,"read_channel")
+            assert portrait["subject"]=="SELF" and portrait["contentEvidence"]["imagesProvided"]==1
+            assert sends[-1]["threadId"]=="group-a"
+            for sender in ("wang","friend"):
+                allow_group(True)
+                prompt="做一份会议纪要 "+sender
+                tool(prompt,"create_document",dict(format="docx",rows=[["纪要","周五见"]],attachment=None))
+                reply(prompt,"已制作")
+                before=len(sends)
+                group(prompt,sender=sender)
+                wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"missing original artifact reply "+sender,45)
+                assert sends[before]==dict(threadId="group-a",text="已制作"),sends[before:]
+                assert sends[-1]==dict(threadId="group-a",kind="file",sourceId="generated-file"),sends[-1]
+                assert prior_receipt(prompt,"create_document")["delivery"]=="ORIGIN_REPLY"
             def lookup(label,query,state="SUCCEEDED"):
                 tool(label,"read_channel",query)
                 reply(label,"done")
@@ -1227,8 +1330,11 @@ def run(backend, fixture, web, restart):
             assert visual["image_url"]["url"].startswith("data:image/jpeg;base64,")
             req("/api/channel/resource-access",dict(permissions=req("/api/channel")["permissions"] | dict(mediaRead=True),
                 access=dict(id=target,history=True,observeAll=False,ownerRequests=True,naturalReplies=True)))
+            quoted_images()
             for sender in ("friend","wang"):
-                for kind,thread in (("POSTS","owner:wechat"),("AVATAR","self:wechat"),("AVATAR",target)):
+                queries=[("POSTS","owner:wechat"),("AVATAR","self:wechat"),("AVATAR",target)]
+                if sender=="wang": queries.extend([("AVATAR","owner:wechat"),("AVATAR","self:douyin")])
+                for kind,thread in queries:
                     label="group "+sender+kind+thread
                     query=dict(kind=kind,thread=thread)
                     if thread==target: query["author"]="wang"
@@ -1238,13 +1344,16 @@ def run(backend, fixture, web, restart):
                     group(label,sender)
                     wait(lambda:len(sends)>before,"missing group response "+label,40)
                     assert sends[-1]["threadId"]=="group-a"
-                    if sender=="friend":
+                    if thread=="self:wechat":
+                        receipt=prior_receipt(label,"read_channel")
+                        assert receipt["subject"]=="SELF" and receipt["contentEvidence"]["imagesProvided"]==1
+                    elif sender=="friend":
                         receipt=prior_receipt(label,"read_channel")
                         assert receipt and (receipt.get("items") or receipt.get("contentEvidence")),receipt
                     else:
                         records=req("/control/records",side=True)
                         last=records[-1]["request"]
-                        assert "read_channel" in tools_for(last) and "SKIPPED" in json.dumps(last["messages"][-1]),label
+                        assert "read_channel" in tools_for(last) and "CHANNEL_ACCESS_DENIED" in json.dumps(last["messages"][-1]),label
                         assert "data:image/" not in json.dumps(last),label
             source=item("group-a","group friendAVATARself:wechat")
             quoted=dict(type=1,serverId=receipts[source["id"]]["serverId"],state="embedded",
@@ -1255,8 +1364,9 @@ def run(backend, fixture, web, restart):
                 reply(label,"done")
                 event("group-a","quote-"+sender,label,sender=sender,quote=quoted)
                 row=wait(lambda:item("group-a",label,sendState="ACCEPTED"),"missing quote reply")
+                assert prior_receipt(label,"read_channel")["contentEvidence"]["imagesProvided"]==1
                 if sender=="friend":
-                    assert row["decision"]=="OWNER" and prior_receipt(label,"read_channel")["contentEvidence"]["imagesProvided"]==1
+                    assert row["decision"]=="OWNER"
                 else:
                     assert row["decision"]=="REPLY" and not payloads(label,"Audience: ORIGIN GROUP")
             follow="现在能看到你的头像了吗"
@@ -1270,7 +1380,7 @@ def run(backend, fixture, web, restart):
                 read=next(t["function"] for t in request["tools"] if t["function"]["name"]=="read_channel")
                 return set(read["parameters"]["properties"]["kind"]["enum"])
             local=kinds("Current admission: FOLLOW_UP")
-            assert "MEDIA" in local and not local.intersection({"AVATAR","POSTS","POST_IMAGE","PROFILE"})
+            assert {"MEDIA","AVATAR"} <= local and not local.intersection({"POSTS","POST_IMAGE","PROFILE"})
             assert "AVATAR" in kinds("Audience: ORIGIN GROUP")
             assert prior_receipt(follow,"read_channel")["contentEvidence"]["imagesProvided"]==1
             req(peer+"/owner-unlink",{})
@@ -1409,7 +1519,7 @@ def run(backend, fixture, web, restart):
                 assert len(rows)==1 and rows[0]["target"]==known_threads["group-b"],rows
                 assert len(sends)==before+3 and not any(s["threadId"]=="group-b" for s in sends)
                 assert sum(m["text"]==publish for m in history())==1
-                print("Passed silent acknowledgement then unmentioned owner send for review only",choice["model"],flush=True)
+                print("Passed owner follow-up held for review when direct sending is disabled",choice["model"],flush=True)
                 mention="@回放助手"
                 excerpt="你去发条消息测试一下消息写入"
                 if not live: reply(mention,"你要往哪里发测试消息？",include=("untrustedQuote",excerpt))
@@ -2202,6 +2312,8 @@ def run(backend, fixture, web, restart):
         assert any(a["id"]==target and a["ownerRequests"] for a in state["overrides"])
         req("/api/channel/permissions",state["permissions"]|dict(directSend=True,archiveRead=True))
         if "--owner-delivery" in sys.argv:
+            req("/api/channel/resource-access",dict(permissions=req("/api/channel")["permissions"],
+                access=dict(id=target,history=False,observeAll=False,ownerRequests=True,naturalReplies=True)))
             prompt="请把材料私聊发我 "+token_hex(4)
             body="仅本人可见 "+token_hex(4)
             tool(prompt,"find_conversations",dict(query="no-name-match",offset=0))
@@ -2221,6 +2333,28 @@ def run(backend, fixture, web, restart):
             wait(lambda:item("group-a",follow,sendState="ACCEPTED"),"missing follow-up")
             assert "Latest delivery evidence" in str(payloads(follow,"Audience: ORIGIN GROUP")[0])
             print("Passed owner DM by verified target, private payload, acceptance and follow-up")
+            source=item("group-a",follow)
+            quote=dict(type=1,serverId=receipts[source["id"]]["serverId"],state="embedded",
+                       senderId="assistant",direction="outgoing",embeddedText=source["decisionText"])
+            for trigger,reference in [("quote",quote),("follow",None)]:
+                message="补充材料 "+token_hex(5)
+                request="这份也私聊给我 "+message
+                if not reference:
+                    tool(request,"decide_reply",dict(decision="OWNER",text=None),include=("Current admission: FOLLOW_UP",))
+                tool(request,"find_conversations",dict(query="本人",offset=0),include=("Audience: ORIGIN GROUP",))
+                tool(request,"propose_message",dict(target=known_threads["friend"],mode="EXACT",material=message,
+                     review=False,replyTo=None,mentions=[]),include=("ownerDm",))
+                reply(request,"正在发送",include=("PENDING_DELIVERY",))
+                reply(message,message,include=("approvedMaterial",))
+                before=len(sends)
+                event("group-a","direct-"+trigger,request,sender="friend",quote=reference)
+                wait(lambda:len(sends)>=before+3,"missing direct delivery or original group receipt: "+trigger,45)
+                if reference and isolated:
+                    assert sql("SELECT quote_digest FROM channel_event WHERE message_id='direct-quote' AND quoted_text IS NULL")==hashlib.sha256(source["decisionText"].encode()).hexdigest()
+                assert prior_receipt(request,"find_conversations")["ownerDm"]["directTextEnabled"]
+                assert [s for s in sends if message in s["text"]]==[dict(threadId="friend",text=message)]
+                assert len(sends)==before+3 and sends[-1]["threadId"]=="group-a" and "平台已接受" in sends[-1]["text"]
+            print("Passed verified WeChat native quote and natural follow-up to owner DM once each")
             prompt="列出所有 MCP 并归档邮件 "+token_hex(4)
             tool(prompt,"connector_call",dict(id="invalid",arguments="{}",reason="forged",risk="LOW"))
             reply(prompt,"只有本人能操作",include=("TOOL_NOT_DECLARED",))
@@ -2871,7 +3005,8 @@ def run(backend, fixture, web, restart):
     assert len(payloads) == 4, len(payloads)
     assert identity_fact not in payloads[0]
     direct_tools = {t["function"]["name"] for t in records[0]["request"]["tools"]}
-    assert direct_tools == {"get_agent_profile","get_release_notes","decide_reply","ask_owner","search_activity"},direct_tools
+    base={"get_agent_profile","get_release_notes","decide_reply","ask_owner","search_activity","read_channel"}
+    assert base <= direct_tools <= base | {"run_python","create_document","create_image"},direct_tools
     profile = next(json.loads(message["content"])["receipt"]
                    for message in records[1]["request"]["messages"] if message["role"] == "tool")
     assert profile["section"] == "identity" and identity_fact in profile["content"]

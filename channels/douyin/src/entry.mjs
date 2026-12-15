@@ -14,7 +14,12 @@ if (process.argv[2] === '--check') {
   const write = data => process.stdout.write(JSON.stringify(data)+'\n')
   let bridge
   input.on('close', () => process.exit(0))
-  for await (const line of input) {
+  const lines=input[Symbol.asyncIterator]()
+  const authorize=async()=>{
+    write({authorize:true})
+    return (await lines.next()).value==='true'
+  }
+  for await (const line of lines) {
     try {
       const r=JSON.parse(line)
       if (r.op==='start' && !bridge && r.protocol===1 && (r.expected==='' || accountId(r.expected)) && (!r.account || r.account===r.expected)) {
@@ -22,10 +27,11 @@ if (process.argv[2] === '--check') {
         bridge=new Bridge(client, r.expected, uid => new Journal(uid+'.sqlite'), Boolean(r.account))
         write({protocol:1})
       } else if (r.op==='stop') {
+        await bridge?.web?.close()
         await bridge?.client.logout()
         process.exit(0)
       } else {
-        const result=await bridge.handle(r)
+        const result=await bridge.handle(r,authorize)
         if (r.op==='send' || r.op==='receipt') {
           write({...result, operation:r.operation, account:bridge.uid, thread:r.thread})
         } else write(result)
