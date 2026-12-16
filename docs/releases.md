@@ -2,6 +2,16 @@
 
 从 1.1.0 开始归档。侧栏 **What's New** 提供产品更新。创建者还可查看技术档案，搜索模块、类和方法，或选择「让助手讲解这章」把问题填入私人助手输入框。用户确认发送，原草稿保留。重要升级在 Web 私人助手空闲时显示一条维护者编写的介绍，不自动调用模型或向外部渠道群发。
 
+## 1.5.0 · 2026-12-16
+
+[在 Telegram 接着聊](../backend/src/main/resources/releases/1.5.0/whats-new.md) · [Telegram 配对](channel/telegram.md) · [主动发送与回执](agent/README.md#跨会话指令如何执行) · [同花顺](connector/README.md#连接同花顺金融数据) · [工具选择评测](connector/selection/turns/README.md) · [身份与档案](memory/README.md#设置里怎样查) · [群聊归档](memory/entities.md#群聊怎样归档)
+
+从 1.3.9（e019d6e）升级，开启升级介绍。开发库已核对 V120、V121、V121.1、V122、V123、V124 六项迁移成功。Telegram 需单独绑定、启用和配对。同花顺按服务选择授权。升级前未派发的旧版 SEND 不会自动转成正文发送，回执未明的消息不补发。群档案按来源会话识别，同名群各自保留。
+
+最终 Java 21 Maven verify 含临时 schema 下的记忆、输入核验、Channel 并发、微信宿主和 Telegram 测试，268 项中 260 项通过，零失败。另 8 项需单独启用账号迁移、记忆规模与模型评测或真实 Bot 探测。前端按锁文件执行 npm ci 和生产构建，核对私有技术正文未进入前端产物。抖音 46 项测试、模拟连接器、运行时中断恢复及渠道回放通过。多段报告在模拟抖音网页上核对派发、活动和后续历史。
+
+两项版本回放使用 `--isolated`。核对 1.5.0 的公开小节、创建者六章目录与流程图、升级介绍、已读状态、本人和非本人访问范围，并保留 1.3.0 的历史版搜索、手机阅读和跳转。此次发布验收未向真实联系人发信，真实配对、群聊与收件范围见各渠道记录。
+
 ## 1.3.9 · 2026-12-15
 
 [从一个人，找到一起做过的事](../backend/src/main/resources/releases/1.3.9/whats-new.md) · [档案与主题](memory/README.md) · [多模态交付](agent/multimodal.md#当前实现) · [渠道权限](channel/README.md#五种权限分别判断) · [抖音后台发送](channel/douyin.md#发信受限与网页发送) · [GitHub 连接](connector/README.md#连接-github)

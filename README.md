@@ -2,7 +2,7 @@
 
 [文档导航](docs/README.md) · [产品决策](docs/product-decisions.md) · [跨模块验收](docs/acceptance.md) · [Dots 能力清单与技术调研](docs/agent/dots.md)
 
-当前版本 [1.3.9 · 从一个人，找到一起做过的事](backend/src/main/resources/releases/1.3.9/whats-new.md)。侧栏 **What's New** 提供产品更新和创建者技术档案。参见[版本维护与验收](docs/releases.md)。
+当前版本 [1.5.0 · 在 Telegram 接着聊](backend/src/main/resources/releases/1.5.0/whats-new.md)。侧栏 **What's New** 提供产品更新和创建者技术档案。参见[版本维护与验收](docs/releases.md)。
 
 LinkMind 本机工作区支持固定的私人助手会话和独立的普通对话。页面通过 Vite 同源代理访问 Spring Boot，消息、轮次、工具回执和可重放的流事件保存在 PostgreSQL。登录后可选择模型、发送消息，在生成期间补充要求，从历史中继续对话。`GET /api/health` 继续用 MyBatis 检查 PostgreSQL 连通性。
 
@@ -37,6 +37,7 @@ export JAVA_HOME=$(/usr/libexec/java_home -v 21)
 | `LINKMIND_DB_PASSWORD` | 空。启用数据库密码认证时，在后端进程环境中设置 |
 | `LINKMIND_INITIAL_ADMIN_PASSWORD` | 默认空。仅在[初始化管理员并迁移旧数据](docs/local/account-system.md#初始化管理员与迁移)时设置一次。已存在的管理员不会重设密码 |
 | `LINKMIND_RELEASE_CREATOR` / `LINKMIND_DOUYIN_OWNER` | 分别指定创建者和抖音所属账号的内部 UUID。[内置微信](docs/channel/wechat-client.md)由登录用户确认绑定。默认留空，按需独立配置。抖音首次[扫码后确认绑定](docs/channel/douyin.md#当前实现怎样复测)，无需预填抖音 UID |
+| `TELEGRAM_BOT_TOKEN` / `LINKMIND_TELEGRAM_OWNER` | 可选的本机 Bot 令牌和获准绑定该 Bot 的 LinkMind 账号 UUID。也可从 [Telegram 设置](docs/channel/telegram.md) 手动绑定。两种方式均需另行启用和配对。 |
 | `LINKMIND_WEB_ORIGIN` | `http://127.0.0.1:5173`，必须与浏览器地址匹配 |
 | `OPENAI_API_KEY` | 启用 OpenAI。对话页从该账号的官方目录加载全部可见的 GPT‑6 及以后型号，通过 Responses API 使用 |
 | `DEEPSEEK_API_KEY` | 启用 DeepSeek Pro（`deepseek-v4-pro`）与 Flash（`deepseek-flash`），在同一对话页选择 |

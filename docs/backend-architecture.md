@@ -253,6 +253,8 @@ V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analy
 
 [ChannelContext](../backend/src/main/java/com/linkmind/conversation/channel/ChannelContext.java) 按本轮受众或事项回送目标提供[移动端回复原则](channel/README.md#在手机上回复多少)。模型在生成时决定详略，纯 Web 对话不注入。适配器通过 [ChannelText](../backend/src/main/java/com/linkmind/channel/ChannelText.java) 声明显示能力。纯文本渠道交付生成稿时展开 Markdown，逐字发送不经排版。
 
+**主动发送。** [NoticeService](../backend/src/main/java/com/linkmind/conversation/notice/NoticeService.java) 核准发起方的完整正文后直接进入派发队列。仅拟稿和评估复用目标模型轮次。渠道领取时保存实际提交的正文，活动与回执共用该证据。[NoticeMapper](../backend/src/main/java/com/linkmind/conversation/notice/NoticeMapper.java) 在首次确认接受的事务内追加目标会话的助手消息，关联原指令，不创建入站或触发模型。
+
 会话历史按群与授权版本过滤。主答复写回原事件，连接器后续答复和 Worker 通知复用 `channel_work_notice`。发送前复查来源、原话、作者、目标和授权，原群失效时停止。见[原群回复与撤销](channel/README.md#我在群里交代私事时会怎样)。
 
 [V65](../backend/src/main/resources/db/migration/V65__model_recovery.sql) 将一次决策与每次请求的计量分开。`conversation_model_call` 保存决策序号、前一次请求、等待时间及受限故障元数据。模型错误原文不入库。[恢复策略](../backend/src/main/java/com/linkmind/agent/RecoveryPolicy.java) 与时间、费用和工具效果共同约束重试。等待期间不持有数据库事务，停止或改向可中断。续办沿用既有唯一后继和有效证据检查。详见[模型中断](agent/README.md#模型调用中断时怎样继续)。
@@ -263,7 +265,7 @@ V43 有 20 张记忆独有表及 1 张会话侧记忆依赖表。后端将 Analy
 
 [V71](../backend/src/main/resources/db/migration/V71__channel_group_replies.sql) 在会话资源保存自然接话开关，默认关闭。入站事件保留触发方式和所关联的公开发言标识。微信适配器核对直接引用，Channel 按当前连接和本群已接受的回执核验发言。单独引用和自然接话先在 EXTERNAL 判断，复用普通文本回复，协作记忆另按来源授权处理。`ACK` 仅对本条保持沉默。只有模型通过 `decide_reply` 选择 `IGNORE` 并成功完成轮次才结束接话。[接续查询](../backend/src/main/java/com/linkmind/channel/ChannelMapper.java)排除旧版误记为略过的失败轮次。
 
-[V89](../backend/src/main/resources/db/migration/V89__verified_group_follow_up.sql) 将收件时核实的本人身份与点名分开。自然追问转交 MAIN 需同时满足本人配对、逐群本人指令、自然接话、有效接待与原发言校验，不允许事项限定的回复转交。模型可通过 `decide_reply(OWNER)` 提议由 MAIN 处理。后端在连接锁内复核条件，沿用原事件和作者原话，绑定唯一原群回送。[NoticeMapper](../backend/src/main/java/com/linkmind/conversation/notice/NoticeMapper.java) 对各渠道的本人文字指令采用同一来源校验。原生引用和有效自然接话可沿用发送账号的直发授权，审核答复和事项续办不产生新授权。周期任务的群内授权仍需真实点名。
+[V89](../backend/src/main/resources/db/migration/V89__verified_group_follow_up.sql) 将收件时核实的本人身份与点名分开。自然追问转交 MAIN 需同时满足本人配对、逐群本人指令、自然接话、有效接待与原发言校验，不允许事项限定的回复转交。模型可通过无参的 `use_personal_assistant` 提议由 MAIN 处理。符合转交资格的群聊追问在 MAIN 中同时使用已授权的应用与网页检索，EXTERNAL 只处理本会话范围内的回答和转交。后端在连接锁内复核条件，沿用原事件和作者原话，绑定唯一原群回送。[NoticeMapper](../backend/src/main/java/com/linkmind/conversation/notice/NoticeMapper.java) 对各渠道的本人文字指令采用同一来源校验。原生引用和有效自然接话可沿用发送账号的直发授权，审核答复和事项续办不产生新授权。周期任务的群内授权仍需真实点名。
 
 [模型上下文](../backend/src/main/resources/com/linkmind/conversation/ConversationMapper.xml)在本次自然追问旁附上对应的公开答复。已撤回、授权过期或本人调用个人工具取得的内容不会通过这条路径复用。带引用的本人点名单列 `untrustedQuote`。两种补充都只在本轮生效，保留原始消息，引用不授予权限。
 

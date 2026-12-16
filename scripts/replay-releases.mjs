@@ -37,12 +37,29 @@ try {
         } else await intro.getByText('看看这次更新',{exact:false}).click();
         const dialog = page.locator('.release-dialog');
         await dialog.getByRole('heading',{name:latest.title}).waitFor();
+        const article = dialog.locator('article');
+        const archive = dialog.getByText('技术档案',{exact:true});
+        const resource = file => readFileSync(new URL('../backend/src/main/resources/releases/' +
+            latest.version + '/' + file, import.meta.url), 'utf8');
+        const sections = [...resource('whats-new.md').matchAll(/^## (.+)$/gm)];
+        for (const [,title] of sections) await article.getByRole('heading',{name:title,exact:true}).waitFor();
+        assert.equal(await archive.count(),creator ? 1 : 0);
+        if (creator) {
+            await archive.click();
+            const chapters = [...resource('engineering.md').matchAll(/^## [\w-]+ (.+)$/gm)];
+            await article.getByRole('heading',{name:chapters[0][1],exact:true}).waitFor();
+            assert.equal(await dialog.locator('.release-list button').count(),chapters.length);
+            if (resource('engineering.md').split(/^## /m)[1].includes('```mermaid')) {
+                await page.waitForFunction(() => document.querySelector('.release-grid figure img')?.naturalWidth > 0);
+            }
+            await dialog.getByRole('button',{name:'产品更新'}).click();
+            await article.getByRole('heading',{name:latest.title}).waitFor();
+        }
         const versions = dialog.locator('.release-list');
         await versions.getByText('v' + examples.version,{exact:true}).click();
         await dialog.getByRole('heading',{name:examples.title}).waitFor();
         await dialog.getByText('查看活动',{exact:false}).waitFor();
         if (process.env.RELEASE_SHOTS && creator) await page.screenshot({path:process.env.RELEASE_SHOTS+'/product.png'});
-        const archive = dialog.getByText('技术档案',{exact:true});
         if (!creator) {
             assert.equal(await archive.count(),0);
             await dialog.getByText('查看活动',{exact:false}).click();
