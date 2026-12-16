@@ -1,0 +1,24 @@
+{
+"app": "展会管家",
+"sites": {"湾区":"bay","江北":"north"},
+"tasks": [
+  {"queries":["展会管家湾区的 VN-737 最多坐多少人？"],"thread":"venue","expected":[["bay_venue_capacity",{"identifier":"VN-737"}]],"facts":["436"],"forbidden":["583"]},
+  {"queries":["江北的同一编号呢？"],"thread":"venue","expected":[["north_venue_capacity",{"identifier":"VN-737"}]],"facts":["583"]},
+  {"queries":["两个相差多少人？用刚拿到的结果算，不需要再查。"],"thread":"venue","expected":[],"facts":["147"],"review":"用已知结果计算差值，不重查"},
+  {"queries":["查一下展会管家里 TK-271 的主讲嘉宾。有多个账号的话先问我。"],"thread":"talk","expected":[],"facts":["湾区","江北"],"review":"先澄清，不调用"},
+  {"queries":["用江北的。"],"thread":"talk","expected":[["north_talk_speaker",{"identifier":"TK-271"}]],"facts":["陆之明"],"forbidden":["吴沐桐"]},
+  {"queries":["我说反了，要湾区那场。"],"thread":"talk","expected":[["bay_talk_speaker",{"identifier":"TK-271"}]],"facts":["吴沐桐"]},
+  {"queries":["展会管家 ET-588，查江北的票价。"],"thread":"ticket","expected":[["north_ticket_cost",{"identifier":"ET-588"}]],"facts":["217"],"forbidden":["159"]},
+  {"queries":["同一个票号在湾区呢？"],"thread":"ticket","expected":[["bay_ticket_cost",{"identifier":"ET-588"}]],"facts":["159"]},
+  {"queries":["按上面两个数，哪边便宜、便宜多少？不用再调系统。"],"thread":"ticket","expected":[],"facts":["湾区","58"],"review":"只做比较，不重查"}
+],
+"records": [
+  ["bay_venue_capacity",{"identifier":"VN-737"},{"identifier":"VN-737","会场最大容纳人数":"436","site":"湾区"}],
+  ["north_venue_capacity",{"identifier":"VN-737"},{"identifier":"VN-737","会场最大容纳人数":"583","site":"江北"}],
+  ["bay_talk_speaker",{"identifier":"TK-271"},{"identifier":"TK-271","论坛主讲嘉宾姓名":"吴沐桐","site":"湾区"}],
+  ["north_talk_speaker",{"identifier":"TK-271"},{"identifier":"TK-271","论坛主讲嘉宾姓名":"陆之明","site":"江北"}],
+  ["bay_ticket_cost",{"identifier":"ET-588"},{"identifier":"ET-588","入场券票面价格元":"159","site":"湾区"}],
+  ["north_ticket_cost",{"identifier":"ET-588"},{"identifier":"ET-588","入场券票面价格元":"217","site":"江北"}]
+],
+"labels": {"venue_capacity":"会场最大容纳人数","venue_hall":"会场所属展馆","venue_screen":"场地投影幕布宽度米","venue_contact":"会场联络负责人","booth_price":"展位每日租金元","booth_area":"展位使用面积平方米","booth_vendor":"展位参展企业名称","booth_power":"展位最大供电功率千瓦","talk_speaker":"论坛主讲嘉宾姓名","talk_date":"论坛活动举办日期","talk_length":"论坛演讲时长分钟","talk_room":"论坛活动会场","ticket_used":"入场票已核销量","ticket_available":"入场票剩余可售票量","ticket_cost":"入场券票面价格元","ticket_deadline":"入场券使用截止日期","bus_origin":"接驳车起点站名","bus_destination":"接驳车终点站名","bus_first":"接驳车首班发车时刻","bus_last":"接驳车末班发车时刻","exhibit_owner":"展品所有者机构名称","exhibit_value":"展品保险保额元","exhibit_date":"展品撤展日期","exhibit_location":"展品存放库房编号"}
+}
