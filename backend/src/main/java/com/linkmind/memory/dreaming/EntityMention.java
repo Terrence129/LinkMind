@@ -3,6 +3,7 @@ package com.linkmind.memory.dreaming;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import org.springframework.util.DigestUtils;
+import org.springframework.util.StringUtils;
 import tools.jackson.databind.JsonNode;
 
 /** A mention is local to one immutable statement. Types and names can change without changing its identity. */
@@ -10,12 +11,13 @@ record EntityMention(int mention, UUID id, String label, List<String> kinds, Str
     static List<EntityMention> resolve(String owner, String source, JsonNode record,
                                        List<MemoryOrganizerMapper.Anchor> candidates,
                                        List<EntityMention> existing) {
-        return resolve(owner,source,record,candidates,existing,new HashMap<>());
+        return resolve(owner,source,record,candidates,existing,new HashMap<>(),null);
     }
 
     static List<EntityMention> resolve(String owner,String source,JsonNode record,
                                        List<MemoryOrganizerMapper.Anchor> candidates,
-                                       List<EntityMention> existing,Map<String,UUID> subjects) {
+                                       List<EntityMention> existing,Map<String,UUID> subjects,
+                                       MemoryOrganizerMapper.SourceGroup origin) {
         var available = new HashMap<String,MemoryOrganizerMapper.Anchor>();
         for (var candidate : candidates) available.put(candidate.id().toString(),candidate);
         // The statement is immutable within a revision. Omission on review is not a retraction.
@@ -46,27 +48,41 @@ record EntityMention(int mention, UUID id, String label, List<String> kinds, Str
                 var prior = result.get(position);
                 id = prior==null ? null : prior.id();
                 var anchor=available.get(choice);
-                if (anchor!=null && (!anchor.author() || anchor.label().equals(name))) id=anchor.id();
-                else if ("defer".equals(choice)) {
+                if ("defer".equals(choice)) {
                     result.remove(position);
                     continue;
                 }
-                else if (id == null && "new".equals(choice)) {
-                    String key=row.path("key").asString("").strip();
-                    id=key.isEmpty() ? UUID.randomUUID() : subjects.computeIfAbsent(key,k->UUID.randomUUID());
-                }
-                else if (id != null && "split".equals(choice) && id.toString().equals(row.path("from").asString("")))
-                    id = UUID.randomUUID();
-                if (id == null) continue;
                 var labels = new LinkedHashSet<String>();
                 labels.add(row.path("kind").asString("").strip());
                 for (var value : row.path("kinds")) labels.add(value.asString("").strip());
                 labels.removeIf(k -> k.isEmpty() || k.length() > 40 || k.equals("owner") || k.equals("assistant"));
                 kinds = List.copyOf(labels);
+
+                // Resolve a selected source before allocating a free-text subject. A namesake,
+                // an explicit split or a previous correction must survive a later review.
+                boolean proposedGroup = "new".equals(choice) || anchor!=null && anchor.isGroup();
+                if (origin!=null && !row.path("namesake").asBoolean(false) &&
+                        ("origin".equals(choice) || prior==null && proposedGroup && matchesOrigin(origin,source,name,kinds)))
+                    id=origin.entityId();
+                else if (anchor!=null && (!anchor.author() || anchor.label().equals(name))) id=anchor.id();
+                else if (id==null && "new".equals(choice)) {
+                    String key=row.path("key").asString("").strip();
+                    id=key.isEmpty() ? UUID.randomUUID() : subjects.computeIfAbsent(key,k->UUID.randomUUID());
+                }
+                else if (id!=null && "split".equals(choice) && id.toString().equals(row.path("from").asString("")))
+                    id=UUID.randomUUID();
+                if (id==null) continue;
             }
             result.put(position, new EntityMention(position, id, name, kinds, role, basis));
         }
         return List.copyOf(result.values());
+    }
+
+    private static boolean matchesOrigin(MemoryOrganizerMapper.SourceGroup group,String source,String name,List<String> kinds) {
+        if (!kinds.contains(group.kind()) || source.indexOf(name)!=source.lastIndexOf(name)) return false;
+        String title=StringUtils.trimAllWhitespace(name);
+        return !title.isEmpty() && (title.equalsIgnoreCase(StringUtils.trimAllWhitespace(group.label()))
+                || title.equalsIgnoreCase(StringUtils.trimAllWhitespace(group.title())));
     }
 
     private static int position(String source, JsonNode row) {

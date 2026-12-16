@@ -2,7 +2,7 @@
 
 [设计首页](README.md) · [长期价值判断](organization.md#什么值得长期记住) · [数据库升级](entities.md#迁移与兼容)
 
-**2026-12-15 · V121。** 优先看[档案与查询升级](#档案与查询升级)，下文保留各版时间点。按当前实现、[原实库样本](#真实运行样本)和[验收标准](#持续整理怎么验收)分开核对。真实模型回放使用虚构材料。仍有待验证项。
+**2026-12-16 · V124。** 优先看[档案与查询升级](#档案与查询升级)，下文保留各版时间点。按当前实现、[原实库样本](#真实运行样本)和[验收标准](#持续整理怎么验收)分开核对。真实模型回放使用虚构材料。仍有待验证项。
 
 ## 本次升级验证
 
@@ -275,6 +275,12 @@ psql -X -v owner="$OWNER_ID" -v since="$SINCE" -v until="$UNTIL" -f scripts/audi
 | 旧授权、重启和分页 | `python3 scripts/replay-connectors.py`。另用 [GmailHistoryTest](../../backend/src/test/java/com/linkmind/connector/execution/GmailHistoryTest.java) 模拟 Google 的授权不足、变更翻页、位置过期与重复令牌。未连接真实邮箱。 |
 
 ## 档案与查询升级
+
+**2026-12-16 · V124 群档案。** 旧版在同一修订或批次内复用对象，跨批次再次提议新建可能产生两个 ID。目录按 ID 分组，暴露了重复。[整理单测](../../backend/src/test/java/com/linkmind/memory/dreaming/TopicIdentityTest.java)覆盖同名不同群、群改名、同名项目、拆分和复查。[微信回放](../../scripts/replay-wechat.py)的 `--observation` 让模拟模型两次提议新建，目录和详情仍只有一个群、两条记录。重启并撤回一条后保留同一档案和一条记录，撤销授权后不可见。该回放验证归档和权限，不衡量真实模型识别别称的准确率。
+
+**V124 本机实库复核。** 迁移前同一来源群分在两份档案，各 4 条和 2 条。迁移后设置目录、筛选结果、详情和 `memory_list` 都返回同一档案的 6 条有效认识。`memory_search` 分别用带空格和不带空格的群名搜索，6 条对应引用的 ID 均一致。工作区 95 个历史引用保留，16 个改指同一份档案。29 条有效认识仍有依据和向量。7 组确认身份、14 个账号不变。复核通过本地只读连接调用记忆服务，未做浏览器或真实模型对话验收。
+
+[质量审计](../../scripts/audit-memory-quality.sql)在 V124 起额外核对当前可读来源群。`split_group_candidates` 统计一个来源群对应多个候选档案的数量，`possible_mismatches` 统计有候选引用偏离来源群标识的群数。两项本次均为 0。遇到明确同名或人工拆分，先查原文，不能按统计自动合并。
 
 **2026-12-15 · V121。** [渠道回放](../../scripts/replay-douyin.py)的 `--profile` 验证微信 ID、抖音 UID、仅见于通讯录的好友和群成员关联、拒绝无效标识及解绑。[记忆回放](../../scripts/replay-memory-dreaming.mjs)的 `LINKMIND_PROFILE_TEST=1` 验证信息不全的档案、本人介绍、新增账号、冲突与撤回。两项均为隔离回放，未调用付费模型或读取真实平台通讯录。
 

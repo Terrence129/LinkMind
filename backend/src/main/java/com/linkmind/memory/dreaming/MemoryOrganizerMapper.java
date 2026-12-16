@@ -174,7 +174,15 @@ interface MemoryOrganizerMapper {
     List<Participant> participants(String owner,UUID item,int revision);
     record Participant(String name,boolean speaker,boolean eligible) {}
 
-    record Anchor(UUID id,String label,String kind,String fact,boolean author) {}
+    record SourceGroup(UUID entityId,UUID conversationId,String label,String title,String kind) {}
+
+    @Select("""
+        SELECT entity_id,conversation_id,label,title,kind FROM memory_group_source
+        WHERE owner_id=#{owner} AND item_id=#{item} AND revision=#{revision}
+        """)
+    Optional<SourceGroup> sourceGroup(ClaimedJob job);
+
+    record Anchor(UUID id,String label,String kind,String fact,boolean author,boolean isGroup) {}
 
     @Select("""
         WITH mentions AS (
@@ -213,8 +221,9 @@ interface MemoryOrganizerMapper {
             ORDER BY x.entity_id,(strpos(lower(#{statement}),lower(x.label))>0) DESC,
                      (x.mention<>0) DESC,t.organized_at DESC NULLS LAST,x.mention,x.item_id
         )
-        SELECT entity_id,label,kind,statement,author FROM candidates
-        ORDER BY (strpos(lower(#{statement}),lower(label))>0) DESC,organized_at DESC NULLS LAST,entity_id LIMIT 16
+        SELECT c.entity_id,c.label,c.kind,c.statement,c.author,e.conversation_id IS NOT NULL AS is_group
+        FROM candidates c LEFT JOIN memory_entity e ON e.owner_id=#{owner} AND e.entity_id=c.entity_id
+        ORDER BY (strpos(lower(#{statement}),lower(label))>0) DESC,organized_at DESC NULLS LAST,c.entity_id LIMIT 16
         """)
     List<Anchor> anchors(String owner, UUID item,int revision,String statement,String ids);
 
@@ -272,12 +281,15 @@ interface MemoryOrganizerMapper {
             WHERE EXISTS (SELECT FROM memory_item i JOIN memory_revision r ON r.item_id=i.id
                 WHERE i.owner_id=#{owner} AND i.id=#{item} AND r.revision=#{revision})
         ), created AS (
-            INSERT INTO memory_entity SELECT DISTINCT #{owner},id FROM refs ON CONFLICT DO NOTHING
+            INSERT INTO memory_entity(owner_id,entity_id,conversation_id)
+            SELECT DISTINCT #{owner},id,CASE WHEN id=#{group.entityId,jdbcType=OTHER}
+                THEN CAST(#{group.conversationId,jdbcType=OTHER} AS uuid) END
+            FROM refs ON CONFLICT(owner_id,entity_id) DO NOTHING
         )
         INSERT INTO memory_entity_ref(owner_id,item_id,revision,mention,entity_id,label,kinds,role,basis)
         SELECT #{owner},#{item},#{revision},mention,id,label,kinds,role,basis FROM refs
         """)
-    int insertMentions(String owner, UUID item, int revision,String entities);
+    int insertMentions(String owner, UUID item, int revision,String entities,SourceGroup group);
 
     @Update("""
         UPDATE memory_topic_member t SET topic_id=#{id}

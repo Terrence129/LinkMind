@@ -7,6 +7,7 @@ import com.linkmind.memory.dreaming.MemoryOrganizerMapper.Member;
 import com.linkmind.memory.dreaming.MemoryOrganizerMapper.Anchor;
 import com.linkmind.memory.dreaming.MemoryOrganizerMapper.Participant;
 import com.linkmind.memory.dreaming.MemoryOrganizerMapper.Passage;
+import com.linkmind.memory.dreaming.MemoryOrganizerMapper.SourceGroup;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelCatalog.Settings;
 import com.linkmind.model.ModelClient;
@@ -143,7 +144,7 @@ class MemoryOrganizer {
     }
 
     private record ReviewContext(String hints,List<Member> members,List<Anchor> anchors,List<EntityMention> prior,List<Participant> participants,
-                                 List<Passage> passages,List<Map<String,Object>> recent) {}
+                                 List<Passage> passages,List<Map<String,Object>> recent,SourceGroup origin) {}
 
     private ReviewContext context(ClaimedJob job,Candidates candidates,String hints) {
         var members=mapper.topics(job.owner(),hints);
@@ -159,12 +160,14 @@ class MemoryOrganizer {
                         .toList()).orElse(List.of());
         var prior=mapper.existing(job.owner(),job.item(),job.revision()).stream()
                 .map(row->json.readValue(row,EntityMention.class)).toList();
-        return new ReviewContext(hints,members,anchors,prior,participants,passages,recent);
+        var origin=job.observed() ? mapper.sourceGroup(job).orElse(null) : null;
+        return new ReviewContext(hints,members,anchors,prior,participants,passages,recent,origin);
     }
 
     private ObjectNode input(Candidates candidates,ReviewContext context,Map<String,UUID> refs) {
         var data=json.createObjectNode().put("source",candidates.statement());
         data.set("participants",json.valueToTree(context.participants()));
+        if (context.origin()!=null) data.put("originGroup",context.origin().title());
         var quotes=data.putArray("citations");
         for (var p:context.passages()) quotes.addObject().put("speaker",p.speaker()).put("primarySpeaker",p.primarySpeaker()).put("at",p.at()).put("quote",p.quote());
         var history=data.putArray("previousExchanges");
@@ -179,6 +182,8 @@ class MemoryOrganizer {
             refs.put(ref,a.id());
             var node=nodes.addObject().put("id",ref).put("label",a.label()).put("kind",a.kind()).put("fact",a.fact());
             if (a.author()) node.put("speakerOfFact",true);
+            if (a.isGroup() && context.origin()!=null && a.id().equals(context.origin().entityId()))
+                node.put("originGroup",true);
             if (context.prior().stream().anyMatch(p->p.id().equals(a.id()))) node.put("previouslyLinked",true);
         }
         var notes=data.putArray("members");
@@ -211,7 +216,7 @@ class MemoryOrganizer {
             Profile lasting subjects, not descriptions or incidental mentions. Empty entities is fine.
             Reuse a# across roles and aliases with corroboration beyond resemblance. Keep namesakes separate.
             Reuse speakerOfFact only for a corroborated reference to that author.
-            Use new for a distinct subject, defer to withdraw a bad link, split with from=a# to separate.
+            Use id=origin for the source group, new for a distinct subject, defer to withdraw, split with from=a# to separate.
             Include {"self":"owner"} or {"self":"assistant"} for their own involvement. Omit participants
             already identified by evidence unless a distinct namesake (namesake=true).
             For an eligible speaker introducing themselves as an existing subject, supply speakerEntity a#
@@ -240,7 +245,7 @@ class MemoryOrganizer {
         if (batch) {
             // Share only identical input. Keep references and every output local to a revision.
             var shared=json.createObjectNode();
-            for (String field:List.of("citations","participants","previousExchanges","members","anchors")) {
+            for (String field:List.of("citations","participants","previousExchanges","members","anchors","originGroup")) {
                 var value=data.path("b0").path(field);
                 if (data.valueStream().allMatch(row->value.equals(row.path(field)))) {
                     if (!value.isEmpty()) shared.set(field,value);
@@ -296,7 +301,7 @@ class MemoryOrganizer {
                 for (String field:List.of("id","from")) {
                     String ref=row.path(field).asString("");
                     if (ref.startsWith("a") && refs.containsKey(ref)) row.put(field,refs.get(ref).toString());
-                    else if (!Set.of("new","defer","split").contains(ref)) row.remove(field);
+                    else if (!Set.of("new","defer","split","origin").contains(ref)) row.remove(field);
                 }
                 if (!row.path("namesake").asBoolean(false) && participants.stream()
                         .anyMatch(p->p.name().equals(row.path("name").asString(""))))
@@ -310,7 +315,7 @@ class MemoryOrganizer {
         if (speaker.startsWith("a") && !quote.isEmpty()
                 && participants.stream().anyMatch(MemoryOrganizerMapper.Participant::eligible)
                 && context.passages().stream().anyMatch(p->p.primarySpeaker() && p.quote().contains(quote)))
-            speakerEntity=context.anchors().stream().filter(a->!a.author() && a.id().equals(refs.get(speaker)))
+            speakerEntity=context.anchors().stream().filter(a->!a.author() && !a.isGroup() && a.id().equals(refs.get(speaker)))
                     .map(Anchor::id).findFirst().orElse(null);
         for (var member:members)
             if (member.episode()!=null && member.itemId().equals(refs.get(record.path("sameEpisode").asString(""))))
@@ -334,7 +339,7 @@ class MemoryOrganizer {
                 for (int i=0;i<earlier.size();i++)
                     if (("b"+i).equals(ref.asString(""))) group=earlier.get(i).group();
         return new Decision(null,topic,cues,weight,group,linked,experience,related,
-                EntityMention.resolve(job.owner(),candidates.statement(),record,context.anchors(),prior,subjects),episode,speakerEntity);
+                EntityMention.resolve(job.owner(),candidates.statement(),record,context.anchors(),prior,subjects,context.origin()),episode,speakerEntity);
     }
 
     private static Set<UUID> memberIds(JsonNode values,Map<String,UUID> refs) {
@@ -412,7 +417,7 @@ class MemoryOrganizer {
                     decision.group(),decision.experience(),links,decision.episode(),decision.speakerEntity());
             mapper.clearMentions(job.owner(),job.item(),job.revision());
             if (!decision.entities().isEmpty() &&
-                    mapper.insertMentions(job.owner(),job.item(),job.revision(),entities)!=decision.entities().size())
+                    mapper.insertMentions(job.owner(),job.item(),job.revision(),entities,work.context().origin())!=decision.entities().size())
                 throw new IllegalStateException("Entity references did not match the revision");
             if (vector!=null) mapper.index(new MemoryOrganizerMapper.Unindexed(
                     job.owner(),job.item(),job.revision(),candidates.statement()),vector);

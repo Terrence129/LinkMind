@@ -2,11 +2,13 @@
 
 [记忆首页](README.md) · [渐进建档](entities.md#先认识再慢慢补全) · [验收总表](acceptance.md#构建和数据核验) · [迁移脚本](../../backend/src/main/resources/db/migration/)
 
-**2026-12-15 · PostgreSQL 记忆迁移 V121**　按迁移和本机数据库目录核对。以下只统计名称以 `memory_` 开头的 27 张普通表、220 个字段和 12 个视图。会话原文、渠道目录、执行回执和 `conversation_background` 等由各自模块维护。
+**2026-12-16 · PostgreSQL 记忆迁移 V124**　按迁移和本机数据库目录核对。以下只统计名称以 `memory_` 开头的 27 张普通表、221 个字段和 13 个视图。会话原文、渠道目录、执行回执和 `conversation_background` 等由各自模块维护。
 
 **查一个人，从哪里看起？** 档案按需组装。正文存在 `memory_revision`，文字中提到谁看 `memory_entity_ref`，谁说的话看 `memory_social_event.actor_id`，渠道账号看 `memory_social_actor`。主题和经历可以跨人共用。本人、助手有各自的工作区标识。没有为每个人建表，也没有额外保存一份整页评语。
 
 ## 身份与检索升级
+
+[V124 迁移](../../backend/src/main/resources/db/migration/V124__source_group_profiles.sql)为已建档的来源群保留会话标识。回填只处理可核验的主来源中、类型与群一致、完整群名在陈述中只出现一次的引用，比较时忽略大小写与空白。优先复用引用全部属于这个群且没有发言人认领的旧 ID，否则按工作区和会话生成稳定 ID。逐个修订、逐个提及更新引用，保留其他归属、原文、修订、向量和权限。目录仍从当前有效的认识生成。
 
 **[V120 迁移](../../backend/src/main/resources/db/migration/V120__linked_profiles.sql)已应用。** 沿用原有表。已确认账号本身提供档案入口，无需虚构消息、空白事实或向量。一个工作区内，手动确认以 `memory_social_actor.person_id` 为导航 ID。自动关联从 `memory_private_links` 的当前证据计算。账号唯一键包括工作区、应用、渠道账号和平台用户标识。同一人的账号可有不同昵称。未确认的人物不能按重名合并。
 
@@ -43,7 +45,7 @@ flowchart LR
 
 ## 核心关系
 
-箭头表示查找方向。V120 的这 27 张表没有声明外键。跨表查询需核对工作区，读取修订时要同时匹配 `item_id` 和 `revision`。虚线表示读取时组合。
+箭头表示查找方向。V124 的这 27 张表没有声明外键。跨表查询需核对工作区，读取修订时要同时匹配 `item_id` 和 `revision`。虚线表示读取时组合。
 
 ```mermaid
 flowchart TD
@@ -54,6 +56,9 @@ flowchart TD
     R --> X[memory_entity_ref]
     X -->|owner_id + entity_id| O[memory_entity]
     R -->|basis_source_id| S[memory_social_event]
+    S -.->|直接群消息| G[memory_group_source]
+    E -.->|可见引文| G
+    G -.->|owner_id + conversation_id| O
     S -->|feed_id| F[memory_social_feed]
     S -->|actor_id| C[memory_social_actor]
     R --> P[memory_social_participant]
@@ -94,7 +99,7 @@ flowchart TD
 
 | 表与用途 | 键 | 字段及类型 |
 | --- | --- | --- |
-| `memory_entity`<br>工作区内的对象标识。姓名、类型和关系随引用保存 | 主键 `owner_id, entity_id` | `owner_id text`、`entity_id uuid` |
+| `memory_entity`<br>工作区内的对象标识。姓名、类型和关系随引用保存 | 主键 `owner_id, entity_id` | `owner_id text`、`entity_id uuid`、`conversation_id uuid?` |
 | `memory_entity_ref`<br>修订中一次对象提及，含称呼、多标签、角色和依据类别 | 主键 `item_id, revision, mention` | `owner_id text`、`item_id uuid`、`revision integer`、`mention integer`、`entity_id uuid`、`label text`、`kinds text[]`、`role text`、`basis text` |
 | `memory_topic_member`<br>每版至多一条整理结果，包含主题、检索提示、背景级别、经历、对象处理状态和发言人引用 | 主键 `item_id, revision` | `owner_id text`、`item_id uuid`、`revision integer`、`topic text`、`cues text`、`prominence smallint`、`organized_at timestamptz`、`topic_id uuid`、`experience text?`、`related jsonb`、`episode_id uuid?`、`entities_reviewed boolean`、`speaker_entity_id uuid?` |
 | `memory_topic_move`<br>修订从一个主题移到另一主题的历史 | 主键 `id` | `id bigint`、`owner_id text`、`item_id uuid`、`revision integer`、`previous_topic uuid`、`next_topic uuid`、`moved_at timestamptz` |
@@ -131,6 +136,7 @@ flowchart TD
 
 ## 唯一性和常用索引
 
+- `memory_entity` 的条件唯一索引 `memory_group_identity` 只约束已绑定来源群的 `(owner_id, conversation_id)`。同名群可独立存在。
 - `memory_job` 的两个条件唯一索引分别约束 ANALYZE 的 `turn_id` 与 ORGANIZE 的 `(item_id, item_revision)`。任务领取从 `memory_job_ready` 查未完成的工作。
 - `memory_source_exclusion` 无主键。两个条件唯一索引分别对 SOURCE 的 `(owner_id, source_id)` 和 PASSAGE 的 `(owner_id, source_id, source_version, quote_hash)` 去重。
 - 从对象找修订走 `memory_entity_lookup(owner_id, entity_id, item_id, revision)`。反向按修订和提及位置走主键。正的 `mention` 是陈述内从 1 开始的字符位置，隐含或旧数据可用负值。它与来源原文的引文区间分开。
@@ -164,6 +170,7 @@ flowchart TD
 | `memory_supported_revision` | 找到仍有依据的修订。查询当前认识还需检查发布状态和适用期 |
 | `memory_organizable` | 提供可整理的修订及范围 |
 | `memory_current_background` | 从有效认识中取有背景级别的候选 |
+| `memory_group_source` | 按修订核对直接消息、可见原文、来源版本、群会话与当前授权，提供可复用的来源群标识 |
 | `memory_profile_speaker` | 提供有原始依据的第三方自述或特定修订的作者引用。认领冲突由档案函数判断 |
 | `memory_profile_mention` | 按当前来源版本和实际引文查询被引用的发言人及渠道元数据支持的提及。角色不授予操作权限 |
 

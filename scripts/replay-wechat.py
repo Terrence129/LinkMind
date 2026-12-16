@@ -94,6 +94,14 @@ class Sidecar(Handler):
             actions=[dict(text=json.dumps(dict(proposals=proposals))),
                      dict(finish="stop"),dict(done=True)]
             self.replay.rules[body["model"]].insert(0,dict(include=["verifiedActors"],actions=actions))
+        if "--observation" in sys.argv and "Organize these memory records" in body["messages"][0]["content"]:
+            data=json.loads(body["messages"][-1]["content"])
+            title=data.get("originGroup")
+            if title and title in data.get("source",""):
+                # Separate model calls can both suggest new, even with a previous candidate.
+                result=dict(topic=data["source"][:35],entities=[dict(name=title,id="new",kinds=["group"])])
+                actions=[dict(text=json.dumps(result)),dict(finish="stop"),dict(done=True)]
+                self.replay.rules[body["model"]].insert(0,dict(include=["originGroup"],actions=actions))
         if "--bench" in sys.argv:
             turns=body["messages"]
             question=next((m["content"] for m in reversed(turns) if m["role"]=="user"),"")
@@ -584,9 +592,9 @@ def run(backend, fixture, web, restart):
         reject("/api/channel/resource-access",404,dict(permissions=req("/api/channel")["permissions"],
                access=dict(id=friend,history=False,observeAll=False,observeMemory=True)))
         configure(True,receiveReplies=False,recordMemory=True)
-        event("group-a","intro","@小林 读到请联系@小李 我引荐了小周负责布展",sender="friend",members=["lin"])
+        event("group-a","intro","group-a @小林 读到请联系@小李 我引荐了小周负责布展",sender="friend",members=["lin"])
         event("group-b","unrelated","别的群",sender="wang")
-        event("group-a","catchup","@小林 我周五负责搬运",sender="wang",mention=True,origin="catchup")
+        event("group-a","catchup","group-a @小林 我周五负责搬运",sender="wang",mention=True,origin="catchup")
         inbox.append(inbox[-1] | dict(cursor=str(len(inbox)+1)))
         event("group-a","before","授权之前",sender="wang",origin="catchup",
               occurred=(datetime.now(timezone.utc)-timedelta(days=2)).isoformat())
@@ -603,6 +611,13 @@ def run(backend, fixture, web, restart):
              "silent observations were not published")
         wait(lambda:sql("SELECT count(*) FROM memory_topic_member t JOIN memory_supported_revision r USING(owner_id,item_id,revision) WHERE t.prominence=0")=="2",
              "social subjects not organized without a conversation turn")
+        def room_profiles():
+            catalog=req("/api/memory/overview?view=catalog")
+            return [p for p in catalog["profiles"] if p["name"]=="group-a"]
+        room,=room_profiles()
+        assert room["size"]==2 and room["kind"]=="group",room
+        assert sql(f"SELECT conversation_id FROM memory_entity WHERE entity_id='{room['id']}'")==target
+        assert len(req("/api/memory/overview?entity="+room["id"])["revisions"])==2
         # Both messages contain the same display name. Only one has a channel-provided account.
         assert sql("""SELECT e.external_message FROM memory_profile_mention m
             JOIN memory_revision b USING(item_id,revision) JOIN memory_social_event e ON e.id=b.basis_source_id
@@ -625,6 +640,8 @@ def run(backend, fixture, web, restart):
         inbox.append(dict(cursor=str(len(inbox)+1),kind="message.recalled",data=dict(threadId="group-a",messageId="intro")))
         drained()
         assert visible()=="2"
+        survivor,=room_profiles()
+        assert survivor["id"]==room["id"] and survivor["size"]==1
         assert {a["account"] for a in req("/api/memory/identities")}=={"wang"}
         configure(True,history=True,archiveRead=False)
         account_status["connection"]="offline"
@@ -642,7 +659,8 @@ def run(backend, fixture, web, restart):
         assert sql("SELECT count(*) FROM memory_social_event WHERE external_message='history-only'")=="1"
         print("PASS expired cursor, authorized history only, durable gap, no replies")
         configure(False)
-        assert visible()=="0"
+        assert visible()=="0" and not room_profiles()
+        print("PASS one group profile across new proposals, restart, partial recall and withdrawal")
         configure(True,recordMemory=False)
         event("group-a","no-memory","关闭期间",sender="wang")
         drained()

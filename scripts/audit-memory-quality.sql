@@ -94,4 +94,23 @@ SELECT count(*) FILTER (WHERE s.item_id IS NOT NULL) AS supported_now,
 FROM current_window w LEFT JOIN supported s USING(item_id,revision)
 LEFT JOIN memory_embedding e ON e.owner_id=:'owner' AND e.item_id=w.item_id AND e.revision=w.revision;
 \endif
+-- V124. Inspect current direct group references, never merge by the display name.
+SELECT to_regclass('memory_group_source') IS NOT NULL AS has_group_source \gset
+\if :has_group_source
+WITH rooms AS (
+    SELECT g.conversation_id,count(DISTINCT x.entity_id) AS profiles,
+           bool_or(x.entity_id<>g.entity_id) AS needs_review
+    FROM memory_group_source g JOIN memory_entity_ref x USING(owner_id,item_id,revision)
+    JOIN memory_supported_revision r USING(owner_id,item_id,revision)
+    JOIN memory_applicability a USING(item_id,revision)
+    WHERE g.owner_id=:'owner' AND r.state='PUBLISHED'
+      AND a.starts<=now() AND (a.ends IS NULL OR a.ends>now())
+      AND (g.entity_id=x.entity_id OR (g.kind=ANY(x.kinds) AND
+        translate(lower(x.label),E' \t\r\n　','') IN
+        (translate(lower(g.label),E' \t\r\n　',''),translate(lower(g.title),E' \t\r\n　',''))))
+    GROUP BY g.conversation_id
+)
+SELECT count(*) AS source_groups,count(*) FILTER (WHERE profiles>1) AS split_group_candidates,
+       count(*) FILTER (WHERE needs_review) AS possible_mismatches FROM rooms;
+\endif
 ROLLBACK;
