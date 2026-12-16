@@ -230,6 +230,8 @@
             SELECT r.* FROM memory_revision r JOIN memory_item i ON i.id=r.item_id
             WHERE i.owner_id=#{owner} AND NOT i.forgotten AND i.current_revision=r.revision
               AND r.state='PUBLISHED' AND r.created_at &gt;= (SELECT created_at FROM conversation_turn WHERE id=#{turn})
+              AND EXISTS (SELECT FROM memory_applicability a WHERE a.item_id=r.item_id AND a.revision=r.revision
+                          AND a.starts&lt;=now() AND (a.ends IS NULL OR a.ends>now()))
         )
         SELECT r.item_id::text AS "itemId", r.revision, r.revision AS "expectedRevision",
                r.statement, r.valid_from::text AS "validFrom", r.valid_until::text AS "validUntil"

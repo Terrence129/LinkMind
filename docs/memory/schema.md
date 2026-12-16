@@ -2,13 +2,48 @@
 
 [记忆首页](README.md) · [渐进建档](entities.md#先认识再慢慢补全) · [验收总表](acceptance.md#构建和数据核验) · [迁移脚本](../../backend/src/main/resources/db/migration/)
 
-**2026-12-15 · PostgreSQL V119**　按迁移和本机数据库目录核对。以下只统计名称以 `memory_` 开头的 27 张普通表、220 个字段和 12 个视图。会话原文、渠道目录、执行回执和 `conversation_background` 等由各自模块维护。
+**2026-12-15 · PostgreSQL 记忆迁移 V121**　按迁移和本机数据库目录核对。以下只统计名称以 `memory_` 开头的 27 张普通表、220 个字段和 12 个视图。会话原文、渠道目录、执行回执和 `conversation_background` 等由各自模块维护。
 
 **查一个人，从哪里看起？** 档案按需组装。正文存在 `memory_revision`，文字中提到谁看 `memory_entity_ref`，谁说的话看 `memory_social_event.actor_id`，渠道账号看 `memory_social_actor`。主题和经历可以跨人共用。本人、助手有各自的工作区标识。没有为每个人建表，也没有额外保存一份整页评语。
 
+## 身份与检索升级
+
+**[V120 迁移](../../backend/src/main/resources/db/migration/V120__linked_profiles.sql)已应用。** 沿用原有表。已确认账号本身提供档案入口，无需虚构消息、空白事实或向量。一个工作区内，手动确认以 `memory_social_actor.person_id` 为导航 ID。自动关联从 `memory_private_links` 的当前证据计算。账号唯一键包括工作区、应用、渠道账号和平台用户标识。同一人的账号可有不同昵称。未确认的人物不能按重名合并。
+
+```mermaid
+flowchart LR
+    C[用户确认] --> A[memory_social_actor]
+    L[可验证的自动关联] --> Q[本人可读的账号和别名]
+    A --> Q
+    Q --> P[档案头]
+    E[有效的实体引用和角色] --> P
+    E --> M[有依据的认识]
+    M --> H[经历与原话]
+    P --> S[搜索与档案详情]
+    M --> S
+    H --> S
+    M --> G[独立的授权字段查询]
+```
+
+[档案查询](../../backend/src/main/resources/com/linkmind/memory/MemoryMapper.xml)用 `memory_linked_profiles(owner)` 与有依据的档案按 ID 合并。手工关联要求渠道仍启用且未解绑，或有当前可读、非本人且非助手的账号出处。自动关联使用当前双方账号 UUID 中较小者作为查询 ID，失去依据后重新计算。档案头保留以下信息。
+
+| 返回字段 | 来源与含义 |
+| --- | --- |
+| `id`、`name`、`kind` | 档案标识、统一称呼或已有名称、对象类型。账号关联形成的人物使用 `person`，其他档案仍可有各自类型 |
+| `basis` | `confirmed` 表示手工确认，`owner` 表示本人介绍，`reciprocal` 表示双方自述相互印证 |
+| `accounts[]` | `actorId` 指向本工作区的账号，`application` 表示平台，`id` 是平台标识，`name` 有独立昵称时返回。没有公开账号名证据时不返回该字段 |
+| `size`、`episodes` | 详情从可读修订与经历实时统计。仅有身份时可以都是零。身份不计入长期记忆条数 |
+
+[V121 迁移](../../backend/src/main/resources/db/migration/V121__channel_account_identifiers.sql)仅替换 `memory_linked_profiles` 的账号投影，保留原账号、关联、档案和证据。平台信息放在响应的 `platforms[application]`，含 `label` 与 `idType`。工具只附返回档案涉及的平台，设置页可读取已注册渠道的说明。旧回执若含与当前投影不一致的字段，会在复核时失效，重新查询即可。
+
+- 本人当前私聊沿用 `memory_search`、`memory_get`、`memory_list`。历史时间查询不自动附上今天的账号。群聊和对外查询保持受众与字段授权。
+- 单次和批量回执复核沿用原证据检查，另外用 `memory_identity_receipt_current` 核对已返回的档案、账号集合、原话上的身份与依据。失效回执不再沿用。
+- 发布时先写来源、角色与依赖，再复核可读性。无效结果在保存点回滚。当前整理排除已结束的适用期，明确的历史查询仍按请求时间取证。
+- 同一查询批量计算称呼。向量按相似度和稳定次序取通过证据检查的前 12 项，移除固定截取 48 个近邻的 `memory_nearest`。本地补索引先找缺项再查依据，写入时复核。详见[验证结果](acceptance.md#档案与查询升级)。
+
 ## 核心关系
 
-箭头表示查找方向。V119 的这 27 张表没有声明外键。跨表查询需核对工作区，读取修订时要同时匹配 `item_id` 和 `revision`。虚线表示读取时组合。
+箭头表示查找方向。V120 的这 27 张表没有声明外键。跨表查询需核对工作区，读取修订时要同时匹配 `item_id` 和 `revision`。虚线表示读取时组合。
 
 ```mermaid
 flowchart TD

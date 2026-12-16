@@ -366,7 +366,7 @@
     overflow-wrap: anywhere;
     &:focus { outline: none; }
     > .settings-segments { display: flex; margin-bottom: 20px; }
-    .settings-segment { flex: 1; height: 38px; font-size: 14px; }
+    .settings-segment { flex: 1; display: flex; justify-content: center; gap: 7px; height: 38px; font-size: 14px; }
     h3 { margin: 22px 0 10px; }
     p { color: var(--muted); font-size: 13px; line-height: 1.6; }
     .settings-card { margin-bottom: 12px; }
@@ -405,7 +405,26 @@
     .settings-label summary { width: fit-content; font-size: 13px; color: var(--muted); cursor: pointer; padding: 6px 0; margin-top: 4px; }
     .settings-label summary:hover { color: var(--ink); }
     blockquote { border-left: 2px solid var(--hair); margin: 8px 0; padding-left: 12px; color: var(--muted); font-size: 13px; white-space: pre-wrap; }
+    .memory-directory { margin: 16px 0; }
+    .memory-tools h3 span { color: var(--muted); font-size: 13px; font-weight: 400; }
+    .memory-profile, .memory-people section { padding: 12px 18px; }
+    .memory-profile .memory-tools { margin: 0; }
     .memory-profile p { margin: 4px 0 12px; }
+    .memory-people section + section { border-top: var(--line); }
+    .memory-person, .memory-account { display: flex; align-items: center; width: 100%; text-align: left; gap: 10px; }
+    .memory-person { padding: 4px 0; color: var(--ink); border-radius: 10px; min-height: 44px; }
+    .memory-person strong { flex: 1; min-width: 0; font-size: 15px; font-weight: 600; }
+    .memory-person span:not(.channel-photo, .channel-avatar), .memory-person svg { color: var(--muted); font-size: 12px; }
+    .memory-person:hover strong { text-decoration: underline; text-underline-offset: 3px; }
+    .memory-account { font-size: 13px; line-height: 1.55; min-height: 32px; gap: 8px; }
+    .memory-account span { flex: 1; min-width: 0; }
+    .memory-people .memory-account { padding-left: 44px; }
+    .memory-account button { flex-shrink: 0; color: var(--muted); min-height: 36px; padding: 4px 8px; border-radius: 8px; }
+    .memory-account button:hover { color: var(--red); background: var(--hover); }
+    .memory-people .channel-avatar, .memory-link .channel-avatar { width: 34px; height: 34px; flex: 0 0 34px; }
+    .memory-person svg, .memory-tools svg, .memory-link > svg { width: 16px; height: 16px; }
+    .memory-link { text-align: left; }
+    .memory-link small { text-wrap: pretty; }
     :is(button,summary):focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
 }
 .memory-directory {
@@ -425,6 +444,11 @@
         .settings-segment { height: 44px; font-size: 13px; }
         .memory-links button, .settings-label summary, .memory-meta button { min-height: 34px; }
         .memory-directory input { font-size: 16px; }
+        .settings-segment { padding-inline: 4px; }
+        .settings-segment svg { display: none; }
+        .memory-profile, .memory-people section { padding: 10px 12px; }
+        .memory-people .memory-account { padding-left: 0; }
+        .memory-account button { min-height: 44px; }
     }
 }
 .channel-settings .settings-content { margin-top: 16px; }
@@ -435,7 +459,7 @@
     button { min-height:44px; padding:0 12px; color:inherit; font:inherit; cursor:pointer; border-radius:9px; }
     button:hover, .identity-row:has(input:enabled):hover { background:var(--hover); }
     :is(button, input, select):focus-visible { outline:2px solid var(--ink); outline-offset:2px; }
-    .identity-platforms { display:grid; grid-template-columns:repeat(3,1fr); gap:4px; background:var(--fill); padding:4px; border-radius:13px; }
+    .identity-platforms { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%, 90px),1fr)); gap:4px; background:var(--fill); padding:4px; border-radius:13px; }
     .identity-platforms button { padding:0 4px; font-size:14px; }
     .identity-platforms button[aria-pressed=true] { background:var(--bg); box-shadow:inset 0 0 0 1px var(--hair); font-weight:600; }
     .identity-platforms span { color:var(--muted); font-size:12px; }

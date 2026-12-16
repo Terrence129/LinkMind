@@ -74,6 +74,10 @@ public class ConversationHistory {
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public JsonNode memorySettings(String owner,String view,UUID after,UUID cursor,String filter) {
+        return memory.settings(owner,view,after,cursor,filter);
+    }
+
     public JsonNode memoryOverview(String owner,UUID after,UUID topic,UUID entity,int offset,UUID cursor,String filter) {
         return memory.overview(owner,after,topic,entity,offset,cursor,filter);
     }

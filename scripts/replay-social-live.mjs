@@ -42,9 +42,36 @@ export async function verifySocial({post,setOutputBudget,sourceCitations,sql,sch
     const portrait=process.env.LINKMIND_SOCIAL_CASE==='portrait';
     const progressive=process.env.LINKMIND_SOCIAL_CASE==='progressive';
     const quote=process.env.LINKMIND_SOCIAL_CASE==='quote';
-    const bootstrap=quote || extraction || profile || portrait || discernment || judgment || attribution || progressive ? await fixtureRoute() : await chat('你好。',continuity ? {reasoningEffort:'high'} : {});
+    const identity=process.env.LINKMIND_SOCIAL_CASE==='identity';
+    const bootstrap=identity || quote || extraction || profile || portrait || discernment || judgment || attribution || progressive ? await fixtureRoute() : await chat('你好。',continuity ? {reasoningEffort:'high'} : {});
     results.schemaVersion=value('select version from flyway_schema_history where success order by installed_rank desc limit 1');
     console.log('Live social schema version',results.schemaVersion);
+    if (identity) {
+        // Synthetic directory contacts, with no platform session or invented speech.
+        const person=randomUUID(), uid=String(BigInt('0x'+randomUUID().slice(0,8))+10000000000n);
+        const owner=value("select owner_id from conversation c join conversation_turn t on t.conversation_id=c.id where t.id='"+bootstrap.id+"'");
+        const wx='wxid_'+randomUUID().slice(0,8);
+        value("begin; insert into channel_connection(owner_id,account_id,own_username,enabled,version,cursor,provider,model,application,label,selected) "+
+            "select '"+owner+"','fixture','fixture',true,1,0,'fixture','test',app,'fixture',true from (values('wechat'),('douyin')) s(app); "+
+            "insert into memory_social_actor(id,owner_id,application,account_key,speaker_key,source_name,person_id,person_name) "+
+            "values(gen_random_uuid(),'"+owner+"','wechat','fixture','"+wx+"','春舟','"+person+"','石小桥'),"+
+            "(gen_random_uuid(),'"+owner+"','douyin','fixture','"+uid+"','薄荷冰','"+person+"','石小桥');commit;");
+        const first=await chat('石小桥你知道吧？',{reasoningEffort:'high'});
+        const second=await chat('那他的抖音号呢？',{chatId:first.chatId,reasoningEffort:'high'});
+        const reverse=await chat('微信里叫春舟的那个人，在抖音叫什么？你有标识的话也告诉我。',{reasoningEffort:'high'});
+        for (const result of [first,second,reverse]) {
+            console.log(result.terminal,result.tools.map(t=>[t.tool,t.state]),result.answer);
+            assert.equal(result.terminal.state,'COMPLETED');
+        }
+        const efforts=(await readFile(path.join(dir,'requests.ndjson'),'utf8')).trim().split('\n').map(r=>JSON.parse(r).reasoning_effort);
+        console.log('requests',efforts);
+        assert.ok(efforts.length<=12 && efforts.every(x=>x==='high'));
+        assert.ok(first.tools.some(t=>t.receipt?.profiles?.some(p=>p.id===person && p.accounts.length===2)));
+        assert.ok(second.answer.includes(uid) && /UID|用户\s*ID|账号\s*ID|标识/i.test(second.answer));
+        assert.ok(reverse.answer.includes(uid) && reverse.answer.includes('薄荷冰'));
+        console.log('PASS linked identity, follow-up UID and fresh alias lookup');
+        return;
+    }
     if (quote) {
         const chatId=value(`select conversation_id from conversation_turn where id='${bootstrap.id}'`);
         const messageId=randomUUID(), prior='你的账号在用那张照片。';

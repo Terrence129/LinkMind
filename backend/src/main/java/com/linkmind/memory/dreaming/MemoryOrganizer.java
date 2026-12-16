@@ -132,7 +132,7 @@ class MemoryOrganizer {
     }
 
     private Candidates candidates(ClaimedJob job) {
-        long version=memory.lockVersion(job.owner());
+        long version=memory.version(job.owner());
         var source = mapper.sourceStatement(job.owner(), job.item(), job.revision());
         if (source.isEmpty()) return new Candidates(version, "", List.of(),List.of());
         String statement = source.get();

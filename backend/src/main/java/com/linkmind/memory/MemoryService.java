@@ -1,6 +1,7 @@
 package com.linkmind.memory;
 
 import com.linkmind.Sha256;
+import com.linkmind.channel.ChannelEndpoint;
 import java.text.BreakIterator;
 import java.time.DateTimeException;
 import java.time.LocalDate;
@@ -25,7 +26,11 @@ import tools.jackson.databind.node.ObjectNode;
 /** Storage, provenance and visibility. Natural-language relationships and proposals belong to the model. */
 @Service
 public class MemoryService {
+    private static final int DIRECTORY_PAGE_SIZE=48;
     private final MemoryMapper db;
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    private List<ChannelEndpoint> channels=List.of();
     private final ObjectMapper json;
 
     private final ZoneId zone;
@@ -120,7 +125,8 @@ public class MemoryService {
     }
 
     public List<Map<String,Object>> related(String owner, String query) {
-        var period = new Period(OffsetDateTime.now(ZoneOffset.UTC).minusYears(100),OffsetDateTime.now(ZoneOffset.UTC).plusYears(100));
+        var now=OffsetDateTime.now(ZoneOffset.UTC);
+        var period=new Period(now,now.plusNanos(1000));
         return maps(db.revisions(owner, null, terms(query), period.from(), period.until(), false,null,null));
     }
 
@@ -186,7 +192,11 @@ public class MemoryService {
             if (!Set.of("MAIN","CHAT").contains(entry)) return status("NOT_AVAILABLE");
             if (lookup) {
                 var result=read(owner,null,turnId,tool,args,mayRetry);
-                if (!args.hasNonNull("targetPeriod")) attachEntities(owner,result);
+                if (!args.hasNonNull("targetPeriod") && "SUCCEEDED".equals(result.path("status").asString())) {
+                    attachEntities(owner,result);
+                    if (!result.has("profiles")) attachProfiles(owner,(ObjectNode)result,args);
+                    describePlatforms((ObjectNode)result,false);
+                }
                 return result;
             }
             if ("memory_list".equals(tool)) return list(owner,
@@ -262,6 +272,81 @@ public class MemoryService {
         }
     }
 
+    private void attachProfiles(String owner,ObjectNode page,JsonNode args) {
+        var ids=new LinkedHashSet<String>();
+        for (var row:page.path("history")) {
+            var source=row.path("collaboration");
+            for (String field:List.of("personId","actorId"))
+                if (source.hasNonNull(field)) ids.add(source.get(field).asString());
+        }
+        for (var row:page.path("revisions")) for (var ref:row.path("entities"))
+            if (ref.hasNonNull("id")) ids.add(ref.get("id").asString());
+        String name=args.path("namedSubject").asString("").strip();
+        String query=args.path("query").asString("").strip();
+        if (ids.isEmpty() && name.isEmpty() && query.isEmpty()) return;
+        var profiles=db.linked(owner,name,query,json.writeValueAsString(ids));
+        if (!profiles.isEmpty()) add(page,"profiles",profiles);
+    }
+
+    // Descriptors are local protocol metadata. Do not open a session or load a roster for recall.
+    private void describePlatforms(ObjectNode page,boolean settings) {
+        var used=new LinkedHashSet<String>();
+        if (!settings) {
+            for (var profile:page.path("profiles")) for (var account:profile.path("accounts"))
+                used.add(account.path("application").asString());
+            if (used.isEmpty()) return;
+        }
+        var platforms=json.createObjectNode();
+        for (var channel:channels) if (settings || used.contains(channel.application())) {
+            platforms.putObject(channel.application()).put("label",channel.label()).put("idType",channel.accountIdType());
+        }
+        if (!platforms.isEmpty()) page.set("platforms",platforms);
+    }
+
+    public JsonNode settings(String owner,String view,UUID after,UUID cursor,String filter) {
+        var result=json.createObjectNode();
+        switch (view) {
+            case "notes" -> {
+                result=list(owner,after,null,null,0);
+                if (after==null) result.set("background",json.valueToTree(background(owner).facts()));
+            }
+            case "catalog" -> directory(owner,result,cursor,filter,null);
+            case "identities" -> add(result,"profiles",db.linked(owner,null,null,"[]"));
+            default -> throw new IllegalArgumentException("Unknown memory view");
+        }
+        describePlatforms(result,true);
+        return result;
+    }
+
+    private void directory(String owner,ObjectNode page,UUID cursor,String filter,UUID topic) {
+        var ids=db.directory(owner,cursor,filter.strip(),DIRECTORY_PAGE_SIZE+1);
+        if (ids.size()>DIRECTORY_PAGE_SIZE) page.put("nextDirectory",ids.get(DIRECTORY_PAGE_SIZE-1).toString());
+        String items=json.writeValueAsString(ids.stream().limit(DIRECTORY_PAGE_SIZE).toList());
+        add(page,"profiles",db.profiles(owner,items));
+        add(page,"topics",db.topicIndex(owner,items,topic));
+        if (cursor==null && topic==null) {
+            var profiles=(ArrayNode)page.get("profiles");
+            var seen=new LinkedHashSet<String>();
+            for (var profile:profiles) seen.add(profile.get("id").asString());
+            for (String raw:db.linked(owner,null,null,"[]")) {
+                var profile=json.readTree(raw);
+                if (seen.add(profile.get("id").asString()) && matches(profile,filter.strip())) profiles.add(profile);
+            }
+        }
+    }
+
+    private static boolean matches(JsonNode profile,String filter) {
+        String term=filter.toLowerCase(java.util.Locale.ROOT);
+        if (profile.path("name").asString().toLowerCase(java.util.Locale.ROOT).contains(term)) return true;
+        for (var account:profile.path("accounts")) for (String key:List.of("name","id","application"))
+            if (account.path(key).asString("").toLowerCase(java.util.Locale.ROOT).contains(term)) return true;
+        return false;
+    }
+
+    public boolean published(String owner,UUID item,int revision) {
+        return db.usableReceiptRevision(owner,item,revision);
+    }
+
     private void attachEntities(String owner, JsonNode page) {
         var ids=new java.util.ArrayList<String>();
         for (var row:page.path("revisions")) if (row.hasNonNull("itemId")) ids.add(row.get("itemId").asString());
@@ -284,19 +369,13 @@ public class MemoryService {
 
     public JsonNode overview(String owner,UUID after,UUID topic,UUID entity,int offset,UUID cursor,String filter) {
         var page=list(owner,after,topic,entity,Math.max(0,offset));
-        if (entity!=null) {
-            page.putArray("topics");
-        } else {
-            var ids=db.directory(owner,cursor,filter.strip());
-            if (ids.size()>48) page.put("nextDirectory",ids.get(47).toString());
-            String items=json.writeValueAsString(ids.stream().limit(48).toList());
-            add(page,"profiles",db.profiles(owner,items));
-            add(page,"topics",db.topicIndex(owner,items,topic));
-        }
+        if (entity!=null) page.putArray("topics");
+        else directory(owner,page,cursor,filter,topic);
         if (page.get("experiences") instanceof ArrayNode events) {
             page.put("moreExperiences",events.size()>50);
             if (events.size()>50) events.remove(50);
         }
+        describePlatforms(page,true);
         page.set("background",json.valueToTree(background(owner).facts()));
         return page;
     }
@@ -311,6 +390,10 @@ public class MemoryService {
             result.put("nextAfterItemId",rows.get(11).path("itemId").asString());
         }
         attachEntities(owner,result);
+        if (offset==null) {
+            if (entity==null) attachProfiles(owner,result,json.createObjectNode());
+            describePlatforms(result,false);
+        }
         return result;
     }
 
@@ -360,8 +443,13 @@ public class MemoryService {
         JsonNode target = args.path("targetPeriod");
         var range=period(target);
         String named=audience==null && !byId && args.hasNonNull("namedSubject") ? text(args,"namedSubject",200) : null;
-        if (named!=null && !db.userNamedSubject(owner,turn,named))
-            return status("INVALID").put("instruction","Use a name quoted from the current user request, or null.");
+        if (named!=null && !db.userNamedSubject(owner,turn,named)) {
+            var previous=args.hasNonNull("targetPeriod") ? List.<String>of() : db.previousProfiles(owner,turn,named);
+            if (previous.isEmpty()) return status("INVALID").put("instruction","Use a name quoted from the current user request, or null.");
+            var identity=status("SUCCEEDED").put("searchedSubject","identity");
+            add(identity,"profiles",previous);
+            return identity;
+        }
         String scope=byId || audience!=null ? null : searchSubject(args);
         if (!byId && audience==null && named==null && Set.of("everyone","other").contains(args.path("subject").asString(""))) {
             String basis=args.hasNonNull("scopeBasis") ? text(args,"scopeBasis",500) : null;

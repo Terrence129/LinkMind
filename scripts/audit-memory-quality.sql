@@ -72,4 +72,26 @@ CROSS JOIN LATERAL (
 ) u
 WHERE j.owner_id=:'owner' AND j.queued_at>=:'since'::timestamptz AND j.queued_at<:'until'::timestamptz
 GROUP BY j.kind ORDER BY j.kind;
+-- V120. Identity coverage and current embeddings are snapshots, independent of the job window.
+SELECT to_regprocedure('memory_linked_profiles(text)') IS NOT NULL AS has_profiles \gset
+\if :has_profiles
+SELECT profile->>'basis' AS basis,count(*) AS profiles,
+       sum(jsonb_array_length(profile->'accounts')) AS accounts,
+       count(*) FILTER (WHERE jsonb_array_length(profile->'accounts')<2) AS single_visible_account
+FROM memory_linked_profiles(:'owner') GROUP BY 1 ORDER BY 1;
+
+WITH current_window AS MATERIALIZED (
+    SELECT DISTINCT a.item_id,a.revision
+    FROM memory_item i JOIN memory_applicability a ON a.item_id=i.id
+    WHERE i.owner_id=:'owner' AND a.starts<=now() AND (a.ends IS NULL OR a.ends>now())
+), supported AS MATERIALIZED (
+    SELECT DISTINCT item_id,revision FROM memory_supported_revision
+    WHERE owner_id=:'owner' AND state='PUBLISHED'
+)
+SELECT count(*) FILTER (WHERE s.item_id IS NOT NULL) AS supported_now,
+       count(*) FILTER (WHERE s.item_id IS NOT NULL AND e.item_id IS NULL) AS missing_embeddings,
+       count(*) FILTER (WHERE s.item_id IS NULL AND e.item_id IS NOT NULL) AS unsupported_embeddings
+FROM current_window w LEFT JOIN supported s USING(item_id,revision)
+LEFT JOIN memory_embedding e ON e.owner_id=:'owner' AND e.item_id=w.item_id AND e.revision=w.revision;
+\endif
 ROLLBACK;

@@ -46,7 +46,14 @@ interface CollaborationSourcesMapper {
 
     int link(String owner, UUID a, UUID b, UUID person, String name);
 
-    int unlink(String owner, UUID a);
+    @org.apache.ibatis.annotations.Select("""
+        SELECT b.id FROM memory_social_actor a JOIN memory_social_actor b
+          ON a.owner_id=b.owner_id AND a.person_id=b.person_id AND b.id<>a.id
+        WHERE a.owner_id=#{owner} AND a.id=#{actor} LIMIT 2
+        """)
+    List<UUID> peers(String owner,UUID actor);
+
+    int unlink(String owner, UUID a,UUID b);
 
     int recheckRoles(String owner, UUID a, UUID b);
 

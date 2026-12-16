@@ -118,8 +118,10 @@ public class CollaborationSources {
     @Transactional
     public void unlink(String owner, UUID actor) {
         memory.lockVersion(owner);
-        if (mapper.unlink(owner, actor)>0) {
-            mapper.recheckRoles(owner, actor, actor);
+        var peers=mapper.peers(owner,actor);
+        UUID detach=peers.size()==1 ? peers.getFirst() : actor;
+        if (mapper.unlink(owner, actor,detach)>0) {
+            mapper.recheckRoles(owner,actor,detach);
             mapper.bumpOwnerVersion(owner);
         }
     }

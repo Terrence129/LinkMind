@@ -12,9 +12,13 @@ type Fact = {
         additionalEvidence?: {speaker: string; quote: string}[]};
 };
 type Experience = {experience?:string; occurredAt:string; quote:string; sourceId:string; application?:string; speaker?:string; ownerSpeaker?:boolean; assistantSpeaker?:boolean};
+type Account = {actorId?:string; application:string; name?:string; id:string};
+type Profile = {id:string; name:string; kind?:string; kinds?:string[]; aliases?:string[]; size?:number; episodes?:number;
+    basis?:'confirmed'|'owner'|'reciprocal'; accounts:Account[]};
+type Platforms = Record<string,{label:string; idType:string}>;
 type Overview = {
-    profiles?: {id:string; name:string; kinds?:string[]; aliases?:string[]; size:number; episodes:number;
-        accounts:{application:string; name:string; id:string}[]}[];
+    platforms?: Platforms;
+    profiles?: Profile[];
     topics: {id:string; title:string; size:number; related:string[]}[];
     experiences?: Experience[];
     moreExperiences?: boolean;
@@ -53,7 +57,8 @@ function readingPage(page: Overview, entity: string) {
     return lines.join('\n\n');
 }
 
-function MemoryRow({f,entity,inTopic,openTopic}: {
+function MemoryRow({f,entity,inTopic,openTopic,platformName}: {
+    platformName:(app:string)=>string;
     f:Overview['revisions'][number]; entity:string; inTopic:boolean; openTopic:(id:string,person?:string)=>void;
 }) {
     const subject=f.entities?.find(e=>e.id===entity);
@@ -89,31 +94,123 @@ function MemoryRow({f,entity,inTopic,openTopic}: {
     </div>;
 }
 
+const memoryViews = [
+    ['记忆','book'], ['档案','archive'], ['身份','group'], ['设置','sliders'],
+] as const;
+type View = typeof memoryViews[number][0];
+
+function channelLabels(platforms:Platforms={}) {
+    const platformName=(app:string)=>platforms[app]?.label || app;
+    const idLabel=(app:string)=>platforms[app]?.idType || 'ID';
+    const accountLabel=(a:Account)=>[platformName(a.application),a.name && a.name!==a.id && a.name,
+        idLabel(a.application)+' '+a.id].filter(Boolean).join(' · ');
+    const profileSummary=(p:Profile)=>p.accounts.length ? p.accounts.map(accountLabel).join('、') : p.aliases?.join('、');
+    return {platformName,idLabel,accountLabel,profileSummary};
+}
+
+function linkReason(p:Profile) {
+    if (p.basis==='confirmed') return '你已确认';
+    if (p.basis==='owner') return '你曾介绍';
+    if (p.basis==='reciprocal') return '双方自述相互印证';
+    return '';
+}
+
+function Accounts({profile,onChange,accountLabel}:{profile:Profile;onChange?:()=>void;accountLabel:(a:Account)=>string}) {
+    const [busy,setBusy]=useState(false);
+    const [error,setError]=useState('');
+    async function detach(a:Account) {
+        if (!a.actorId || !window.confirm('解除「'+profile.name+'」与 '+accountLabel(a)+' 的关联？原始记录会保留。')) return;
+        setBusy(true);
+        setError('');
+        try {
+            await post('/memory/identities/'+a.actorId+'/unlink');
+            onChange?.();
+        } catch(failure) {
+            setError(errorMessage(failure));
+        } finally {
+            setBusy(false);
+        }
+    }
+    return <>
+        {profile.accounts.map(a=><div className="memory-account" key={a.actorId || a.application+a.id}>
+            <span>{accountLabel(a)}</span>
+            {onChange && a.actorId && <button className="memory-action" disabled={busy} onClick={()=>detach(a)}
+                aria-label={'解除关联 '+accountLabel(a)}>解除关联</button>}
+        </div>)}
+        {error && <p role="alert">{error}</p>}
+    </>;
+}
+
+function Identities({open,focus}:{open:(person:string)=>void;focus:string}) {
+    const [search,setSearch]=useState('');
+    const [notice,setNotice]=useState('');
+    const [directoryVersion,resetDirectory]=useState(0);
+    const {data,error,refresh}=usePolling<{profiles:Profile[];platforms?:Platforms}>('/memory/overview?view=identities');
+    const {accountLabel}=channelLabels(data?.platforms);
+    const query=search.trim().toLowerCase();
+    const people=data?.profiles.filter(p=>[p.name,...p.accounts.map(accountLabel)]
+        .some(value=>value.toLowerCase().includes(query)));
+    const featured=people?.find(p=>p.id===focus);
+    return <>
+        <div className="memory-tools">
+            <h3>已关联的人{people && <span> {people.length}</span>}</h3>
+            <button className="memory-action" onClick={refresh}><Icon name="rewind"/>刷新</button>
+        </div>
+        <p>同一个人的账号一起显示。关联仅用于回忆，不改变各会话的分享权限。</p>
+        <IdentitySettings platforms={data?.platforms} key={directoryVersion} onChange={()=>{setNotice('关联已更新');refresh();}}/>
+        {notice && <p role="status">{notice}</p>}
+        {!!data?.profiles.length && <div className="memory-directory">
+            <label><Icon name="search"/><input aria-label="查找关联身份" type="search" placeholder="搜索称呼、昵称或账号 ID"
+                value={search} onChange={e=>setSearch(e.target.value)}/></label>
+        </div>}
+        {error ? <p role="alert">{error} <button onClick={refresh}>重试</button></p>
+            : !people ? <p role="status">正在读取关联身份…</p>
+            : !people.length ? <p className="settings-empty">{query?'没有匹配的身份':'还没有关联身份。选择两个账号就能建立同一份档案。'}</p>
+            : <div className="settings-card memory-people">
+                {(featured ? [featured,...people.filter(p=>p!==featured)] : people).map(p=>
+                    <section key={p.id}>
+                        <button className="memory-person" onClick={()=>open(p.id)}>
+                            <ChannelAvatar faces={[{name:p.name}]}/>
+                            <strong>{p.name}</strong><span>{linkReason(p)}</span><Icon name="chevron"/>
+                        </button>
+                        <Accounts accountLabel={accountLabel} profile={p} onChange={()=>{
+                            resetDirectory(v=>v+1);
+                            setNotice('已解除关联，原始记录已保留');
+                            refresh();
+                        }}/>
+                    </section>)}
+            </div>}
+    </>;
+}
+
 export function MemorySettings() {
     const [cursors, setCursors] = useState<string[]>([]);
     const [entity,setEntity] = useState('');
     const [subject,setSubject] = useState('');
     const [offset,setOffset] = useState(0);
     const [reading,setReading] = useState(false);
-    const [directory,setDirectory] = useState<string[]>([]);
+    const [directory,setDirectory] = useState<Overview[]>([]);
     const [filter,setFilter] = useState('');
     const [search,setSearch] = useState('');
-    const [view,setView] = useState<'全部记忆' | '档案与主题' | '管理'>('全部记忆');
+    const [view,setView] = useState<View>('记忆');
+    const [focus,setFocus] = useState('');
     const polling=useContext(PollingEnabled);
     const top = useRef<HTMLDivElement>(null);
     const detail = !!(entity || subject);
-    const browsing = view==='档案与主题' && !detail;
+    const browsing = view==='档案' && !detail;
     const after = cursors.at(-1);
     const params = new URLSearchParams();
     if (after) params.set('after',after);
-    if (browsing && directory.length) params.set('cursor',directory.at(-1)!);
+    if (!detail) params.set('view',browsing?'catalog':'notes');
+    if (browsing && directory.length) params.set('cursor',directory.at(-1)!.nextDirectory!);
     if (browsing && filter) params.set('filter',filter);
     if (entity) params.set('entity',entity);
     if (subject) params.set('topic',subject);
     if (offset) params.set('offset',String(offset));
-    const {data: page, error, refresh} = usePolling<Overview>('/memory/overview?' + params,view!=='管理');
+    const {data: page, error, refresh} = usePolling<Overview>('/memory/overview?' + params,detail || browsing || view==='记忆');
+    const {platformName,accountLabel,profileSummary}=channelLabels(page?.platforms);
     const profile=page?.profiles?.find(p=>p.id===entity);
-    const selected=page?.topics.find(t=>t.id===subject);
+    const selected=page?.topics?.find(t=>t.id===subject);
     const title=profile?.name || selected?.title;
     function returnToTop() {
         top.current?.closest('.settings-page')?.scrollTo(0,0);
@@ -123,24 +220,35 @@ export function MemorySettings() {
         setEntity(person); setSubject(id); setCursors([]); setOffset(0); setReading(false);
         returnToTop();
     }
+    function switchView(next:View,person='') {
+        setView(next);
+        setFocus(person);
+        setDirectory([]);
+        setFilter(''); setSearch('');
+        openTopic('');
+        refresh();
+    }
+    const pages=browsing && page ? [...directory,page] : [];
+    const profiles=new Map(pages.flatMap(p=>(p.profiles ?? []).map(profile=>[profile.id,profile] as const)));
+    const topics=new Map(pages.flatMap(p=>p.topics.map(topic=>[topic.id,topic] as const)));
     const next = page?.nextAfterItemId;
     return <div className="memory-overview" ref={top} tabIndex={-1}>
         <div className="settings-segments" role="group" aria-label="记忆视图">
-            {(['全部记忆','档案与主题','管理'] as const).map(name=>
+            {memoryViews.map(([name,icon])=>
                 <button key={name} className="settings-segment" aria-pressed={view===name}
-                    onClick={()=>{setView(name);openTopic('');}}>{name}</button>)}
+                    onClick={()=>switchView(name)}><Icon name={icon}/>{name}</button>)}
         </div>
-        <div className="memory-controls" hidden={view!=='管理'}>
-            <PollingEnabled.Provider value={polling && view==='管理'}>
+        <div className="memory-controls" hidden={view!=='设置'}>
+            <PollingEnabled.Provider value={polling && view==='设置'}>
                 <OrganizationSettings onChange={refresh}/>
-                <IdentitySettings onChange={refresh}/>
                 <ExplorationSettings/>
             </PollingEnabled.Provider>
         </div>
-        {view!=='管理' && <>
+        {view==='身份' && !detail && <Identities focus={focus} open={id=>openTopic('',id)}/>}
+        {(view==='记忆' || browsing || detail) && <>
         {detail && <div className="memory-tools">
             <button className="memory-action" onClick={()=>openTopic('')}><Icon name="back"/>返回{view}</button>
-            {title && <button className="settings-button" aria-pressed={reading} onClick={()=>setReading(!reading)}>
+            {title && !!page?.revisions.length && <button className="settings-button" aria-pressed={reading} onClick={()=>setReading(!reading)}>
                 <Icon name="book"/>{reading ? '返回列表' : '连续阅读本页'}
             </button>}
         </div>}
@@ -149,7 +257,7 @@ export function MemorySettings() {
         }}>
             <footer>
                 <label><Icon name="search"/><input type="search" value={search} onChange={e=>setSearch(e.target.value)}
-                    placeholder="按名称或记忆内容查找" aria-label="搜索档案与主题" maxLength={160}/></label>
+                    placeholder="搜索名称、账号 ID 或记忆内容" aria-label="搜索档案与主题" maxLength={160}/></label>
                 <button className="settings-button ink" type="submit">查找</button>
                 {filter && <button type="button" onClick={()=>{setSearch('');setFilter('');setDirectory([]);}}>清除</button>}
             </footer>
@@ -157,35 +265,31 @@ export function MemorySettings() {
         {error ? <p role="alert">{error} <button className="settings-button" onClick={refresh}>重试</button></p>
         : !page ? <p role="status">正在读取记忆…</p> : browsing ? <>
             {filter && <p role="status">与「{filter}」相关的档案和主题</p>}
-            {!!page.profiles?.length && <>
+            {profiles.size>0 && <>
                 <h3>对象档案</h3>
                 <div className="settings-card">
-                    {page.profiles.map(p=><button key={p.id} className="settings-row memory-link" onClick={()=>openTopic('',p.id)}>
-                        <Icon name="archive"/><span className="settings-label"><strong>{p.name}</strong>
-                            <small>{p.accounts.length ? p.accounts.map(a=>[platformName(a.application),a.name!==p.name && a.name,a.id].filter(Boolean).join(' · ')).join('、')
-                                : p.kinds?.join(' · ')}</small>
+                    {Array.from(profiles.values()).map(p=><button key={p.id} className="settings-row memory-link" onClick={()=>openTopic('',p.id)}>
+                        {p.accounts.length ? <ChannelAvatar faces={[{name:p.name}]}/> : <Icon name="archive"/>}
+                        <span className="settings-label"><strong>{p.name}</strong>
+                            {profileSummary(p) && <small>{profileSummary(p)}</small>}
                         </span><Icon name="chevron"/>
                     </button>)}
                 </div>
             </>}
-            {!!page.topics.length && <>
+            {topics.size>0 && <>
                 <h3>主题</h3>
                 <div className="settings-card">
-                    {page.topics.map(t=><button key={t.id} className="settings-row memory-link" onClick={()=>openTopic(t.id)}>
+                    {Array.from(topics.values()).map(t=><button key={t.id} className="settings-row memory-link" onClick={()=>openTopic(t.id)}>
                         <Icon name="book"/><span className="settings-label">{t.title}</span><Icon name="chevron"/>
                     </button>)}
                 </div>
             </>}
-            {!page.profiles?.length && !page.topics.length && <p className="settings-empty">{filter?'没有匹配的档案或主题':'这组记忆还没有档案或主题'}</p>}
-            {(directory.length>0 || page.nextDirectory) && <>
-                <p>目录按记忆分组，同一档案可能在多组出现。打开即可查看完整档案。</p>
-                <footer>
-                    <button disabled={!directory.length} type="button" onClick={()=>{setDirectory(directory.slice(0,-1));returnToTop();}}>上一组</button>
-                    <button disabled={!page.nextDirectory} type="button" onClick={()=>{setDirectory([...directory,page.nextDirectory!]);returnToTop();}}>下一组</button>
-                </footer>
-            </>}
+            {!profiles.size && !topics.size && <p className="settings-empty">{filter?'没有匹配的档案或主题':'这组记忆还没有档案或主题'}</p>}
+            {page.nextDirectory && <footer>
+                <button onClick={()=>setDirectory([...directory,page])}>加载更多档案和主题</button>
+            </footer>}
         </> : <>
-        {!detail && !after && !!page.background.length && <details className="settings-disclosure">
+        {!detail && !after && !!page.background?.length && <details className="settings-disclosure">
             <summary><Icon name="person"/>基本认识 · {page.background.length}</summary>
             <div className="memory-body">
                 <p>本人私聊默认带上这些背景。群聊和对外草稿另按授权取用。</p>
@@ -193,12 +297,15 @@ export function MemorySettings() {
             </div>
         </details>}
         {detail && !title && <p role="status">这份资料已变更或失效，请返回重新选择。</p>}
-        {profile && <div className="memory-profile">
-            <h3>{profile.name}</h3>
-            <p>{profile.size} 条认识 · {profile.episodes} 段经历</p>
+        {profile && <div className="memory-profile settings-card">
+            <div className="memory-tools">
+                <h3>{profile.name}</h3>
+                {profile.basis && <button className="memory-action" onClick={()=>switchView('身份',profile.id)}>
+                    <Icon name="group"/>管理关联</button>}
+            </div>
+            <p>{[linkReason(profile),profile.size+' 条认识',profile.episodes+' 段经历'].filter(Boolean).join(' · ')}</p>
             {!!profile.aliases?.length && <p>其他提法 · {profile.aliases.join('、')}</p>}
-            {!!profile.kinds?.length && <p>分类 · {profile.kinds.join(' · ')}</p>}
-            {profile.accounts.map(a=><p key={a.application+a.id}>{platformName(a.application)} · {a.name} · {a.id}</p>)}
+            <Accounts accountLabel={accountLabel} profile={profile}/>
         </div>}
         {selected && <>
             <h3>{selected.title}</h3>
@@ -207,18 +314,18 @@ export function MemorySettings() {
         </>}
         {!detail && <div className="memory-tools"><h3>长期记忆</h3>
             <button className="memory-action" onClick={refresh}><Icon name="rewind"/>刷新</button></div>}
-        {reading && title ? <article className="memory-reading">
+        {reading && title && page.revisions.length ? <article className="memory-reading">
             <Suspense fallback="正在排版…">
                 <Markdown skipHtml allowedElements={['h2','h3','strong','blockquote','p']}>{readingPage(page,entity)}</Markdown>
             </Suspense>
         </article> : page.revisions.length ? <div className="settings-card">
-            {page.revisions.map(f=><MemoryRow key={f.itemId} f={f} entity={entity} inTopic={!!subject} openTopic={openTopic}/>)}
-        </div> : <p className="settings-empty">当前没有更多有效记忆</p>}
+            {page.revisions.map(f=><MemoryRow platformName={platformName} key={f.itemId} f={f} entity={entity} inTopic={!!subject} openTopic={openTopic}/>)}
+        </div> : <p className="settings-empty">{profile?.basis && !after ? '账号已关联，还没有可显示的长期记忆。' : '当前没有更多有效记忆'}</p>}
         <footer>
             {after && <button onClick={()=>{setCursors(cursors.slice(0,-1));returnToTop();}}>上一页</button>}
             {next && <button onClick={()=>{setCursors([...cursors,next]);returnToTop();}}>下一页</button>}
         </footer>
-        {detail && <>
+        {detail && (!!page.experiences?.length || offset>0) && <>
             {!(reading && title) && <>
             <h3>共同经历与依据</h3>
             <p>按时间倒序，显示仍有依据的原话。助手的说法与本人陈述分开标注。</p>
@@ -305,10 +412,10 @@ type Directory = {accounts: Actor[]; groups: {id:string; title:string; applicati
 type Actor = {id?: string; contact?: {thread:string; account:string}; friend: boolean; threadOnly: boolean; groups: {id:string; title:string}[]; application: string; name: string; matter: string; account: string; confirmedName?: string; basis?: string; linkedName?: string};
 
 const actorKey = (a: Actor) => a.id || [a.application,a.contact?.thread,a.account].join(':');
-const platformName = (app: string) => app === 'wechat' ? '微信' : app === 'douyin' ? '抖音' : app;
 const displayName = (a: Actor) => a.name && a.name !== a.account ? a.name : a.confirmedName || '暂未获取昵称';
 
-function IdentitySettings({onChange}: {onChange: () => void}) {
+function IdentitySettings({onChange,platforms}: {onChange: () => void;platforms?:Platforms}) {
+    const {platformName,idLabel}=channelLabels(platforms);
     const [open, setOpen] = useState(false);
     const [selected, select] = useState<Actor[]>([]);
     const [name, setName] = useState('');
@@ -321,6 +428,7 @@ function IdentitySettings({onChange}: {onChange: () => void}) {
     const path = '/memory/identities';
     const {data, error, refresh} = usePolling<Directory>(path + '/directory', open);
     const all = data?.accounts ?? [];
+    const apps = new Set([...all.map(a=>a.application),...(data?.groups ?? []).map(g=>g.application)]);
     const accounts = all.filter(a => !platform || a.application === platform);
     const rooms = (data?.groups ?? []).filter(g=>!platform || g.application===platform)
         .sort((a,b)=>a.title.localeCompare(b.title,'zh'));
@@ -360,12 +468,12 @@ function IdentitySettings({onChange}: {onChange: () => void}) {
     }
 
     return <details className="settings-disclosure" onToggle={event => setOpen(event.currentTarget.open)}>
-        <summary><Icon name="group"/>核对跨平台身份</summary>
+        <summary><Icon name="plus"/>关联账号</summary>
         <div className="memory-body">
         <section className="identity-picker" aria-label="跨平台账号">
             <p>先选一个账号，再切换平台选择同一个人。关联不会改变分享权限。</p>
             <div className="identity-platforms" role="group" aria-label="平台">
-                {['','wechat','douyin'].map(app => <button key={app} aria-pressed={platform===app}
+                {['',...apps].map(app => <button key={app} aria-pressed={platform===app}
                     onClick={() => filter(app)}>{platformName(app) || '全部'} {data && <span>{all.filter(a=>!app || a.application===app).length}</span>}</button>)}
             </div>
             <div className="identity-filters">
@@ -380,7 +488,7 @@ function IdentitySettings({onChange}: {onChange: () => void}) {
                 <input type="search" aria-label="查找账号" placeholder="搜索昵称、ID 或群名" value={search}
                     onChange={e=>{setSearch(e.target.value);setLimit(30);}}/>
             </div>
-            {platform==='douyin' && rooms.length>0 && <div className="identity-rooms" role="group" aria-label="抖音群聊">
+            {platform && rooms.length>0 && <div className="identity-rooms" role="group" aria-label={platformName(platform)+'群聊'}>
                 {rooms.map(r=><button key={r.id} aria-pressed={group===r.id}
                     onClick={()=>{setSearch('');filter(platform,group===r.id?'':r.id);}}>
                     {r.title} · {r.unavailable?'暂不可用':counts.get(r.id) ?? 0}
@@ -410,13 +518,21 @@ function IdentitySettings({onChange}: {onChange: () => void}) {
                             <ChannelAvatar faces={[{name:title==='暂未获取昵称'?'':title}]}/>
                             <span className="identity-info">
                                 <strong>{title}</strong> <small>{platformName(a.application)}</small>
-                                <small className="identity-id">{a.threadOnly?'会话 ID':a.application==='douyin'?'UID':'ID'} · {a.account}</small>
+                                <small className="identity-id">{a.threadOnly?'会话 ID':idLabel(a.application)} · {a.account}</small>
                                 <small>{[a.friend?'好友':'',...a.groups.map(g=>g.title)].filter(Boolean).join(' · ') || a.matter}</small>
                                 {a.confirmedName && <small>已确认 · {a.confirmedName}</small>}
                                 {a.linkedName && <small>{a.basis==='owner'?'你介绍过':'双方自述相互印证'} · {a.linkedName}</small>}
                             </span>
                             {a.id || a.contact ? <input type="checkbox" checked={checked} disabled={saving || (!checked && selected.length===2)}
-                                onChange={()=>select(checked?selected.filter(x=>actorKey(x)!==actorKey(a)):[...selected,a])}/> : <small>等待同步 UID</small>}
+                                onChange={()=>{
+                                    if (checked) {select(selected.filter(x=>actorKey(x)!==actorKey(a)));setName('');}
+                                    else {
+                                        select([...selected,a]);
+                                        if (!selected.length && platform) filter('');
+                                        if (a.confirmedName || selected[0]?.confirmedName)
+                                            setName(a.confirmedName || selected[0].confirmedName!);
+                                    }
+                                }}/> : <small>等待同步账号标识</small>}
                         </label>
                         {(a.confirmedName || a.linkedName) && <button disabled={saving} onClick={()=>save(a)}>解除关联</button>}
                     </div>;

@@ -84,13 +84,18 @@ interface MemoryOrganizerMapper {
 
     @Select("""
         <script>
-        SELECT r.owner_id,r.item_id,r.revision,r.statement
-        FROM memory_supported_revision r
-        JOIN memory_applicability a USING(item_id,revision)
-        WHERE r.owner_id IN
-          <foreach collection="owners" item="owner" open="(" separator="," close=")">#{owner}</foreach>
-          AND NOT EXISTS (SELECT FROM memory_embedding e WHERE e.item_id=r.item_id AND e.revision=r.revision) AND r.state='PUBLISHED' AND a.starts&lt;=now() AND (a.ends IS NULL OR a.ends>now())
-        ORDER BY r.created_at,r.item_id LIMIT 8
+        WITH missing AS MATERIALIZED (
+            SELECT i.owner_id,i.id AS item_id,a.revision,r.created_at FROM memory_item i
+            JOIN memory_applicability a ON a.item_id=i.id JOIN memory_revision r USING(item_id,revision)
+            WHERE i.owner_id IN
+              <foreach collection="owners" item="owner" open="(" separator="," close=")">#{owner}</foreach>
+              AND NOT i.forgotten AND a.starts&lt;=now() AND (a.ends IS NULL OR a.ends>now()) AND r.state='PUBLISHED'
+              AND NOT EXISTS (SELECT FROM memory_embedding e WHERE e.item_id=i.id AND e.revision=a.revision)
+        )
+        SELECT m.owner_id,m.item_id,m.revision,v.statement FROM missing m JOIN LATERAL (
+            SELECT statement FROM memory_supported_revision s
+            WHERE s.item_id=m.item_id AND s.revision=m.revision AND s.owner_id=m.owner_id LIMIT 1
+        ) v ON true ORDER BY m.created_at,m.item_id LIMIT 8
         </script>
         """)
     List<Unindexed> unindexed(@Param("owners") Set<String> owners);

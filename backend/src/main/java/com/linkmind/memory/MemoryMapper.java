@@ -26,7 +26,27 @@ interface MemoryMapper {
         """)
     boolean published(String owner,UUID item,int revision,String statement,UUID source,String version,String quote);
 
-    List<UUID> directory(String owner, UUID cursor, String filter);
+    List<UUID> directory(String owner, UUID cursor, String filter,int limit);
+    // Carry forward only an exact, still current identity shown in the last private turn.
+    @Select("""
+        WITH previous AS (
+            SELECT p.id FROM conversation_turn t
+            JOIN conversation_available c ON c.id=t.conversation_id
+            JOIN conversation_turn p ON p.conversation_id=t.conversation_id AND p.first_sequence<t.first_sequence
+            WHERE t.id=#{turn} AND c.owner_id=#{owner} AND c.entry IN ('MAIN','CHAT') AND p.state='COMPLETED'
+            ORDER BY p.first_sequence DESC LIMIT 1
+        )
+        SELECT DISTINCT l.profile::text FROM previous p JOIN conversation_tool_call t ON t.turn_id=p.id
+        CROSS JOIN LATERAL jsonb_array_elements(t.receipt->'profiles') h
+        JOIN memory_linked_profiles(#{owner}) l ON l.entity_id=(h->>'id')::uuid
+        WHERE t.tool IN ('memory_search','memory_list','memory_get') AND t.state='SUCCEEDED'
+          AND (l.profile->>'name'=#{name} OR EXISTS (SELECT FROM jsonb_array_elements(l.profile->'accounts') a
+              WHERE #{name} IN (a->>'id',a->>'name')))
+          AND conversation_memory_operation_current(t.operation_id) LIMIT 8
+        """)
+    List<String> previousProfiles(String owner,UUID turn,String name);
+
+    List<String> linked(String owner,String name,String query,String refs);
     List<String> profiles(String owner, String items);
     List<String> memberships(String owner,String items);
 

@@ -116,7 +116,7 @@ public class DreamingWorker {
                     ? new Review(List.of(),job.importing() ? List.of(new Rejected(job.importSource().toString(),"SOURCE_UNAVAILABLE")) : List.of())
                     : review(job, page);
             long reviewed = System.nanoTime();
-            tx.executeWithoutResult(status -> publish(job, page, review));
+            tx.executeWithoutResult(status -> publish(job, page, review, status));
             log.debug("Dreaming page turn={} claim={} queueMs={} loadMs={} reviewMs={} publishMs={}",
                     job.turn(), job.claim(), job.queueMillis(), (loaded-started)/1_000_000,
                     (reviewed-loaded)/1_000_000, (System.nanoTime()-reviewed)/1_000_000);
@@ -587,7 +587,7 @@ public class DreamingWorker {
                     || page.input().surroundings().equals(previous(job)));
     }
 
-    private void publish(Job job, Page page, Review review) {
+    private void publish(Job job, Page page, Review review, org.springframework.transaction.TransactionStatus transaction) {
         var snapshot=page.input();
         if (!jobs.lockClaim(job)) return;
         memory.lockVersion(job.owner());
@@ -612,11 +612,13 @@ public class DreamingWorker {
             var proposal = review.proposals().get(i);
             var id = UUID.nameUUIDFromBytes(("dream:" + job.turn() + ":" + sourceVersion + ":" + i).getBytes(StandardCharsets.UTF_8));
             UUID event=job.observed() ? UUID.fromString(proposal.source()) : null;
+            Object checkpoint=transaction.createSavepoint();
             var receipt = job.observed()
                     ? memory.executeObserved(job.owner(),event,id,proposal.tool(),proposal.args())
                     : memory.execute(job.owner(), job.conversation(), job.turn(), id, proposal.tool(), proposal.args());
             String status=receipt.path("status").asString("");
             if (!"SUCCEEDED".equals(status)) {
+                transaction.releaseSavepoint(checkpoint);
                 jobs.result(job,id,proposal.source(),"UNSAVED",status,receipt);
                 continue;
             }
@@ -630,6 +632,15 @@ public class DreamingWorker {
             if (!job.importing() && !job.reflecting() && proposal.identity()!=null && !proposal.identity().isMissingNode())
                 roles.identity(job.owner(),job.turn(),UUID.fromString(proposal.source()),proposal.args().get("quote").asString(),
                         proposal.identity(),job.observed());
+            // Origins, participants and identity evidence can invalidate an otherwise readable write.
+            if (!"memory_support".equals(proposal.tool()) && !memory.published(job.owner(),
+                    UUID.fromString(receipt.path("itemId").asString()),receipt.path("revision").asInt())) {
+                transaction.rollbackToSavepoint(checkpoint);
+                transaction.releaseSavepoint(checkpoint);
+                jobs.result(job,id,proposal.source(),"UNSAVED","SOURCE_UNAVAILABLE",json.createObjectNode());
+                continue;
+            }
+            transaction.releaseSavepoint(checkpoint);
             revised |= "memory_revise".equals(proposal.tool());
             String outcome=switch (proposal.tool()) {
                 case "memory_support" -> "MERGED";

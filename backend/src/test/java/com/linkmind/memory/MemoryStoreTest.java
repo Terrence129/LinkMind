@@ -239,6 +239,7 @@ class MemoryStoreTest {
                   (?,?,1,'Garden','',0,?,'[]')
             """,owner,person,person,garden,owner,garden,garden);
         var page=service.overview(owner,null,person,0);
+        assertTrue(page.path("profiles").isArray());
         assertEquals(2,page.path("topics").size());
         for (var topic:page.path("topics")) assertEquals(1,topic.path("related").size());
         assertEquals(1,page.path("revisions").size());
@@ -897,10 +898,7 @@ class MemoryStoreTest {
             assertEquals("SUCCEEDED",run("revoke_source",source(correction,revised)).path("status").asString());
             recordTime(timings,"revoke_source",start);
         }
-        timings.forEach((name,samples)->{
-            samples.sort(Long::compareTo);
-            System.out.printf("MEMORY_TX %s n=20 median_us=%d p95_us=%d%n",name,samples.get(9),samples.get(18));
-        });
+        reportTimes(timings);
         var pid=new java.util.concurrent.CompletableFuture<Integer>();
         var origin=say("等候测试");
         var save=source(origin,"等候测试").put("statement","等候测试");
@@ -924,6 +922,45 @@ class MemoryStoreTest {
             });
             saved(waiter.get());
         }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_SCALE_TEST",matches="1")
+    void mixedReadsAndWritesInOneWorkspace() throws Exception {
+        String anchor="常用的收件地";
+        UUID id=saved(run("save",source(say(anchor),anchor).put("statement",anchor)));
+        var barrier=new CyclicBarrier(2);
+        var writes=new java.util.LinkedHashMap<String,List<Long>>();
+        var reads=new java.util.LinkedHashMap<String,List<Long>>();
+        try (var pool=Executors.newSingleThreadExecutor()) {
+            var reader=pool.submit(()->{
+                for (int n=0;n<20;n++) {
+                    barrier.await(10,java.util.concurrent.TimeUnit.SECONDS);
+                    long start=System.nanoTime();
+                    assertEquals(anchor,run("get",item(id)).at("/revisions/0/statement").asString());
+                    recordTime(reads,"mixed_get",start);
+                }
+                return null;
+            });
+            for (int n=0;n<20;n++) {
+                String text="新增的收件点 "+n;
+                var args=source(say(text),text).put("statement",text);
+                barrier.await(10,java.util.concurrent.TimeUnit.SECONDS);
+                long start=System.nanoTime();
+                saved(run("save",args));
+                recordTime(writes,"mixed_save",start);
+            }
+            reader.get();
+        }
+        reportTimes(reads);
+        reportTimes(writes);
+    }
+
+    private static void reportTimes(java.util.Map<String,List<Long>> timings) {
+        timings.forEach((name,samples)->{
+            samples.sort(Long::compareTo);
+            System.out.printf("MEMORY_TX %s n=%d median_us=%d p95_us=%d%n",name,samples.size(),samples.get(9),samples.get(18));
+        });
     }
 
     private static void recordTime(java.util.Map<String,List<Long>> timings,String name,long start) {
@@ -1099,6 +1136,107 @@ class MemoryStoreTest {
         var after=run("search",json.createObjectNode().put("query","three songs").put("kind","history").put("subject","everyone"));
         assertTrue(after.path("history").toString().contains("Three songs without hum"));
         assertFalse(after.toString().contains("Installed optical isolation"));
+    }
+
+    @Test void linkedDirectoryIdentitiesAreIndependentOfMessagesAndReceiptsExpire() {
+        UUID person=UUID.randomUUID(), other=UUID.randomUUID();
+        for (String platform:List.of("alpha","beta")) {
+            jdbc.update("""
+                INSERT INTO channel_connection(owner_id,account_id,own_username,enabled,version,cursor,provider,model,application,label,selected)
+                VALUES(?,'local','local',true,1,0,'fixture','test',?,'fixture',true)
+                """,owner,platform);
+            for (var id:List.of(person,other))
+                jdbc.update("""
+                    INSERT INTO memory_social_actor(id,owner_id,application,account_key,speaker_key,source_name,person_id,person_name)
+                    VALUES(gen_random_uuid(),?,?,'local',?,? ,?,'Shared display name')
+                    """,owner,platform,platform+id,"name-"+platform+id,id);
+        }
+        var list=run("list",json.createObjectNode().put("entityId",person.toString()));
+        assertEquals(2,list.path("profiles").path(0).path("accounts").size());
+        for (var account:list.at("/profiles/0/accounts")) {
+            assertFalse(account.has("idType"));
+            assertFalse(account.has("publicHandle"));
+        }
+        assertFalse(list.has("platforms")); // the test channels have not registered an identifier type
+        var previous=list.deepCopy();
+        ((ObjectNode)previous.at("/profiles/0/accounts/0")).put("idType","UID").putNull("publicHandle");
+        assertFalse(jdbc.queryForObject("SELECT memory_identity_receipt_current(?,?::jsonb)",Boolean.class,owner,previous.toString()));
+        assertTrue(list.path("revisions").isEmpty());
+        assertFalse(list.toString().contains(other.toString()));
+        assertEquals(2,service.settings(owner,"identities",null,null,"").path("profiles").size());
+        assertTrue(service.settings(owner+"-other","identities",null,null,"").path("profiles").isEmpty());
+        assertEquals(1,service.settings(owner,"catalog",null,null,"alpha"+person).path("profiles").size());
+        assertFalse(service.settings(owner,"notes",null,null,"").has("profiles"));
+        var query=json.createObjectNode().put("query","Shared display name");
+        assertEquals(2,run("search",query).path("profiles").size());
+        for (String term:List.of("alpha"+person,"beta"+person,"name-alpha"+person)) {
+            var receipt=run("search",query.put("query",term));
+            assertEquals(1,receipt.path("profiles").size());
+            assertTrue(receipt.toString().contains("beta"+person));
+            assertTrue(receipt.toString().contains("alpha"+person));
+        }
+        query.putObject("targetPeriod").put("from","2002-01-01");
+        assertFalse(run("search",query).has("profiles"));
+        UUID op=UUID.randomUUID();
+        jdbc.update("INSERT INTO conversation_model_call(turn_id,sequence,purpose,input_cutoff,message_ids) VALUES(?,1,'INITIAL',1,'[]')",turn);
+        jdbc.update("""
+            INSERT INTO conversation_tool_call(turn_id,step,batch_index,call_id,tool,access_version,argument_hash,operation_id,state,receipt,memory_version)
+            VALUES(?,1,0,'identity','memory_list',1,'test',?,'SUCCEEDED',CAST(? AS jsonb),0)
+            """,turn,op,list.toString());
+        jdbc.update("UPDATE memory_social_actor SET person_id=null,person_name=null WHERE person_id=?",other);
+        assertTrue(jdbc.queryForObject("SELECT conversation_memory_operation_current(?)",Boolean.class,op));
+        assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM memory_stale_operations(ARRAY[?]::uuid[])",Integer.class,op));
+        jdbc.update("UPDATE channel_connection SET enabled=false WHERE owner_id=? AND application='beta'",owner);
+        assertFalse(jdbc.queryForObject("SELECT conversation_memory_operation_current(?)",Boolean.class,op));
+        assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM memory_stale_operations(ARRAY[?]::uuid[])",Integer.class,op));
+        assertFalse(run("list",json.createObjectNode().put("entityId",person.toString())).toString().contains("beta"+person));
+    }
+
+    @Test void vectorSearchKeepsLookingAfterTheClosestEvidenceHasDisappeared() {
+        String text="The studio has a ramp";
+        var item=saved(run("save",source(say(text),text).put("statement",text)));
+        String vector="[1,"+"0,".repeat(382)+"0]";
+        String far="[0,1,"+"0,".repeat(381)+"0]";
+        jdbc.update("INSERT INTO memory_embedding VALUES(?,?,1,?::public.vector)",owner,item,far);
+        // The nearest 64 published candidates have no readable evidence.
+        jdbc.update("""
+            WITH added AS (
+                INSERT INTO memory_item(id,owner_id,current_revision)
+                SELECT gen_random_uuid(),?,1 FROM generate_series(1,64) RETURNING id
+            ), revisions AS (
+                INSERT INTO memory_revision(item_id,revision,base_revision,state,statement,fields,valid_from)
+                SELECT id,1,0,'PUBLISHED','not accessible','{}',now() FROM added
+            ), windows AS (
+                INSERT INTO memory_applicability(item_id,revision,starts) SELECT id,1,now() FROM added
+            )
+            INSERT INTO memory_embedding SELECT ?,id,1,?::public.vector FROM added
+            """,owner,owner,vector);
+        var now=java.time.OffsetDateTime.now();
+        var hits=context.getBean(MemoryMapper.class).semantic(owner,vector,now,now.plusSeconds(1),null,null);
+        assertEquals(1,hits.size());
+        assertEquals(item.toString(),json.readTree(hits.getFirst().receipt()).get("itemId").asString());
+        var expected=new ArrayList<String>();
+        for (int n=1;n<=16;n++) {
+            String fact="Studio "+n;
+            var id=saved(run("save",source(say(fact),fact).put("statement",fact)));
+            expected.add(id.toString());
+            jdbc.update("INSERT INTO memory_embedding VALUES(?,?,1,?::public.vector)",owner,id,"[1,"+n+","+"0,".repeat(381)+"0]");
+        }
+        for (int attempt=0;attempt<8;attempt++) {
+            var actual=context.getBean(MemoryMapper.class).semantic(owner,vector,now,now.plusSeconds(1),null,null).stream()
+                    .map(n->json.readTree(n.receipt()).get("itemId").asString()).toList();
+            assertEquals(expected.subList(0,12),actual);
+        }
+    }
+
+    @Test void relatedExcludesExpiredPremisesWhileExplicitHistoryStillWorks() {
+        String text="I used to rent the orange studio";
+        var id=saved(run("save",source(say(text),text).put("statement",text)
+                .put("validFrom","2000-01-01").put("validUntil","2001-01-01")));
+        assertTrue(service.related(owner,text).isEmpty());
+        var args=item(id);
+        args.putObject("targetPeriod").put("from","2000-07-01");
+        assertEquals(1,run("get",args).path("revisions").size());
     }
 
     @Test void chineseSearchRanksSpecificEvidenceAndCanBeReformulated() {

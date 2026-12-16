@@ -42,11 +42,11 @@ public class MemoryTools {
                     """),1);
 
         tools = List.of(
-            request("memory_search", "Recall relevant facts and original messages. Defaults to the user's own context.",
+            request("memory_search", "Recall facts, original messages and linked accounts by name or ID. Account IDs identify users internally. Public handles require separate evidence.",
                 List.of("query"), "namedSubject", "scopeBasis", "asOf", "until"),
             request("memory_get", "Read a fact with itemId alone. For a passage use sourceId with its exact quote, or sourceId + sourceVersion + fragment. For an entityId use memory_list.",
                 List.of(), "itemId", "sourceId", "quote", "sourceVersion", "fragment", "offset", "asOf", "until"),
-            tool("memory_list", "List current memories or open one entityId (entities[].id across topics) or topicId from recall. Reconstruct shared experiences from dated quotes and their speakers. Follow nextAfterItemId for more.", "afterItemId","topicId","entityId"),
+            tool("memory_list", "Open profiles[].id or entities[].id as entityId, or a topicId. Continue with nextAfterItemId.", "afterItemId","topicId","entityId"),
             tool("memory_import", "Import a user-supplied document or batch on request. Call alone for a direct receipt, without separate saves.", "sourceId"),
             tool("memory_import_status", "Check import progress and committed results. Null lists recent imports.", "importId"),
             tool("memory_import_stop", "Stop an import on request, keeping committed results. Call alone. Null selects the sole active import.", "importId"),

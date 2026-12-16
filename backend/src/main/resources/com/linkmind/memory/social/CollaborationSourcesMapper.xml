@@ -57,7 +57,7 @@
     </sql>
 
     <select id="actors">
-        SELECT a.id,a.application,v.source_name,v.matter_label,a.speaker_key,a.person_name,l.basis,
+        SELECT a.id,a.application,coalesce(v.source_name,a.source_name) AS source_name,v.matter_label,a.speaker_key,a.person_name,l.basis,
                (SELECT p.source_name FROM memory_social_presence p WHERE p.actor_id=l.peer AND p.owner_id=#{owner}
                 AND NOT p.owner_speaker AND NOT p.assistant_speaker ORDER BY p.occurred_at DESC LIMIT 1) AS linked_name,a.account_key,v.matter_id
         FROM memory_social_actor a <if test="directory">LEFT</if> JOIN LATERAL (<include refid="visibleActor"/>) v ON true
@@ -96,14 +96,17 @@
 
     <update id="unlink">
         UPDATE memory_social_actor SET person_id=NULL,person_name=NULL,mapping_version=mapping_version+1,dismissed_before=clock_timestamp()
-        WHERE owner_id=#{owner} AND id=#{a} AND (person_id IS NOT NULL OR EXISTS(
+        WHERE owner_id=#{owner} AND id IN (#{a},#{b}) AND (person_id IS NOT NULL OR EXISTS(
             SELECT FROM memory_private_links(#{owner}) l WHERE l.actor=#{a}))
     </update>
 
     <update id="recheckRoles">
         UPDATE memory_job j SET claim_id=NULL,completed_at=NULL,available_at=now()
         FROM memory_social_event e WHERE j.kind='ANALYZE' AND j.owner_id=#{owner} AND e.id=j.turn_id AND (
-            EXISTS (SELECT FROM memory_social_presence s WHERE s.source_id=e.id AND s.actor_id IN (#{a},#{b})) OR EXISTS (
+            (e.actor_id IN (#{a},#{b}) AND (
+                EXISTS (SELECT FROM memory_revision r WHERE r.basis_source_id=e.id)
+                OR EXISTS (SELECT FROM memory_evidence w WHERE w.source_id=e.id)
+                OR EXISTS (SELECT FROM memory_context_passage w WHERE w.source_id=e.id))) OR EXISTS (
                 SELECT FROM memory_revision b JOIN memory_social_participant p USING(item_id,revision)
                 WHERE b.basis_source_id=e.id AND p.actor_id IN (#{a},#{b})))
     </update>

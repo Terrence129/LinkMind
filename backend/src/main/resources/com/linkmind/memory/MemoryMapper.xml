@@ -105,7 +105,7 @@
         ) live ON true
         WHERE i.owner_id=#{owner} AND NOT i.forgotten
         <if test="cursor != null">AND i.id>#{cursor}</if>
-        ORDER BY i.id LIMIT 49
+        ORDER BY i.id LIMIT #{limit}
     </select>
     <sql id="directoryItems">ARRAY(SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{items} AS jsonb)))</sql>
     <sql id="navigation">
@@ -147,20 +147,37 @@
         GROUP BY t.topic_id ORDER BY max(t.organized_at) DESC,t.topic_id
     </select>
 
+    <select id="linked">
+        SELECT profile::text FROM memory_linked_profiles(#{owner}) l
+        <if test="query != null">
+        CROSS JOIN LATERAL (
+            SELECT min(CASE WHEN lower(value)=lower(#{name}) OR lower(value)=lower(#{query}) THEN 0
+                            WHEN length(value)>1 AND strpos(lower(#{query}),lower(value))>0 THEN 1
+                            WHEN value IN (SELECT jsonb_array_elements_text(CAST(#{refs} AS jsonb))) THEN 2 END) AS priority
+            FROM (SELECT profile->>'name' UNION ALL SELECT entity_id::text UNION ALL
+                SELECT v FROM jsonb_array_elements(profile->'accounts') a,
+                    LATERAL (VALUES(a->>'id'),(a->>'name'),(a->>'actorId')) labels(v)) labels(value)
+        ) match WHERE priority IS NOT NULL
+        ORDER BY priority,entity_id LIMIT 8
+        </if>
+        <if test="query == null">ORDER BY profile->>'name',entity_id</if>
+    </select>
     <select id="profiles">
+        <bind name="entity" value="null"/>
         WITH refs AS MATERIALIZED (SELECT * FROM memory_entity_members(#{owner},<include refid="directoryItems"/>)),
         <include refid="profileRows"/>
     </select>
     <sql id="profileRows">
-        known AS (
+        linked AS MATERIALIZED (
+            SELECT * FROM memory_linked_profiles(#{owner})
+            <choose>
+                <when test="entity != null">WHERE entity_id=#{entity}</when>
+                <otherwise>WHERE entity_id IN (SELECT entity_id FROM refs)</otherwise>
+            </choose>
+        ), known AS (
             SELECT DISTINCT m.entity_id,m.actor FROM refs m WHERE m.actor IS NOT NULL AND m.kind!='owner'
         ), accounts AS (
             SELECT * FROM known
-            UNION
-            SELECT k.entity_id,a.id FROM known k JOIN memory_social_actor a ON a.person_id=k.entity_id
-            WHERE a.owner_id=#{owner}
-            UNION
-            SELECT k.entity_id,l.peer FROM known k JOIN memory_private_links(#{owner}) l ON l.actor=k.actor
             UNION
             SELECT m.entity_id,a.id FROM refs m
             JOIN channel_owner_link l ON l.owner_id=#{owner} AND l.subject_id IS NOT NULL
@@ -175,19 +192,24 @@
             FROM accounts k JOIN memory_social_actor a ON a.id=k.actor AND a.owner_id=#{owner}
             WHERE EXISTS (SELECT FROM memory_social_presence s WHERE s.owner_id=#{owner} AND s.actor_id=k.actor)
             GROUP BY k.entity_id
-        )
-        SELECT jsonb_build_object('id',m.entity_id,'name',(array_agg(m.label ORDER BY (m.actor IS NOT NULL) DESC,r.created_at DESC,m.label))[1],
+        ), summaries AS (
+        SELECT m.entity_id,max(r.created_at) AS recent,jsonb_build_object('id',m.entity_id,'name',(array_agg(m.label ORDER BY (m.actor IS NOT NULL) DESC,r.created_at DESC,m.label))[1],
           'kind',(array_agg(m.kind ORDER BY r.created_at DESC,m.item_id) FILTER (WHERE m.kind IS NOT NULL))[1],
           'kinds',coalesce(array_agg(DISTINCT tag ORDER BY tag) FILTER (WHERE tag IS NOT NULL),'{}'),
           'aliases',array_remove(array_agg(DISTINCT m.label ORDER BY m.label),
               (array_agg(m.label ORDER BY (m.actor IS NOT NULL) DESC,r.created_at DESC,m.label))[1]),
           'size',count(DISTINCT m.item_id),
           'episodes',count(DISTINCT m.episode_id) FILTER (WHERE t.experience IS NOT NULL),
-          'accounts',coalesce((SELECT accounts FROM visible WHERE entity_id=m.entity_id),'[]'))::text
+          'accounts',coalesce((SELECT accounts FROM visible WHERE entity_id=m.entity_id),'[]')) AS summary
         FROM refs m JOIN memory_revision r USING(item_id,revision)
         LEFT JOIN LATERAL unnest(m.kinds) AS types(tag) ON true
         LEFT JOIN memory_topic_member t USING(item_id,revision)
-        GROUP BY m.entity_id ORDER BY max(r.created_at) DESC,m.entity_id
+        GROUP BY m.entity_id
+        )
+        SELECT (coalesce(summary,'{"size":0,"episodes":0,"aliases":[],"kinds":["person"]}'::jsonb)
+                || coalesce(profile,'{}'))::text
+        FROM summaries FULL JOIN linked USING(entity_id)
+        ORDER BY recent DESC NULLS LAST,entity_id
     </sql>
 
     <select id="memberships">
@@ -246,7 +268,7 @@
             WITH refs AS MATERIALIZED (SELECT * FROM memory_entity_members(#{owner},NULL,#{entity}))
         </if>
         SELECT jsonb_build_object('revisions',ARRAY(<include refid="revisionRows"/>)::jsonb[]
-            <if test="offset != null and entity != null">
+            <if test="entity != null">
                 ,'profiles',ARRAY(WITH <include refid="profileRows"/>)::jsonb[]
             </if>
             <if test="offset != null and (topic != null or entity != null)">
@@ -289,35 +311,40 @@
         </choose> FROM verified r ORDER BY r.item_id
     </sql>
     <select id="semantic">
-        WITH nearest AS MATERIALIZED (
+        <!-- Stream ordered candidates until the requested number survive evidence checks.
+             Keep LIMIT above the checks, never cap the raw neighbors. -->
+        WITH nearest AS (
             SELECT r.*,i.owner_id,i.current_revision,a.starts,a.ends,
-                t.similarity
-            FROM (SELECT DISTINCT * FROM memory_nearest(#{owner},CAST(#{vector} AS public.vector),#{from},#{until})) t
-            JOIN memory_item i ON i.owner_id=#{owner} AND i.id=t.item_id
-            JOIN memory_revision r ON r.item_id=t.item_id AND r.revision=t.revision
-            JOIN memory_applicability a ON a.item_id=t.item_id AND a.revision=t.revision
+                1-(e.e5_small_v1 OPERATOR(public.&lt;=>) CAST(#{vector} AS public.vector)) AS similarity
+            FROM memory_embedding e JOIN memory_item i ON i.owner_id=e.owner_id AND i.id=e.item_id
+            JOIN memory_revision r USING(item_id,revision)
+            JOIN memory_applicability a USING(item_id,revision)
+            WHERE e.owner_id=#{owner} AND NOT i.forgotten AND r.state='PUBLISHED'
               AND a.starts&lt;#{until} AND (a.ends IS NULL OR a.ends>#{from})
-        ), verified AS (
+            ORDER BY similarity DESC,e.item_id,e.revision,a.starts OFFSET 0
+        ), verified AS MATERIALIZED (
             <include refid="supportedMatches"><property name="rankedInput" value="nearest"/></include>
+            ORDER BY r.similarity DESC,r.item_id,r.revision,r.starts LIMIT 12
         )
         SELECT <include refid="revisionReceipt"/> AS receipt,r.similarity FROM verified r
-        ORDER BY r.similarity DESC,r.item_id LIMIT 12
+        ORDER BY r.similarity DESC,r.item_id,r.revision,r.starts
     </select>
     <select id="revisions">
-        WITH matched AS MATERIALIZED (
+        WITH <include refid="personAliases"/>, matched AS MATERIALIZED (
             SELECT r.*,i.owner_id,i.current_revision,rank.score,a.starts,a.ends
             FROM memory_item i JOIN memory_revision r ON r.item_id=i.id
             JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
             LEFT JOIN memory_topic_member t ON t.owner_id=i.owner_id AND t.item_id=r.item_id AND t.revision=r.revision
             CROSS JOIN LATERAL (
                 SELECT concat_ws(' ', t.topic, t.cues, CASE WHEN i.matter_id IS NULL THEN r.statement ELSE concat_ws(' ',r.statement,
-                    (SELECT concat_ws(' ',s.source_name,s.person_name,array_to_string(memory_actor_aliases(s.owner_id,s.person_id),' ')) FROM memory_social_context s
+                    (SELECT concat_ws(' ',s.source_name,s.person_name,array_to_string(z.names,' ')) FROM memory_social_context s LEFT JOIN aliases_by_person z ON z.person_id=s.person_id
                       WHERE s.source_id=r.basis_source_id AND s.owner_id=i.owner_id),
                     (SELECT min(f.matter_label) FROM memory_social_feed f
                      WHERE f.owner_id=i.owner_id AND f.matter_id=i.matter_id AND f.active),
-                    (SELECT string_agg(concat_ws(' ',p.mention,p.role,a.person_name,array_to_string(memory_actor_aliases(a.owner_id,a.person_id),' ')),' ')
+                    (SELECT string_agg(concat_ws(' ',p.mention,p.role,a.person_name,array_to_string(z.names,' ')),' ')
                      FROM memory_social_participant p LEFT JOIN memory_social_actor a ON a.id=p.actor_id
                       AND a.owner_id=i.owner_id AND a.mapping_version=p.mapping_version
+                     LEFT JOIN aliases_by_person z ON z.person_id=a.person_id
                      WHERE p.item_id=r.item_id AND p.revision=r.revision)) END) AS body
             ) visible
             CROSS JOIN LATERAL (<include refid="lexicalScore"/>) rank
@@ -399,8 +426,15 @@
         GROUP BY item_id HAVING count(*)>=2 OR max(occurrences)>=2
         ORDER BY sum(ln(1+(n-frequency+0.5)/(frequency+0.5)) * least(occurrences,2)) DESC, item_id LIMIT 1
     </select>
+    <sql id="personAliases">
+        aliases_by_person AS MATERIALIZED (
+            SELECT a.person_id,array_agg(DISTINCT p.source_name ORDER BY p.source_name) AS names
+            FROM memory_social_actor a JOIN memory_social_presence p ON p.actor_id=a.id AND p.owner_id=a.owner_id
+            WHERE a.owner_id=#{owner} AND a.person_id IS NOT NULL GROUP BY a.person_id
+        )
+    </sql>
     <select id="history">
-        WITH inferred AS MATERIALIZED (
+        WITH <include refid="personAliases"/>, inferred AS MATERIALIZED (
             SELECT l.actor,l.basis,l.source_id,l.corroboration,array_agg(DISTINCT p.source_name) AS aliases
             FROM memory_private_links(#{owner}) l JOIN memory_social_presence p ON p.actor_id=l.peer
             WHERE p.owner_id=#{owner} AND NOT p.owner_speaker AND NOT p.assistant_speaker
@@ -416,7 +450,8 @@
                                   'quotedSource',s.origin_id)) END AS collaboration
         FROM memory_search_fragment f LEFT JOIN memory_social_context s ON s.owner_id=f.owner_id AND s.source_id=f.source_id
         LEFT JOIN inferred d ON d.actor=s.actor_id
-        LEFT JOIN LATERAL (SELECT coalesce(memory_actor_aliases(s.owner_id,s.person_id),d.aliases) AS aliases) linked ON true
+        LEFT JOIN aliases_by_person z ON z.person_id=s.person_id
+        LEFT JOIN LATERAL (SELECT coalesce(z.names,d.aliases) AS aliases) linked ON true
         CROSS JOIN LATERAL (SELECT concat_ws(' ',f.quote,s.source_name,s.person_name,array_to_string(linked.aliases,' '),
             s.matter_label,s.application) AS body) visible
         CROSS JOIN LATERAL (<include refid="lexicalScore"/>) rank

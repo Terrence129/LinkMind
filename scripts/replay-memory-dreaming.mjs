@@ -320,10 +320,10 @@ try {
             assert.equal(id,'deepseek-flash');
             Object.assign(env,{LINKMIND_MEMORY_USE_ROUTE_EFFORT:'true',LINKMIND_REPLAY_REQUEST_LIMIT:['judgment','progressive'].includes(process.env.LINKMIND_SOCIAL_CASE)?'12':'6',LINKMIND_MAX_STEPS:'2',LINKMIND_OUTPUT_TOKENS:'1600'});
         }
-        if (process.env.LINKMIND_SOCIAL_CASE==='quote') {
+        if (['identity','quote'].includes(process.env.LINKMIND_SOCIAL_CASE)) {
             assert.equal(liveProvider,'DeepSeek');
             assert.equal(id,'deepseek-flash');
-            Object.assign(env,{LINKMIND_DREAMING_ENABLED:'false',LINKMIND_REPLAY_REQUEST_LIMIT:'8',
+            Object.assign(env,{LINKMIND_DREAMING_ENABLED:'false',LINKMIND_REPLAY_REQUEST_LIMIT:process.env.LINKMIND_SOCIAL_CASE==='identity'?'12':'8',
                 LINKMIND_MAX_STEPS:'5',LINKMIND_OUTPUT_TOKENS:'4096'});
         }
         if (process.env.LINKMIND_SOCIAL_CASE==='extraction') {

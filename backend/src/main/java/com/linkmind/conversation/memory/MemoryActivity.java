@@ -67,8 +67,20 @@ public record MemoryActivity(ConversationMemoryMapper mapper, ObjectMapper json)
 
     public Summary summary(ToolProgress tool, Write write) {
         if (write != null && succeeded(tool)) return new Summary(write.kind(), 1);
-        int count = reads(tool).size();
+        int count = reads(tool).size() + profiles(tool).size();
         return count == 0 ? null : new Summary(Kind.READ, count);
+    }
+
+    private List<String> profiles(ToolProgress tool) {
+        if (!evidenceRead(tool) || !succeeded(tool)) return List.of();
+        var names=new ArrayList<String>();
+        for (var profile:tool.receipt().path("profiles")) {
+            if (!profile.hasNonNull("basis")) continue;
+            var accounts=new ArrayList<String>();
+            for (var a:profile.path("accounts")) accounts.add(a.path("application").asString()+" · "+a.path("id").asString());
+            names.add(profile.path("name").asString()+"　"+String.join("、",accounts));
+        }
+        return names;
     }
 
     public List<Entry> details(String owner, UUID conversation, ToolProgress tool, boolean readAvailable, Write write) {
@@ -83,6 +95,8 @@ public record MemoryActivity(ConversationMemoryMapper mapper, ObjectMapper json)
         }
         if (!readAvailable) return List.of();
         var details = new ArrayList<Entry>();
+        for (String profile:profiles(tool))
+            details.add(new Entry(operation+":profile:"+details.size(),operation,Kind.READ,profile,List.of()));
         var reads = reads(tool);
         for (int index = 0; index < reads.size(); index++) {
             Read read = reads.get(index);

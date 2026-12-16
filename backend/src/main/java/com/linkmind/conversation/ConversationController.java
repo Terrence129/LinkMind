@@ -130,9 +130,14 @@ public class ConversationController {
     @GetMapping("/memory/overview")
     ResponseEntity<JsonNode> memoryOverview(HttpServletRequest request,@RequestParam(required=false) UUID after,
                                       @RequestParam(required=false) UUID topic,@RequestParam(required=false) UUID entity,@RequestParam(defaultValue="0") int offset,
-                                      @RequestParam(required=false) UUID cursor,@RequestParam(defaultValue="") String filter) {
+                                      @RequestParam(required=false) UUID cursor,@RequestParam(defaultValue="") String filter,
+                                      @RequestParam(defaultValue="") String view) {
+        if (!java.util.Set.of("","notes","catalog","identities").contains(view) || filter.length()>160)
+            return ResponseEntity.badRequest().build();
+        String owner=owner(request);
         return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
-                .body(history.memoryOverview(owner(request),after,topic,entity,offset,cursor,filter));
+                .body(view.isEmpty() ? history.memoryOverview(owner,after,topic,entity,offset,cursor,filter)
+                        : history.memorySettings(owner,view,after,cursor,filter));
     }
 
     @GetMapping("/memory/imports/{id}")

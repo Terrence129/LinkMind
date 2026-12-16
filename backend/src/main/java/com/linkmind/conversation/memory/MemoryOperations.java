@@ -287,6 +287,9 @@ public class MemoryOperations {
             return journal.settle(row,new Outcome(ok ? "SUCCEEDED" : "FAILED",ok ? null : status,result));
         }
         java.util.function.BooleanSupplier mayRetry = () -> guard.toolDenial(work, step, row, budgetStop.get(), !MemoryTools.READS.contains(row.tool()), materialCurrent) == null;
+        boolean writing=Set.of("memory_save","memory_revise").contains(row.tool());
+        var transaction=org.springframework.transaction.interceptor.TransactionAspectSupport.currentTransactionStatus();
+        Object checkpoint=writing ? transaction.createSavepoint() : null;
         JsonNode receipt;
         if ("EXTERNAL".equals(works.entry(work.conversationId()))) {
             receipt = channel.groupMemoryFeed(work.turnId())
@@ -298,7 +301,7 @@ public class MemoryOperations {
         }
         String status = receipt.path("status").asString("FAILED");
         boolean success = "SUCCEEDED".equals(status);
-        if (success && Set.of("memory_save","memory_revise").contains(row.tool())) {
+        if (success && writing) {
             var item = UUID.fromString(receipt.path("itemId").asString());
             int revision = receipt.path("revision").asInt();
             if (!args.path("quote").asString("").contains(args.path("statement").asString("")))
@@ -306,8 +309,16 @@ public class MemoryOperations {
                         java.util.stream.Stream.concat(step.inputs().messages().stream(),
                                 java.util.stream.Stream.of(step.assistant().id())).toList()),
                         json.writeValueAsString(step.operations()));
-            dreaming.enqueueOrganization(work.owner(),work.turnId(),item,revision);
+            if (memory.published(work.owner(),item,revision)) {
+                dreaming.enqueueOrganization(work.owner(),work.turnId(),item,revision);
+            } else {
+                transaction.rollbackToSavepoint(checkpoint);
+                success=false;
+                status="NOT_AVAILABLE";
+                receipt=json.createObjectNode().put("status",status);
+            }
         }
+        if (writing) transaction.releaseSavepoint(checkpoint);
         if (!success && "NOT_AVAILABLE".equals(status) && receipt instanceof tools.jackson.databind.node.ObjectNode rejected
                 && Set.of("memory_save","memory_revise").contains(row.tool()) && !rejected.has("instruction"))
             rejected.put("instruction","Not saved. No eligible evidence for this operation. Do not retry the same change this turn or infer an outage.");
