@@ -48,11 +48,11 @@ final class McpSession implements AutoCloseable {
         }
     }
 
-    McpSession(ConnectorHttp http, String endpoint, String token) {
+    McpSession(ConnectorHttp http, String endpoint, Credential auth) {
         this.http = http;
         this.endpoint = endpoint;
-        this.token = token;
-        headers = headers(token);
+        this.token = auth==null?null:auth.value();
+        headers = Credential.headers(endpoint,auth);
         headers.put("MCP-Protocol-Version", STATELESS_VERSION);
         headers.put("Content-Type", "application/json");
         headers.put("Accept", "application/json, text/event-stream");
@@ -93,8 +93,13 @@ final class McpSession implements AutoCloseable {
                 // This client does not advertise asynchronous task execution or server-initiated actions.
                 if ("required".equals(entry.at("/execution/taskSupport").asString(""))) continue;
                 var hint = entry.path("annotations").path("readOnlyHint");
-                tools.add(new Tool(name, entry.path("description").asString(""), entry.path("inputSchema"),
-                        hint.isBoolean() && hint.asBoolean(),entry.at("/annotations/destructiveHint").asBoolean(false)));
+                boolean destructive=entry.at("/annotations/destructiveHint").asBoolean(false);
+                String title=entry.path("title").asString("").strip();
+                String description=entry.path("description").asString("");
+                if (!title.isEmpty() && !description.startsWith(title))
+                    description=description.isBlank()?title:title+" · "+description;
+                boolean read=hint.isBoolean() && hint.asBoolean();
+                tools.add(new Tool(name,description,entry.path("inputSchema"),read,destructive));
             }
             if (page.hasNonNull("nextCursor") && !page.path("nextCursor").isString())
                 throw new IllegalArgumentException("工具目录游标无效");

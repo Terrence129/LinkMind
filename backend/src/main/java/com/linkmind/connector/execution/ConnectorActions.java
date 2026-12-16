@@ -81,6 +81,7 @@ public class ConnectorActions {
                 op.connection(),p.path("tool").asString(null),p.get("arguments"),op.created(),p.path("intervalSeconds").asInt(0),
                 "CONNECT".equals(op.kind())?db.compatible(op.owner(),p.path("endpoint").asString(),p.path("spec").asString(null)):List.of(),confirmation(op),p.path("pageField").asString(null),p.path("gmailHistoryAvailable").asBoolean(false));
     }
+
     public Log log(Operation op) {
         var p=json.readTree(op.payload());
         return new Log(op.id(),op.connection(),p.path("tool").asString(p.path("name").asString()),op.state(),
@@ -107,9 +108,9 @@ public class ConnectorActions {
 
     public JsonNode describe(Turn work, UUID operation, String id) {
         if (id.contains(":")) {
-            Target t=connections.resolve(work.owner(),id,false);
+            Target t=connections.describe(work.owner(),id);
             db.read(operation,t.account().id(),t.account().version());
-            return json.createObjectNode().put("id",id).put("account",t.account().account())
+            return json.createObjectNode().put("id",t.key()).put("account",t.account().account())
                     .put("endpoint",t.account().endpoint()).set("tool",json.valueToTree(t.tool()));
         }
         var op=db.operation(work.owner(),UUID.fromString(id)).filter(o->o.conversation().equals(work.conversationId()))
@@ -124,8 +125,10 @@ public class ConnectorActions {
 
     private ObjectNode evidence(Operation op,Turn turn) {
         var payload=json.readTree(op.payload());
-        var out=json.createObjectNode().put("requestId",op.id().toString()).put("status",op.state())
-                .put("detail",op.detail()).put("requested",payload.path("reason").asString());
+        var out=json.createObjectNode().put("requestId",op.id().toString()).put("status",op.state());
+        if ("RETURNED".equals(op.state()) && "CALL".equals(op.kind()) && op.turn().equals(turn.turnId())) {
+            out.put("source",payload.path("name").asString()).put("tool",payload.path("tool").asString());
+        } else out.put("detail",op.detail()).put("requested",payload.path("reason").asString());
         if (op.result()!=null && Set.of("RETURNED","ACTIVE","RETRYING","RESUMED").contains(op.state()))
             out.set("data",json.readTree(op.result()));
         if ("WATCH".equals(op.kind())) {
@@ -161,6 +164,7 @@ public class ConnectorActions {
     static boolean automatic(Target target,String risk,BooleanSupplier ownerInstruction) {
         if (target.tool().destructive() || "REVIEW".equals(risk)) return false;
         if (target.tool().readOnly()) return target.automatic();
+        // A direct instruction covers this one operation only, regardless of credential storage.
         return "LOW".equals(risk) && ownerInstruction.getAsBoolean();
     }
 
@@ -203,10 +207,8 @@ public class ConnectorActions {
             if (op.connection()!=null) {
                 db.holdConversation(op).orElseThrow(Connections::missing);
                 connections.resolve(op.owner(),p.path("id").asString(),true);
-                if (!auto || !p.path("readOnly").asBoolean(false)) {
-                    var previous=db.duplicate(op);
-                    if (previous.isPresent()) return previous.get();
-                }
+                var previous=auto && p.path("readOnly").asBoolean(false)?db.sameStepRead(op):db.duplicate(op);
+                if (previous.isPresent()) return previous.get();
             }
             db.insert(op);
             check(db.current(op));
@@ -320,7 +322,8 @@ public class ConnectorActions {
                     var choice=request(op);
                     if (choice.appId()!=null) check(catalog.require(choice.appId()).endpoint().equals(a.endpoint()));
                     check(version!=null && version==a.version() && "READY".equals(a.status()) && choice.endpoint().equals(a.endpoint())
-                            && Objects.equals(choice.spec(),a.spec()));
+                            && Objects.equals(choice.spec(),a.spec())
+                            && (choice.appId()==null || catalog.bundle(choice.appId())==null || choice.appId().equals(a.serviceId())));
                     var selected=json.createObjectNode().put("connectionId",a.id().toString())
                             .put("account",a.account()).put("application",a.name());
                     check(db.bind(id,connection,a.version(),selected.toString())==1);
@@ -355,8 +358,9 @@ public class ConnectorActions {
         boolean resume=reviewed && reply==null;
         if (resume) check(db.webReviewAllowed(op.id()));
         boolean automaticRead=!reviewed && t.automatic();
-        check(reviewed || automatic(t,json.readTree(op.payload()).path("risk").asString(""),
-                ()->db.ownerInstruction(op.turn(),op.cutoff())));
+        String risk=json.readTree(op.payload()).path("risk").asString("");
+        BooleanSupplier direct=()->db.ownerInstruction(op.turn(),op.cutoff());
+        check(reviewed || automatic(t,risk,direct));
         var a=t.account();
         AtomicBoolean sent=new AtomicBoolean();
         String state,detail,result=null,invalid=null;
@@ -371,17 +375,18 @@ public class ConnectorActions {
                     form==null ? null : form.state(),()->{
                 tx.executeWithoutResult(s->{
                     check(running.getAsBoolean() && inbox.current(op));
-                    target(op,true);
+                    var current=target(op,true);
                     var fresh=db.lockOperation(op.owner(),op.id()).orElseThrow(Connections::missing);
                     check(Objects.equals(fresh.result(),op.result()) && inbox.ownerActive(op));
                     if (reviewed) check(reply==null ? db.webReviewAllowed(op.id()) : db.replyCurrent(op.id(),reply));
+                    else check(automatic(current,risk,direct));
                     check(db.transition(op.id(),op.state(),"DISPATCHED","已声明派发，等待服务响应",null,false)==1);
                 });
                 sent.set(true);
             },automaticRead?a.id()+":"+a.version():null);
             state="RETURNED";
             result=bounded(response.toString());
-            detail="外部服务已返回，请核对业务结果";
+            detail="外部服务已返回";
         } catch (McpApproval challenge) {
             return pauseForApproval(op,challenge.form());
         } catch (ConnectorTransport.ToolFailure failure) {
@@ -473,7 +478,7 @@ public class ConnectorActions {
             var history=op.gmailHistory() ? GmailHistory.read(json,op.gmailHistoryId(),url->{
                 try (var permit=limits.acquire(a.id(),"gmail.googleapis.com")) {
                     dispatch.run();
-                    String token=connections.credential(a);
+                    String token=connections.credential(a).value();
                     dispatch.run();
                     return http.send("GET",url,Map.of("Authorization","Bearer "+token),null);
                 }

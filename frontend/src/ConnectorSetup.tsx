@@ -1,7 +1,7 @@
 import {useEffect, useId, useRef, useState} from 'react';
 import type {CSSProperties, FormEvent, ReactNode} from 'react';
 import {api, ApiError, errorMessage} from './api';
-import type {App, Auth, Catalog, Connection, Request} from './connector';
+import type {App, Auth, Bundle, Catalog, Connection, Request} from './connector';
 import {filterTools} from './connector';
 import {Icon} from './WorkspaceControls';
 import icons from './connector-icons.json';
@@ -35,7 +35,7 @@ function Search({label, placeholder, value, change}: {
     </label>;
 }
 
-export function Directory({add}: {add: (app?: App) => void}) {
+export function Directory({add, bundles}: {bundles?: Bundle[]; add: (app?: App) => void}) {
     const [text, setText] = useState('');
     const [remote, setRemote] = useState('');
     const [result, setResult] = useState<Catalog>();
@@ -55,6 +55,12 @@ export function Directory({add}: {add: (app?: App) => void}) {
         return () => {request.abort(); window.clearTimeout(timer);};
     }, [query, remote, refresh]);
 
+    const apps = new Map<string, App>();
+    for (const app of result?.apps ?? []) {
+        const bundle = bundles?.find(b => b.services.some(s => s.id === app.id));
+        const key = bundle ? 'group/' + bundle.id : app.id;
+        if (!apps.has(key)) apps.set(key, bundle ? {...app, name: bundle.name, description: bundle.services.map(s => s.name).join('、')} : app);
+    }
     return <div>
         <Search label="搜索应用目录" placeholder="按名称或用途搜索" value={text}
             change={value => {setText(value); setRemote('');}}/>
@@ -70,7 +76,7 @@ export function Directory({add}: {add: (app?: App) => void}) {
                 {!result.apps.length && <p role="status">暂无匹配的应用。可换个搜索词或添加自定义连接。</p>}
             </>}
         <div className="service-grid">
-            {result?.apps.map(app => <button type="button" className="service-tile" key={app.id}
+            {Array.from(apps.values()).map(app => <button type="button" className="service-tile" key={app.id}
                 aria-label={'连接 ' + app.name} title={app.description + ' · ' + app.provider + ' · ' + app.endpoint}
                 onClick={() => add(app)}>
                 <ServiceMark name={app.name} endpoint={app.endpoint}/>
@@ -91,13 +97,69 @@ function Field({name, note, children}: {name: string; note?: string; children: R
     </label>;
 }
 
-function Secret() {
-    return <Field name="访问令牌">
+function Secret({apiKey = false}: {apiKey?: boolean}) {
+    return <Field name={apiKey ? "API Key" : "访问令牌"}>
         <input type="password" maxLength={8192} autoComplete="off" name="token" required/>
     </Field>;
 }
 
 const missingClientNote = '此服务需要在 LinkMind 后端配置 OAuth 客户端。配置后请刷新页面。';
+
+export function ServiceSetup({bundle, request, accounts, connect}: {
+    bundle: Bundle; request?: Request; accounts: Connection[]; connect: (fields: object) => void;
+}) {
+    const [reuse, setReuse] = useState('');
+    const [selected, setSelected] = useState<string[]>(request?.appId ? [request.appId] : []);
+    const linked = accounts.filter(a => a.credentialId && bundle.services.some(s => s.id === a.serviceId));
+    const keys = new Map(linked.map(a => [a.credentialId, a]));
+    const existing = keys.get(reuse);
+    const available = bundle.services.filter(s => !existing || !linked.some(a =>
+        a.credentialId === existing.credentialId && a.serviceId === s.id));
+    const chosen = available.filter(s => selected.includes(s.id));
+    const target = request ? chosen.find(s => s.id === request.appId && s.endpoint === request.endpoint) : chosen[0];
+    return <form className="cx-stack" onSubmit={e => {
+        e.preventDefault();
+        if (!target || (reuse && !existing)) return;
+        const data = new FormData(e.currentTarget);
+        connect({setup: {appId: target.id, endpoint: target.endpoint, auth: 'API_KEY', requestId: request?.id,
+            account: existing?.account ?? data.get('account'), token: existing ? undefined : data.get('token')},
+            services: chosen.map(({id, endpoint}) => ({id, endpoint})), reuse: existing?.id, version: existing?.version});
+        const secret = e.currentTarget.elements.namedItem('token');
+        if (secret instanceof HTMLInputElement) secret.value = '';
+    }}>
+        {request && <p>{request.reason}</p>}
+        <div className="settings-card">
+            {keys.size > 0 && <Field name="使用凭据">
+                <select value={reuse} onChange={e => {setReuse(e.target.value); setSelected(request?.appId ? [request.appId] : []);}}>
+                    <option value="">新增账号</option>
+                    {Array.from(keys.values()).map(a => <option key={a.credentialId} value={a.credentialId}>{a.account} · {a.credentialId?.slice(0, 6)}</option>)}
+                </select>
+            </Field>}
+            {!existing && <>
+                <Field name="账号备注"><input name="account" required maxLength={160} defaultValue="个人"/></Field>
+                <Secret apiKey/>
+            </>}
+        </div>
+        <label className="cx-check"><input type="checkbox" checked={available.length > 0 && chosen.length === available.length}
+            onChange={e => setSelected(e.target.checked ? available.map(s => s.id) : request?.appId ? [request.appId] : [])}/>
+            <span>选择全部 MCP 服务</span></label>
+        <div className="settings-card">
+            {available.map(s => <label key={s.id} className="settings-row">
+                <input type="checkbox" checked={selected.includes(s.id)} disabled={request?.appId === s.id}
+                    onChange={e => setSelected(e.target.checked ? [...selected, s.id] : selected.filter(id => id !== s.id))}/>
+                <span className="settings-label"><strong>{s.name}</strong><small>{s.description}</small>
+                    <small className="cx-address">{s.endpoint}</small></span>
+            </label>)}
+            {!available.length && <p className="settings-row">该账号已连接所有服务。</p>}
+        </div>
+        {request && !target && <p role="alert">请返回核对已有连接或重新确认服务地址。</p>}
+        <label className="cx-check" key={reuse + selected.join('/')}>
+            <input required type="checkbox"/>
+            <span>我同意将 API Key 提交给所选地址，启用首次发现的工具。声明只读且无破坏性的工具可自动查询，参数不限。本人直接委托的低风险操作可执行，高风险或风险不明时先确认。查询可能计费，结果会交给模型。</span>
+        </label>
+        <div className="settings-actions"><button className="settings-button ink" disabled={!target}>连接所选服务（{chosen.length}）</button></div>
+    </form>;
+}
 
 type SetupProps = {missingClients?: string[]; app?: App; request?: Request; connect: (body: Record<string, unknown> & {auth: string}) => void};
 
@@ -196,14 +258,15 @@ export function Manage({connection, authorizationUrl, forRequest, change, missin
     const [edit, setEdit] = useState(false);
     const [confirm, setConfirm] = useState<'authorize' | 'disconnect'>();
     const blocked = connection.auth === 'OAUTH' && missingClient;
-    const pending = connection.status === 'DRAFT';
+    const shared = connection.auth === 'API_KEY';
+    const pending = connection.status === 'DRAFT' && !shared;
     const paused = connection.status === 'PAUSED';
     const ready = connection.status === 'READY';
     const review = connection.status === 'REVIEW';
     return <>
         <div className="settings-label">
             <strong>{connection.kind === 'MCP' ? '远程 MCP' : 'OpenAPI'} · {connection.auth === 'OAUTH' ?
-                'OAuth' : connection.auth === 'TOKEN' ? '令牌' : '无需凭据'}</strong>
+                'OAuth' : shared ? 'API Key · 共享 ' + connection.credentialId?.slice(0, 6) : connection.auth === 'TOKEN' ? '令牌' : '无需凭据'}</strong>
             <small><bdi className="cx-address">{connection.endpoint}</bdi></small>
             {(ready || paused) && <small>暂停、重新认证或修改权限会终止相关关注和待确认的操作。</small>}
         </div>
@@ -218,6 +281,7 @@ export function Manage({connection, authorizationUrl, forRequest, change, missin
             <p>断开后，助手将失去此连接的访问权。已提交的外部操作不会撤销。</p>
             <div className="cx-row">
                 <button className="settings-button danger" onClick={() => change('disconnect')}>确认断开</button>
+                {shared && <button className="settings-button danger" onClick={() => change('disconnectAll')}>断开共用此 Key 的全部服务</button>}
                 <button className="settings-button" onClick={() => setConfirm(undefined)}>取消</button>
             </div>
         </div> : confirm === 'authorize' ? <form className="cx-stack" onSubmit={e => {
@@ -226,12 +290,12 @@ export function Manage({connection, authorizationUrl, forRequest, change, missin
             change('authorize', {...Object.fromEntries(data), enableAll: data.has('enableAll')});
             e.currentTarget.reset();
         }}>
-            <p>重新认证会清除原有工具权限。{connection.auth === 'OAUTH' && '默认申请该服务公布的全部权限，请在授权页核对。'}</p>
+            <p>{shared ? "更换 Key 会清除共用它的全部服务权限，停止相关关注和待确认操作。已暂停服务保持暂停，恢复前请重新检查工具。" : "重新认证会清除原有工具权限。"}{connection.auth === 'OAUTH' && '默认申请该服务公布的全部权限，请在授权页核对。'}</p>
             <label className="cx-check">
-                <input type="checkbox" name="enableAll" defaultChecked/>
-                <span>重新认证后启用全部工具，只读工具可自动读取并将结果返回给模型。低风险写入可按本人指示直接执行，其他操作先确认。取消勾选可在认证后自行选择工具。</span>
+                <input type="checkbox" name="enableAll" defaultChecked={!shared}/>
+                <span>重新认证后启用全部工具，只读工具可自动读取并将结果返回给模型。本人直接委托的低风险操作可执行，高风险或风险不明时先确认。取消勾选可在认证后自行选择工具。</span>
             </label>
-            {connection.auth === 'TOKEN' && <div className="settings-card"><Secret/></div>}
+            {(shared || connection.auth === 'TOKEN') && <div className="settings-card"><Secret apiKey={shared}/></div>}
             <div className="cx-row">
                 <button className="settings-button ink" disabled={blocked}>确认重新认证</button>
                 <button type="button" className="settings-button" onClick={() => setConfirm(undefined)}>取消</button>
@@ -243,7 +307,7 @@ export function Manage({connection, authorizationUrl, forRequest, change, missin
                     {edit ? '放弃修改' : paused ? '核对并恢复' : '调整权限'}
                 </button>}
                 {!pending && <button className="settings-button" onClick={() => change('refresh')}>重新检查工具</button>}
-                {connection.auth !== 'NONE' && <button className="settings-button" disabled={blocked} onClick={() => setConfirm('authorize')}>重新认证</button>}
+                {connection.auth !== 'NONE' && <button className="settings-button" disabled={blocked} onClick={() => setConfirm('authorize')}>{shared ? '更换共享 Key' : '重新认证'}</button>}
                 <button className="settings-button danger" onClick={() => setConfirm('disconnect')}>断开连接</button>
             </div>
             {review || edit || (ready && forRequest) ? <Permissions connection={connection} change={change} forRequest={forRequest}/> :
@@ -351,7 +415,7 @@ function Permissions({connection, change, forRequest}: Omit<ManageProps, 'author
         change('activate', {allowed: Array.from(allowed), automatic: Array.from(automatic)});
     }}>
         <div><strong>选择助手可使用的工具</strong>
-            <p>首次连接成功后，全部工具默认开启。服务声明为只读的工具默认允许自动读取。本人委托的低风险写入可以直接执行。你可以逐项关闭自动读取或停用工具。</p></div>
+            <p>首次连接成功后，全部工具默认开启。声明只读且无破坏性的工具默认允许自动读取。本人直接委托的低风险操作可执行，高风险或风险不明时先确认。你可以逐项关闭自动读取或停用工具。</p></div>
         <div className="cx-row">
             <Search label="搜索工具" value={query} change={value => {setLimit(20); setQuery(value);}}/>
             <select value={facet} aria-label="筛选工具" onChange={e => {setLimit(20); setFacet(e.target.value as typeof facet);}}>
@@ -363,7 +427,7 @@ function Permissions({connection, change, forRequest}: Omit<ManageProps, 'author
             {visible.slice(0,limit).map(tool => <div className="cx-tool" key={tool.name}>
                 <label className="settings-row">
                     <span className="settings-label"><strong><bdi>{tool.name}</bdi></strong>
-                        <small>{tool.destructive ? '破坏性操作 · 逐次确认' : tool.readOnly ? '声明只读' : '可写或未知 · 按风险确认'} · {tool.description}</small>
+                        <small>{tool.destructive ? '破坏性操作 · 逐次确认' : tool.readOnly ? '声明只读' : '未声明只读 · 按风险确认'} · {tool.description}</small>
                     </span>
                     <input className="settings-switch" type="checkbox" checked={allowed.has(tool.name)} onChange={e => {
                         setIssue('');

@@ -1,4 +1,4 @@
-"""Offline connector replay. Only loopback, a fresh temporary schema in linkmind_demo, synthetic accounts."""
+"""Loopback replay with synthetic accounts and temporary schema. --flash-mcp opts into live DeepSeek."""
 import replay_connector_mcp as helper
 import json, http.cookiejar, os, socket, subprocess, sys, tempfile, time, threading, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -6,6 +6,11 @@ from pathlib import Path
 from urllib.request import Request, build_opener, HTTPCookieProcessor, ProxyHandler
 from urllib.parse import parse_qs, urlsplit
 from urllib.error import HTTPError
+
+shared=None
+flash = None
+if sys.argv[2:3]==["--flash-mcp"]:
+    import connector_flash as flash
 
 def uid(): return str(uuid.uuid4())
 def payload(value): return json.dumps(value,ensure_ascii=False).encode()
@@ -49,6 +54,19 @@ def stateless(handler, rpc):
     meta=params['_meta']
     assert meta['io.modelcontextprotocol/protocolVersion']=='2026-07-28'
     assert meta['io.modelcontextprotocol/clientCapabilities']['elicitation']=={'form':{}}
+    if handler.path.startswith('/mcp/'):
+        assert handler.headers['X-api-key']==shared['key'] and not handler.headers['Authorization']
+        if flash:
+            return respond(flash.mcp(shared['tools'][handler.path],method,params))
+        if handler.path=='/mcp/options' and shared['denied']: return handler.send_error(403)
+        if method=='tools/list':
+            listing=[dict(name=name,annotations=dict(readOnlyHint=True),inputSchema=dict(type='object',properties={}))
+                     for name in shared['tools'][handler.path]]
+            listing.append(dict(name='unknown',inputSchema=dict(type='object',properties={})))
+            return respond(dict(tools=listing))
+        assert method=='tools/call'
+        shared.setdefault('calls',[]).append((handler.path,params['name']))
+        return respond(dict(resultType='complete',structuredContent=dict(code=shared['code'],data={'evidence':shared['answer']})))
     if handler.path in workspace:
         source=workspace[handler.path]
         assert handler.headers['Authorization']=='Bearer '+source['token']
@@ -98,7 +116,12 @@ def stateless(handler, rpc):
     return respond(dict(resultType='input_required',requestState=state,inputRequests={
         'approval_choice':dict(method='elicitation/create',params=dict(mode='form',message='Private confirmation preview',requestedSchema=schema))}))
 
+directory_timing = sys.argv[2:3]==['--directory-timing']
+ticks=[]
+
 def model(request):
+    if flash: return flash.model(request)
+    if directory_timing: ticks.append(time.monotonic())
     received.append(request)
     worker=any(t['function']['name']=='connector_watch' for t in request.get('tools',[]))
     sequence=worker_steps if worker else turns
@@ -128,6 +151,7 @@ class Fixture(BaseHTTPRequestHandler):
     def do_DELETE(self):
         if not helper.handle(self): self.send_error(404)
     def do_GET(self):
+        if flash and flash.fixture(self): return
         if helper.handle(self): return
         query=parse_qs(urlsplit(self.path).query)
         if query.get('case')==['pages']:
@@ -149,7 +173,7 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         if helper.handle(self): return
         data=json.loads(self.rfile.read(int(self.headers['Content-Length'])) or '{}')
-        if self.path in ('/stateless','/many') or self.path in workspace: return stateless(self,data)
+        if self.path.startswith('/mcp/') or self.path in ('/stateless','/many') or self.path in workspace: return stateless(self,data)
         if self.path=='/model':
             return self.reply(model(data),'text/event-stream')
         if self.path=='/lost':
@@ -180,10 +204,12 @@ def test():
         for i,password in enumerate(passwords):
             api('session',dict(username='replay-'+('ab'[i]),password=password),i)
     sign_in()
-    helper.check(api,fixture,url)
+    if flash: return flash.run(api,fixture,int(sys.argv[3]),shared)
     path='connectors'
-    assert api(path+'/catalog?query=linear')['apps']
-    assert api(path+'/catalog?query=Gmail')['apps'][0]['endpoint']=='https://gmailmcp.googleapis.com/mcp/v1'
+    if not directory_timing:
+        helper.check(api,fixture,url)
+        assert api(path+'/catalog?query=linear')['apps']
+        assert api(path+'/catalog?query=Gmail')['apps'][0]['endpoint']=='https://gmailmcp.googleapis.com/mcp/v1'
     conversation=api('conversations/main',{})['id']
     history='conversations/'+conversation
     def submit(text,*steps):
@@ -197,6 +223,26 @@ def test():
             return True
         wait(done)
         assert not turns
+    def large_directory(size):
+        names=['read_'+str(i) for i in range(size)]
+        huge_spec=json.dumps({'openapi':'3.1.0','paths':{'/'+n:{'get':{'operationId':n}} for n in names}})
+        for i in range(50):
+            entry=api('connectors/connect',dict(name='Sample',account='team-'+str(i),auth='NONE',
+                                                endpoint=fixture,spec=huge_spec))['connection']
+            api('connectors/'+entry['id']+'/activate',dict(version=entry['version'],allowed=names,automatic=[]))
+        assert len([a for a in api(path)['connections'] if a['status']=='READY'])==50
+        return names
+    if directory_timing:
+        large_directory(200)
+        for i in range(24):
+            history='conversations/'+api('conversations',{})['id']
+            ticks.clear()
+            received.clear()
+            submit('用 team-34 查看 read_173',('connector_search',dict(query='read_173',offset=0,account='team-34')),
+                   ('connector_search',dict(query='read_25',offset=0)),'收到')
+            assert len(ticks)==3 and any(t['function']['name'].startswith('connector_op_read_173_') for t in received[1]['tools'])
+            print('MS',i,*[round((b-a)*1000,2) for a,b in zip(ticks,ticks[1:])],flush=True)
+        return
     def pending(kind):
         data=api(path+'/requests?conversationId='+conversation)
         assert len(data)==1 and data[0]['kind']==kind,(data,api(path+'/activity'),api(history+'/messages')['tools'])
@@ -209,6 +255,81 @@ def test():
         except AssertionError as e:
             assert e.args[0][1] in (400,403,404,409)
         else: raise AssertionError('Stale/foreign action accepted')
+    bundle=next(b for b in api(path)['bundles'] if b['id']=='hithink')
+    selected=[dict(id=s['id'],endpoint=s['endpoint']) for s in bundle['services']]
+    assert len(selected)==6 and all(s['endpoint'].startswith(fixture) for s in selected)
+    def connect(selection,reuse=None,which=0):
+        setup=dict(appId=selection[0]['id'],endpoint=selection[0]['endpoint'],account='shared',auth='API_KEY')
+        if not reuse: setup['token']=shared['key']
+        return api(path+'/connect-services',dict(setup=setup,services=selection,
+            reuse=reuse and reuse['id'],version=reuse and reuse['version']),which)
+    setup=dict(appId=selected[0]['id'],endpoint=selected[0]['endpoint'],account='shared',auth='API_KEY',token=shared['key'])
+    blocked(path+'/connect-services',dict(setup=setup,services=[selected[0],dict(id=selected[1]['id'],endpoint=fixture+'/different')]))
+    blocked(path+'/connect',setup)
+    group=connect(selected[:-1])
+    assert len({a['credentialId'] for a in group})==1
+    reuse=group[0]
+    blocked(path+'/connect-services',dict(setup={**setup,'token':None,'appId':selected[-1]['id'],'endpoint':fixture},
+        services=selected[-1:],reuse=reuse['id'],version=reuse['version']),1)
+    group.extend(connect(selected[-1:],reuse))
+    assert [a['status'] for a in group]==['READY']*5+['INVALID']
+    assert all(a['kind']=='MCP' and a['credentialId']==reuse['credentialId'] for a in group)
+    def modify(a,action,**fields):
+        return api(path+'/'+a['id']+'/'+action,dict(version=a['version'],**fields)).get('connection')
+    shared['denied']=False
+    group[-1]=modify(group[-1],'refresh')
+    assert all(a['allowed']==sorted(a['automatic']+['unknown']) for a in group)
+    assert all(a['automatic']==shared['tools'][urlsplit(a['endpoint']).path] for a in group)
+    old=group[2]
+    fresh='new_'+uuid.uuid4().hex
+    shared['tools'][urlsplit(old['endpoint']).path].append(fresh)
+    changed=modify(old,'refresh')
+    assert changed['status']=='REVIEW' and not changed['allowed'] and not changed['automatic']
+    assert fresh in [t['name'] for t in changed['tools']]
+    blocked(path+'/'+old['id']+'/activate',dict(version=old['version'],allowed=[fresh],automatic=[fresh]))
+    blocked(path+'/'+old['id']+'/activate',dict(version=changed['version'],allowed=['unknown'],automatic=['unknown']))
+    group[2]=modify(changed,'activate',allowed=[fresh],automatic=[fresh])
+    assert group[2]['automatic']==[fresh]
+    assert shared['key'] not in json.dumps(api(path))
+    def verify(a):
+        submit('查询已授权的记录',('connector_call',dict(id=a['id']+':'+str(a['version'])+':0',arguments='{}',reason='核对已授权的单次读取',risk='LOW')),'完成')
+        result=next(m['content'] for m in reversed(received[-1]['messages']) if m['role']=='tool')
+        assert shared['key'] not in result
+        return 'evidence' in result and shared['answer'] in result
+    account=group[-1]
+    assert verify(account)
+    assert not verify(old)
+    # Missing read-only annotations do not confer a standing grant. The current direct request can be low risk.
+    index=next(i for i,t in enumerate(account['tools']) if t['name']=='unknown')
+    args=dict(id=f"{account['id']}:{account['version']}:{index}",arguments='{}',reason='本人委托核对单条记录')
+    first=len(shared['calls'])
+    submit('帮我核对单条记录',('connector_call',dict(args,risk='LOW')),'完成')
+    assert shared['calls'][first:]==[(urlsplit(account['endpoint']).path,'unknown')]
+    assert not api(path+'/requests?conversationId='+conversation)
+    submit('执行前让我检查',('connector_call',dict(args,risk='REVIEW')),'待确认')
+    review=pending('CALL')
+    assert len(shared['calls'])==first+1
+    api(path+'/requests/'+review+'/cancel',{})
+    print('PASS: direct low risk call without read hint, explicit review held before dispatch')
+    shared['code']=1003
+    assert not verify(account)
+    shared.update(code=0,answer=shared['key'])
+    assert not verify(account)
+    shared['answer']='ok'
+    modify(group[1],'pause')
+    shared['key']=uid()
+    renewed=modify(account,'authorize',token=shared['key'],enableAll=True)
+    assert verify(renewed)
+    blocked(path+'/'+account['id']+'/pause',dict(version=account['version']))
+    current={a['id']:a for a in api(path)['connections']}
+    assert current[group[1]['id']]['status']=='PAUSED'
+    assert all(current[a['id']]['version']>a['version'] for a in group)
+    modify(current[group[0]['id']],'disconnect')
+    assert verify(renewed)
+    modify(renewed,'disconnectAll')
+    assert not api(path)['connections']
+    sql(f"DO $$ BEGIN IF EXISTS(SELECT 1 FROM {schema}.connector_credential) THEN RAISE EXCEPTION 'key retained'; END IF; END $$")
+    print('PASS: one encrypted key, six dynamic MCP services, changed inventory, unknown tool, partial recovery, isolation, rotation and deletion')
     sources=[]
     for route,source in workspace.items():
         service=route[1:]
@@ -223,7 +344,8 @@ def test():
     assert not workspace_calls and not api(path)['watches']
     submit('列出已配置的 MCP',('connector_search',dict(query='',offset=0)),'已列出')
     result=next(json.loads(m['content'])['receipt'] for m in reversed(received[-1]['messages']) if m['role']=='tool')
-    assert all(dict(name=a['name'],kind='MCP',status='READY',grantedTools=len(a['allowed'])) in result['connections']
+    assert all(dict(name=a['name'],account=a['account'],kind='MCP',status='READY',grantedTools=len(a['allowed']),
+                    automaticReads=len(a['automatic'])) in result['connections']
                for a,_ in sources) and not workspace_calls
     print('PASS: MCP inventory covers both grants without invoking either service')
     submit('核对会议与材料',[call for account,call in sources],'已查到')
@@ -471,6 +593,7 @@ def test():
         selected.append(native)
         result=[(native,dict(reason='fixture',arguments={'item':i})) for i in range(9)]
         result.append(('connector_call',dict(id=row['id']+':'+str(row['version'])+':2',reason='fixture',arguments='{"item":9}')))
+        result.append(('connector_call',dict(id=row['id']+':'+str(row['version'])+':2',reason='duplicate',arguments='{"item":0}')))
         return result
     start=time.monotonic()
     submit('并发检查',('connector_search',dict(query='item_2',offset=0)),reads,'已汇总')
@@ -487,19 +610,43 @@ def test():
     before=list(sent)
     submit('小目录普通对话','收到')
     envelope=received[-1]['tools']
-    names=['read_'+str(i) for i in range(30)]
-    huge_spec=json.dumps({'openapi':'3.1.0','paths':{'/'+n:{'get':{'operationId':n}} for n in names}})
-    for i in range(50):
-        entry=api('connectors/connect',dict(name='Sample',account='team-'+str(i),auth='NONE',
-                                            endpoint=fixture,spec=huge_spec))['connection']
-        api('connectors/'+entry['id']+'/activate',dict(version=entry['version'],allowed=names,automatic=[]))
-    assert len([a for a in api(path)['connections'] if a['status']=='READY'])==50
+    names=large_directory(30)
     submit('大目录普通对话','收到')
-    assert envelope==received[-1]['tools']
+    large=received[-1]['tools']
+    assert [t['function']['name'] for t in envelope]==[t['function']['name'] for t in large]
+    inventory=next(t['function'] for t in large if t['function']['name']=='connector_search')
+    assert inventory['description'].count('Sample')==1
+    assert 'team-' not in str(large) and 'read_29' not in str(large)
     submit('核对同名工具',('connector_search',dict(query='team-49',offset=0)),'收到')
     answer=json.dumps(received[-1],ensure_ascii=False)
     assert 'team-49' in answer and 'team-48' not in answer and 'nextOffset' in answer and before==sent
-    print('PASS: 50 active accounts, 1500 scoped operations, unchanged model definitions, no external calls')
+    hits=json.loads(next(m['content'] for m in reversed(received[-1]['messages']) if m['role']=='tool'))['receipt']['tools']
+    assert hits and all('connector_search' in hit and 'id' not in hit for hit in hits)
+    assert 'connector_call' not in [t['function']['name'] for t in received[-1]['tools']]
+    assert 'connector_describe' in [t['function']['name'] for t in received[-1]['tools']]
+    submit('按账号查看定义',('connector_search',dict(query='team-49',offset=0)),
+           ('connector_describe',hits[0]['connector_describe']),'收到')
+    detail=json.loads(next(m['content'] for m in reversed(received[-1]['messages']) if m['role']=='tool'))['receipt']
+    assert detail['account']==hits[0]['account'] and detail['tool']['name']==hits[0]['name'] and before==sent
+    assert detail['id']!=hits[0]['connector_describe']['id'] and any(
+        t['function']['name'].startswith('connector_op_'+hits[0]['name']+'_') for t in received[-1]['tools'])
+    submit('按授权范围查看工具',('connector_search',hits[0]['connector_search']),'收到')
+    assert hits[0]['name'] in str(received[-1]['tools'])
+    assert 'connector_describe' in [t['function']['name'] for t in received[-1]['tools']]
+    submit('按账号标签查记录',('connector_search',dict(query='read_2',offset=0,account='team-49')),'收到')
+    scoped=json.loads(next(m['content'] for m in reversed(received[-1]['messages']) if m['role']=='tool'))['receipt']['tools']
+    assert scoped and all('id' in hit and hit['account']=='team-49' for hit in scoped) and before==sent
+    functions=[t['function']['name'] for t in received[-1]['tools'] if t['function']['name'].startswith('connector_op_')]
+    assert len(functions)==1 and functions[0].startswith('connector_op_read_2_')
+    submit('片段只召回摘要',('connector_search',dict(query='ead_2',offset=0,account='team-49')),'收到')
+    partial=json.loads(next(m['content'] for m in reversed(received[-1]['messages']) if m['role']=='tool'))['receipt']['tools']
+    assert partial and all(hit.get('deferred') and hit['id'] for hit in partial)
+    assert 'connector_call' in [t['function']['name'] for t in received[-1]['tools']]
+    assert not any(t['function']['name'].startswith('connector_op_') for t in received[-1]['tools'])
+    submit('限定单账号无匹配时提示已授权工具名',('connector_search',dict(query='unmatchedword',offset=0,account='team-49')),'收到')
+    empty=json.loads(next(m['content'] for m in reversed(received[-1]['messages']) if m['role']=='tool'))['receipt']
+    assert not empty['tools'] and len(empty['availableTools'])==10 and set(empty['availableTools'])<=set(names) and before==sent
+    print('PASS: 50 active accounts, 1500 scoped operations, compact service names, no external calls')
     print('PASS: restart before activation, unknown receipt across turns, explicit reconciliation, reuse version, draft-only, cancellation, revoked context')
     print('PASS: catalog, learned OpenAPI, single GET probe, 403/404, duplicate proposal, account isolation, grant review, continuation, discovery, actual loopback GET, idempotent reviewed POST, receipt, correction, Worker watch, stop and pause')
 
@@ -530,9 +677,22 @@ if __name__=='__main__':
         sql('CREATE SCHEMA '+schema)
         try:
             env['LINKMIND_CONNECTOR_KEY_FILE']=temp+'/test.key'
+            # Override the classpath fixture only. Production catalogs never accept arbitrary shared targets.
+            resources=Path(__file__).resolve().parents[1]/'backend/src/main/resources/connectors'
+            bundles=json.loads((resources/'bundles.json').read_text())
+            bundle=next(b for b in bundles if b['id']=='hithink')
+            bundle['origin']=fixture
+            shared=dict(key=uid(),denied=True,code=0,answer='ok',tools={})
+            for service in bundle['services']:
+                route=service['path']
+                shared['tools'][route]=flash.operations[route] if flash else ['read_'+uuid.uuid4().hex]
+            directory=Path(temp)/'overrides/connectors'
+            directory.mkdir(parents=True)
+            (directory/'bundles.json').write_text(json.dumps(bundles))
+            command=['java','-Dloader.path='+str(directory.parent),'-cp',str(jar),'org.springframework.boot.loader.launch.PropertiesLauncher']
             def start():
                 parallel=','.join(fixture+path for path in ['/many',*workspace])
-                return subprocess.Popen(['java','-jar',str(jar),'--linkmind.connectors.replay-origin='+fixture,
+                return subprocess.Popen(command+['--linkmind.connectors.replay-origin='+fixture,
                     '--linkmind.connectors.parallel-read-endpoints='+parallel],cwd=temp,env=env,stdout=log,stderr=log)
             def restart():
                 global child

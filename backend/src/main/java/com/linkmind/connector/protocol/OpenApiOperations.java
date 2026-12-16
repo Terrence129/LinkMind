@@ -100,7 +100,7 @@ final class OpenApiOperations {
 
     List<Tool> tools() { return operations.values().stream().map(Operation::tool).toList(); }
 
-    JsonNode execute(ConnectorHttp http, String base, String token, String name, JsonNode args, Runnable beforeSend) {
+    JsonNode execute(ConnectorHttp http, String base, Credential token, String name, JsonNode args, Runnable beforeSend) {
         var op = operations.get(name);
         String path = op.path();
         for (String key : op.pathKeys()) {
@@ -115,7 +115,7 @@ final class OpenApiOperations {
             if (args.has(key)) query.add(encode(key) + "=" + encode(args.path(key).asString("")));
         }
         String url = (base.endsWith("/") ? base.substring(0, base.length() - 1) : base) + path + query;
-        var headers = headers(token);
+        var headers = Credential.headers(base,token);
         String body = null;
         if (args.has("body")) {
             headers.put("Content-Type", "application/json");
@@ -125,7 +125,7 @@ final class OpenApiOperations {
         var response = http.send(op.method(), url, headers, body);
         success(response);
         if (response.body().isBlank()) return JSON.createObjectNode().put("httpStatus", response.status());
-        return ConnectorTransport.parse(response.body(), token);
+        return ConnectorTransport.parse(response.body(), token==null?null:token.value());
     }
 
     private static String encode(String value) {

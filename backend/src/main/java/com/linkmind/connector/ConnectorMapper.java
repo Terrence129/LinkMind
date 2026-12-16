@@ -22,14 +22,14 @@ public interface ConnectorMapper {
     int savePreference(String owner,String email,UUID revision);
 
     record Account(UUID id, String owner, String name, String account, String endpoint, String auth, String secret,
-                   String spec, String status, long version, String tools, String allowed, String automatic, String error, boolean initialDiscovery) {}
+                   String spec, String status, long version, String tools, String allowed, String automatic, String error, boolean initialDiscovery,UUID credentialId,String serviceId) {}
     record Operation(UUID id, String owner, UUID conversation, UUID turn, long cutoff, UUID connection,
                      Long revision, String kind, String payload, String state, String detail, String result,
                      boolean resume, OffsetDateTime created, String lastHash, long tick, boolean followPages,
                      OffsetDateTime checkedAt, OffsetDateTime gapStart, OffsetDateTime gapEnd, boolean gmailHistory, String gmailHistoryId) {}
 
     String ACCOUNTS = """
-            SELECT id,owner_id,name,account,endpoint,auth,secret,spec,status,version,tools,allowed,automatic,error,initial_discovery
+            SELECT id,owner_id,name,account,endpoint,auth,secret,spec,status,version,tools,allowed,automatic,error,initial_discovery,credential_id,service_id
             FROM app_connection WHERE owner_id=#{owner} AND status <> 'DISCONNECTED'
             """;
     String OPS = """
@@ -39,10 +39,31 @@ public interface ConnectorMapper {
             """;
 
     @Insert("""
-            INSERT INTO app_connection(id,owner_id,name,account,endpoint,auth,secret,spec,status,initial_discovery)
-            VALUES(#{id},#{owner},#{name},#{account},#{endpoint},#{auth},#{secret},#{spec},'DRAFT',#{initialDiscovery})
+            INSERT INTO app_connection(id,owner_id,name,account,endpoint,auth,secret,spec,status,initial_discovery,credential_id,service_id)
+            VALUES(#{id},#{owner},#{name},#{account},#{endpoint},#{auth},#{secret},#{spec},'DRAFT',#{initialDiscovery},#{credentialId},#{serviceId})
             """)
     void create(Account row);
+
+    @Insert("INSERT INTO connector_credential(owner_id,id,application,ciphertext) VALUES(#{owner},#{id},#{app},#{cipher})")
+    void createKey(String owner,UUID id,String app,String cipher);
+
+    @Select("SELECT ciphertext FROM connector_credential WHERE owner_id=#{owner} AND id=#{id} AND application=#{app}")
+    Optional<String> keyCipher(String owner,UUID id,String app);
+
+    @Select("SELECT application FROM connector_credential WHERE owner_id=#{owner} AND id=#{id} FOR UPDATE")
+    Optional<String> lockKey(String owner,UUID id);
+
+    @Select(ACCOUNTS+" AND credential_id=#{id} ORDER BY id FOR UPDATE")
+    List<Account> siblings(String owner,UUID id);
+
+    @Update("UPDATE connector_credential SET ciphertext=#{cipher} WHERE owner_id=#{owner} AND id=#{id}")
+    int replaceKey(String owner,UUID id,String cipher);
+
+    @Delete("""
+            DELETE FROM connector_credential WHERE owner_id=#{owner} AND id=#{id}
+              AND NOT EXISTS (SELECT 1 FROM app_connection WHERE owner_id=#{owner} AND credential_id=#{id})
+            """)
+    void deleteUnusedKey(String owner,UUID id);
 
     record Identity(UUID id,String name,String account) {}
 
@@ -59,24 +80,36 @@ public interface ConnectorMapper {
             """)
     List<UUID> receipts(String owner,UUID conversation);
 
-    // Only this turn's own successful searches can nominate deferred functions.
+    record Selection(String id, boolean callable) {}
+
+    // One row per local discovery. A page can contain IDs even if its first hit is ambiguous.
     @Select("""
-            SELECT hit->>'id' FROM conversation_tool_call tc
+            SELECT CASE WHEN tc.tool='connector_describe' THEN tc.receipt->>'id'
+                        WHEN tc.receipt#>>'{tools,0,deferred}' IS NULL THEN tc.receipt#>>'{tools,0,id}' END AS id,
+                   tc.tool='connector_describe' OR jsonb_path_exists(tc.receipt,'$.tools[*].id') AS callable
+            FROM conversation_tool_call tc
             JOIN conversation_turn t ON t.id=tc.turn_id
             JOIN conversation c ON c.id=t.conversation_id
-            CROSS JOIN LATERAL jsonb_array_elements(tc.receipt->'tools') WITH ORDINALITY hits(hit,rank)
             WHERE tc.turn_id=#{turn} AND c.owner_id=#{owner} AND tc.access_version=c.fixture_tools_version
-              AND tc.tool='connector_search' AND tc.state='SUCCEEDED' AND hit->>'id' IS NOT NULL
-            ORDER BY tc.step DESC, tc.batch_index, hits.rank LIMIT 40
+              AND tc.state='SUCCEEDED'
+              AND ((tc.tool='connector_search' AND tc.receipt#>'{tools,0}' IS NOT NULL)
+                OR (tc.tool='connector_describe' AND tc.receipt->>'id' IS NOT NULL))
+            ORDER BY tc.step DESC, tc.batch_index LIMIT 40
             """)
-    List<String> nominations(String owner,UUID turn);
+    List<Selection> nominations(String owner,UUID turn);
 
     record Revision(UUID id,long version) {}
-    @Select("SELECT id,version FROM app_connection WHERE owner_id=#{owner} AND status='READY' ORDER BY name,account,id")
-    List<Revision> ready(String owner);
+    @Select("""
+            SELECT id,version FROM app_connection WHERE owner_id=#{owner} AND status<>'DISCONNECTED'
+              AND (NOT #{onlyReady} OR status='READY') ORDER BY name,account,id
+            """)
+    List<Revision> revisions(String owner,boolean onlyReady);
 
-    @Select(ACCOUNTS+" ORDER BY name,account,id")
-    List<Account> accounts(String owner);
+    @Select("<script><![CDATA["+ACCOUNTS+"]]>" + """
+            AND id IN <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </script>
+            """)
+    List<Account> accounts(String owner,List<UUID> ids);
 
     @Select(ACCOUNTS+" AND id=#{id}")
     Optional<Account> account(String owner,UUID id);
@@ -86,7 +119,7 @@ public interface ConnectorMapper {
 
     @Update("""
             UPDATE app_connection SET version=version+1,status=#{status},tools=#{tools},allowed=#{allowed},
-                initial_discovery=#{initialDiscovery},automatic=#{automatic},secret=#{secret},error=#{error},spec=CASE WHEN #{status}='DISCONNECTED' THEN NULL ELSE spec END
+                credential_id=#{credentialId},initial_discovery=#{initialDiscovery},automatic=#{automatic},secret=#{secret},error=#{error},spec=CASE WHEN #{status}='DISCONNECTED' THEN NULL ELSE spec END
             WHERE owner_id=#{owner} AND id=#{id} AND version=#{version} AND status<>'DISCONNECTED'
             """)
     int change(Account next);
@@ -216,6 +249,18 @@ public interface ConnectorMapper {
             ORDER BY created_at DESC LIMIT 1
             """)
     Optional<Operation> duplicate(Operation proposal);
+
+    // Native and generic calls can name the same read in one model response. A later step can read again.
+    @Select(OPS+"""
+            AND source_turn=#{turn} AND connection_id=#{connection} AND revision=#{revision} AND kind='CALL'
+            AND payload::jsonb->>'id'=CAST(#{payload} AS jsonb)->>'id'
+            AND payload::jsonb->'arguments'=CAST(#{payload} AS jsonb)->'arguments'
+            AND EXISTS (SELECT 1 FROM conversation_tool_call prev JOIN conversation_tool_call proposed
+                ON prev.turn_id=proposed.turn_id AND prev.step=proposed.step
+                WHERE prev.operation_id=o.id AND proposed.operation_id=#{id})
+            LIMIT 1
+            """)
+    Optional<Operation> sameStepRead(Operation proposal);
 
     String LOG = """
             SELECT id,owner_id,conversation_id,source_turn,cutoff,connection_id,revision,kind,

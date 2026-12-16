@@ -44,7 +44,7 @@ public class ConnectorHttp {
 
     static final int MAX_BYTES = 2 * 1024 * 1024;
     private static final Set<String> METHODS = Set.of("GET", "POST", "DELETE", "PUT", "PATCH");
-    private static final Set<String> HEADERS = Set.of("accept", "authorization", "content-type",
+    private static final Set<String> HEADERS = Set.of("accept", "authorization", "x-api-key", "content-type",
             "mcp-session-id", "mcp-protocol-version", "mcp-method", "mcp-name", "user-agent");
     private final CloseableHttpClient client;
     private final URI replay;

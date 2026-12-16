@@ -125,9 +125,28 @@ class ToolDispatcherTest {
         }
     }
 
+    @Test void admittedCallsShareWorkersAndSettleInProposalOrder() {
+        assertEquals(List.of(1),AgentTool.Group.ordered(List.of(1),r -> fail("single call was scheduled"),n -> n));
+        var second = new java.util.concurrent.CountDownLatch(1);
+        try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var out = AgentTool.Group.ordered(List.of(1,2), workers, n -> {
+                if (n == 2) second.countDown();
+                else assertDoesNotThrow(() -> assertTrue(second.await(2,java.util.concurrent.TimeUnit.SECONDS)));
+                return n;
+            });
+            assertEquals(List.of(1,2),out);
+            assertThrows(java.util.concurrent.CompletionException.class, () ->
+                    AgentTool.Group.ordered(List.of(1,2), workers, n -> {
+                        if (n == 1) throw new IllegalStateException();
+                        return writes.incrementAndGet();
+                    }));
+            assertEquals(1,writes.get());
+        }
+    }
+
     @Test void adjacentCallsOnlyAreGroupedAndAnUnknownCallNeverFallsThrough() {
         var batches = new AtomicInteger();
-        var step = declare(new AgentTool(definition, Policy.WRITE, this::write, (w, s, calls, budget) -> {
+        var step = declare(new AgentTool(definition, Policy.WRITE, this::write, (calls, workers) -> {
             batches.incrementAndGet();
             return calls.stream().map(this::write).toList();
         }));

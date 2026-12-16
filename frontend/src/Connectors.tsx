@@ -11,6 +11,7 @@ const loadSetup = () => import('./ConnectorSetup');
 const Directory = lazy(() => loadSetup().then(m => ({default: m.Directory})));
 const Manage = lazy(() => loadSetup().then(m => ({default: m.Manage})));
 const ServiceMark = lazy(() => loadSetup().then(m => ({default: m.ServiceMark})));
+const ServiceSetup = lazy(() => loadSetup().then(m => ({default: m.ServiceSetup})));
 const Setup = lazy(() => loadSetup().then(m => ({default: m.Setup})));
 
 const path = '/connectors';
@@ -301,6 +302,9 @@ export function Connectors({children, initialRequest, finish}: {
         if (problem) alert.current?.focus();
     }, [problem]);
 
+    const bundle = view.page === 'add' ? data?.bundles?.find(b =>
+        b.services.some(s => s.id === (view.app?.id ?? request?.appId))) : undefined;
+
     function open(next: View, success = '') {
         setView(next); setProblem(''); setNotice(success);
     }
@@ -319,7 +323,7 @@ export function Connectors({children, initialRequest, finish}: {
         setBusy(true); setProblem(''); setNotice('');
         try {
             const result = await api<T>(path + route, {method: 'POST', headers: {'Content-Type':'application/json'},
-                body: JSON.stringify(fields)}, 60000);
+                body: JSON.stringify(fields)}, route === '/connect-services' || route.endsWith('/authorize') ? 210000 : 60000);
             done(result);
         } catch (failure) {
             setProblem(failure instanceof DOMException && failure.name === 'TimeoutError'
@@ -368,7 +372,8 @@ export function Connectors({children, initialRequest, finish}: {
         const body = {version: detail.version, requestId, ...fields};
         if (action === 'authorize' && detail.auth === 'OAUTH') return void startLogin(route, body);
         void submit(route, body, result => {
-            if (action === 'disconnect') exit('已断开连接。');
+            if (action === 'disconnectAll') exit('已断开共用此 Key 的全部服务。厂商侧 Key 仍由你管理。');
+            else if (action === 'disconnect') exit('已断开连接。');
             else if (action === 'activate') exit(requestId ? '已提交授权，原任务将重新核对条件。' : '已保存工具权限。');
             else show(result);
         });
@@ -426,9 +431,15 @@ export function Connectors({children, initialRequest, finish}: {
                 className="cx-stack" aria-busy={busy} disabled={busy || !!error}>
                 {listing && data.requests.map(item => <RequestCard key={item.id} item={item}
                     review={() => open({page: 'review', requestId: item.id})}/>)}
-                {view.page === 'catalog' && <Directory add={app => open({page: 'add', app})}/>}
+                {view.page === 'catalog' && <Directory bundles={data.bundles} add={app => open({page: 'add', app})}/>}
                 {requestId && !request ? <p role="status">该请求已失效或已处理。请查看原对话中的最新进展。</p> : <>
-                    {view.page === 'add' && <Setup missingClients={data.missingOAuthClients} connect={body => body.auth === 'OAUTH'
+                    {view.page === 'add' && bundle && <ServiceSetup bundle={bundle} request={request} accounts={data.connections}
+                        connect={body => void submit<Connection[]>('/connect-services', body, rows => {
+                            const target = rows.find(a => a.serviceId === request?.appId);
+                            if (target) show({connection: target});
+                            else exit('已启用 ' + rows.filter(a => a.status === 'READY').length + ' / ' + rows.length + ' 个服务。请核对各项状态。');
+                        })}/>}
+                    {view.page === 'add' && !bundle && <Setup missingClients={data.missingOAuthClients} connect={body => body.auth === 'OAUTH'
                         ? void startLogin('/connect', body) : void submit('/connect', body, show)} app={view.app} request={request}/>}
                     {view.page === 'review' && request && <Review key={request.id} request={request} data={data} act={act} open={open}/>}
                     {view.page === 'detail' && !detail && <p role="status">此连接已断开或不可用。</p>}

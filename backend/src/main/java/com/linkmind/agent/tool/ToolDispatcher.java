@@ -12,7 +12,6 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 
 /** Only admitted, independent reads overlap. Receipts always follow proposal order. */
@@ -38,7 +37,7 @@ public record ToolDispatcher(ToolExecution actions) {
                 if (binding != null) denied[i] = budget.reserve(binding, calls.get(i).proposal());
             }
         }
-        var results = new ArrayList<ToolProgress>();
+        var results = new ArrayList<ToolProgress>(calls.size());
         int width = turn.settings().toolParallelism();
         for (int i = 0; i < calls.size();) {
             var tool = bindings.get(i);
@@ -50,40 +49,30 @@ public record ToolDispatcher(ToolExecution actions) {
                 results.add(actions.reject(inputs.get(i++), reason));
                 continue;
             }
-            if (tool.policy().parallel() && width > 1) {
-                int end = i + 1;
+            int end = i + 1;
+            boolean parallel = tool.policy().parallel() && width > 1;
+            if (parallel) {
                 while (end < calls.size() && end - i < width && denied[end] == null && bindings.get(end) != null
                         && bindings.get(end).policy().parallel() && bindings.get(end).group() == tool.group()) end++;
-                if (tool.group() != null) {
-                    results.addAll(tool.group().execute(turn, step, inputs.subList(i, end), budget));
-                } else {
-                    var group = new ArrayList<CompletableFuture<ToolProgress>>();
-                    for (int j = i; j < end; j++) {
-                        var handler = bindings.get(j).handler();
-                        var next = inputs.get(j);
-                        group.add(CompletableFuture.supplyAsync(() -> handler.execute(next), workers));
-                    }
-                    CompletableFuture.allOf(group.toArray(CompletableFuture[]::new)).join();
-                    group.forEach(f -> results.add(f.join()));
-                }
-                i = end;
-                continue;
+            } else if (tool.group() != null && !tool.policy().parallel() && tool.parallelRead() == null) {
+                while (end < calls.size() && denied[end] == null && bindings.get(end) == tool) end++;
             }
-            if (tool.group() != null && !tool.policy().parallel() && tool.parallelRead()==null) {
-                int end = i + 1;
-                while (end < calls.size() && bindings.get(end) == tool) end++;
-                if (end > i + 1) {
-                    results.addAll(tool.group().execute(turn, step, inputs.subList(i, end), budget));
-                    i = end;
-                    continue;
-                }
+
+            if (end == i + 1) {
+                results.add(tool.handler().execute(inputs.get(i)));
+            } else if (tool.group() != null) {
+                results.addAll(tool.group().execute(inputs.subList(i, end), workers));
+            } else {
+                var indices = java.util.stream.IntStream.range(i, end).boxed().toList();
+                results.addAll(AgentTool.Group.ordered(indices, workers,
+                        j -> bindings.get(j).handler().execute(inputs.get(j))));
             }
-            results.add(tool.handler().execute(inputs.get(i++)));
+            if (results.size() != end) throw new IllegalStateException("Missing or extra tool receipt");
+            i = end;
         }
-        for (int index=0; index<results.size(); index++) {
-            var binding = bindings.get(index);
-            var result = results.get(index);
-            budget.observed(calls.get(index).proposal(), result, binding != null && binding.policy().read());
+        for (int i = 0; i < results.size(); i++) {
+            var binding = bindings.get(i);
+            budget.observed(calls.get(i).proposal(), results.get(i), binding != null && binding.policy().read());
         }
         Completion completion = results.size() == 1 && bindings.getFirst() != null && "SUCCEEDED".equals(results.getFirst().state())
                 ? bindings.getFirst().policy().completion() : Completion.CONTINUE;

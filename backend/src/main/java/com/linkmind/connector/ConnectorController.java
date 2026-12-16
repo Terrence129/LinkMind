@@ -35,11 +35,20 @@ public record ConnectorController(AccountAccess access, ConnectorMapper db,
         return catalog.search(query,remote);
     }
 
+    @PostMapping("/connect-services")
+    List<View> connectServices(HttpServletRequest req,@RequestBody Batch batch) {
+        String user=access.requireWorkspace(req);
+        check(batch.setup()!=null);
+        actions.checkSetup(user,batch.setup());
+        return connections.connectServices(user,batch);
+    }
+
     @GetMapping({"","/activity"})
     Map<String,?> list(HttpServletRequest req) {
         String user=access.requireWorkspace(req);
         boolean activity=req.getRequestURI().endsWith("/activity");
-        return Map.of("connections",activity ? db.identities(user) : connections.list(user),
+        return Map.of("bundles",activity?List.of():catalog.bundles(),
+                "connections",activity ? db.identities(user) : connections.list(user),
                 "missingOAuthClients",activity ? Set.of() : oauth.missingClients(catalog.requiredClients()),
                 "delivery",activity ? Map.of() : db.preference(user).orElse(new ConnectorMapper.Preference("",null)),
                 "requests",actions.requests(user,null),

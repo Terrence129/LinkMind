@@ -29,6 +29,13 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 @Component
 public class AppCatalog {
     public record App(String id, String name, String description, String endpoint, String provider) {}
+    public record Service(String id,String name,String endpoint,String description) {}
+    public record Bundle(String id,String name,List<Service> services,boolean codeZero) {}
+    private final Map<String,Bundle> groups=new LinkedHashMap<>();
+
+    public List<Bundle> bundles() { return groups.values().stream().distinct().toList(); }
+    public Bundle bundle(String service) { return groups.get(service); }
+
     public record Results(List<App> apps, String warning) {}
     private record Candidate(App app, Instant expires) {}
 
@@ -61,7 +68,34 @@ public class AppCatalog {
         } catch (IOException | RuntimeException invalid) {
             bundled.clear();
         }
+        loadBundles();
         this.current = new Directory(bundled, null, null);
+    }
+
+    // The bundle fixes only the trusted targets. The service supplies its own tools and schemas.
+    private void loadBundles() {
+        try (var in=new ClassPathResource("connectors/bundles.json").getInputStream()) {
+            for (var group:json.readTree(in)) {
+                String id=group.path("id").asString();
+                String name=group.path("name").asString();
+                String origin=group.path("origin").asString();
+                var services=new java.util.ArrayList<Service>();
+                for (var row:group.path("services")) {
+                    String key=id+"-"+row.path("id").asString();
+                    String path=row.path("path").asString();
+                    if (!path.isEmpty() && !path.startsWith("/")) throw new IllegalStateException("服务路径无效");
+                    String url=http.endpoint(origin+path).toString();
+                    var service=new Service(key,row.path("name").asString(),url,row.path("description").asString());
+                    services.add(service);
+                    var app=new App(key,name+" · "+service.name(),service.description(),url,"预置目录");
+                    if (bundled.putIfAbsent(key,app)!=null) throw new IllegalStateException("重复的服务标识");
+                }
+                var bundle=new Bundle(id,name,List.copyOf(services),group.path("codeZero").asBoolean(false));
+                for (var service:services) groups.put(service.id(),bundle);
+            }
+        } catch (IOException failure) {
+            throw new IllegalStateException("预置服务配置读取失败",failure);
+        }
     }
 
     // A missing or malformed optional catalog only removes those entries. Never resolve a card

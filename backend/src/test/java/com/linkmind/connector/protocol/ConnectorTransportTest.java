@@ -46,6 +46,46 @@ class ConnectorTransportTest {
         transport = new ConnectorTransport(http);
     }
 
+    @Test void headerKeyCannotLeaveTheConfirmedEndpoint() {
+        var credential=new Credential(base+"/one","private-value",true,true);
+        assertEquals("private-value",Credential.headers(base+"/one",credential).get("X-api-key"));
+        assertFalse(Credential.headers(base+"/one",credential).containsKey("Authorization"));
+        assertThrows(Changed.class,()->Credential.headers(base+"/other",credential));
+        assertFalse(credential.toString().contains("private-value"));
+    }
+
+    @Test void discoveredSchemaAloneDeterminesRequiredInputs() {
+        String endpoint=base+"/dynamic";
+        var key=new Credential(endpoint,"private-value",true,false);
+        String name="read_"+java.util.UUID.randomUUID();
+        var schema=JSON.createObjectNode().put("type","object").put("additionalProperties",false);
+        schema.putObject("properties").putObject("region").put("type","string");
+        server.createContext("/dynamic", exchange -> {
+            var request=JSON.readTree(exchange.getRequestBody().readAllBytes());
+            var result=JSON.createObjectNode();
+            if (request.path("method").asString().equals("tools/list")) {
+                var tool=result.putArray("tools").addObject().put("name",name).put("title","Office");
+                tool.set("inputSchema",schema);
+            } else {
+                calls.incrementAndGet();
+                result.putObject("structuredContent").put("count",1);
+            }
+            reply(exchange,200,rpc(request.path("id").asInt(),result.toString()));
+        });
+        var first=transport.discover(endpoint,key,null).getFirst();
+        assertEquals(name,first.name());
+        assertEquals("Office",first.description());
+        assertFalse(first.readOnly());
+        var empty=JSON.createObjectNode();
+        transport.call(endpoint,key,null,first,empty);
+        schema.putArray("required").add("region");
+        assertThrows(Changed.class,()->transport.call(endpoint,key,null,first,empty));
+        var latest=transport.discover(endpoint,key,null).getFirst();
+        assertThrows(InvalidArguments.class,()->transport.call(endpoint,key,null,latest,empty));
+        transport.call(endpoint,key,null,latest,JSON.createObjectNode().put("region","east"));
+        assertEquals(2,calls.get());
+    }
+
     @Test void unsupportedFormNeverBecomesAOneTimeApproval() {
         String form = """
                 {"requestState":"opaque","inputRequests":{"approval_choice":{"method":"elicitation/create",
@@ -102,9 +142,9 @@ class ConnectorTransportTest {
                 () -> http.send("GET", base + "/sink", Map.of("Host", "other.example"), null));
         assertThrows(IllegalArgumentException.class,
                 () -> http.send("GET", base + "/sink", Map.of("Authorization", "v\r\nInjected: bad"), null));
-        assertThrows(AuthRequired.class, () -> transport.discover(base + "/error", "secret-101", null));
+        assertThrows(AuthRequired.class, () -> transport.discover(base + "/error", Credential.bearer("secret-101"), null));
         var error = assertThrows(IllegalArgumentException.class,
-                () -> transport.discover(base + "/echo", "secret-101", null));
+                () -> transport.discover(base + "/echo", Credential.bearer("secret-101"), null));
         assertFalse(error.getMessage().contains("secret-101"));
     }
 
@@ -122,7 +162,7 @@ class ConnectorTransportTest {
         assertTrue(tools.getFirst().readOnly());
         assertFalse(tools.getLast().readOnly());
         assertEquals(0, calls.get());
-        transport.call(base + "/api", "secret-101", SPEC, tools.getFirst(),
+        transport.call(base + "/api", Credential.bearer("secret-101"), SPEC, tools.getFirst(),
                 JSON.readTree("{\"id\":\"A 1\",\"tag\":\"a&b=1\"}"));
         assertEquals("GET /api/orders/A%201?tag=a%26b%3D1 Bearer secret-101 ", observed.get());
         var body = JSON.readTree("{\"body\":{\"title\":\"排查\"}}");
@@ -163,20 +203,20 @@ class ConnectorTransportTest {
     @Test
     void mcpNegotiatesSessionPaginatesAndMatchesOnlyTheRightEvent() {
         server.createContext("/mcp", this::mcp);
-        var tools = transport.discover(base + "/mcp", "secret-101", null);
+        var tools = transport.discover(base + "/mcp", Credential.bearer("secret-101"), null);
         assertEquals(List.of("find", "create"), tools.stream().map(Tool::name).toList());
         assertTrue(tools.getFirst().readOnly());
         assertFalse(tools.getLast().readOnly());
         var args = JSON.readTree("{\"key\":1}");
-        var result = transport.call(base + "/mcp", "secret-101", null, tools.getFirst(), args);
+        var result = transport.call(base + "/mcp", Credential.bearer("secret-101"), null, tools.getFirst(), args);
         assertEquals("ok", result.at("/content/0/text").asString());
         assertFalse(result.has("_meta"));
         assertEquals("find:1", observed.get());
         var changed = new Tool("find", "different", tools.getFirst().inputSchema(), true);
-        assertThrows(Changed.class, () -> transport.call(base + "/mcp", "secret-101", null, changed, args));
+        assertThrows(Changed.class, () -> transport.call(base + "/mcp", Credential.bearer("secret-101"), null, changed, args));
         assertThrows(IllegalArgumentException.class,
-                () -> transport.call(base + "/mcp", "secret-101", null, tools.getFirst(), JSON.createObjectNode()));
-        assertThrows(IllegalStateException.class, () -> transport.call(base + "/mcp", "secret-101", null,
+                () -> transport.call(base + "/mcp", Credential.bearer("secret-101"), null, tools.getFirst(), JSON.createObjectNode()));
+        assertThrows(IllegalStateException.class, () -> transport.call(base + "/mcp", Credential.bearer("secret-101"), null,
                 tools.getFirst(), args, () -> { throw new IllegalStateException("too late"); }));
         assertEquals(1, calls.get());
     }
@@ -239,12 +279,12 @@ class ConnectorTransportTest {
                     """));
         });
         String endpoint = base+"/upgrade";
-        transport.discover(endpoint,"secret-101",null);
+        transport.discover(endpoint,Credential.bearer("secret-101"),null);
         assertEquals(List.of("tools/list","legacy","legacy","legacy","legacy","legacy"),methods);
         methods.clear();
         upgraded.set(true);
-        var tool = transport.discover(endpoint,"secret-101",null).getFirst();
-        assertThrows(IllegalStateException.class, () -> transport.call(endpoint,"secret-101",null,tool,
+        var tool = transport.discover(endpoint,Credential.bearer("secret-101"),null).getFirst();
+        assertThrows(IllegalStateException.class, () -> transport.call(endpoint,Credential.bearer("secret-101"),null,tool,
                 JSON.createObjectNode(), () -> { throw new IllegalStateException("revoked"); }));
         assertEquals(List.of("tools/list","tools/list"),methods);
     }
@@ -274,7 +314,7 @@ class ConnectorTransportTest {
         });
         var expected=new Tool("read","",JSON.createObjectNode().put("type","object"),true);
         java.util.function.BiConsumer<String,String> read=(token,revision)->transport.callScoped(
-                endpoint,token,null,expected,JSON.createObjectNode(),null,()->{},revision);
+                endpoint,Credential.bearer(token),null,expected,JSON.createObjectNode(),null,()->{},revision);
         read.accept("secret-A","A:1");
         read.accept("secret-A","A:1");
         assertEquals(1,lists.get());
@@ -284,7 +324,7 @@ class ConnectorTransportTest {
         ttl.set(0);
         read.accept("secret-A","A:2");
         read.accept("secret-A","A:2");
-        transport.call(endpoint,"secret-A",null,expected,JSON.createObjectNode());
+        transport.call(endpoint,Credential.bearer("secret-A"),null,expected,JSON.createObjectNode());
         assertEquals(6,lists.get());
         assertEquals(7,calls.get());
     }
@@ -327,11 +367,11 @@ class ConnectorTransportTest {
     @Test void chunkedStreamKeepsOnlyCompleteMatchingReplies() {
         server.createContext("/events",this::mcp);
         var args=JSON.createObjectNode().put("key",2);
-        var failure=assertThrows(ToolFailure.class,()->transport.call(base+"/events","secret-101",null,"find",args));
+        var failure=assertThrows(ToolFailure.class,()->transport.call(base+"/events",Credential.bearer("secret-101"),null,"find",args));
         assertTrue(failure.getMessage().contains("401"));
         assertFalse(failure.getMessage().contains("private"));
         args.put("key",3);
-        assertThrows(ConnectorHttp.InterruptedRequest.class,()->transport.call(base+"/events","secret-101",null,"find",args));
+        assertThrows(ConnectorHttp.InterruptedRequest.class,()->transport.call(base+"/events",Credential.bearer("secret-101"),null,"find",args));
         assertEquals(2,calls.get());
     }
 

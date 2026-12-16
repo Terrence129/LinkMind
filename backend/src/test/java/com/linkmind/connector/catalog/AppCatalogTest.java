@@ -43,6 +43,14 @@ class AppCatalogTest {
 
     @AfterEach void close() throws IOException { http.close(); }
 
+    @Test void bundleBindsOnlyTheSixTrustedMcpAddresses() {
+        var catalog=new AppCatalog(http,json,"");
+        var bundle=catalog.bundle("hithink-a-share");
+        assertEquals(6,bundle.services().size());
+        assertTrue(bundle.services().stream().allMatch(s->s.endpoint().startsWith("https://fuyao.aicubes.cn/mcp/")));
+        assertNull(catalog.bundle("github"));
+    }
+
     @Test void offlineIsDefaultAndUnknownIdsHaveNoImplicitAuthority() {
         var catalog = new AppCatalog(http,json,"");
         assertTrue(catalog.search("项目",false).apps().size()>=2);

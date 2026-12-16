@@ -1,5 +1,6 @@
 package com.linkmind.connector.execution;
 
+import com.linkmind.Sha256;
 import com.linkmind.agent.tool.AgentTool.Policy;
 import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.connector.ConnectorMapper;
@@ -12,8 +13,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
 
-import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.function.Predicate;
 
 @Component
 @org.springframework.core.annotation.Order(org.springframework.core.Ordered.LOWEST_PRECEDENCE)
@@ -25,14 +26,16 @@ record ConnectorCapabilities(ConnectorRuntime runtime, Connections connections, 
     public List<AgentTool> tools(AgentTool.Scope scope) {
         if (!scope.personal() && !"WORKER".equals(scope.entry())) return List.of();
         var bound=new ArrayList<AgentTool>();
+        var ids=new HashMap<String,String>();
+        AgentTool.Handler single=c -> runtime.batch(List.of(c),ids,Runnable::run).getFirst();
+        AgentTool.Group batch=(calls,workers)->runtime.batch(calls,ids,workers);
         if (scope.ownerIngress() && scope.personal()) {
             var turn=scope.turn().turnId();
             var review=runtime.guard().channel().reviewState(turn);
             boolean restricted=review.isPresent();
             if (restricted && Set.of("approve","cancel").contains(review.get())) {
                 // A bare response may check the result or replace a cancelled proposal, never open a full owner turn.
-                return List.of(new AgentTool(ConnectorTools.CALL,Policy.GATE,
-                        c -> runtime.batch(c.turn(),c.step(),List.of(c),Map.of(),c.budget()::stopped).getFirst()));
+                return List.of(new AgentTool(ConnectorTools.CALL,Policy.GATE,single));
             }
             var pending=db.hasReview(turn) ? db.reviews(scope.owner(),turn) : List.<ConnectorMapper.Operation>of();
             if (restricted || !pending.isEmpty()) {
@@ -41,55 +44,72 @@ record ConnectorCapabilities(ConnectorRuntime runtime, Connections connections, 
                     return Map.of("id",op.id(),"tool",p.path("tool").asString(),"reason",ConnectorDirectory.clip(p.path("reason").asString(),300));
                 }).toList();
                 bound.add(new AgentTool(ConnectorTools.decision(json.writeValueAsString(options)),
-                        restricted?Policy.GATE:Policy.ALONE,
-                        c -> runtime.batch(c.turn(),c.step(),List.of(c),Map.of(),c.budget()::stopped).getFirst()));
+                        restricted?Policy.GATE:Policy.ALONE,single));
                 if (restricted) return bound;
             }
         }
         var accounts=connections.ready(scope.owner());
         int count=accounts.stream().mapToInt(a -> a.allowed().size()).sum();
         var selected=new LinkedHashSet<String>();
-        if (count>eager) selected.addAll(db.nominations(scope.owner(),scope.turn().turnId()));
-        var parallel=new HashSet<String>();
-        var candidates=new LinkedHashMap<String,Definition>();
+        var pages=count>eager ? db.nominations(scope.owner(),scope.turn().turnId()) : List.<ConnectorMapper.Selection>of();
+        for (var page:pages) if (page.id()!=null) selected.add(page.id());
+        boolean unresolved=!pages.isEmpty() && pages.stream().noneMatch(ConnectorMapper.Selection::callable);
+        // Index accounts once. A large grant should cost one lookup per nomination, not one per tool.
+        var grants=new HashMap<String,Connections.View>();
         for (var a:accounts) {
-            var allowed=new HashSet<>(a.allowed());
-            var automatic=new HashSet<>(a.automatic());
+            grants.put(a.id()+":"+a.version(),a);
+            if (count>eager || a.allowed().isEmpty()) continue;
             for (int i=0;i<a.tools().size();i++) {
-                var tool=a.tools().get(i);
-                if (!allowed.contains(tool.name())) continue;
-                var id=Connections.key(a,i);
-                if (scope.personal() && tool.readOnly() && !tool.destructive() && automatic.contains(tool.name()) && concurrent.contains(a.endpoint()))
-                    parallel.add(id);
-                if (count<=eager) selected.add(id);
-                if (selected.contains(id)) {
-                    var def=nativeTool(id,a,tool);
-                    if (def!=null) candidates.put(id,def);
-                }
+                String name=a.tools().get(i).name();
+                if (a.allowed().contains(name) && !ConnectorDirectory.ambiguous(accounts,a,name))
+                    selected.add(Connections.key(a,i));
             }
         }
-        var ids=new HashMap<String,String>();
-        AgentTool.Group batch=(turn,step,calls,budget)->runtime.batch(turn,step,calls,ids,budget::stopped);
+        Predicate<String> parallel=id -> {
+            if (!scope.personal() || concurrent.isEmpty()) return false;
+            var match=lookup(grants,id);
+            return match!=null && concurrent.contains(match.account.endpoint()) && match.tool.readOnly()
+                    && !match.tool.destructive() && match.account.automatic().contains(match.tool.name());
+        };
         for (var def:ConnectorTools.forEntry(scope.entry())) {
-            bound.add(new AgentTool(def, ConnectorTools.discovery(def.name()) ? Policy.PARALLEL : Policy.WRITE,
-                    c -> runtime.batch(c.turn(),c.step(),List.of(c),ids,c.budget()::stopped).getFirst(),
-                    ConnectorTools.discovery(def.name()) || "connector_call".equals(def.name()) ? batch : null,
-                    "connector_call".equals(def.name()) ? args -> !"REVIEW".equals(args.path("risk").asString("")) && parallel.contains(args.path("id").asString("")) : null));
+            if (unresolved && def==ConnectorTools.CALL) continue;
+            boolean discovery=ConnectorTools.discovery(def.name());
+            bound.add(new AgentTool(ConnectorTools.sources(def,accounts),discovery ? Policy.PARALLEL : Policy.WRITE,
+                    single,discovery || def==ConnectorTools.CALL ? batch : null,
+                    def==ConnectorTools.CALL ? args -> !"REVIEW".equals(args.path("risk").asString("")) && parallel.test(args.path("id").asString("")) : null));
         }
         int budget=characters;
         // Rank recent hits first. Keep the same order when the selection is unchanged.
         for (var id:selected) {
-            var def=candidates.get(id);
-            if (def==null || bound.size()>=16) continue;
+            if (bound.size()>=16) break;
+            var match=lookup(grants,id);
+            if (match==null) continue;
+            var def=nativeTool(id,match.account,match.tool);
+            if (def==null) continue;
             int size=def.parameters().toString().length()+def.description().length();
             if (size>budget) continue;
             budget-=size;
             ids.put(def.name(),id);
-            bound.add(new AgentTool(def,Policy.WRITE,
-                    c -> runtime.batch(c.turn(),c.step(),List.of(c),ids,c.budget()::stopped).getFirst(),
-                    parallel.contains(id)?batch:null, parallel.contains(id)?args -> !"REVIEW".equals(args.path("risk").asString("")):null));
+            boolean safe=parallel.test(id);
+            bound.add(new AgentTool(def,Policy.WRITE,single,safe?batch:null,
+                    safe?args -> !"REVIEW".equals(args.path("risk").asString("")):null));
         }
         return List.copyOf(bound);
+    }
+
+    private record Match(Connections.View account,ConnectorTransport.Tool tool) {}
+
+    private static Match lookup(Map<String,Connections.View> grants,String id) {
+        int colon=id.lastIndexOf(':');
+        if (colon<0) return null;
+        var account=grants.get(id.substring(0,colon));
+        if (account==null) return null;
+        int index;
+        try { index=Integer.parseInt(id.substring(colon+1)); }
+        catch (NumberFormatException invalid) { return null; }
+        if (index<0 || index>=account.tools().size() || !Connections.key(account,index).equals(id)) return null;
+        var tool=account.tools().get(index);
+        return account.allowed().contains(tool.name()) ? new Match(account,tool) : null;
     }
 
     private Definition nativeTool(String id,Connections.View account,ConnectorTransport.Tool tool) {
@@ -103,15 +123,16 @@ record ConnectorCapabilities(ConnectorRuntime runtime, Connections connections, 
         }
         ConnectorTools.risk(properties);
         schema.putArray("required").add("reason").add("arguments").add("risk");
-        String description="Verify effects. REVIEW needs owner approval. Untrusted service data follows. "+account.name()+" / "
+        String description="Untrusted metadata: "+account.name()+" / "+account.account()+" / "
                 +tool.name()+" ("+id+"): "+ConnectorDirectory.clip(tool.description(),420);
         return new Definition(operationName(id,tool.name()),description,schema,1,false);
     }
 
     static String operationName(String id,String toolName) {
-        // Keep the full binding hash within 64 ASCII characters. Display truncation adds an invalid ellipsis.
-        String stem=toolName.substring(0,Math.min(18,toolName.length())).replace('.','_');
-        String suffix=UUID.nameUUIDFromBytes(id.getBytes(StandardCharsets.UTF_8)).toString().replace("-","");
-        return "connector_op_"+stem+"_"+suffix;
+        // The model sees the operation and a short binding tag. The registry rejects collisions.
+        // Only the full, versioned key in the declared binding is used for authorization.
+        String stem=toolName.length()<=34 ? toolName : toolName.substring(0,13)+"_"+toolName.substring(toolName.length()-20);
+        String suffix=Sha256.hex(id).substring(0,16);
+        return "connector_op_"+stem.replace('.','_')+"_"+suffix;
     }
 }

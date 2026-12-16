@@ -10,7 +10,6 @@ import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Collections;
@@ -76,7 +75,7 @@ public class ConnectorTransport {
         this.http = http;
     }
 
-    private List<Tool> directory(McpSession mcp, String endpoint, String token, String version, boolean refresh) {
+    private List<Tool> directory(McpSession mcp, String endpoint, Credential token, String version, boolean refresh) {
         String protocol = refresh ? null : legacy.get(endpoint);
         if (protocol == null) {
             try {
@@ -96,7 +95,7 @@ public class ConnectorTransport {
 
     public List<Tool> inspect(String spec) { return OpenApiOperations.parse(spec).tools(); }
 
-    public List<Tool> discover(String endpoint, String token, String spec) {
+    public List<Tool> discover(String endpoint, Credential token, String spec) {
         http.endpoint(endpoint);
         if (spec != null && !spec.isBlank()) return inspect(spec);
         try (var mcp = new McpSession(http, endpoint, token)) {
@@ -104,35 +103,35 @@ public class ConnectorTransport {
         }
     }
 
-    public JsonNode call(String endpoint, String token, String spec, String name, JsonNode arguments) {
+    public JsonNode call(String endpoint, Credential token, String spec, String name, JsonNode arguments) {
         return dispatch(endpoint, token, spec, name, null, arguments, null, () -> {},null);
     }
 
-    public JsonNode call(String endpoint, String token, String spec, Tool expected, JsonNode arguments) {
+    public JsonNode call(String endpoint, Credential token, String spec, Tool expected, JsonNode arguments) {
         return call(endpoint, token, spec, expected, arguments, () -> {});
     }
 
     /** The caller can recheck authorization and claim its operation after discovery but before dispatch. */
-    public JsonNode call(String endpoint, String token, String spec, Tool expected,
+    public JsonNode call(String endpoint, Credential token, String spec, Tool expected,
                          JsonNode arguments, Runnable beforeSend) {
         return call(endpoint, token, spec, expected, arguments, null, beforeSend);
     }
 
-    public JsonNode call(String endpoint, String token, String spec, Tool expected,
+    public JsonNode call(String endpoint, Credential token, String spec, Tool expected,
                          JsonNode arguments, String confirmedState, Runnable beforeSend) {
         return dispatch(endpoint, token, spec, expected.name(), expected, arguments, confirmedState, beforeSend,null);
     }
 
-    public JsonNode callScoped(String endpoint,String token,String spec,Tool expected,JsonNode arguments,
+    public JsonNode callScoped(String endpoint,Credential token,String spec,Tool expected,JsonNode arguments,
                                String confirmedState,Runnable beforeSend,String connectionVersion) {
         return dispatch(endpoint,token,spec,expected.name(),expected,arguments,confirmedState,beforeSend,connectionVersion);
     }
 
-    private JsonNode dispatch(String endpoint, String token, String spec, String name,
+    private JsonNode dispatch(String endpoint, Credential token, String spec, String name,
                               Tool expected, JsonNode arguments, String confirmedState, Runnable beforeSend,String version) {
         http.endpoint(endpoint);
         if (spec != null && !spec.isBlank()) {
-            if (confirmedState != null) throw new Changed();
+            if (confirmedState != null || token!=null && token.apiKey()) throw new Changed();
             var api = OpenApiOperations.parse(spec);
             check(api.tools(), name, expected, arguments);
             return api.execute(http, endpoint, token, name, arguments, beforeSend);
@@ -140,7 +139,7 @@ public class ConnectorTransport {
         try (var mcp = new McpSession(http, endpoint, token)) {
             var tools = confirmedState == null ? directory(mcp,endpoint,token,version,false) : mcp.listTools();
             check(tools, name, expected, arguments);
-            return mcp.call(name, arguments, confirmedState, beforeSend);
+            return verified(token,mcp.call(name, arguments, confirmedState, beforeSend));
         }
     }
 
@@ -167,11 +166,17 @@ public class ConnectorTransport {
         throw new InvalidArguments("参数不符合所选工具的定义，请核对必填项、类型和取值范围");
     }
 
-    static Map<String, String> headers(String token) {
-        var headers = new HashMap<String, String>();
-        headers.put("Accept", "application/json");
-        if (token != null && !token.isBlank()) headers.put("Authorization", "Bearer " + token);
-        return headers;
+    private static JsonNode verified(Credential auth,JsonNode response) {
+        if (auth==null || !auth.codeZero()) return response;
+        var data=response.path("structuredContent");
+        if (!data.has("code")) {
+            String text=response.at("/content/0/text").asString("");
+            if (!text.isEmpty()) data=parse(text,auth.value());
+        }
+        var code=data.path("code");
+        if (!code.isIntegralNumber() || !code.canConvertToInt() || code.asInt()!=0 || !data.hasNonNull("data"))
+            throw new ToolFailure(JSON.createObjectNode().set("structuredContent",data));
+        return data;
     }
 
     /** A tool-level failure does not invalidate the entire OAuth connection. Never forward vendor prose. */

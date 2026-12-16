@@ -6,6 +6,13 @@ The tool filters in `frontend/src/connector.ts` adapt `toolMatchesQuery` and `fi
 `apps/desktop/src/app/capabilities/connectors/derive-tools.ts`. Directory fallback and its tests
 adapt the local and remote search behavior from `tools/deferral.py` and
 `tests/tools/test_connector_bridge_wiring.py`.
+The Java search in `ToolSearch` ports BM25, rare-term admission and minimum query coverage
+from `tools/tool_search_catalog.py`. `ConnectorTools` adapts its compact listing to show only
+source names within a fixed budget. `ConnectorDirectory` adapts the empty-result source
+summary in `tools/deferral.py`. `ToolSearchTest` ports the relevance floor examples from
+`tests/tools/test_tool_search.py`. LinkMind keeps its own tokenization, account scopes and
+exact source browsing, and considers only indexed query terms for admission. The admission
+rule limits automatic schema loading. Lower-ranked summaries are still searchable.
 
 ```text
 MIT License

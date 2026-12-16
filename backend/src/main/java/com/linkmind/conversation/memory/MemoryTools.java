@@ -169,7 +169,10 @@ public class MemoryTools {
                 default -> Policy.WRITE;
             };
             AgentTool.Group group = "memory_forget".equals(name)
-                    ? (turn, step, calls, budget) -> memory.executeForgetBatch(turn, step, calls, budget::stopped)
+                    ? (calls, workers) -> {
+                        var first = calls.getFirst();
+                        return memory.executeForgetBatch(first.turn(), first.step(), calls, first.budget()::stopped);
+                    }
                     : null;
             bindings.add(new AgentTool(def, policy, policy.read() ? read : execute, group));
         }

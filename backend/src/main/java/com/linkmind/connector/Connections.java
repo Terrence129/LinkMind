@@ -5,6 +5,7 @@ import com.linkmind.connector.catalog.AppCatalog;
 import com.linkmind.connector.oauth.ConnectorOAuth;
 import com.linkmind.connector.oauth.ConnectorVault;
 import com.linkmind.connector.protocol.ConnectorHttp;
+import com.linkmind.connector.protocol.Credential;
 import com.linkmind.connector.protocol.ConnectorTransport.Tool;
 import com.linkmind.connector.protocol.ConnectorTransport;
 import org.springframework.stereotype.Service;
@@ -16,8 +17,10 @@ import java.util.*;
 @Service
 public class Connections {
     public record View(UUID id,String name,String account,String endpoint,String auth,String kind,String status,
-                       long version,List<Tool> tools,List<String> allowed,List<String> automatic,String error) {}
+                       long version,List<Tool> tools,List<String> allowed,List<String> automatic,String error,UUID credentialId,String serviceId) {}
     public record Setup(String appId,String name,String account,String endpoint,String auth,String token,String spec,UUID requestId) {}
+    public record Selection(String id,String endpoint) {}
+    public record Batch(Setup setup,List<Selection> services,UUID reuse,Long version) {}
     public record Change(long version,List<String> allowed,List<String> automatic,UUID requestId,String token,Boolean enableAll) {}
     public record Result(View connection,String authorizationUrl) {}
     public record Target(Account account,Tool tool,String key,boolean automatic) {}
@@ -78,7 +81,7 @@ public class Connections {
                 error=oauth.warning(a.owner(),a.secret());
             } catch (ConnectorOAuth.AuthorizationLost lost) {
                 return new View(a.id(),a.name(),a.account(),a.endpoint(),a.auth(),a.spec()==null?"MCP":"OPENAPI",
-                        "INVALID",a.version(),List.of(),List.of(),List.of(),lost.getMessage());
+                        "INVALID",a.version(),List.of(),List.of(),List.of(),lost.getMessage(),a.credentialId(),a.serviceId());
             }
         }
         return grant(a,error);
@@ -89,7 +92,7 @@ public class Connections {
     private View grant(Account a,String error) {
         return new View(a.id(),a.name(),a.account(),a.endpoint(),a.auth(),a.spec()==null?"MCP":"OPENAPI",
                 a.status(),a.version(),definitions(a),
-                List.of(json.readValue(a.allowed(),String[].class)),List.of(json.readValue(a.automatic(),String[].class)),error);
+                List.of(json.readValue(a.allowed(),String[].class)),List.of(json.readValue(a.automatic(),String[].class)),error,a.credentialId(),a.serviceId());
     }
 
     // Read current grant versions first. A stale snapshot cannot authorize dispatch.
@@ -97,37 +100,123 @@ public class Connections {
         @Override protected boolean removeEldestEntry(Map.Entry<SchemaKey,View> entry) { return size()>128; }
     });
     public List<View> ready(String owner) {
-        var current=db.ready(owner);
-        var hits=new ArrayList<View>();
-        for (var rev:current) {
-            var hit=readyViews.get(new SchemaKey(owner,rev.id(),rev.version()));
-            if (hit==null) {
-                var rows=db.accounts(owner);
-                hits.clear();
-                for (var row:rows) {
-                    if (!"READY".equals(row.status())) continue;
-                    var view=view(row);
-                    if (!"READY".equals(view.status())) continue;
-                    if (view.error()==null && row.tools().length()<=262144) readyViews.put(new SchemaKey(owner,row.id(),row.version()),view);
-                    hits.add(view);
-                }
-                break;
-            }
-            hits.add(hit);
-        }
-        return List.copyOf(hits);
+        return views(owner,true);
     }
 
     public List<View> list(String owner) {
-        return db.accounts(owner).stream().map(this::view).toList();
+        return views(owner,false);
     }
 
-    public String credential(Account a) {
+    private List<View> views(String owner,boolean onlyReady) {
+        var views=new LinkedHashMap<UUID,View>();
+        var missing=new ArrayList<UUID>();
+        for (var rev:db.revisions(owner,onlyReady)) {
+            var hit=readyViews.get(new SchemaKey(owner,rev.id(),rev.version()));
+            views.put(rev.id(),hit);
+            if (hit==null) missing.add(rev.id());
+        }
+        if (!missing.isEmpty()) for (var row:db.accounts(owner,missing)) {
+            var view=view(row);
+            if (onlyReady && !"READY".equals(view.status())) continue;
+            // OAuth warnings can change independently of the grant version.
+            if ("READY".equals(view.status()) && !"OAUTH".equals(row.auth()) && view.error()==null && row.tools().length()<=262144)
+                readyViews.put(new SchemaKey(owner,row.id(),row.version()),view);
+            views.put(row.id(),view);
+        }
+        return views.values().stream().filter(Objects::nonNull).toList();
+    }
+
+    public Credential credential(Account a) {
         return switch(a.auth()) {
-            case "TOKEN" -> vault.open(context(a.owner(),a.id()),a.secret());
-            case "OAUTH" -> oauth.token(a.owner(),a.secret());
-            default -> null;
+            case "TOKEN" -> Credential.bearer(vault.open(context(a.owner(),a.id()),a.secret()));
+            case "OAUTH" -> Credential.bearer(oauth.token(a.owner(),a.secret()));
+            case "API_KEY" -> {
+                var bundle=catalog.bundle(a.serviceId());
+                check(bundle!=null && catalog.require(a.serviceId()).endpoint().equals(a.endpoint()) && a.spec()==null);
+                String app=bundle.id();
+                String cipher=db.keyCipher(a.owner(),a.credentialId(),app).orElseThrow(Connections::missing);
+                String value=vault.open(keyContext(a.owner(),app,a.credentialId()),cipher);
+                yield new Credential(a.endpoint(),value,true,bundle.codeZero());
+            }
+            case "NONE" -> null;
+            default -> throw missing();
         };
+    }
+
+    private String keyContext(String owner,String app,UUID key) {
+        return "api-key/"+owner+"/"+app+"/"+key;
+    }
+
+    private String seal(String owner,String app,UUID key,String value) {
+        String token=required(value,8192);
+        check(token.chars().allMatch(c->c>=33 && c<=126));
+        return vault.seal(keyContext(owner,app,key),token);
+    }
+
+    /** Persist consent atomically. Never hold a database lock during remote discovery. */
+    public List<View> connectServices(String owner,Batch batch) {
+        var setup=batch.setup();
+        check(setup!=null && setup.appId()!=null && "API_KEY".equals(setup.auth()) && setup.spec()==null);
+        var bundle=catalog.bundle(setup.appId());
+        check(bundle!=null && batch.services()!=null && !batch.services().isEmpty()
+                && batch.services().size()<=bundle.services().size()
+                && batch.services().contains(new Selection(setup.appId(),setup.endpoint())));
+        var rows=tx.execute(status->{
+            UUID key=UUID.randomUUID();
+            String account=required(setup.account(),160);
+            if (batch.reuse()==null) {
+                db.createKey(owner,key,bundle.id(),seal(owner,bundle.id(),key,setup.token()));
+            } else {
+                var existing=db.account(owner,batch.reuse()).orElseThrow(Connections::missing);
+                key=existing.credentialId();
+                check(key!=null && db.lockKey(owner,key).orElseThrow(Connections::missing).equals(bundle.id()));
+                existing=db.lock(owner,batch.reuse()).orElseThrow(Connections::missing);
+                check(Objects.equals(existing.version(),batch.version()) && existing.account().equals(account)
+                        && setup.token()==null);
+            }
+            var selected=new ArrayList<Account>();
+            var ids=new HashSet<String>();
+            if (batch.reuse()!=null) for (var sibling:db.siblings(owner,key)) ids.add(sibling.serviceId());
+            for (var service:batch.services()) {
+                check(service!=null && service.id()!=null && ids.add(service.id()) && bundle.equals(catalog.bundle(service.id())));
+                var app=catalog.require(service.id());
+                check(app.endpoint().equals(service.endpoint()));
+                var row=new Account(UUID.randomUUID(),owner,app.name(),account,app.endpoint(),"API_KEY",null,
+                        null,"DRAFT",1,"[]","[]","[]",null,true,key,app.id());
+                db.create(row);
+                selected.add(row);
+            }
+            return selected;
+        });
+        return rows.stream().map(row->discover(row).connection()).toList();
+    }
+
+    private Result changeKey(Account selected,String action,Change change) {
+        var key=selected.credentialId();
+        String owner=selected.owner();
+        boolean rotate="authorize".equals(action);
+        var active=tx.execute(status->{
+            String app=db.lockKey(owner,key).orElseThrow(Connections::missing);
+            var rows=db.siblings(owner,key);
+            check(rows.stream().anyMatch(a->a.id().equals(selected.id()) && a.version()==change.version()));
+            if (rotate) check(db.replaceKey(owner,key,seal(owner,app,key,change.token()))==1);
+            var refresh=new ArrayList<Account>();
+            for (var row:rows) {
+                if (!rotate) {
+                    if ("disconnectAll".equals(action) || row.id().equals(selected.id()))
+                        save(row,"DISCONNECTED","[]","[]","[]",null,null,false);
+                } else if ("PAUSED".equals(row.status())) {
+                    save(row,"PAUSED","[]","[]","[]",null,null,false);
+                } else {
+                    refresh.add(save(row,"DRAFT","[]","[]","[]",null,null,Boolean.TRUE.equals(change.enableAll())));
+                }
+            }
+            if (!rotate) db.deleteUnusedKey(owner,key);
+            return refresh;
+        });
+        if (!rotate) return null;
+        for (var row:active) discover(row);
+        return new Result(view(db.account(owner,selected.id()).orElseThrow(Connections::missing)),null);
     }
 
     private String context(String owner,UUID id) { return "bearer/"+owner+"/"+id; }
@@ -143,7 +232,7 @@ public class Connections {
 
     public Result add(String owner,Setup input) {
         var app=input.appId()==null || input.appId().isBlank()?null:catalog.require(input.appId());
-        if (app!=null) check(app.endpoint().equals(input.endpoint()));
+        if (app!=null) check(catalog.bundle(app.id())==null && app.endpoint().equals(input.endpoint()));
         String name=app==null?required(input.name(),120):app.name();
         String endpoint=http.endpoint(required(app==null?input.endpoint():app.endpoint(),2048)).toString();
         String spec=input.spec()==null || input.spec().isBlank()?null:required(input.spec(),524288);
@@ -154,7 +243,7 @@ public class Connections {
         String auth=required(input.auth(),8);
         UUID id=UUID.randomUUID();
         var account=new Account(id,owner,name,required(input.account(),160),endpoint,auth,secret(owner,id,auth,input.token()),
-                spec,"DRAFT",1,"[]","[]","[]",null,true);
+                spec,"DRAFT",1,"[]","[]","[]",null,true,null,null);
         String url=auth.equals("OAUTH") ? oauth.start(owner,endpoint,account.secret()) : null;
         db.create(account);
         return url==null ? discover(account) : new Result(view(account),url);
@@ -202,6 +291,8 @@ public class Connections {
     public Result change(String owner,UUID id,String action,Change change) {
         var a=db.account(owner,id).orElseThrow(Connections::missing);
         check(change.version()==a.version());
+        if (a.credentialId()!=null && Set.of("authorize","disconnect","disconnectAll").contains(action))
+            return changeKey(a,action,change);
         switch(action) {
             case "activate" -> {
                 check(Set.of("REVIEW","PAUSED","READY").contains(a.status()));
@@ -219,7 +310,7 @@ public class Connections {
                 return new Result(view(saved),null);
             }
             case "refresh" -> {
-                check(!a.status().equals("DRAFT"));
+                check(!a.status().equals("DRAFT") || a.credentialId()!=null);
                 return discover(a);
             }
             case "pause" -> {
@@ -291,7 +382,7 @@ public class Connections {
         return tx.execute(s -> {
             var next=new Account(a.id(),a.owner(),a.name(),a.account(),a.endpoint(),a.auth(),secret,
                     a.spec(),status,a.version(),tools,allowed,automatic,error,
-                    initialDiscovery);
+                    initialDiscovery,"DISCONNECTED".equals(status)?null:a.credentialId(),a.serviceId());
             check(db.change(next)==1);
             db.retire(a.id());
             return db.lock(a.owner(),a.id()).orElse(next);
@@ -302,6 +393,20 @@ public class Connections {
         return account.id()+":"+account.version()+":"+index;
     }
 
+    // An account-qualified name selects a schema only. Calls require its numeric, versioned key.
+    public static String descriptor(View account,Tool tool) {
+        return account.id()+":"+account.version()+":@"+tool.name();
+    }
+
+    public Target describe(String owner,String id) {
+        if (!id.contains(":@")) return resolve(owner,id,false);
+        var row=db.account(owner,UUID.fromString(required(id,256).split(":",2)[0])).orElseThrow(Connections::missing);
+        var a=grant(row,row.error());
+        for (int i=0;i<a.tools().size();i++)
+            if (descriptor(a,a.tools().get(i)).equals(id)) return target(row,a,i);
+        throw missing();
+    }
+
     // Ported from OpenClaw findToolSearchCatalogEntry. A bare name is never an authority.
     public Target resolve(String owner,String id,boolean lock) {
         String[] parts=required(id,100).split(":",-1);
@@ -310,9 +415,14 @@ public class Connections {
         Account row=(lock?db.lock(owner,connection):db.account(owner,connection)).orElseThrow(Connections::missing);
         var a=grant(row,row.error());
         int index=Integer.parseInt(parts[2]);
-        check("READY".equals(a.status()) && index>=0 && index<a.tools().size() && key(a,index).equals(id));
+        check(key(a,index).equals(id));
+        return target(row,a,index);
+    }
+
+    private Target target(Account row,View a,int index) {
+        check("READY".equals(a.status()) && index>=0 && index<a.tools().size());
         Tool tool=a.tools().get(index);
         check(a.allowed().contains(tool.name()));
-        return new Target(row,tool,id,a.automatic().contains(tool.name()) && tool.readOnly());
+        return new Target(row,tool,key(a,index),a.automatic().contains(tool.name()) && tool.readOnly());
     }
 }

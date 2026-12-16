@@ -5,7 +5,6 @@ import org.springframework.stereotype.Component;
 import org.springframework.beans.factory.annotation.Value;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
-import tools.jackson.databind.node.ObjectNode;
 
 import java.util.*;
 import static com.linkmind.connector.Connections.*;
@@ -26,91 +25,81 @@ public class ConnectorDirectory {
         this.remote=remote;
     }
 
-    private record Hit(boolean suppliesInput,int score,ObjectNode value) {}
-
     private record IndexKey(String owner,UUID id,long version) {}
-    private record IndexedTool(int index,String name,String words,String text) {}
-    private final Map<IndexKey,List<IndexedTool>> prepared=Collections.synchronizedMap(new LinkedHashMap<>(64,.75f,true) {
-        @Override protected boolean removeEldestEntry(Map.Entry<IndexKey,List<IndexedTool>> eldest) { return size()>64; }
+    private final Map<IndexKey,List<ToolSearch.Entry>> prepared=Collections.synchronizedMap(new LinkedHashMap<>(64,.75f,true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<IndexKey,List<ToolSearch.Entry>> eldest) { return size()>128; }
     });
 
-    private List<IndexedTool> index(String owner,View a) {
-        var key=new IndexKey(owner,a.id(),a.version());
-        var existing=prepared.get(key);
-        if (existing!=null) return existing;
-        var entries=new ArrayList<IndexedTool>();
-        int size=0;
-        for (int i=0;i<a.tools().size();i++) {
-            var tool=a.tools().get(i);
-            String name=tool.name().toLowerCase(Locale.ROOT);
-            String text=(a.name()+" "+a.account()+" "+name+" "+tool.description()).toLowerCase(Locale.ROOT);
-            size+=text.length();
-            entries.add(new IndexedTool(i,name,name.replace('_',' '),text));
-        }
-        var result=List.copyOf(entries);
-        if (size<=262144) prepared.put(key,result);
-        return result;
-    }
-
-    private static int score(String query,String lower) {
-        if (query.isEmpty()) return 1;
-        if (lower.contains(query)) return 100;
-        return (int) Arrays.stream(query.split("\\s+")).filter(s->!s.isBlank() && lower.contains(s)).count();
-    }
-
-    public JsonNode search(String owner,String raw,int offset) {
-        check(raw!=null && raw.length()<=160 && offset>=0 && offset<=100000);
+    public JsonNode search(String owner,String raw,int offset,String account) {
+        check(raw!=null && raw.length()<=160 && offset>=0 && offset<=100000 && account.length()<=160);
         String query=raw.strip().toLowerCase(Locale.ROOT);
-        var hits=new ArrayList<Hit>();
         var out=json.createObjectNode();
-        var inventory=query.isEmpty() && offset==0 ? out.putArray("connections") : null;
-        for (var a:connections.list(owner)) {
-            if (inventory!=null) inventory.addObject().put("name",a.name()).put("kind",a.kind())
-                    .put("status",a.status()).put("grantedTools",a.allowed().size());
-            String label=a.name()+" "+a.account();
-            if (!"READY".equals(a.status())) {
-                int score=score(query,label.toLowerCase(Locale.ROOT));
-                if (score>0) hits.add(new Hit(false,score,json.createObjectNode().put("account",label).put("status",a.status()).put("detail",a.error())));
-                continue;
-            }
-            var grants=new HashSet<>(a.allowed());
-            var entries=index(owner,a);
-            // A search hit can require an identifier supplied by another read on the same grant.
-            var inputs=new LinkedHashSet<String>();
-            for (var entry:entries) {
-                var tool=a.tools().get(entry.index());
-                if (!grants.contains(tool.name()) || query.isEmpty() || score(query,entry.text())==0) continue;
-                for (var field:tool.inputSchema().path("required")) {
-                    String name=field.asString("").toLowerCase(Locale.ROOT);
-                    if (name.length()>=3 && inputs.size()<32) inputs.add(name);
-                }
-            }
-            for (var entry:entries) {
-                int i=entry.index();
-                var t=a.tools().get(i);
-                if (!grants.contains(t.name())) continue;
-                String description=Objects.toString(t.description(),"");
-                int score=score(query,entry.text());
-                int rank=score+score(query,entry.words())*2+score(query,entry.name())*3;
-                boolean related=false;
-                if (!inputs.isEmpty() && t.readOnly() && t.inputSchema().path("required").isEmpty()) {
-                    String metadata=entry.name()+" "+description.toLowerCase(Locale.ROOT);
-                    related=inputs.stream().anyMatch(metadata::contains);
-                }
-                if (related || rank>0) hits.add(new Hit(related,rank,
-                        json.createObjectNode().put("account",label)
-                        .put("endpoint",a.endpoint()).put("name",t.name()).put("id",key(a,i))
-                        .put("description",clip(description,180)).put("automaticRead",a.automatic().contains(t.name()))));
-            }
-        }
         var tools=out.putArray("tools");
-        hits.stream().sorted(Comparator.comparing(Hit::suppliesInput).thenComparingInt(Hit::score).reversed()).skip(offset).limit(10)
-                .forEach(h -> tools.add(h.value()));
-        if (hits.size()>offset+10) out.put("nextOffset",offset+10);
+        var all=connections.list(owner);
+        var accounts=all.stream().filter(a->account.isBlank()
+                || a.account().equals(account) || a.id().toString().equals(account)).toList();
+        // Exact account labels and IDs take precedence over a source name from the discovery surface.
+        if (accounts.isEmpty() && !account.isBlank())
+            accounts=all.stream().filter(a->a.name().equals(account)).toList();
+        boolean single=!account.isBlank() && accounts.size()==1 && "READY".equals(accounts.getFirst().status());
+        if (query.isEmpty()) {
+            var inventory=out.putArray("connections");
+            accounts.stream().skip(offset).limit(20).forEach(a->inventory.addObject()
+                    .put("name",a.name()).put("account",a.account()).put("kind",a.kind())
+                    .put("status",a.status()).put("grantedTools",a.allowed().size()).put("automaticReads",a.automatic().size()));
+            if (accounts.size()>offset+20) out.put("nextOffset",offset+20);
+            if (single && offset==0) out.set("availableTools",preview(accounts.getFirst()));
+            return out;
+        }
+        var sources=new LinkedHashMap<View,List<ToolSearch.Entry>>();
+        var inactive=new ArrayList<View>();
+        for (var a:accounts) {
+            if ("READY".equals(a.status())) {
+                var k=new IndexKey(owner,a.id(),a.version());
+                var entries=prepared.get(k);
+                if (entries==null) {
+                    entries=ToolSearch.index(a);
+                    if (entries.stream().mapToInt(e->e.terms().size()).sum()<=16384) prepared.put(k,entries);
+                }
+                sources.put(a,entries);
+            } else if ((a.name()+" "+a.account()).toLowerCase(Locale.ROOT).contains(query)) inactive.add(a);
+        }
+        var hits=ToolSearch.rank(query,sources);
+        hits.stream().skip(offset).limit(10).forEach(hit->{
+            var a=hit.view();
+            var t=a.tools().get(hit.index());
+            var row=tools.addObject().put("app",a.name()).put("account",a.account())
+                    .put("name",t.name()).put("description",clip(t.description(),180));
+            // An unscoped search can locate alternatives, but must not nominate them for execution.
+            if (ambiguous(sources.keySet(),a,t.name())) {
+                boolean unique=all.stream().noneMatch(b->b!=a && b.account().equals(a.account()));
+                if (!unique) row.put("endpoint",a.endpoint());
+                row.putObject("connector_describe").put("id",descriptor(a,t));
+                row.putObject("connector_search").put("account",unique?a.account():a.id().toString())
+                        .put("query",t.name()).put("offset",0);
+                return;
+            }
+            row.put("endpoint",a.endpoint()).put("id",key(a,hit.index())).put("automaticRead",a.automatic().contains(t.name()));
+            if (!hit.nominate()) row.put("deferred",true);
+            var required=t.inputSchema().path("required");
+            if (required.isArray() && !required.isEmpty()) {
+                var fields=row.putArray("required");
+                for (var field:required) if (fields.size()<8 && field.isString()) fields.add(clip(field.asString(),60));
+            }
+        });
+        if (hits.isEmpty()) inactive.stream().skip(offset).limit(10).forEach(a->tools.addObject()
+                .put("account",a.name()+" "+a.account()).put("status",a.status()).put("detail",a.error()));
+        // Hermes deferral.py: a miss can still have connected sources. No tool IDs or schemas here.
+        if (hits.isEmpty() && offset==0 && single) out.set("availableTools",preview(accounts.getFirst()));
+        else if (hits.isEmpty() && offset==0 && !sources.isEmpty()) {
+            var available=out.putArray("availableSources");
+            sources.keySet().stream().map(View::name).distinct().sorted().limit(20).forEach(available::add);
+        }
+        if ((hits.isEmpty()?inactive.size():hits.size())>offset+10) out.put("nextOffset",offset+10);
         var apps=out.putArray("candidates");
-        if (offset==0) {
+        if (offset==0 && account.isBlank()) {
             try {
-                var found=catalog.search(raw,remote && hits.isEmpty() && !query.isEmpty());
+                var found=catalog.search(raw,remote && hits.isEmpty());
                 found.apps().stream().limit(6).forEach(a->apps.addObject().put("appId",a.id()).put("name",a.name())
                         .put("source",a.provider()).put("description",clip(a.description(),160)));
                 if (found.warning()!=null) out.put("warning",found.warning());
@@ -119,6 +108,15 @@ public class ConnectorDirectory {
             }
         }
         return out;
+    }
+
+    private JsonNode preview(View account) {
+        return json.valueToTree(account.allowed().stream().limit(10).toList());
+    }
+
+    public static boolean ambiguous(Collection<View> accounts,View source,String tool) {
+        return accounts.stream().anyMatch(other->!other.id().equals(source.id())
+                && other.name().equals(source.name()) && other.allowed().contains(tool));
     }
 
     public static String clip(String text,int limit) {

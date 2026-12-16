@@ -25,7 +25,10 @@ async function review(viewport, colorScheme) {
         kind: 'MCP', status:'READY', tools, version: 1, allowed: tools.map(t=>t.name), automatic: tools.filter(t=>t.readOnly).map(t=>t.name)};
     const request = {id:'r1', conversationId:'main', kind:'CONNECT', name:app.name, reason:'需要核对项目', appId:app.id,
         endpoint:app.endpoint, createdAt:'2026-12-12T12:00:00Z'};
-    const state = {missingOAuthClients:['https://manual.invalid/mcp'], requests:[request], history:[], watches:[], connections:[]};
+    const bundle = {id:'finance', name:'行情服务', services:['行情','公告'].map((name,i) => ({
+        id:'finance-'+i, name, endpoint:'https://data.invalid/mcp/'+i, description:name+'查询'
+    }))};
+    const state = {bundles:[bundle], missingOAuthClients:['https://manual.invalid/mcp'], requests:[request], history:[], watches:[], connections:[]};
     const posts = [];
     let remote = 0;
     await page.route('**/*', async route => {
@@ -56,7 +59,7 @@ async function review(viewport, colorScheme) {
         if (path === '/api/connectors') return ok(state);
         if (path === '/api/connectors/catalog') {
             if (url.searchParams.get('remote') === 'true') remote++;
-            return ok({apps:[app,{...app,id:'manual',name:'需预配置',endpoint:'https://manual.invalid/mcp'}], warning:remote ? '公共目录不可用，保留本地匹配。' : undefined});
+            return ok({apps:[app,{...app,id:'manual',name:'需预配置',endpoint:'https://manual.invalid/mcp'}, ...bundle.services], warning:remote ? '公共目录不可用，保留本地匹配。' : undefined});
         }
         if (path.startsWith('/api/connectors/') && r.method() === 'POST') {
             const fields = r.postDataJSON();
@@ -66,6 +69,9 @@ async function review(viewport, colorScheme) {
                 return ok(fields.arguments.key === 12
                     ? {status:'RETURNED',detail:'已返回示例',data:{label:'受控样例'}}
                     : {status:'DENIED',detail:'凭据不足'});
+            }
+            if (path === '/api/connectors/connect-services') {
+                return ok(fields.services.map(s => ({...connection,serviceId:s.id})));
             }
             if (path === '/api/connectors/connect') {
                 if (fields.auth === 'OAUTH') {
@@ -197,7 +203,7 @@ async function review(viewport, colorScheme) {
     await page.getByLabel('搜索应用目录').fill('项目工具');
     await button('连接 项目工具').waitFor();
     const grid = page.locator('.service-grid');
-    assert.equal(await grid.getByRole('button').count(), 3);
+    assert.equal(await grid.getByRole('button').count(), 4);
     assert.deepEqual(await grid.evaluate(el => {
         const tile = el.querySelector('.service-tile');
         const css = getComputedStyle(tile);
@@ -323,6 +329,18 @@ async function review(viewport, colorScheme) {
     assert(await account.locator('.svc-detail').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     await noOverflow();
     assert.equal(posts.length,12);
+    await account.click();
+    await button('添加应用').click();
+    await button('连接 行情服务').click();
+    await page.getByLabel('API Key',{exact:true}).fill('synthetic-secret');
+    await page.getByLabel('选择全部 MCP 服务').check();
+    await page.getByRole('checkbox',{name:/我同意将 API Key/}).check();
+    await noOverflow();
+    await button('连接所选服务（2）').click();
+    await page.getByText(/已启用 2 \/ 2/).waitFor();
+    assert.equal(posts[12].fields.services.length,2);
+    assert.equal(posts[12].fields.setup.token,'synthetic-secret');
+    assert.equal(posts[12].fields.setup.auth,'API_KEY');
     assert.deepEqual(errors,[]);
     await page.close();
     console.log('Passed connector UI on ' + viewport.width + 'px in ' + colorScheme);

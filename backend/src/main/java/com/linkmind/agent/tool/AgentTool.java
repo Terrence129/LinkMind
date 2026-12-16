@@ -11,6 +11,8 @@ import tools.jackson.databind.node.JsonNodeFactory;
 
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -83,7 +85,19 @@ public record AgentTool(Definition definition, Policy policy, Handler handler, G
         ToolProgress execute(Call call);
     }
     public interface Group {
-        List<ToolProgress> execute(Turn turn, Step step, List<Call> calls, ExecutionBudget budget);
+        List<ToolProgress> execute(List<Call> calls, Executor workers);
+
+        /** Only for an admitted segment. Drain started work even if a sibling fails. */
+        static <T,R> List<R> ordered(List<T> items, Executor workers, Function<T,R> run) {
+            if (items.size() < 2) return items.stream().map(run).toList();
+            var pending = new java.util.ArrayList<CompletableFuture<R>>(items.size());
+            try {
+                for (var item : items) pending.add(CompletableFuture.supplyAsync(() -> run.apply(item), workers));
+            } finally {
+                CompletableFuture.allOf(pending.toArray(CompletableFuture[]::new)).join();
+            }
+            return pending.stream().map(CompletableFuture::join).toList();
+        }
     }
     public interface Local {
         ToolProgress execute(Turn turn, Step step, String callId, JsonNode arguments, Supplier<String> stop);

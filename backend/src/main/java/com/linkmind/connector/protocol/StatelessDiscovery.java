@@ -14,8 +14,8 @@ final class StatelessDiscovery {
         @Override protected boolean removeEldestEntry(Map.Entry<Key,Directory> entry) { return size()>16; }
     });
 
-    List<Tool> load(String endpoint,String version,String credential,McpSession session) {
-        var key=new Key(endpoint,version,credential==null ? "" : Sha256.hex(credential));
+    List<Tool> load(String endpoint,String version,Credential credential,McpSession session) {
+        var key=new Key(endpoint,version,credential==null ? "" : Sha256.hex(credential.apiKey()+"/"+credential.value()));
         var cached=recent.get(key);
         if (cached!=null && cached.expires()>System.nanoTime()) return cached.tools();
         var result=new CompletableFuture<List<Tool>>();

@@ -18,8 +18,8 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.JsonNodeFactory;
 
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executors;
+import java.util.concurrent.Executor;
+import com.linkmind.agent.tool.AgentTool.Group;
 import java.util.function.Supplier;
 
 /** The dispatcher supplies a single operation or an admitted segment of independent reads. */
@@ -30,8 +30,11 @@ public record ConnectorRuntime(TurnJournal journal, InputGuard guard, Conversati
     private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(ConnectorRuntime.class);
     private record Pending(Call input, ToolProgress progress, String binding) {}
 
-    public List<ToolProgress> batch(Turn work, Step step, List<Call> inputs, Map<String,String> bindings,
-                                    Supplier<String> stop) {
+    public List<ToolProgress> batch(List<Call> inputs, Map<String,String> bindings, Executor workers) {
+        var first=inputs.getFirst();
+        var work=first.turn();
+        var step=first.step();
+        Supplier<String> stop=first.budget()::stopped;
         long begin=System.nanoTime();
         var admitted=tx.execute(s->{
             guard.lockToolScope(work);
@@ -39,12 +42,7 @@ public record ConnectorRuntime(TurnJournal journal, InputGuard guard, Conversati
             return inputs.stream().map(input->admit(input,bindings.get(input.proposal().name()),current)).toList();
         });
         long ready=System.nanoTime();
-        List<Outcome> results;
-        try (var pool=Executors.newVirtualThreadPerTaskExecutor()) {
-            var futures=admitted.stream().map(item->CompletableFuture.supplyAsync(
-                    ()->execute(item,stop),pool)).toList();
-            results=futures.stream().map(CompletableFuture::join).toList();
-        }
+        var results=Group.ordered(admitted,workers,item->execute(item,stop));
         long received=System.nanoTime();
         var progress=tx.execute(s->{
             guard.lockToolScope(work);
@@ -113,7 +111,8 @@ public record ConnectorRuntime(TurnJournal journal, InputGuard guard, Conversati
                         .put("risk",args.path("risk").asString("")).put("arguments",args.path("arguments").toString()).put("reason",args.path("reason").asString());
             }
             JsonNode receipt=switch(name) {
-                case "connector_search" -> directory.search(work.owner(),args.path("query").asString(),args.path("offset").asInt());
+                case "connector_search" -> directory.search(work.owner(),args.path("query").asString(),args.path("offset").asInt(),
+                        args.path("account").asString(""));
                 case "connector_decide" -> actions.reply(work,op,args,
                         ()->stop.get()==null && guard.callInputsCurrent(work,input.step()));
                 case "connector_describe" -> actions.describe(work,op,args.path("id").asString());
@@ -134,9 +133,10 @@ public record ConnectorRuntime(TurnJournal journal, InputGuard guard, Conversati
     }
 
     private boolean valid(JsonNode properties,JsonNode args) {
-        if (!args.isObject() || args.size()!=properties.size()-(properties.has("risk") && !args.has("risk")?1:0)) return false;
+        if (!args.isObject() || args.size()>properties.size()) return false;
+        for (var key:args.propertyNames()) if (!properties.has(key)) return false;
         for (var key:properties.propertyNames()) {
-            if ("risk".equals(key) && !args.has(key)) continue;
+            if (("risk".equals(key) || "account".equals(key)) && !args.has(key)) continue;
             var v=args.path(key);
             if ("integer".equals(properties.path(key).path("type").asString())) {
                 if (!v.isIntegralNumber() || !v.canConvertToInt()) return false;
