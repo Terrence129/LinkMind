@@ -19,7 +19,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Semaphore;
 
 @Component
 public class ConversationScheduler {
@@ -29,7 +28,6 @@ public class ConversationScheduler {
     private final UUID worker = UUID.randomUUID();
     private final boolean cleanup;
     private final UUID cleanupScope;
-    private final Semaphore slots = new Semaphore(TurnQueue.CAPACITY);
     private final ConversationSchema schema;
     private final TurnQueue queue;
     private final ModelClient model;
@@ -51,45 +49,40 @@ public class ConversationScheduler {
 
     @Scheduled(fixedDelay = 150)
     void poll() {
-        if (!schema.isReady() || slots.availablePermits() == 0 || !queue.hasQueuedTurns()) return;
-        Set<String> owners = access.owners();
+        // This fixed-delay poller is the only producer. PostgreSQL enforces the shared limit.
+        if (!schema.isReady() || active.size() >= TurnQueue.CAPACITY || !queue.hasQueuedTurns()) return;
+        var owners = access.owners();
         if (owners.isEmpty()) return;
-        while (slots.tryAcquire()) {
+        while (active.size() < TurnQueue.CAPACITY) {
             Optional<Turn> job;
             try {
                 job = queue.claim(owners, worker);
             } catch (RuntimeException failure) {
-                slots.release();
                 log.debug("Session queue temporarily unavailable ({})", failure.getClass().getSimpleName());
                 return;
             }
-            if (job.isEmpty()) {
-                slots.release();
-                return;
-            }
+            if (job.isEmpty()) return;
             Turn turn = job.get();
             model.begin(turn.turnId());
             active.put(turn.turnId(), turn);
-            workers.execute(() -> {
-                try {
-                    loop.run(turn, workers);
-                } catch (RuntimeException failure) {
-                    log.error("Could not persist execution for turn {} ({})", turn.turnId(), failure.getClass().getSimpleName());
-                    try {
-                        queue.fail(turn, "EXECUTION_ERROR");
-                    } catch (RuntimeException unavailable) {
-                        log.error("Could not save terminal state for turn {} ({})", turn.turnId(), unavailable.getClass().getSimpleName());
-                    }
-                } finally {
-                    active.remove(turn.turnId());
-                    model.end(turn.turnId());
-                    try {
-                        queue.release(turn, worker);
-                    } finally {
-                        slots.release();
-                    }
-                }
-            });
+            workers.execute(() -> run(turn));
+        }
+    }
+
+    private void run(Turn turn) {
+        try {
+            loop.run(turn, workers);
+        } catch (RuntimeException failure) {
+            log.error("Execution failed for turn {} ({})", turn.turnId(), failure.getClass().getSimpleName());
+            try {
+                queue.fail(turn, "EXECUTION_ERROR");
+            } catch (RuntimeException unavailable) {
+                log.error("Could not save terminal state for turn {} ({})", turn.turnId(), unavailable.getClass().getSimpleName());
+            }
+        } finally {
+            active.remove(turn.turnId());
+            model.end(turn.turnId());
+            queue.release(turn, worker);
         }
     }
 

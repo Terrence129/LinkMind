@@ -53,18 +53,13 @@ public class TurnQueue {
         // Serialize only admission. Read committed needs a fresh statement after acquiring the lock.
         if (!mapper.tryLockAdmission()) return Optional.empty();
         Optional<UUID> conversationId = mapper.lockNextQueuedConversation(owners, CAPACITY);
-        if (conversationId.isEmpty()) {
-            return Optional.empty();
-        }
+        if (conversationId.isEmpty()) return Optional.empty();
         UUID id = conversationId.get();
         // Recheck in a new statement after taking the same conversation lock used by submit and cancel.
         Optional<Turn> work = mapper.claimNextTurn(id, worker, leaseSeconds).map(turn -> new Turn(turn.id(), id,
                 turn.owner(), new Choice(turn.provider(), turn.model()),
                 runtime.bounded(turn.entry(), json.readValue(turn.configuration(), Settings.class)), turn.resumedFrom(), turn.webSearch()));
-        work.ifPresent(item -> {
-            mapper.setExecutionSequence(item.turnId(), mapper.nextMessageSequence(id));
-            journal.appendEvent(item.turnId(), "state", new Transition("RUNNING", null));
-        });
+        work.ifPresent(item -> journal.appendEvent(item.turnId(), "state", new Transition("RUNNING", null)));
         return work;
     }
 

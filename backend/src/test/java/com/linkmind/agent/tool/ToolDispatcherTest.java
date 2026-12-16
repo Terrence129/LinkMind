@@ -29,7 +29,7 @@ class ToolDispatcherTest {
     private final AtomicInteger writes = new AtomicInteger();
     private final String name = "record_" + UUID.randomUUID();
     private final Definition definition = new Definition(name, "", json.createObjectNode(), 1);
-    private final ToolDispatcher dispatcher = new ToolDispatcher(new ToolExecution(null, null, null, null, null) {
+    private final ToolDispatcher dispatcher = new ToolDispatcher(new ToolExecution(null, null, null) {
         public ToolProgress reject(AgentTool.Call call, String reason) {
             return new ToolProgress(UUID.randomUUID(), turn.turnId(), 1, call.proposal().name(), "SKIPPED", reason, null);
         }
@@ -38,7 +38,7 @@ class ToolDispatcherTest {
     private Step declare(AgentTool tool) {
         var snapshot = new ToolRegistry(List.of(s -> List.of(tool))).snapshot(scope);
         var audience = new ConversationContext.Snapshot(scope, List.of(), PersonalContext.EMPTY, snapshot);
-        return new Step(1, 1, 1, List.of(), null, Turn.Inputs.EMPTY, snapshot.definitions(), 1, List.of(),
+        return new Step(1, 1, 1, List.of(), null, Turn.Inputs.EMPTY, snapshot.definitions(), List.of(),
                 Map.of(), Map.of(), List.of(), audience);
     }
 
@@ -89,6 +89,20 @@ class ToolDispatcherTest {
         assertFalse(step.definitions().getFirst().parameters().has("additionalProperties"));
         assertEquals("TOOL_NOT_DECLARED", dispatch(step, call("a", name)).results().getFirst().reason());
         assertEquals(0, writes.get());
+    }
+
+    @Test void privateReadsKeepTheOriginalSchemaAndExcludeWrites() {
+        var schema = json.createObjectNode().put("type", "object");
+        var read = new AgentTool(new Definition("private", "lookup", schema, 1), Policy.PRIVATE_READ, this::write);
+        var write = new AgentTool(definition, Policy.WRITE, this::write);
+        var source = new AgentTool(new Definition("source", "", json.createObjectNode(), 1), Policy.SUMMARY, this::write);
+        var registry = new ToolRegistry(List.of(s -> List.of(read, write, source))).snapshot(scope).after(List.of("private"));
+        assertTrue(registry.summaryTools().isEmpty());
+        var sent = registry.definitions();
+        assertEquals(List.of(read.definition()), sent);
+        assertTrue(registry.declared(name, sent).isEmpty());
+        schema.put("additionalProperties", true);
+        assertTrue(registry.declared("private", sent).isEmpty());
     }
 
     @Test void readReservationsFollowProposalOrderAcrossParallelWaves() {

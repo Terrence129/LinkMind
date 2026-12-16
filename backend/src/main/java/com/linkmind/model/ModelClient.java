@@ -71,14 +71,18 @@ public class ModelClient {
     }
 
     public void end(UUID turnId) {
-        executions.remove(turnId);
+        cancel(executions.remove(turnId));
     }
 
     public void cancel(UUID turnId) {
-        Execution execution = executions.get(turnId);
+        cancel(executions.get(turnId));
+    }
+
+    private void cancel(Execution execution) {
         if (execution == null) return;
         synchronized (execution) {
             execution.cancelled = true;
+            execution.notifyAll();
             if (execution.request != null) abort(execution.request, "CANCELLED_BY_USER");
         }
     }
@@ -87,7 +91,9 @@ public class ModelClient {
         Execution execution = executions.get(turnId);
         if (execution == null) return;
         synchronized (execution) {
-            execution.steerThrough = Math.max(execution.steerThrough, through);
+            if (through <= execution.steerThrough) return;
+            execution.steerThrough = through;
+            execution.notifyAll();
             if (execution.request != null && execution.request.cutoff < through) {
                 var listener = execution.request.listener;
                 if (listener != null) listener.wake();
@@ -120,40 +126,71 @@ public class ModelClient {
 
     /** Backoff never holds a database transaction. Stop and steer wake it promptly. */
     public String waitForRetry(UUID turn, long cutoff, long millis) {
-        long until = System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(millis);
-        while (true) {
-            var active = executions.get(turn);
-            if (active == null) return "CANCELLED_BY_USER";
-            synchronized (active) {
-                if (active.cancelled) return "CANCELLED_BY_USER";
-                if (active.steerThrough > cutoff) return "STEERED";
+        var active = executions.get(turn);
+        if (active == null) return "CANCELLED_BY_USER";
+        long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+        synchronized (active) {
+            while (!active.cancelled && active.steerThrough <= cutoff) {
+                long left = until - System.nanoTime();
+                if (left <= 0) return null;
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(active, left);
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
+                    return "CANCELLED_BY_USER";
+                }
             }
-            long left = until-System.nanoTime();
-            if (left<=0) return null;
-            try {
-                TimeUnit.NANOSECONDS.sleep(Math.min(left,TimeUnit.MILLISECONDS.toNanos(100)));
-            } catch (InterruptedException stopped) {
-                Thread.currentThread().interrupt();
-                return "CANCELLED_BY_USER";
+            return active.cancelled ? "CANCELLED_BY_USER" : "STEERED";
+        }
+    }
+
+    /** One request only. Estimation and transport share the same bytes, never a prior authorization. */
+    public final class Prompt {
+        private final Choice choice;
+        private final Settings settings;
+        private final List<Input> inputs;
+        private final List<Definition> tools;
+        private final int output;
+        private final boolean preview;
+        private byte[] body;
+
+        public Prompt(Choice choice, Settings settings, List<Input> inputs, List<Definition> tools, int output, boolean preview) {
+            this.choice = choice;
+            this.settings = settings;
+            this.inputs = inputs;
+            this.tools = tools;
+            this.output = output;
+            this.preview = preview;
+        }
+
+        public int output() { return output; }
+        public List<Definition> tools() { return tools; }
+        public boolean hasNativeItems() { return inputs.stream().anyMatch(i -> !i.nativeItems().isEmpty()); }
+        public Prompt withoutTools() { return new Prompt(choice, settings, inputs, List.of(), output, preview); }
+
+        private byte[] encode(List<Input> messages) {
+            return json.writeValueAsBytes(protocol(settings).request(choice.model(), settings, messages, tools, output, preview));
+        }
+
+        byte[] body() {
+            if (body == null) body = encode(inputs);
+            return body;
+        }
+
+        public int estimate() {
+            int images = inputs.stream().mapToInt(i -> i.images().size()).sum();
+            byte[] text = images == 0 ? body() : encode(inputs.stream().map(i -> i.withImages(List.of())).toList());
+            int tokens = images * 2048, ascii = 0;
+            for (byte value : text) {
+                if (value >= 0) ascii++;
+                else if ((value & 0xc0) != 0x80) tokens += (value & 0xf0) == 0xf0 ? 3 : 2;
             }
+            return tokens + (ascii + 2) / 3;
         }
     }
 
     public int estimate(Choice choice, Settings settings, List<Input> inputs, List<Definition> tools, int outputTokens) {
-        int count=inputs.stream().mapToInt(i->i.images().size()).sum();
-        var text=count==0 ? inputs : inputs.stream().map(i->i.withImages(List.of())).toList();
-        byte[] body = json.writeValueAsBytes(protocol(settings).request(choice.model(), settings, text, tools, outputTokens, true));
-        // Estimate the routed JSON, including tool schemas and native continuation items.
-        int tokens = 0;
-        int ascii = 0;
-        for (byte value : body) {
-            if (value >= 0) {
-                ascii++;
-            } else if ((value & 0xc0) != 0x80) {
-                tokens += (value & 0xf0) == 0xf0 ? 3 : 2;
-            }
-        }
-        return tokens + (ascii + 2) / 3 + count * 2048;
+        return new Prompt(choice, settings, inputs, tools, outputTokens, true).estimate();
     }
 
     private Protocol protocol(Settings settings) {
@@ -171,13 +208,21 @@ public class ModelClient {
                            List<Definition> tools, int outputTokens, long remainingMillis,
                            BooleanSupplier accepted, Predicate<String> delta, Reasoning reasoning, Steering steering,
                            BooleanSupplier inputCurrent) {
+        return generate(turnId, cutoff, new Prompt(choice, settings, inputs, tools, outputTokens, reasoning != null),
+                remainingMillis, accepted, delta, reasoning, steering, inputCurrent);
+    }
+
+    public Result generate(UUID turnId, long cutoff, Prompt prompt, long remainingMillis, BooleanSupplier accepted,
+                           Predicate<String> delta, Reasoning reasoning, Steering steering, BooleanSupplier inputCurrent) {
         Execution execution = executions.get(turnId);
         if (execution == null) return Result.failure("CANCELLED_BY_USER", null);
         if (remainingMillis <= 0) return Result.failure("TURN_TIMEOUT", null);
 
+        var choice = prompt.choice;
+        var settings = prompt.settings;
         String key = catalog.keyFor(choice, settings);
         Protocol protocol = protocol(settings);
-        byte[] body = json.writeValueAsBytes(protocol.request(choice.model(), settings, inputs, tools, outputTokens, reasoning != null));
+        byte[] body = prompt.body();
         var builder = HttpRequest.newBuilder(URI.create(settings.url()))
                 .timeout(Duration.ofMillis(Math.min(remainingMillis, settings.idleSeconds() * 1000L)))
                 .header("Content-Type", "application/json").header("Accept", "text/event-stream")
@@ -282,7 +327,7 @@ public class ModelClient {
             throw interrupted;
         }
         if (request.reason.get() != null) return Result.failure(request.reason.get(), null);
-        var create = (tools.jackson.databind.node.ObjectNode) json.readTree(new String(body, StandardCharsets.UTF_8));
+        var create = (tools.jackson.databind.node.ObjectNode) json.readTree(body);
         create.remove("stream");
         create.put("type", "response.create");
         Stream stream = streams.get();
@@ -493,7 +538,7 @@ public class ModelClient {
         public void appendTo(List<JsonNode> target, ObjectMapper json, boolean responses) {
             target.addAll(nativeItems);
             if (images.isEmpty()) {
-                if (nativeItems.isEmpty()) target.add(json.valueToTree(Map.of("role",role,"content",content)));
+                if (nativeItems.isEmpty()) target.add(json.createObjectNode().put("role", role).put("content", content));
                 return;
             }
             // All tool calls must be paired before adding visual evidence to the next message.

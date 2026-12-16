@@ -1,15 +1,36 @@
 package com.linkmind.agent;
 
+import jakarta.annotation.PreDestroy;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
 final class StreamBuffer {
-    private final ScheduledExecutorService timer;
-    private final int millis;
-    private final int bytes;
+    @Component
+    static final class Settings {
+        private final ScheduledExecutorService timer = Executors.newScheduledThreadPool(2, Thread.ofVirtual().factory());
+        private final int millis;
+        private final int bytes;
+
+        Settings(@Value("${linkmind.events.merge-millis}") int millis,
+                @Value("${linkmind.events.merge-bytes}") int bytes) {
+            if (millis < 0 || millis > 1000 || bytes < 1 || bytes > 65_536)
+                throw new IllegalArgumentException("Invalid LINKMIND_EVENT_MERGE_MILLIS or LINKMIND_EVENT_MERGE_BYTES");
+            this.millis = millis;
+            this.bytes = bytes;
+        }
+
+        @PreDestroy
+        void stop() { timer.shutdownNow(); }
+    }
+
+    private final Settings config;
     private final Predicate<String> persist;
     private final Runnable abort;
     private final StringBuilder pending = new StringBuilder();
@@ -20,10 +41,8 @@ final class StreamBuffer {
     private boolean first = true;
     private boolean stopped;
 
-    StreamBuffer(ScheduledExecutorService timer, int millis, int bytes, Predicate<String> persist, Runnable abort) {
-        this.timer = timer;
-        this.millis = millis;
-        this.bytes = bytes;
+    StreamBuffer(Settings config, Predicate<String> persist, Runnable abort) {
+        this.config = config;
         this.persist = persist;
         this.abort = abort;
     }
@@ -31,19 +50,17 @@ final class StreamBuffer {
     synchronized boolean accept(String text) {
         if (stopped) return false;
         if (text.isEmpty()) return true;
-        int size = text.getBytes(StandardCharsets.UTF_8).length;
-        if (first || millis == 0 || size >= bytes) {
+        if (first || config.millis == 0) {
             first = false;
-            flush();
-            return !stopped && write(text);
-        }
-        if (pending.isEmpty()) {
-            long ticket = ++generation;
-            scheduled = timer.schedule(() -> timedFlush(ticket), millis, TimeUnit.MILLISECONDS);
+            return write(text);
         }
         pending.append(text);
-        pendingBytes += size;
-        if (pendingBytes >= bytes) flush();
+        pendingBytes += text.getBytes(StandardCharsets.UTF_8).length;
+        if (pendingBytes >= config.bytes) flush();
+        else if (scheduled == null) {
+            long ticket = ++generation;
+            scheduled = config.timer.schedule(() -> timedFlush(ticket), config.millis, TimeUnit.MILLISECONDS);
+        }
         return !stopped;
     }
 
@@ -73,6 +90,7 @@ final class StreamBuffer {
     private void flush() {
         generation++;
         if (scheduled != null) scheduled.cancel(false);
+        scheduled = null;
         if (pending.isEmpty()) return;
         String text = pending.toString();
         pending.setLength(0);

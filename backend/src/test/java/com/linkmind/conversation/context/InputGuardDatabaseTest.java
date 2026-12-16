@@ -10,6 +10,7 @@ import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.memory.PersonalContext;
 import com.linkmind.model.ModelClient;
+import com.linkmind.model.ModelFailure;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -23,6 +24,7 @@ import tools.jackson.databind.ObjectMapper;
 import javax.sql.DataSource;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -115,6 +117,12 @@ class InputGuardDatabaseTest {
             assertFalse(mapper.appendMessageText(id, 3, reply.id(), "expired"));
             assertFalse(mapper.appendReasoning(id, 3, 1, "block", "expired"));
             assertEquals("first second", jdbc.queryForObject("SELECT text FROM conversation_message WHERE id=?", String.class, reply.id()));
+            var events = mapper.listEvents(id, 0);
+            assertEquals(List.of("delta", "reasoning", "delta"), events.stream().map(ConversationMapper.EventRow::kind).toList());
+            assertEquals(List.of(1L, 2L, 3L), events.stream().map(ConversationMapper.EventRow::sequence).toList());
+            assertEquals(reply.id().toString(), guard.json().readTree(events.getFirst().payload()).path("messageId").asString());
+            assertEquals(" second", guard.json().readTree(events.getLast().payload()).path("text").asString());
+            assertEquals("preview", guard.json().readTree(events.get(1).payload()).path("text").asString());
             assertEquals("preview", jdbc.queryForObject("SELECT text FROM conversation_reasoning WHERE turn_id=?", String.class, id));
         });
     }
@@ -151,6 +159,43 @@ class InputGuardDatabaseTest {
         });
     }
 
+    @Test void cancellationSettlesOnlyProposalsInOrderAndRecoveryFindsTheOutstandingDispatch() {
+        inConversation((turn, mapper, guard, jdbc) -> {
+            var id = turn.turnId();
+            var chat = turn.conversationId();
+            var reply = mapper.newReply(turn);
+            mapper.insertModelCall(new ConversationMapper.ModelCall(id, "INITIAL", 1, "[]", reply.id(), "[]", "[]",
+                    "[]", null, 100, 1, null, null));
+            var rows = java.util.stream.IntStream.range(0, 100).mapToObj(i -> new ConversationMapper.ToolRow(
+                    chat, UUID.randomUUID(), id, 1, i, "c" + i, "lookup", 1, 1, "hash", "PROPOSED", null, null)).toList();
+            mapper.insertTools(rows);
+            var active = rows.get(5).operationId();
+            mapper.dispatchTool(active);
+            mapper.settleTool(rows.getFirst().operationId(), "SUCCEEDED", null, "{}");
+            var journal = new com.linkmind.conversation.turn.TurnJournal(mapper, guard.json(), null, null, 60);
+            journal.skipUnstarted(id, "CANCELLED_BY_USER");
+            journal.skipUnstarted(id, "SECOND_STOP");
+            var skipped = mapper.listTurnTools(id).stream().filter(r -> r.state().equals("SKIPPED")).toList();
+            var events = mapper.listEvents(id, 0);
+            assertEquals(98, events.size());
+            assertEquals(98, skipped.size());
+            for (int i = 0; i < events.size(); i++) {
+                assertEquals(i + 1, events.get(i).sequence());
+                assertEquals("CANCELLED_BY_USER", skipped.get(i).reason());
+                assertEquals(guard.json().valueToTree(journal.progress(skipped.get(i))), guard.json().readTree(events.get(i).payload()));
+            }
+            assertEquals("SUCCEEDED", mapper.findTool(id, "c0").orElseThrow().state());
+            assertEquals("DISPATCHED", mapper.findTool(id, "c5").orElseThrow().state());
+            assertTrue(mapper.lockOrphan(Set.of("other")).isEmpty());
+            assertEquals(id, mapper.lockOrphan(Set.of(turn.owner())).orElseThrow().id());
+            mapper.settleTool(active, "SUCCEEDED", null, "{}").orElseThrow();
+            assertTrue(mapper.lockOrphan(Set.of(turn.owner())).isEmpty());
+            assertEquals(List.of(active), mapper.selectedTools(chat, Set.of(active)).stream()
+                    .map(ConversationMapper.ToolRow::operationId).toList());
+            assertTrue(mapper.selectedTools(UUID.randomUUID(), Set.of(active)).isEmpty());
+        });
+    }
+
     @Test void dispatchRechecksWorkerAndMainEvenWhenTheMaterialSnapshotIsValid() {
         inConversation((turn, mapper, guard, jdbc) -> {
             UUID main = UUID.randomUUID(), origin = UUID.randomUUID(), accepted = UUID.randomUUID();
@@ -170,7 +215,7 @@ class InputGuardDatabaseTest {
             jdbc.update("UPDATE conversation_turn SET entry='WORKER',state='RUNNING',worker_until=now()+interval '1 hour' WHERE id=?", turn.turnId());
             var scope = new AgentTool.Scope(turn, "WORKER", 1, false, true, false);
             var definition = new ModelClient.Definition("lookup", "", guard.json().createObjectNode(), 1);
-            var step = new Turn.Step(1, 1, 0, List.of(), null, Turn.Inputs.EMPTY, List.of(definition), 1,
+            var step = new Turn.Step(1, 1, 0, List.of(), null, Turn.Inputs.EMPTY, List.of(definition),
                     List.of(), Map.of(), Map.of(), List.of(), new ConversationContext.Snapshot(scope, List.of(), PersonalContext.EMPTY, null));
             var row = new ConversationMapper.ToolRow(turn.conversationId(), UUID.randomUUID(), turn.turnId(), 1, 0, "read", "lookup", 1, 1, "hash", "PROPOSED", null, null);
             assertFalse(guard.callInputsCurrent(turn, step));
@@ -180,6 +225,11 @@ class InputGuardDatabaseTest {
                     """, main, turn.conversationId(), accepted, request.id(), turn.turnId());
             assertTrue(guard.callInputsCurrent(turn, step));
             assertNull(guard.toolDenial(turn, step, row, null, false));
+            assertTrue(guard.modelInputsCurrent(turn, step));
+            jdbc.update("UPDATE conversation_turn SET steer_through=1 WHERE id=?", turn.turnId());
+            assertEquals("STEERED", assertThrows(ModelFailure.class, () -> guard.modelInputsCurrent(turn, step)).getMessage());
+            assertEquals("NEW_INPUT", guard.toolDenial(turn, step, row, null, false));
+            jdbc.update("UPDATE conversation_turn SET steer_through=0 WHERE id=?", turn.turnId());
             jdbc.update("UPDATE delegated_work SET state='PAUSED' WHERE worker_id=?", turn.conversationId());
             assertFalse(guard.callInputsCurrent(turn, step));
             assertEquals("WORK_ACCESS_CHANGED", guard.toolDenial(turn, step, row, null, false, () -> true));

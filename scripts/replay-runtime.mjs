@@ -305,9 +305,11 @@ async function streamCleanup() {
     assert.equal(caughtUp.status(), 204);
     const bad = await page.request.get(`${web}/api/turns/${receipt.turnId}/events?after=${saved.turn.cursor + 1}`);
     assert.equal(bad.status(), 400);
+    const restored = page.waitForResponse(`${web}/api/conversations/${chat}/messages`);
     await page.reload();
-    await page.locator('article.assistant .message-text').waitFor();
-    assert.equal(await page.locator('article.assistant .message-text').textContent(), full);
+    assert.equal((await read(await restored)).messages.find(m => m.id === saved.replies[0].id).text, full);
+    // Wait for Markdown. The plain-text fallback still contains the final paragraph delimiter.
+    assert.equal(await page.locator('article.assistant .message-text p').textContent(), full.slice(0, -1));
     assert.deepEqual(savedCalls(receipt.turnId), ['INITIAL']);
     assert.equal(query(`SELECT count(*) FROM conversation_event WHERE turn_id='${receipt.turnId}'`), '0');
     console.log(`PASS dense stream delta=${delta}/402, exact tail and expired cursor fallback chat=${chat} turn=${receipt.turnId}`);

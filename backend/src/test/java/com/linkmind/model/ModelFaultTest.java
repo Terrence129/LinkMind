@@ -45,6 +45,28 @@ class ModelFaultTest {
         assertNull(ModelFault.delay("invalid",now));
     }
 
+    @Test void promptReusesOnlyItsOwnBytesAndKeepsImagesOutOfTextEstimates() {
+        var client = new ModelClient(json, null, null, false);
+        try {
+            var choice = new ModelCatalog.Choice("OpenAI", "fixture");
+            var settings = new ModelCatalog.Settings("", 10, ModelCatalog.Protocol.OPENAI_RESPONSES, false, 4, 60);
+            var message = new ModelClient.Input("user", "测试");
+            var tool = new ModelClient.Definition("sample", "read", json.createObjectNode(), 1);
+            var prompt = client.new Prompt(choice, settings, java.util.List.of(message), java.util.List.of(tool), 100, true);
+            byte[] body = prompt.body();
+            int estimate = prompt.estimate();
+            assertSame(body, prompt.body());
+            assertTrue(json.readTree(body).has("tools"));
+            assertFalse(json.readTree(prompt.withoutTools().body()).has("tools"));
+            var image = message.withImages(java.util.List.of("data:image/png;base64,test"));
+            var vision = client.new Prompt(choice, settings, java.util.List.of(image), java.util.List.of(tool), 100, true);
+            assertEquals(estimate + 2048, vision.estimate());
+            assertTrue(json.readTree(vision.body()).at("/input/0/content/1/image_url").asString().endsWith("test"));
+        } finally {
+            client.stop();
+        }
+    }
+
     @Test void cancellationAndNewerMessagesStopBackoff() {
         var client = new ModelClient(json,null,null,false);
         var turn = UUID.randomUUID();

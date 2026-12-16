@@ -10,7 +10,6 @@ import com.linkmind.conversation.turn.Turn.ToolProgress;
 import com.linkmind.conversation.turn.Turn.Transition;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelCatalog.Settings;
-import com.linkmind.model.ModelClient.Result;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -52,19 +51,11 @@ public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.link
     }
 
     void markMissingReceipts(UUID turnId) {
-        for (ToolRow row : mapper.listTurnTools(turnId)) {
-            if ("DISPATCHED".equals(row.state())) {
-                settle(row, new Outcome("UNKNOWN", "TOOL_RECEIPT_MISSING", null));
-            }
-        }
+        mapper.settlePending(turnId, "DISPATCHED", "UNKNOWN", "TOOL_RECEIPT_MISSING", replaySeconds);
     }
 
     public void skipUnstarted(UUID turnId, String reason) {
-        for (ToolRow row : mapper.listTurnTools(turnId)) {
-            if ("PROPOSED".equals(row.state())) {
-                settle(row, new Outcome("SKIPPED", reason, null));
-            }
-        }
+        mapper.settlePending(turnId, "PROPOSED", "SKIPPED", reason, replaySeconds);
     }
 
     public ToolProgress settle(ToolRow row, Outcome outcome) {
@@ -85,10 +76,6 @@ public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.link
 
     public static ToolProgress redacted(ToolRow row, String reason) {
         return new ToolProgress(row.operationId(), row.turnId(), row.step(), row.tool(), "SKIPPED", reason, null);
-    }
-
-    String usage(Result result) {
-        return result.usage() == null ? null : json.writeValueAsString(result.usage());
     }
 
     public UUID createTurn(UUID session, String entry, long sequence, Choice choice, Settings settings) {

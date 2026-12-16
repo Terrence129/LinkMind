@@ -99,15 +99,34 @@
         FROM conversation_turn WHERE id = #{turnId} AND state = 'RUNNING' AND worker_until > now()
     </sql>
 
-    <sql id="unsteeredTurn">
-        <include refid="runningTurn"/> AND steer_through &lt;= #{cutoff}
+    <!-- A rejected chunk must not consume a cursor. The conversation lock is held before this statement. -->
+    <sql id="streamEvent">
+        numbered AS (
+            UPDATE conversation_turn SET event_sequence = event_sequence + 1, events_replay_until = NULL
+            WHERE id IN (SELECT turn_id FROM written) RETURNING id, event_sequence
+        )
+        INSERT INTO conversation_event (turn_id, sequence, kind, payload)
+        SELECT id, event_sequence, kind, payload FROM numbered JOIN written ON turn_id=id
     </sql>
 
     <insert id="appendReasoning">
-        INSERT INTO conversation_reasoning (turn_id, call_sequence, block, text)
-        SELECT id, #{call}, #{block}, #{text} <include refid="unsteeredTurn"/>
-        ON CONFLICT (turn_id, call_sequence, block) DO UPDATE
-        SET text = conversation_reasoning.text || excluded.text, outcome = NULL
+        WITH written AS (
+            INSERT INTO conversation_reasoning (turn_id, call_sequence, block, text)
+            SELECT id, #{call}, #{block}, #{text} <include refid="runningTurn"/> AND steer_through &lt;= #{cutoff}
+            ON CONFLICT (turn_id, call_sequence, block) DO UPDATE
+            SET text = conversation_reasoning.text || excluded.text, outcome = NULL
+            RETURNING turn_id, 'reasoning' AS kind, jsonb_build_object('turnId', turn_id, 'call', call_sequence,
+                      'block', block, 'text', #{text}::text, 'outcome', NULL) AS payload
+        ), <include refid="streamEvent"/>
+    </insert>
+
+    <insert id="appendMessageText">
+        WITH written AS (
+            UPDATE conversation_message SET text = text || #{text}
+            WHERE id = #{id} AND turn_id IN (SELECT id <include refid="runningTurn"/> AND steer_through &lt;= #{cutoff})
+            RETURNING turn_id, 'delta' AS kind, jsonb_build_object('messageId', id, 'sequence', sequence,
+                      'text', #{text}::text) AS payload
+        ), <include refid="streamEvent"/>
     </insert>
 
     <update id="settleReasoning">
@@ -198,16 +217,22 @@
     </select>
 
     <select id="claimNextTurn" affectData="true" flushCache="true">
-        UPDATE conversation_turn SET state = 'RUNNING', worker_id = #{worker},
-            worker_until = now() + make_interval(secs => #{seconds})
-        WHERE id = (SELECT t.id FROM conversation_turn t
+        WITH candidate AS (
+            SELECT t.id FROM conversation_turn t
             WHERE t.conversation_id = #{conversationId} AND t.state = 'QUEUED'
               AND (t.entry &lt;&gt; 'WORKER' OR EXISTS (SELECT 1 FROM delegated_work w
                     WHERE w.worker_id = t.conversation_id AND w.state = 'ACTIVE'))
               AND NOT EXISTS (SELECT 1 FROM conversation_turn r
                               WHERE r.conversation_id = #{conversationId}
                                 AND (r.state = 'RUNNING' OR r.worker_until > now()))
-            ORDER BY coalesce(t.queue_position, t.first_sequence) LIMIT 1)
+            ORDER BY coalesce(t.queue_position, t.first_sequence) LIMIT 1
+        ), position AS (
+            UPDATE conversation SET last_sequence = last_sequence + 1, updated_at = now()
+            WHERE id = #{conversationId} AND EXISTS (SELECT FROM candidate) RETURNING last_sequence
+        )
+        UPDATE conversation_turn SET state = 'RUNNING', worker_id = #{worker},
+            worker_until = now() + make_interval(secs => #{seconds}), execution_sequence = (SELECT last_sequence FROM position)
+        WHERE id = (SELECT id FROM candidate)
         RETURNING id, provider, model, configuration,
             (SELECT c.owner_id FROM conversation c WHERE c.id = conversation_turn.conversation_id) AS owner_id,
             resumed_from, web_search, entry
@@ -217,10 +242,6 @@
         SELECT CASE WHEN deferred THEN coalesce(execution_sequence, 0) ELSE 0 END
         FROM conversation_turn WHERE id = #{turnId}
     </select>
-
-    <update id="setExecutionSequence">
-        UPDATE conversation_turn SET execution_sequence = #{sequence} WHERE id = #{turnId}
-    </update>
 
     <select id="listQueue">
         SELECT t.conversation_id, m.id AS message_id, t.id AS turn_id, coalesce(t.queue_position, t.first_sequence) AS position,
@@ -598,26 +619,22 @@
         RETURNING sequence
     </select>
 
-    <update id="markCallAccepted">
-        UPDATE conversation_model_call SET accepted_at = now() WHERE turn_id = #{turnId} AND sequence = #{step}
-    </update>
-
-    <select id="markUserMessagesConsumed" affectData="true" flushCache="true">
-        UPDATE conversation_message SET model_step = #{step}
-        WHERE turn_id = #{turnId} AND role = 'user' AND model_step IS NULL
-          AND jsonb_exists(CAST(#{ids} AS jsonb), id::text)
+    <!-- Summary calls (decision zero) acknowledge the request without consuming user messages. -->
+    <select id="acceptInput" affectData="true" flushCache="true">
+        WITH accepted AS (
+            UPDATE conversation_model_call SET accepted_at = now()
+            WHERE turn_id = #{turnId} AND sequence = #{call} RETURNING message_ids
+        )
+        UPDATE conversation_message SET model_step = #{decision}
+        WHERE #{decision} > 0 AND turn_id = #{turnId} AND role = 'user' AND model_step IS NULL
+          AND jsonb_exists((SELECT message_ids FROM accepted), id::text)
         RETURNING id
     </select>
 
-    <update id="appendMessageText">
-        UPDATE conversation_message SET text = text || #{text}
-        WHERE id = #{id} AND turn_id IN (SELECT id <include refid="unsteeredTurn"/>)
-    </update>
-
     <update id="finishCall">
-        UPDATE conversation_model_call
-        SET reason = #{reason}, usage = CAST(#{usage,jdbcType=VARCHAR} AS jsonb), finished_at = now()
+        UPDATE conversation_model_call SET reason = #{reason}, finished_at = now()
         WHERE turn_id = #{turnId} AND sequence = #{step}
+        <if test="onlyOpen">AND finished_at IS NULL</if>
     </update>
 
     <select id="hasFollowUp">
@@ -636,8 +653,15 @@
         )
     </select>
 
-    <select id="hasQueuedTurn">
-        SELECT EXISTS (SELECT 1 FROM conversation_turn WHERE conversation_id = #{conversationId} AND state = 'QUEUED' AND NOT deferred)
+    <!-- Read a fresh scope at each boundary, never across a network call or lock acquisition. -->
+    <select id="turnAccess">
+        SELECT c.entry, c.last_sequence, c.fixture_tools_version, c.fixture_tools_allowed,
+               EXISTS (SELECT FROM channel_owner_entry WHERE turn_id=t.id) AS owner_ingress,
+               EXISTS (SELECT FROM conversation_turn WHERE conversation_id=c.id AND state='QUEUED' AND NOT deferred) AS queued,
+               EXISTS (SELECT FROM conversation_available WHERE id=c.id) AS available,
+               CASE WHEN t.state='RUNNING' AND t.worker_until > now() THEN t.steer_through END AS cursor
+        FROM conversation_turn t JOIN conversation c ON c.id=t.conversation_id
+        WHERE t.id=#{turnId} AND c.id=#{conversationId} AND c.owner_id=#{owner}
     </select>
 
     <select id="toolAccess">
@@ -660,6 +684,12 @@
 
     <select id="listTools">
         <include refid="toolRows"/> WHERE t.conversation_id IN <include refid="conversationIds"/>
+        ORDER BY t.first_sequence, tc.step, tc.batch_index
+    </select>
+
+    <select id="selectedTools">
+        <include refid="toolRows"/> WHERE t.conversation_id=#{conversationId} AND tc.operation_id IN
+        <foreach collection="operations" item="op" open="(" separator="," close=")">#{op}</foreach>
         ORDER BY t.first_sequence, tc.step, tc.batch_index
     </select>
 
@@ -733,6 +763,25 @@
         RETURNING <include refid="toolColumns"/>
     </select>
 
+    <!-- Only the rows actually transitioned own events. Leave dispatched operations alone on cancel. -->
+    <insert id="settlePending">
+        WITH settled AS (
+            UPDATE conversation_tool_call SET state=#{state}, reason=#{reason}, settled_at=now(), receipt=NULL
+            WHERE turn_id=#{turnId} AND state=#{from}
+            RETURNING operation_id, turn_id, step, batch_index, tool, state, reason
+        ), numbered AS (
+            UPDATE conversation_turn SET event_sequence = event_sequence + (SELECT count(*) FROM settled),
+                <include refid="eventRetention"/>
+            WHERE id=#{turnId} AND EXISTS (SELECT FROM settled)
+            RETURNING event_sequence - (SELECT count(*) FROM settled) AS start
+        )
+        INSERT INTO conversation_event (turn_id, sequence, kind, payload)
+        SELECT turn_id, start + row_number() OVER (ORDER BY step, batch_index), 'tool',
+            jsonb_build_object('operationId', operation_id, 'turnId', turn_id, 'step', step, 'tool', tool,
+                               'state', state, 'reason', reason, 'receipt', NULL)
+        FROM settled CROSS JOIN numbered
+    </insert>
+
     <insert id="insertTurn">
         INSERT INTO conversation_turn (id, conversation_id, entry, first_sequence, provider, model, configuration, web_search, state)
         VALUES (#{id}, #{conversationId}, #{entry}, #{sequence}, #{provider}, #{model},
@@ -743,9 +792,20 @@
         SELECT id FROM conversation WHERE id = #{id} FOR UPDATE
     </select>
 
-    <select id="nextMessageSequence" affectData="true" flushCache="true">
+    <sql id="allocateSequence">
         UPDATE conversation SET last_sequence = last_sequence + 1, updated_at = now()
         WHERE id = #{conversationId} RETURNING last_sequence
+    </sql>
+
+    <select id="nextMessageSequence" affectData="true" flushCache="true">
+        <include refid="allocateSequence"/>
+    </select>
+
+    <select id="newReply" affectData="true" flushCache="true">
+        WITH position AS (<include refid="allocateSequence"/>)
+        INSERT INTO conversation_message (id, conversation_id, turn_id, sequence, role, text)
+        SELECT gen_random_uuid(), #{conversationId}, #{turnId}, last_sequence, 'assistant', '' FROM position
+        RETURNING id, turn_id, sequence, role, text, model_step, client_message_id
     </select>
 
     <select id="insertMessage" affectData="true" flushCache="true">
@@ -763,16 +823,20 @@
             events_replay_until = now() + make_interval(secs => #{seconds}) WHERE id = #{turnId}
     </update>
 
+    <sql id="eventRetention">
+        events_replay_until = CASE WHEN state NOT IN ('QUEUED', 'RUNNING')
+            THEN greatest(events_replay_until, now() + make_interval(secs => #{seconds})) END
+    </sql>
+
     <insert id="insertEvent">
         WITH numbered AS (
-            UPDATE conversation_turn SET event_sequence = event_sequence + 1,
-                events_replay_until = CASE WHEN state NOT IN ('QUEUED', 'RUNNING')
-                    THEN greatest(events_replay_until, now() + make_interval(secs => #{seconds})) END
+            UPDATE conversation_turn SET event_sequence = event_sequence + 1, <include refid="eventRetention"/>
             WHERE id = #{turnId} RETURNING event_sequence
         )
         INSERT INTO conversation_event (turn_id, sequence, kind, payload)
         VALUES (#{turnId}, (SELECT event_sequence FROM numbered), #{kind}, CAST(#{payload} AS jsonb))
     </insert>
+
     <select id="renewWorker" affectData="true" flushCache="true">
         <!-- Wait for this turn before taking the shared admission lock. A renewal
              in progress must commit before a claimant can count this slot as free. -->
@@ -796,15 +860,16 @@
     </update>
 
     <select id="lockOrphan">
-        SELECT t.id, t.conversation_id, t.state
-        FROM conversation_turn t JOIN conversation c ON c.id = t.conversation_id
+        <!-- Start with live leases and outstanding dispatches, not every historical turn. -->
+        WITH candidates AS MATERIALIZED (
+            SELECT id FROM conversation_turn WHERE state='RUNNING' OR worker_id IS NOT NULL
+            UNION SELECT turn_id FROM conversation_tool_call WHERE state='DISPATCHED'
+        )
+        SELECT t.id, t.conversation_id, t.state FROM candidates
+        JOIN conversation_turn t USING (id) JOIN conversation c ON c.id=t.conversation_id
         WHERE c.owner_id IN
         <foreach collection="owners" item="owner" open="(" separator="," close=")">#{owner}</foreach>
           AND (t.worker_until IS NULL OR t.worker_until &lt;= now())
-          AND (t.state = 'RUNNING' OR t.worker_id IS NOT NULL OR EXISTS (
-              SELECT 1 FROM conversation_tool_call op
-              WHERE op.turn_id = t.id AND op.state = 'DISPATCHED'
-          ))
         ORDER BY t.worker_until NULLS FIRST, t.id LIMIT 1 FOR UPDATE OF c, t SKIP LOCKED
     </select>
 
@@ -920,12 +985,6 @@
             usage = coalesce(CAST(#{usage,jdbcType=VARCHAR} AS jsonb), usage),
             failure_detail = coalesce(CAST(#{failure,jdbcType=VARCHAR} AS jsonb), failure_detail)
         WHERE turn_id = #{turnId} AND sequence = #{step}
-    </update>
-
-    <update id="finishOpenCall">
-        UPDATE conversation_model_call
-        SET reason = #{reason}, usage = CAST(#{usage,jdbcType=VARCHAR} AS jsonb), finished_at = now()
-        WHERE turn_id = #{turnId} AND sequence = #{step} AND finished_at IS NULL
     </update>
 
     <select id="listSummaries">

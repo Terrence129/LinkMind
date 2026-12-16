@@ -15,10 +15,9 @@ import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.memory.draft.AudienceDraft;
-import com.linkmind.model.ModelClient.Definition;
 import com.linkmind.model.ModelClient.Input;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.Collections;
 import java.util.HashMap;
@@ -30,79 +29,53 @@ import java.util.Set;
 import java.util.UUID;
 
 @Service
-public class StepContext {
-    private final ConversationMapper mapper;
-    private final WorkAccess works;
-    private final SessionAccess chats;
-    private final ConversationContext conversationContext;
-    private final MemoryTools memoryTools;
-    private final AudienceDraft drafts;
-    private final ChannelMapper channel;
-    private final TurnJournal journal;
-    private final InputGuard guard;
-    private final ToolRegistry registry;
-    private final List<AgentTool.History> reusable;
-
-    StepContext(ConversationMapper mapper, WorkAccess works, SessionAccess chats,
-                ConversationContext conversationContext, MemoryTools memoryTools, AudienceDraft drafts,
-                ChannelMapper channel, TurnJournal journal, InputGuard guard, ToolRegistry registry, List<AgentTool.History> reusable) {
-        this.mapper = mapper;
-        this.works = works;
-        this.chats = chats;
-        this.conversationContext = conversationContext;
-        this.memoryTools = memoryTools;
-        this.drafts = drafts;
-        this.channel = channel;
-        this.journal = journal;
-        this.guard = guard;
-        this.registry = registry;
-        this.reusable = reusable;
+public record StepContext(ConversationMapper mapper, WorkAccess works, SessionAccess chats,
+                          ConversationContext conversationContext, MemoryTools memoryTools, AudienceDraft drafts,
+                          ChannelMapper channel, TurnJournal journal, InputGuard guard, ToolRegistry registry,
+                          List<AgentTool.History> reusable, TransactionTemplate tx) {
+    public Optional<Step> prepare(Turn work, Map<UUID, Exchange> exchanges) {
+        return tx.execute(status -> prepareLocked(work, exchanges));
     }
 
-    @Transactional
-    public Optional<Step> prepare(Turn work, Map<UUID, Exchange> exchanges) {
+    private Optional<Step> prepareLocked(Turn work, Map<UUID, Exchange> exchanges) {
         journal.lock(work.conversationId());
-        if (!mapper.isRunning(work.turnId())) {
-            return Optional.empty();
-        }
-        if (!chats.available(work.conversationId())) {
+        var access = mapper.turnAccess(work);
+        if (access == null || access.cursor() == null) return Optional.empty();
+        if (!access.available()) {
             journal.endTurn(work.turnId(), "CANCELLED", "MATERIAL_UNAVAILABLE");
             return Optional.empty();
         }
-        long cutoff = mapper.lastMessageSequence(work.conversationId());
-        var access = mapper.toolAccess(work.conversationId());
-        String entry = works.entry(work.conversationId());
+        long cutoff = access.cutoff();
+        var scope = access.scope(work);
+        String entry = scope.entry();
         var worker = works.worker(work.conversationId());
         if ("WORKER".equals(entry) != worker.isPresent()
                 || worker.filter(item -> !item.state().equals("ACTIVE") || !guard.validGrant(item) || !channel.readingCurrent(item.workerId())).isPresent()) {
             journal.endTurn(work.turnId(), "CANCELLED", "WORK_ACCESS_CHANGED");
             return Optional.empty();
         }
-        boolean ownerChannel = channel.ownerIngress(work.turnId());
         boolean external = "EXTERNAL".equals(entry);
-        if ((ownerChannel && !channel.ownerTurnAllowed(work.turnId()))
+        if ((scope.ownerIngress() && !channel.ownerTurnAllowed(work.turnId()))
                 || (external && !guard.externalInputCurrent(work))) {
             journal.endTurn(work.turnId(), "CANCELLED", "EXTERNAL_ACCESS_CHANGED");
             return Optional.empty();
         }
-        var scope = new AgentTool.Scope(work, entry, access.version(), ownerChannel, access.allowed(),
-                mapper.hasQueuedTurn(work.conversationId()));
         var available = registry.snapshot(scope);
-        List<Definition> definitions = available.definitions();
         var required = Set.copyOf(mapper.listRequiredToolResults(work.turnId()));
         boolean includeHistory = access.allowed() && !reusable.isEmpty();
-        boolean needHistory = includeHistory || !required.isEmpty();
-        var history = needHistory ? mapper.listTools(List.of(work.conversationId())) : List.<ToolRow>of();
+        var history = includeHistory ? mapper.listTools(List.of(work.conversationId()))
+                : required.isEmpty() ? List.<ToolRow>of() : mapper.selectedTools(work.conversationId(), required);
         var priorCalls = exchanges.isEmpty() ? List.<ToolRow>of()
-                : needHistory ? history.stream().filter(row -> row.turnId().equals(work.turnId())).toList()
+                : includeHistory ? history.stream().filter(row -> row.turnId().equals(work.turnId())).toList()
                 : mapper.listTurnTools(work.turnId());
-        // A private receipt may be followed by more private reads or a reply to this audience only.
-        var privateReads = available.tools().values().stream()
-                .filter(t -> t.policy() == AgentTool.Policy.PRIVATE_READ).map(AgentTool::definition).toList();
-        if (!privateReads.isEmpty() && priorCalls.stream().anyMatch(row -> "SUCCEEDED".equals(row.state())
-                && privateReads.stream().anyMatch(def -> def.name().equals(row.tool())))) {
-            definitions = privateReads;
+        // The channel grant can disappear without changing the private tool version.
+        if (external && priorCalls.stream().anyMatch(row -> "SUCCEEDED".equals(row.state())
+                && !available.tools().containsKey(row.tool()))) {
+            journal.endTurn(work.turnId(), "CANCELLED", "EXTERNAL_ACCESS_CHANGED");
+            return Optional.empty();
         }
+        var tools = available.after(priorCalls.stream().filter(row -> "SUCCEEDED".equals(row.state()))
+                .map(ToolRow::tool).toList());
         List<Message> context = mapper.listModelContext(work.conversationId(), work.turnId(), cutoff);
         var facts = new java.util.ArrayList<ToolProgress>();
         if (includeHistory) {
@@ -127,12 +100,10 @@ public class StepContext {
         var usedOperations = new LinkedHashSet<UUID>();
         facts.forEach(fact -> usedOperations.add(fact.operationId()));
         // Only an explicit selection can bring a private receipt into a later turn.
-        if (!required.isEmpty()) {
-            for (var row : history) {
-                if (required.contains(row.operationId()) && isMemoryOperation(row.tool()) && "SUCCEEDED".equals(row.state())
-                        && !stale.contains(row.operationId()) && usedOperations.add(row.operationId()))
-                    facts.add(journal.progress(row));
-            }
+        for (var row : history) {
+            if (required.contains(row.operationId()) && isMemoryOperation(row.tool()) && "SUCCEEDED".equals(row.state())
+                    && !stale.contains(row.operationId()) && usedOperations.add(row.operationId()))
+                facts.add(journal.progress(row));
         }
         int remaining = 24_000;
         for (var row : recovered) {
@@ -143,12 +114,6 @@ public class StepContext {
             } else {
                 facts.add(new ToolProgress(row.operationId(), row.turnId(), row.step(), row.tool(), row.state(), row.reason(), null));
             }
-        }
-        // The channel grant can disappear without changing the private tool version.
-        if (external && priorCalls.stream().anyMatch(row -> "SUCCEEDED".equals(row.state())
-                && !available.tools().containsKey(row.tool()))) {
-            journal.endTurn(work.turnId(), "CANCELLED", "EXTERNAL_ACCESS_CHANGED");
-            return Optional.empty();
         }
         var nativeReplies = new HashMap<UUID, Input>();
         var pending = new HashMap<>(exchanges);
@@ -174,12 +139,9 @@ public class StepContext {
             return Optional.empty();
         }
 
-        long replySequence = mapper.nextMessageSequence(work.conversationId());
-        Message assistant = mapper.insertMessage(UUID.randomUUID(), work.conversationId(), work.turnId(),
-                replySequence, "assistant", null, "");
-        return Optional.of(new Step(0, 0, cutoff, context, assistant, Turn.Inputs.EMPTY, definitions, access.version(), List.copyOf(facts),
+        return Optional.of(new Step(0, 0, cutoff, context, mapper.newReply(work), Turn.Inputs.EMPTY, tools.definitions(), List.copyOf(facts),
                 Map.copyOf(nativeReplies), Map.copyOf(mapper.listInterruptedTurns(work.conversationId())), List.copyOf(usedOperations),
-                conversationContext.capture(scope, worker, available)));
+                conversationContext.capture(scope, worker, tools)));
     }
 
     public List<UUID> recoveryCandidates(Turn work,Step step) {

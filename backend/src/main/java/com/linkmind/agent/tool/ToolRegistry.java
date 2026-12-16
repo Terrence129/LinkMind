@@ -30,15 +30,26 @@ public record ToolRegistry(List<AgentTool.Provider> providers) {
     }
 
     public record Snapshot(Map<String, AgentTool> tools) {
+        // Filter the binding itself so compaction cannot reintroduce other tools.
+        public Snapshot after(List<String> succeeded) {
+            if (succeeded.stream().map(tools::get).noneMatch(t -> t != null && t.policy() == Policy.PRIVATE_READ))
+                return this;
+            var reads = new LinkedHashMap<>(tools);
+            reads.values().removeIf(t -> t.policy() != Policy.PRIVATE_READ);
+            return new Snapshot(java.util.Collections.unmodifiableMap(reads));
+        }
+
         public List<Definition> definitions() {
-            return definitions(false);
+            return definitions(t -> t.policy() != Policy.SUMMARY);
         }
+
         public List<Definition> summaryTools() {
-            return definitions(true);
+            return definitions(t -> t.policy() == Policy.SUMMARY);
         }
-        private List<Definition> definitions(boolean summary) {
+
+        private List<Definition> definitions(java.util.function.Predicate<AgentTool> include) {
             // A provider may own a mutable JSON schema. Freeze the copy actually sent.
-            return tools.values().stream().filter(t -> (t.policy() == Policy.SUMMARY) == summary)
+            return tools.values().stream().filter(include)
                     .map(AgentTool::definition)
                     .map(d -> new Definition(d.name(), d.description(), d.parameters().deepCopy(), d.version(), d.strict())).toList();
         }

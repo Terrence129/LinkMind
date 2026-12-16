@@ -1,5 +1,6 @@
 package com.linkmind.conversation;
 
+import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.conversation.session.Session.Message;
 import com.linkmind.conversation.session.Session;
 import com.linkmind.conversation.turn.Turn.Snapshot;
@@ -78,7 +79,6 @@ public interface ConversationMapper {
     void writeSettings(String owner, String provider, String model, String settings);
     void deleteSettings(String owner, String provider, String model);
     void recordAccounting(UUID turnId, int step, java.math.BigDecimal cost, String usage, String failure);
-    void finishOpenCall(UUID turnId, int step, String reason, String usage);
 
     List<String> searchActivity(String owner, UUID conversationId, UUID turnId, long cutoff, long version,
                                 String query, int offset, int limit);
@@ -97,8 +97,6 @@ public interface ConversationMapper {
                       String sourceFingerprint, long firstSequence, long lastSequence, long accessVersion, String text) {}
 
     long deferredExecutionSequence(@Param("turnId") UUID turnId);
-
-    void setExecutionSequence(UUID turnId, long sequence);
 
     List<QueueItem> listQueue(@Param("conversations") List<UUID> conversations);
 
@@ -129,28 +127,39 @@ public interface ConversationMapper {
                      UUID summary, Integer tokens, int decision, Integer prior, Integer delay) {}
     int insertModelCall(ModelCall call);
 
-    void markCallAccepted(UUID turnId, int step);
-
-    List<UUID> markUserMessagesConsumed(UUID turnId, int step, String ids);
+    List<UUID> acceptInput(UUID turnId, int call, int decision);
 
     @org.apache.ibatis.annotations.Select("SELECT EXISTS(SELECT FROM conversation_message WHERE id=#{id} AND text='')")
     boolean replyEmpty(UUID id);
 
     boolean appendMessageText(UUID turnId, long cutoff, UUID id, String text);
 
-    void finishCall(UUID turnId, int step, String reason, String usage);
+    void finishCall(UUID turnId, int step, String reason, boolean onlyOpen);
+
+    default void finishCall(UUID turnId, int step, String reason) {
+        finishCall(turnId, step, reason, false);
+    }
 
     boolean hasFollowUp(UUID turnId, long cutoff);
 
     boolean hasUnseenInput(UUID conversationId, UUID turnId, int step);
 
-    boolean hasQueuedTurn(@Param("conversationId") UUID conversationId);
+    record TurnAccess(String entry, long cutoff, long version, boolean allowed, boolean ownerIngress,
+                      boolean queued, boolean available, Long cursor) {
+        public AgentTool.Scope scope(Turn turn) {
+            return new AgentTool.Scope(turn, entry, version, ownerIngress, allowed, queued);
+        }
+    }
+
+    TurnAccess turnAccess(Turn turn);
 
     ToolAccess toolAccess(@Param("conversationId") UUID conversationId);
 
     Optional<ToolRow> findTool(UUID turnId, String callId);
 
     List<ToolRow> listTools(@Param("conversations") List<UUID> conversations);
+
+    List<ToolRow> selectedTools(UUID conversationId, Set<UUID> operations);
 
     List<ToolRow> listTurnTools(@Param("turnId") UUID turnId);
 
@@ -174,12 +183,16 @@ public interface ConversationMapper {
 
     Optional<ToolRow> settleTool(UUID operationId, String state, String reason, String receipt);
 
+    int settlePending(UUID turnId, String from, String state, String reason, int seconds);
+
     void insertTurn(UUID id, UUID conversationId, String entry, long sequence, String provider, String model,
                     String configuration, WebSearch webSearch);
 
     Optional<UUID> lockConversation(@Param("id") UUID id);
 
     long nextMessageSequence(@Param("conversationId") UUID conversationId);
+
+    Message newReply(Turn turn);
 
     Message insertMessage(UUID id, UUID conversationId, UUID turnId, long sequence, String role, UUID clientId,
                           String text);

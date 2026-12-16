@@ -11,55 +11,19 @@ import com.linkmind.conversation.turn.ModelRequests;
 import com.linkmind.conversation.turn.Turn.Exchange;
 import com.linkmind.conversation.turn.Turn.Step;
 import com.linkmind.conversation.turn.Turn;
-import com.linkmind.conversation.turn.TurnJournal;
-import com.linkmind.model.ModelClient.Input;
 import com.linkmind.model.ModelClient.Result;
 import com.linkmind.model.ModelClient;
 import com.linkmind.model.ModelFailure;
-import jakarta.annotation.PreDestroy;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 
 @Component
-final class ModelStep {
-    private final ScheduledExecutorService streamTimers = Executors.newScheduledThreadPool(2, Thread.ofVirtual().factory());
-    private final ContextWindow context;
-    private final int mergeMillis;
-    private final int mergeBytes;
-    private final TurnJournal journal;
-    private final InputGuard guard;
-    private final StepContext contexts;
-    private final ModelRequests requestsLog;
-    private final ModelClient model;
-    private final RequestContext requests;
-
-    ModelStep(TurnJournal journal, InputGuard guard, StepContext contexts, ModelRequests requestsLog, ModelClient model,
-              RequestContext requests, ContextWindow context,
-              @Value("${linkmind.events.merge-millis}") int mergeMillis,
-              @Value("${linkmind.events.merge-bytes}") int mergeBytes) {
-        if (mergeMillis < 0 || mergeMillis > 1000 || mergeBytes < 1 || mergeBytes > 65_536) {
-            throw new IllegalArgumentException("Invalid LINKMIND_EVENT_MERGE_MILLIS or LINKMIND_EVENT_MERGE_BYTES");
-        }
-        this.context = context;
-        this.mergeMillis = mergeMillis;
-        this.mergeBytes = mergeBytes;
-        this.journal = journal;
-        this.guard = guard;
-        this.contexts = contexts;
-        this.requestsLog = requestsLog;
-        this.model = model;
-        this.requests = requests;
-    }
-
+record ModelStep(InputGuard guard, StepContext contexts, ModelRequests requestsLog,
+                 ModelClient model, RequestContext requests, ContextWindow context, StreamBuffer.Settings buffers) {
     Attempt decide(Turn turn, Map<UUID, Exchange> exchanges,
                    String purpose, int decision, ExecutionBudget budget) {
         for (int refresh = 0; ; refresh++) {
@@ -85,7 +49,7 @@ final class ModelStep {
             budget.require();
             boolean overflow = retry > 0;
             Plan plan = context.plan(turn, planningStep, base, entries, overflow,
-                    (inputs, ids, output) -> summarize(turn, step, inputs, ids, output, budget));
+                    summary -> summarize(turn, step, summary, budget));
             Attempt attempt = perform(turn,step,plan,overflow ? "RETRY" : purpose,decision,budget,null);
             var call = attempt.call();
             var result = attempt.result();
@@ -111,12 +75,8 @@ final class ModelStep {
         }
     }
 
-    private SummaryResult summarize(Turn turn, Step step, List<Input> inputs, List<UUID> ids, int output,
-                                    ExecutionBudget budget) {
-        budget.require();
-        int tokens = model.estimate(turn.choice(), turn.settings(), inputs, List.of(), output);
+    private SummaryResult summarize(Turn turn, Step step, Plan plan, ExecutionBudget budget) {
         var text = new StringBuilder();
-        var plan = new Plan(inputs,List.of(),ids,List.of(),null,output,tokens);
         var attempt = perform(turn,step,plan,"SUMMARY",0,budget,text);
         requestsLog.closeRequest(turn,attempt.call(),attempt.result());
         return new SummaryResult(attempt.call().number(), attempt.result().reason().equals("STOP") ? text.toString() : "");
@@ -130,40 +90,34 @@ final class ModelStep {
         Integer previous = null, delay = null;
         for (int repeated=0; ; repeated++) {
             budget.require();
-            boolean reportOnly = previous!=null && budget.effects;
-            var definitions = reportOnly ? List.<ModelClient.Definition>of() : plan.definitions();
-            String stage = summarizing || previous==null ? purpose : "RETRY";
-            var admitted = requestsLog.startRequest(turn,step,stage,plan.visibleIds(),plan.sourceIds(),
-                    plan.summaryId(),plan.tokens(),definitions,decision,previous,delay);
-            if (admitted.isEmpty()) throw new ModelFailure(previous == null ? "CONTEXT_CHANGED" : "MATERIAL_UNAVAILABLE");
-            Step call = admitted.get();
+            if (previous != null && budget.effects) plan = plan.withoutTools();
+            String stage = summarizing || previous == null ? purpose : "RETRY";
+            String changed = previous == null ? "CONTEXT_CHANGED" : "MATERIAL_UNAVAILABLE";
+            Step call = requestsLog.startRequest(turn, step, stage, plan, decision, previous, delay)
+                    .orElseThrow(() -> new ModelFailure(changed));
             Result result;
             boolean emitted = false;
             if (summarizing) {
                 summary.setLength(0);
-                result = generate(turn, call, plan.inputs(), definitions, plan.output(), budget,
-                        () -> requestsLog.acceptSummary(turn, admitted.get()), chunk -> {
-                            summary.append(chunk);
-                            return summary.length() <= 100_000;
-                        }, null, null);
+                result = generate(turn, call, plan.prompt(), budget,
+                        chunk -> summary.append(chunk).length() <= 100_000, null);
             } else {
                 // Provider previews can echo inputs. Keep private material and tool receipts out of previews.
                 boolean preview = !call.hasPrivateContext() && plan.summaryId() == null && call.facts().isEmpty()
-                        && turn.resumedFrom() == null && plan.inputs().stream().allMatch(i -> i.nativeItems().isEmpty());
+                        && turn.resumedFrom() == null && !plan.prompt().hasNativeItems();
                 var output = new CallOutput(turn, call, preview, budget);
                 try {
-                    result = generate(turn, call, plan.inputs(), definitions, plan.output(), budget,
-                            () -> requestsLog.accepted(turn, admitted.get()), output::reply, output::thought, output);
+                    result = generate(turn, call, plan.prompt(), budget, output::reply, output);
                 } finally {
                     emitted = output.flush();
                 }
                 call = output.call;
-                output.reasoning.settle(result.reason());
+                output.settle(result.reason());
             }
             requestsLog.account(turn,call,result,budget.account(result));
             if ("CONTEXT_CHANGED".equals(result.reason())) {
                 requestsLog.closeRequest(turn,call,result);
-                throw new ModelFailure(previous==null ? "CONTEXT_CHANGED" : "MATERIAL_UNAVAILABLE");
+                throw new ModelFailure(changed);
             }
             long wait = emitted || call.decision()!=decision || budget.uncertain || budget.stopped()!=null
                     ? 0 : budget.recovery.reserve(result,repeated,budget.remaining());
@@ -177,16 +131,12 @@ final class ModelStep {
         }
     }
 
-    private Result generate(Turn turn, Step call, List<Input> inputs, List<ModelClient.Definition> definitions, int output,
-                            ExecutionBudget budget, java.util.function.BooleanSupplier accepted,
-                            java.util.function.Predicate<String> delta, ModelClient.Reasoning reasoning,
-                            ModelClient.Steering steering) {
+    private Result generate(Turn turn, Step call, ModelClient.Prompt prompt,
+                            ExecutionBudget budget, java.util.function.Predicate<String> delta, CallOutput output) {
         try {
-            var settings = reasoning == null ? turn.settings().forSummary() : turn.settings();
-            model.steer(turn.turnId(), journal.steerThrough(turn.turnId()));
-            return model.generate(turn.turnId(), call.cutoff(), turn.choice(), settings, inputs, definitions, output,
-                    budget.remaining(), accepted, delta, reasoning,
-                    settings.costUsd().signum() == 0 ? steering : null, () -> guard.callInputsCurrent(turn, call));
+            return model.generate(turn.turnId(), call.cutoff(), prompt, budget.remaining(),
+                    () -> requestsLog.accepted(turn, call, false), delta, output == null ? null : output::thought,
+                    turn.settings().costUsd().signum() == 0 ? output : null, () -> guard.modelInputsCurrent(turn, call));
         } catch (ModelFailure failure) {
             return Result.failure(failure.getMessage(), null);
         }
@@ -198,7 +148,10 @@ final class ModelStep {
         private final ExecutionBudget budget;
         private Step call;
         private StreamBuffer text;
-        private ReasoningPreview reasoning;
+        private final Map<String, StreamBuffer> blocks = new LinkedHashMap<>();
+        private int remaining;
+        private int segment;
+        private int blockCount;
 
         CallOutput(Turn turn, Step call, boolean showReasoning, ExecutionBudget budget) {
             this.turn = turn;
@@ -209,28 +162,51 @@ final class ModelStep {
 
         private void reset(Step next) {
             call = next;
-            text = new StreamBuffer(streamTimers, mergeMillis, mergeBytes,
-                    chunk -> requestsLog.delta(turn, next, chunk), () -> model.cancel(turn.turnId()));
-            reasoning = new ReasoningPreview(turn, next, showReasoning);
+            text = new StreamBuffer(buffers, chunk -> requestsLog.delta(turn, next, chunk), () -> model.cancel(turn.turnId()));
+            remaining = showReasoning ? 12_000 : 0;
+            segment = blockCount = 0;
         }
 
         boolean reply(String chunk) {
-            reasoning.beforeReply();
+            if (!blocks.isEmpty()) {
+                blocks.values().forEach(StreamBuffer::finish);
+                settle("COMPLETED");
+                segment++;
+            }
             return text.accept(chunk);
         }
 
         void thought(String block, String chunk) {
-            reasoning.accept(block, chunk);
+            String key = segment + ":" + block;
+            var buffer = blocks.get(key);
+            if (buffer == null) {
+                if (blockCount >= 16 || !requestsLog.reasoning(turn, call, key, "")) return;
+                blockCount++;
+                Step current = call;
+                buffer = new StreamBuffer(buffers, part -> requestsLog.reasoning(turn, current, key, part),
+                        () -> model.cancel(turn.turnId()));
+                blocks.put(key, buffer);
+            }
+            if (chunk.isEmpty() || remaining == 0) return;
+            int end = Math.min(remaining, chunk.length());
+            if (end < chunk.length() && Character.isHighSurrogate(chunk.charAt(end - 1))) end--;
+            remaining -= end;
+            buffer.accept(chunk.substring(0, end));
         }
 
         boolean flush() {
-            reasoning.flush();
+            blocks.values().forEach(StreamBuffer::finish);
             return text.finish();
+        }
+
+        void settle(String outcome) {
+            if (blockCount > 0) requestsLog.settleReasoning(turn, call, outcome);
+            blocks.clear();
         }
 
         @Override
         public boolean initialAccepted() {
-            return requestsLog.acceptedSocket(turn, call);
+            return requestsLog.accepted(turn, call, true);
         }
 
         private List<Message> pending = List.of();
@@ -253,11 +229,11 @@ final class ModelStep {
         @Override
         public boolean advance(ModelClient.SteerBatch batch, Result prior) {
             flush();
-            reasoning.settle("STEERED");
+            settle("STEERED");
             if (!pending.stream().map(Message::id).toList().equals(batch.ids())) return false;
-            var next = requestsLog.advanceNativeSteer(turn, call, batch.through(), pending, prior);
+            var next = requestsLog.advanceNativeSteer(turn, call, batch.through(), pending, prior,
+                    prior == null ? null : budget.account(prior));
             if (next.isEmpty()) return false;
-            if (prior != null) requestsLog.account(turn, call, prior, budget.account(prior));
             reset(next.get());
             return true;
         }
@@ -268,61 +244,5 @@ final class ModelStep {
         }
     }
 
-    private final class ReasoningPreview {
-        private final Turn turn;
-        private final Step call;
-        private final boolean showText;
-        private final Map<String, StreamBuffer> blocks = new LinkedHashMap<>();
-        private final Set<String> seen = new HashSet<>();
-        private int remaining = 12_000;
-        private int segment;
-        private boolean thinking;
-
-        ReasoningPreview(Turn turn, Step call, boolean showText) {
-            this.turn = turn;
-            this.call = call;
-            this.showText = showText;
-        }
-
-        void accept(String block, String text) {
-            String key = segment + ":" + block;
-            if (!seen.contains(key)) {
-                if (seen.size() >= 16) return;
-                seen.add(key);
-                if (!requestsLog.reasoning(turn, call, key, "")) return;
-                thinking = true;
-            }
-            if (!showText || text.isEmpty() || remaining <= 0) return;
-            int end = Math.min(remaining, text.length());
-            if (end < text.length() && Character.isHighSurrogate(text.charAt(end - 1))) end--;
-            remaining -= end;
-            var buffer = blocks.computeIfAbsent(key, name -> new StreamBuffer(streamTimers, mergeMillis, mergeBytes,
-                    chunk -> requestsLog.reasoning(turn, call, name, chunk), () -> model.cancel(turn.turnId())));
-            buffer.accept(text.substring(0, end));
-        }
-
-        void beforeReply() {
-            if (!thinking) return;
-            thinking = false;
-            flush();
-            settle("COMPLETED");
-            segment++;
-        }
-
-        void flush() {
-            blocks.values().forEach(StreamBuffer::finish);
-            blocks.clear();
-        }
-
-        void settle(String outcome) {
-            if (!seen.isEmpty()) requestsLog.settleReasoning(turn, call, outcome);
-        }
-    }
-
     record Attempt(Step call, Result result, boolean emitted) {}
-
-    @PreDestroy
-    void stop() {
-        streamTimers.shutdownNow();
-    }
 }

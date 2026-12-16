@@ -2,20 +2,16 @@ package com.linkmind.conversation.tool;
 
 import com.linkmind.agent.tool.AgentTool.Outcome;
 import com.linkmind.agent.tool.AgentTool;
-import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper.ToolRow;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.context.InputGuard;
-import com.linkmind.conversation.turn.Turn.Proposal;
 import com.linkmind.conversation.turn.Turn.Step;
 import com.linkmind.conversation.turn.Turn.ToolProgress;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.TurnJournal;
-import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.model.ModelClient.Definition;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import tools.jackson.databind.JsonNode;
 
 import java.util.List;
 
@@ -24,29 +20,20 @@ import static com.linkmind.conversation.turn.TurnJournal.redacted;
 @Service
 public class ToolExecution {
     private final ConversationMapper mapper;
-    private final WorkAccess works;
-    private final ChannelMapper channel;
     private final TurnJournal journal;
     private final InputGuard guard;
 
-    public ToolExecution(ConversationMapper mapper, WorkAccess works, ChannelMapper channel, TurnJournal journal,
-                  InputGuard guard) {
+    public ToolExecution(ConversationMapper mapper, TurnJournal journal, InputGuard guard) {
         this.mapper = mapper;
-        this.works = works;
-        this.channel = channel;
         this.journal = journal;
         this.guard = guard;
     }
 
     @org.springframework.context.annotation.Bean
     static AgentTool.Provider localCapabilities(List<LocalTool> local, ToolExecution actions) {
-        return scope -> {
-            return local.stream().filter(t -> t.available(scope))
-                    .map(t -> new AgentTool(t.definition(scope),
-                            policy(t),
-                            c -> actions.executeLocal(t, c.turn(), c.step(), c.proposal(), c.arguments(), c.budget()::stopped)))
-                    .sorted(java.util.Comparator.comparing(t -> t.definition().name())).toList();
-        };
+        return scope -> local.stream().filter(t -> t.available(scope))
+                .map(t -> new AgentTool(t.definition(scope), policy(t), c -> actions.executeLocal(t, c)))
+                .sorted(java.util.Comparator.comparing(t -> t.definition().name())).toList();
     }
 
     private static AgentTool.Policy policy(LocalTool tool) {
@@ -76,8 +63,10 @@ public class ToolExecution {
         boolean granted = authorized == null || authorized.getAsBoolean();
         guard.lockToolScope(work);
         ToolRow row = mapper.findTool(work.turnId(), callId).orElseThrow();
-        String denial = guard.toolDenial(work, step, row, budgetStop, write);
-        if (!granted || (authorized == null && !mapper.toolAccess(work.conversationId()).allowed())) denial = "TOOL_ACCESS_CHANGED";
+        var live = mapper.turnAccess(work);
+        String denial = budgetStop != null ? budgetStop : guard.checkTool(work, step, row, live, write,
+                () -> guard.materialsCurrent(work, step));
+        if (!granted || live == null || authorized == null && !live.allowed()) denial = "TOOL_ACCESS_CHANGED";
         if (denial == null && (!row.tool().equals(definition.name()) || !step.definitions().contains(definition))) denial = "TOOL_NOT_DECLARED";
         if (!"PROPOSED".equals(row.state()))
             return new Dispatch(denial == null ? journal.progress(row) : redacted(row, denial), false);
@@ -105,8 +94,10 @@ public class ToolExecution {
     }
 
     @Transactional
-    public ToolProgress executeLocal(LocalTool tool, Turn work, Step step, Proposal call, JsonNode args,
-                                     java.util.function.Supplier<String> budgetStop) {
+    public ToolProgress executeLocal(LocalTool tool, AgentTool.Call input) {
+        var work = input.turn();
+        var step = input.step();
+        var call = input.proposal();
         // Resolve only the lock order before locking. Recheck the whole definition under lock.
         boolean write = !(tool instanceof LocalReadTool);
         if (write) {
@@ -116,15 +107,15 @@ public class ToolExecution {
             journal.lock(work.conversationId());
         }
         var row = mapper.findTool(work.turnId(), call.id()).orElseThrow();
-        var access = mapper.toolAccess(work.conversationId());
-        var scope = new AgentTool.Scope(work, works.entry(work.conversationId()), access.version(),
-                channel.ownerIngress(work.turnId()), access.allowed(), mapper.hasQueuedTurn(work.conversationId()));
-        String denial = guard.toolDenial(work, step, row, budgetStop.get(), write);
+        var live = mapper.turnAccess(work);
+        String denial = input.budget().stopped();
+        if (denial == null) denial = guard.checkTool(work, step, row, live, write, () -> guard.materialsCurrent(work, step));
+        var scope = live == null ? null : live.scope(work);
         if (!row.tool().equals(call.name()) || !row.argumentHash().equals(call.fingerprint())) denial = "TOOL_CALL_CONFLICT";
         if (denial == null && (!tool.available(scope) || !step.definitions().contains(tool.definition(scope)))) denial = "TOOL_ACCESS_CHANGED";
         if (!"PROPOSED".equals(row.state())) return denial == null ? journal.progress(row) : redacted(row, denial);
         if (denial != null) return journal.settle(row, new Outcome("SKIPPED", denial, null));
-        var outcome = tool.execute(scope, work, step.number(), row.operationId(), args);
+        var outcome = tool.execute(scope, work, step.number(), row.operationId(), input.arguments());
         if (tool instanceof LocalReadTool read && !read.retainReceipt() && outcome.receipt() != null) {
             var saved = journal.settle(row, new Outcome(outcome.state(), outcome.reason(), null));
             return new ToolProgress(saved.operationId(), saved.turnId(), saved.step(), saved.tool(),

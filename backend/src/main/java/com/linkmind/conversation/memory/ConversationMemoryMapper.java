@@ -182,33 +182,29 @@ public interface ConversationMemoryMapper {
 
     @Insert("""
             INSERT INTO conversation_memory_material(message_id,operation_id)
-            SELECT #{message}, operation_id FROM (
-                SELECT d.operation_id FROM conversation_memory_material d
-                  WHERE d.message_id IN (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{messages} AS jsonb)))
-                UNION
-                SELECT op.operation_id FROM conversation_tool_call op WHERE op.memory_version IS NOT NULL
-                  AND op.operation_id IN (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)))
-            ) material ON CONFLICT DO NOTHING
-            """)
-    void recordMaterial(UUID message, String messages, String operations);
-
-    @Insert("""
-            INSERT INTO conversation_memory_material(message_id,operation_id)
             SELECT #{message}, operation_id FROM conversation_memory_material WHERE message_id=#{source}
             ON CONFLICT DO NOTHING
             """)
     void copyMaterial(UUID message, UUID source);
 
     @Update("""
-            UPDATE conversation_message dst SET memory_version=(
-                SELECT min(version) FROM (
-                    SELECT m.memory_version AS version FROM conversation_message m
-                    WHERE m.id IN (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{messages} AS jsonb)))
-                    UNION ALL
-                    SELECT op.memory_version FROM conversation_tool_call op
-                    WHERE op.operation_id IN (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)))
+            WITH inputs AS MATERIALIZED (
+                SELECT id, memory_version FROM conversation_message
+                WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text(#{messages}::jsonb))
+            ), tools AS MATERIALIZED (
+                SELECT operation_id, memory_version FROM conversation_tool_call WHERE memory_version IS NOT NULL
+                AND operation_id IN (SELECT value::uuid FROM jsonb_array_elements_text(#{operations}::jsonb))
+            ), material AS (
+                INSERT INTO conversation_memory_material(message_id,operation_id)
+                SELECT #{message}, operation_id FROM conversation_memory_material WHERE message_id IN (SELECT id FROM inputs)
+                UNION SELECT #{message}, operation_id FROM tools
+                ON CONFLICT DO NOTHING
+            )
+            UPDATE conversation_message SET memory_version=(
+                SELECT min(memory_version) FROM (
+                    SELECT memory_version FROM inputs UNION ALL SELECT memory_version FROM tools
                 ) dependencies)
-            WHERE dst.id=#{message}
+            WHERE id=#{message}
             """)
     void markReply(UUID message, String messages, String operations);
 

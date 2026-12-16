@@ -41,7 +41,6 @@ public record Turn(UUID turnId, UUID conversationId, String owner, Choice choice
     public record Progress(int step, List<UUID> messageIds) {}
     public record ReasoningPart(@com.fasterxml.jackson.annotation.JsonIgnore UUID conversationId, UUID turnId, int call, String block, String text, String outcome) {}
     public record ReasoningEnd(int call, String outcome) {}
-    public record Delta(UUID messageId, long sequence, String text) {}
     /** Exact inputs for one model request, retained across its tool calls. */
     public record Inputs(Set<UUID> messages, Set<UUID> sources, String versions) {
         public static final Inputs EMPTY = new Inputs(Set.of(), Set.of(), "[]");
@@ -53,9 +52,10 @@ public record Turn(UUID turnId, UUID conversationId, String owner, Choice choice
     }
 
     public record Step(int number, int decision, long cutoff, List<Message> context, Message assistant, Inputs inputs,
-                       List<Definition> definitions, long accessVersion, List<ToolProgress> facts,
+                       List<Definition> definitions, List<ToolProgress> facts,
                        Map<UUID, Input> nativeReplies, Map<UUID, Ending> interruptedTurns, List<UUID> operations,
                        ConversationContext.Snapshot audience) {
+        public long accessVersion() { return audience.scope().grantVersion(); }
         public PersonalContext background() { return audience.background(); }
         public List<Input> instructions() { return audience.instructions(); }
         public ToolRegistry.Snapshot tools() { return audience.tools(); }
@@ -63,7 +63,11 @@ public record Turn(UUID turnId, UUID conversationId, String owner, Choice choice
         public Optional<AgentTool> declared(String name) { return tools().declared(name, definitions); }
 
         public Step forDecision(int decision, List<Definition> adjusted) {
-            return new Step(number,decision,cutoff,context,assistant,inputs,adjusted,accessVersion,facts,
+            return request(number, decision, inputs, adjusted);
+        }
+
+        Step request(int number, int decision, Inputs inputs, List<Definition> adjusted) {
+            return new Step(number,decision,cutoff,context,assistant,inputs,adjusted,facts,
                     nativeReplies,interruptedTurns,operations,audience);
         }
     }

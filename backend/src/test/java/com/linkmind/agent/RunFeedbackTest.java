@@ -44,7 +44,7 @@ class RunFeedbackTest {
         var assistant = new Message(UUID.randomUUID(), turn, n + 1, "assistant", "", n, null);
         var replies = new HashMap<UUID, Input>();
         for (UUID id : visible) replies.put(id, new Input("assistant", "prior"));
-        return new Step(n, n, n, List.of(message), assistant, Turn.Inputs.EMPTY, List.of(), 1, List.of(),
+        return new Step(n, n, n, List.of(message), assistant, Turn.Inputs.EMPTY, List.of(), List.of(),
                 replies, Map.of(), List.of(), null);
     }
 

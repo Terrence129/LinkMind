@@ -5,14 +5,10 @@ import com.linkmind.conversation.ConversationMapper.ModelCall;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.context.InputGuard;
 import com.linkmind.conversation.session.Session.Message;
-import com.linkmind.conversation.session.SessionAccess;
-import com.linkmind.conversation.turn.Turn.Delta;
 import com.linkmind.conversation.turn.Turn.Progress;
 import com.linkmind.conversation.turn.Turn.ReasoningEnd;
-import com.linkmind.conversation.turn.Turn.ReasoningPart;
 import com.linkmind.conversation.turn.Turn.Step;
-import com.linkmind.conversation.work.WorkAccess;
-import com.linkmind.model.ModelClient.Definition;
+import com.linkmind.agent.context.ContextWindow.Plan;
 import com.linkmind.model.ModelClient.Result;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,63 +26,51 @@ import java.util.UUID;
 public class ModelRequests {
     private final ConversationMapper mapper;
     private final ObjectMapper json;
-    private final WorkAccess works;
-    private final SessionAccess chats;
     private final TurnJournal journal;
     private final InputGuard guard;
 
-    ModelRequests(ConversationMapper mapper, ObjectMapper json, WorkAccess works, SessionAccess chats,
-                  TurnJournal journal, InputGuard guard) {
+    ModelRequests(ConversationMapper mapper, ObjectMapper json, TurnJournal journal, InputGuard guard) {
         this.mapper = mapper;
         this.json = json;
-        this.works = works;
-        this.chats = chats;
         this.journal = journal;
         this.guard = guard;
     }
 
     @Transactional
-    public Optional<Step> startRequest(Turn work, Step step, String purpose, List<UUID> ids, List<UUID> sourceIds,
-                                      UUID summary, int tokens, List<Definition> definitions, int decision, Integer prior, Integer delay) {
-        var worker = works.worker(work.conversationId());
-        worker.ifPresent(item -> journal.lock(item.mainId()));
-        journal.lock(work.conversationId());
-        var cursor = mapper.runningSteerThrough(work.turnId());
-        if (cursor.isEmpty() || !chats.available(work.conversationId())
-                || worker.filter(item -> !item.state().equals("ACTIVE") || !guard.validGrant(item)).isPresent()) return Optional.empty();
-        if (mapper.toolAccess(work.conversationId()).version() != step.accessVersion()) return Optional.empty();
-        if (prior != null && (mapper.hasPendingNativeSteer(work.turnId()) || cursor.get() > step.cutoff()))
-            return Optional.empty();
+    public Optional<Step> startRequest(Turn work, Step step, String purpose, Plan plan, int decision, Integer prior, Integer delay) {
+        var ids = plan.visibleIds();
+        var sourceIds = plan.sourceIds();
+        var definitions = plan.prompt().tools();
         var covered = new HashSet<>(sourceIds);
         covered.addAll(ids);
-        if (!guard.backgroundCurrent(work,step) || !guard.currentOperations(work, step.operations())) return Optional.empty();
         var inputs = step.context().stream().filter(m -> covered.contains(m.id())).toList();
         if (inputs.size() != covered.size()) return Optional.empty();
-        String versions = guard.versions(inputs);
-        if (!guard.current(work, step.cutoff(), versions, false)) return Optional.empty();
+        var selected = new Turn.Inputs(Set.copyOf(ids), Set.copyOf(sourceIds), guard.versions(inputs));
+        if (!guard.admit(work, step, selected, prior != null)) return Optional.empty();
         boolean summarizing = purpose.equals("SUMMARY");
         int number = mapper.insertModelCall(new ModelCall(work.turnId(), purpose, step.cutoff(), json.writeValueAsString(ids),
                 summarizing ? null : step.assistant().id(), json.writeValueAsString(definitions),
                 json.writeValueAsString(summarizing ? List.of() : step.operations()), json.writeValueAsString(sourceIds),
-                summary, tokens, decision, prior, delay));
+                plan.summaryId(), plan.tokens(), decision, prior, delay));
         if (!summarizing) guard.recordReplyDependencies(step.assistant().id(), covered, step);
-        return Optional.of(new Step(number, decision, step.cutoff(), step.context(), step.assistant(),
-                new Turn.Inputs(Set.copyOf(ids), Set.copyOf(sourceIds), versions),
-                definitions, step.accessVersion(), step.facts(), step.nativeReplies(), step.interruptedTurns(),
-                step.operations(), step.audience()));
+        return Optional.of(step.request(number, decision, selected, definitions));
     }
 
     @Transactional
     public void account(Turn work, Step call, Result result, BigDecimal cost) {
         journal.lock(work.conversationId());
-        mapper.recordAccounting(work.turnId(), call.number(), cost, journal.usage(result),
+        recordUsage(work, call, result, cost);
+    }
+
+    private void recordUsage(Turn work, Step call, Result result, BigDecimal cost) {
+        mapper.recordAccounting(work.turnId(), call.number(), cost, result.usage() == null ? null : json.writeValueAsString(result.usage()),
                 result.fault() == null ? null : json.writeValueAsString(result.fault()));
     }
 
     @Transactional
     public void closeRequest(Turn work, Step call, Result result) {
         journal.lock(work.conversationId());
-        mapper.finishOpenCall(work.turnId(), call.number(), result.reason(), journal.usage(result));
+        mapper.finishCall(work.turnId(), call.number(), result.reason(), true);
     }
 
     public List<SummaryRow> summaries(Turn work, Step step) {
@@ -95,7 +79,8 @@ public class ModelRequests {
 
     private boolean lockAccess(Turn work, Step step) {
         journal.lock(work.conversationId());
-        return mapper.isRunning(work.turnId()) && mapper.toolAccess(work.conversationId()).version() == step.accessVersion();
+        var live = mapper.turnAccess(work);
+        return live != null && live.cursor() != null && live.available() && live.version() == step.accessVersion();
     }
 
     @Transactional
@@ -107,17 +92,14 @@ public class ModelRequests {
     }
 
     @Transactional
-    public boolean acceptSummary(Turn work, Step step) {
-        if (!lockAccess(work, step)) return false;
-        mapper.markCallAccepted(work.turnId(), step.number());
-        return true;
-    }
-
-    @Transactional
-    public boolean accepted(Turn work, Step step) {
-        journal.lock(work.conversationId());
-        if (mapper.runningSteerThrough(work.turnId()).filter(cursor -> cursor <= step.cutoff()).isEmpty()) return false;
-        acceptInput(work.turnId(), step.number(), step.decision(), json.writeValueAsString(step.inputs().messages()));
+    public boolean accepted(Turn work, Step step, boolean socket) {
+        if (socket || step.decision() == 0) {
+            if (!lockAccess(work, step)) return false;
+        } else {
+            journal.lock(work.conversationId());
+            if (mapper.runningSteerThrough(work.turnId()).filter(cursor -> cursor <= step.cutoff()).isEmpty()) return false;
+        }
+        acceptInput(work.turnId(), step.number(), step.decision());
         return true;
     }
 
@@ -129,22 +111,14 @@ public class ModelRequests {
         }
     }
 
-    @Transactional
-    public boolean acceptedSocket(Turn work, Step step) {
-        if (!lockAccess(work, step)) return false;
-        acceptInput(work.turnId(), step.number(), step.decision(), json.writeValueAsString(step.inputs().messages()));
-        return true;
-    }
-
-    private void acceptInput(UUID turn, int number, int decision, String messageIds) {
-        mapper.markCallAccepted(turn, number);
-        var consumed = mapper.markUserMessagesConsumed(turn, decision, messageIds);
-        journal.appendEvent(turn, "accepted", new Progress(decision, consumed));
+    private void acceptInput(UUID turn, int number, int decision) {
+        var consumed = mapper.acceptInput(turn, number, decision);
+        if (decision > 0) journal.appendEvent(turn, "accepted", new Progress(decision, consumed));
     }
 
     @Transactional
     public List<Message> beginNativeSteer(Turn work, Step step, long through) {
-        if (!lockSteerScope(work, step) || mapper.needsSteerReceipt(work.turnId(), step.cutoff(), through)) return List.of();
+        if (!guard.admit(work, step, step.inputs(), false) || mapper.needsSteerReceipt(work.turnId(), step.cutoff(), through)) return List.of();
         var messages = mapper.steerMessages(work.conversationId(), work.turnId(), through, step.cutoff());
         if (messages.isEmpty() || messages.getLast().sequence() != through
                 || messages.stream().mapToLong(message -> message.text().length()).sum() > 40_000) return List.of();
@@ -155,19 +129,18 @@ public class ModelRequests {
 
     @Transactional
     public boolean nativeSteerInputsCurrent(Turn work, Step step, long through, List<Message> messages) {
-        return !messages.isEmpty() && lockSteerScope(work, step)
+        return !messages.isEmpty() && guard.admit(work, step, step.inputs(), false)
                 && guard.current(work, through, guard.versions(messages), false);
     }
 
     @Transactional
-    public Optional<Step> advanceNativeSteer(Turn work, Step step, long through, List<Message> messages, Result prior) {
+    public Optional<Step> advanceNativeSteer(Turn work, Step step, long through, List<Message> messages, Result prior, BigDecimal cost) {
         if (!nativeSteerInputsCurrent(work, step, through, messages)) return Optional.empty();
         var ids = messages.stream().map(Message::id).toList();
         mapper.markNativeSteer(work.turnId(), step.number(), null);
-        mapper.finishCall(work.turnId(), step.number(), "STEERED", prior == null ? null : journal.usage(prior));
-        long sequence = mapper.nextMessageSequence(work.conversationId());
-        Message reply = mapper.insertMessage(UUID.randomUUID(), work.conversationId(), work.turnId(),
-                sequence, "assistant", null, "");
+        if (prior != null) recordUsage(work, step, prior, cost);
+        mapper.finishCall(work.turnId(), step.number(), "STEERED");
+        Message reply = mapper.newReply(work);
         int decision = step.decision() + 1;
         String messageIds = json.writeValueAsString(ids);
         var sourceIds = new LinkedHashSet<>(step.inputs().sources());
@@ -180,13 +153,13 @@ public class ModelRequests {
         var priorInputs = new HashSet<>(sourceIds);
         priorInputs.add(step.assistant().id());
         guard.recordReplyDependencies(reply.id(), priorInputs, step);
-        acceptInput(work.turnId(), number, decision, messageIds);
+        acceptInput(work.turnId(), number, decision);
         var context = new java.util.ArrayList<>(step.context());
         context.addAll(messages);
         String versions = guard.versions(context.stream().filter(m -> sourceIds.contains(m.id())).toList());
         return Optional.of(new Step(number, decision, through, List.copyOf(context), reply,
                 new Turn.Inputs(Set.copyOf(ids), sourceIds, versions), step.definitions(),
-                step.accessVersion(), step.facts(), step.nativeReplies(), step.interruptedTurns(), step.operations(), step.audience()));
+                step.facts(), step.nativeReplies(), step.interruptedTurns(), step.operations(), step.audience()));
     }
 
     @Transactional
@@ -195,26 +168,16 @@ public class ModelRequests {
         mapper.markNativeSteer(work.turnId(), step.number(), null);
     }
 
-    private boolean lockSteerScope(Turn work, Step step) {
-        guard.lockToolScope(work);
-        return guard.callInputsCurrent(work, step);
-    }
-
     @Transactional
     public boolean delta(Turn work, Step step, String text) {
         journal.lock(work.conversationId());
-        Message assistant = step.assistant();
-        if (!mapper.appendMessageText(work.turnId(), step.cutoff(), assistant.id(), text)) return false;
-        journal.appendEvent(work.turnId(), "delta", new Delta(assistant.id(), assistant.sequence(), text));
-        return true;
+        return mapper.appendMessageText(work.turnId(), step.cutoff(), step.assistant().id(), text);
     }
 
     @Transactional
     public boolean reasoning(Turn work, Step step, String block, String text) {
         journal.lock(work.conversationId());
-        if (!mapper.appendReasoning(work.turnId(), step.cutoff(), step.number(), block, text)) return false;
-        journal.appendEvent(work.turnId(), "reasoning", new ReasoningPart(work.conversationId(), work.turnId(), step.number(), block, text, null));
-        return true;
+        return mapper.appendReasoning(work.turnId(), step.cutoff(), step.number(), block, text);
     }
 
     @Transactional

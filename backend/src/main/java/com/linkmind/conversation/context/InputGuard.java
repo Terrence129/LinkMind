@@ -3,6 +3,7 @@ package com.linkmind.conversation.context;
 import com.linkmind.account.AccountAccess;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper.ToolRow;
+import com.linkmind.conversation.ConversationMapper.TurnAccess;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.memory.ConversationMemoryMapper;
 import com.linkmind.conversation.notice.NoticeMapper;
@@ -12,6 +13,7 @@ import com.linkmind.conversation.turn.Turn.Step;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.work.WorkAccess;
+import com.linkmind.model.ModelFailure;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
@@ -29,7 +31,6 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
         String toolsUsed = json.writeValueAsString(step.operations());
         dependencies.recordBackground(reply, inputs, step.background().references(json));
         dependencies.markReply(reply, inputs, toolsUsed);
-        dependencies.recordMaterial(reply, inputs, toolsUsed);
     }
 
     public boolean currentOperations(Turn work, Collection<UUID> operations) {
@@ -40,15 +41,6 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
         return operations.isEmpty() ? Set.of() : dependencies.staleOperations(work.conversationId(), json.writeValueAsString(operations));
     }
 
-    public boolean backgroundCurrent(Turn work, Step step) {
-        return ownerIngressCurrent(work, step) && sourcesCurrent(work, step);
-    }
-
-    private boolean ownerIngressCurrent(Turn work, Step step) {
-        boolean ownerIngress = step.audience().scope().ownerIngress();
-        return ownerIngress == channel.ownerIngress(work.turnId()) && (!ownerIngress || channel.ownerTurnAllowed(work.turnId()));
-    }
-
     private boolean sourcesCurrent(Turn work, Step step) {
         var scope = step.audience().scope();
         if ("WORKER".equals(scope.entry()) && !channel.readingCurrent(work.conversationId())) return false;
@@ -57,13 +49,28 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
     }
 
     public boolean callInputsCurrent(Turn work, Step step) {
-        return scopeDenial(work, step, null) == null && materialsCurrent(work, step);
+        return callInputsCurrent(work, step, mapper.turnAccess(work));
+    }
+
+    /** Superseded model requests must stop before sending, including on another worker. */
+    public boolean modelInputsCurrent(Turn work, Step step) {
+        var live = mapper.turnAccess(work);
+        if (live != null && live.cursor() != null && live.cursor() > step.cutoff()) throw new ModelFailure("STEERED");
+        return callInputsCurrent(work, step, live);
+    }
+
+    private boolean callInputsCurrent(Turn work, Step step, TurnAccess live) {
+        return scopeDenial(work, step, live, null) == null && materialsCurrent(work, step);
     }
 
     /** A batch can share its material snapshot. Each dispatch still checks the live scope. */
     public boolean materialsCurrent(Turn work, Step step) {
+        return materialsCurrent(work, step, step.inputs());
+    }
+
+    private boolean materialsCurrent(Turn work, Step step, Turn.Inputs inputs) {
         return sourcesCurrent(work, step) && currentOperations(work, step.operations())
-                && current(work, step.cutoff(), step.inputs().versions(), false);
+                && current(work, step.cutoff(), inputs.versions(), false);
     }
 
     private record Version(UUID id, UUID turn, long seq, String role, String revision) {}
@@ -87,24 +94,39 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
         return toolDenial(work, step, row, stop, write, () -> materialsCurrent(work, step));
     }
 
-    private String scopeDenial(Turn work, Step step, ToolRow tool) {
-        if (!accounts.active(work.owner())) return "TOOL_ACCESS_CHANGED";
-        if (!ownerIngressCurrent(work, step)) return "EXTERNAL_ACCESS_CHANGED";
-        if (!mapper.isRunning(work.turnId())) return "CANCELLED_BY_USER";
-        if (tool != null && mapper.steerThrough(work.turnId()) > step.cutoff()) return "NEW_INPUT";
-        if (mapper.toolAccess(work.conversationId()).version() != step.accessVersion()
-                || tool != null && tool.accessVersion() != step.accessVersion()) return "TOOL_ACCESS_CHANGED";
-        if (!chats.available(work.conversationId())) return "MATERIAL_UNAVAILABLE";
-        if ("WORKER".equals(step.audience().scope().entry()) && works.worker(work.conversationId())
+    private String scopeDenial(Turn work, Step step, TurnAccess live, ToolRow tool) {
+        if (live == null || !accounts.active(work.owner())) return "TOOL_ACCESS_CHANGED";
+        var scope = step.audience().scope();
+        if (!scope.entry().equals(live.entry()) || live.ownerIngress() != scope.ownerIngress()
+                || live.ownerIngress() && !channel.ownerTurnAllowed(work.turnId())) return "EXTERNAL_ACCESS_CHANGED";
+        if (live.cursor() == null) return "CANCELLED_BY_USER";
+        if (tool != null && live.cursor() > step.cutoff()) return "NEW_INPUT";
+        if (live.version() != step.accessVersion() || tool != null && tool.accessVersion() != step.accessVersion())
+            return "TOOL_ACCESS_CHANGED";
+        if (!live.available()) return "MATERIAL_UNAVAILABLE";
+        if ("WORKER".equals(live.entry()) && works.worker(work.conversationId())
                 .filter(item -> "ACTIVE".equals(item.state()) && validGrant(item) && chats.available(item.mainId()))
                 .isEmpty()) return "WORK_ACCESS_CHANGED";
         return null;
     }
 
+    public boolean admit(Turn work, Step step, Turn.Inputs inputs, boolean retry) {
+        lockToolScope(work);
+        var live = mapper.turnAccess(work);
+        return scopeDenial(work, step, live, null) == null
+                && (!retry || live.cursor() <= step.cutoff() && !mapper.hasPendingNativeSteer(work.turnId()))
+                && materialsCurrent(work, step, inputs);
+    }
+
     public String toolDenial(Turn work, Step step, ToolRow row, String stop, boolean write,
                       java.util.function.BooleanSupplier materialCurrent) {
         if (stop != null) return stop;
-        String denial = scopeDenial(work, step, row);
+        return checkTool(work, step, row, mapper.turnAccess(work), write, materialCurrent);
+    }
+
+    public String checkTool(Turn work, Step step, ToolRow row, TurnAccess live, boolean write,
+                             java.util.function.BooleanSupplier materialCurrent) {
+        String denial = scopeDenial(work, step, live, row);
         if (denial != null) return denial;
         if (!materialCurrent.getAsBoolean()) return "MATERIAL_UNAVAILABLE";
         if (write && mapper.hasUnseenInput(work.conversationId(), work.turnId(), step.number())) return "NEW_INPUT";

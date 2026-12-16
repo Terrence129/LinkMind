@@ -1,0 +1,17 @@
+[
+  {
+    "id": "hithink",
+    "name": "同花顺金融数据",
+    "origin": "https://fuyao.aicubes.cn",
+    "codeZero": true,
+    "services": [
+      {"id":"meta","name":"证券搜索","path":"/mcp/meta","description":"跨市场查证券名称、代码与标的目录"},
+      {"id":"a-share","name":"A 股","path":"/mcp/a-share",
+       "description":"股票行情、历史价格、财报、估值、分红、交易日历和集合竞价"},
+      {"id":"index","name":"指数与板块","path":"/mcp/a-share-index","description":"指数行情、板块目录和成分股"},
+      {"id":"fund","name":"公募基金","path":"/mcp/fund","description":"ETF 场内交易价格、净值、业绩、披露持仓与基金资料"},
+      {"id":"futures","name":"期货","path":"/mcp/futures","description":"期货品种、合约、持仓、基差与交易时段"},
+      {"id":"options","name":"期权","path":"/mcp/options","description":"期权合约、日线、分时行情与交易时段"}
+    ]
+  }
+]

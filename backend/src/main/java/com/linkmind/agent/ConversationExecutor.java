@@ -5,13 +5,11 @@ import com.linkmind.agent.tool.ToolCallParser;
 import com.linkmind.agent.tool.ToolDispatcher;
 import com.linkmind.conversation.turn.Turn.Exchange;
 import com.linkmind.conversation.turn.Turn.Step;
-import com.linkmind.conversation.turn.Turn.ToolProgress;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.TurnCompletion;
 import com.linkmind.conversation.turn.TurnQueue;
 import com.linkmind.model.ModelClient.Input;
 import com.linkmind.model.ModelClient.Result;
-import com.linkmind.model.ModelClient;
 import com.linkmind.model.ModelFailure;
 import org.springframework.stereotype.Component;
 
@@ -21,7 +19,7 @@ import java.util.UUID;
 import java.util.concurrent.Executor;
 
 @Component
-record ConversationExecutor(TurnQueue queue, TurnCompletion completion, ModelStep steps, ModelClient model,
+record ConversationExecutor(TurnQueue queue, TurnCompletion completion, ModelStep steps,
                             ToolCallParser parser, ToolDispatcher dispatcher, RequestContext requests,
                             List<ReplyCommand> commands) {
     void run(Turn turn, Executor workers) {
@@ -30,12 +28,9 @@ record ConversationExecutor(TurnQueue queue, TurnCompletion completion, ModelSte
         String purpose = "INITIAL";
         try {
             for (int decision = 1; decision <= turn.settings().maxSteps(); decision++) {
-                long preparing=System.nanoTime();
                 var attempt = steps.decide(turn, exchanges, purpose, decision, budget);
                 if (attempt == null) return;
                 Step step = attempt.call();
-                org.slf4j.LoggerFactory.getLogger(ConversationExecutor.class).debug(
-                        "turn={} step={} decisionMs={}",turn.turnId(),step.number(),(System.nanoTime()-preparing)/1000000);
                 decision = step.decision();
                 Result result = attempt.result();
                 UUID replyId = step.assistant().id();
@@ -44,7 +39,7 @@ record ConversationExecutor(TurnQueue queue, TurnCompletion completion, ModelSte
                 boolean tools = "TOOL_CALLS".equals(finishReason);
                 if (tools) {
                     var calls = result.calls().stream().map(parser::parse).toList();
-                    var admission = completion.saveProposals(turn, step, result, calls.stream().map(ToolCallParser.ParsedCall::proposal).toList());
+                    var admission = completion.saveProposals(turn, step, calls.stream().map(ToolCallParser.ParsedCall::proposal).toList());
                     if (admission == Turn.ProposalAdmission.STOP) return;
                     if (admission == Turn.ProposalAdmission.STEERED) continue;
                     var batch = dispatcher.dispatch(turn, step, calls, budget, workers);
@@ -53,12 +48,8 @@ record ConversationExecutor(TurnQueue queue, TurnCompletion completion, ModelSte
                     if (!batch.direct()) {
                         if (!batch.reads()) turn = queue.refreshRecovery(turn);
                         purpose = "TOOL_CONTINUATION";
-                        var toolResults = batch.results();
                         budget.feedback.observe(step, batch);
-                        var envelopes = requests.results(toolResults);
-                        exchanges.put(replyId, new Exchange(model.continuation(turn.settings(), result, envelopes)
-                                        .withImages(toolResults.stream().flatMap(t -> t.images().stream()).toList()),
-                                step.accessVersion(), toolResults.stream().map(ToolProgress::operationId).toList()));
+                        exchanges.put(replyId, requests.continuation(turn, step, result, batch.results()));
                         continue;
                     }
                     finishReason = "STOP";
@@ -67,7 +58,7 @@ record ConversationExecutor(TurnQueue queue, TurnCompletion completion, ModelSte
                     if (!"STOP".equals(finishReason)) break;
                     finishReason = command.finish(turn, step, budget);
                 }
-                var finished = completion.finish(turn, step, finishReason, result.usage());
+                var finished = completion.finish(turn, step, finishReason);
                 if (finished == Turn.StepFinish.STOP) return;
                 if (!tools && finished == Turn.StepFinish.FOLLOW_UP && !result.nativeOutput().isEmpty()) {
                     exchanges.put(replyId, new Exchange(new Input(null, null, result.nativeOutput()),
