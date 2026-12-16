@@ -318,6 +318,10 @@
                                   WHERE origin.turn_id=s.source_turn AND tool.state='SUCCEEDED')
                             ORDER BY s.accepted_at DESC LIMIT 1
                         ),'') || m.text
+                        <!-- Annotate only already-visible outgoing text, never the private instruction or its source. -->
+                        WHEN t.entry='EXTERNAL' AND m.role='assistant' AND t.id &lt;&gt; #{turnId}
+                          AND sent.reply_id IS NOT NULL AND sent.work_id IS NULL
+                        THEN jsonb_build_object('authorizedOutbound',coalesce(sent.dispatch_payload->>'text',m.text))::text
                         WHEN wx.send_state='ACCEPTED' AND wx.decision='REPLY' AND wx.decision_text IS NOT NULL
                         AND wx.private_turn_id IS NULL AND NOT wx.owner_turn AND t.id &lt;&gt; #{turnId} AND channel_reply_memory_current(wx.turn_id)
                         THEN m.text || E'\nConfirmed reply sent to this conversation (quoted): ' || to_json(wx.decision_text)::text
@@ -328,6 +332,12 @@
             LEFT JOIN channel_event wx ON wx.id=m.client_message_id AND m.role='user' AND wx.owner_id=(
                 SELECT owner_id FROM conversation WHERE id=#{conversationId})
             LEFT JOIN channel_thread wx_owner ON wx_owner.owner_conversation_id=m.conversation_id
+            LEFT JOIN conversation_notice sent ON sent.reply_id=m.id AND sent.target=m.conversation_id
+                AND sent.state='ACCEPTED' AND sent.mode IN ('SEND','EXACT')
+                AND EXISTS (SELECT FROM channel_thread h WHERE h.conversation_id=sent.target
+                    AND h.connection_id=sent.connection_id AND NOT EXISTS (
+                      SELECT FROM channel_source_change x WHERE x.connection_id=h.connection_id
+                        AND x.thread_id=h.thread_id AND x.message_id=sent.server_id))
             WHERE m.conversation_id = #{conversationId} AND m.sequence &lt;= #{cutoff}
               AND (t.id=#{turnId} OR NOT (SELECT channel_limited_contact(#{turnId})))
               AND (NOT EXISTS (SELECT FROM channel_owner_origin WHERE turn_id=#{turnId})
@@ -338,7 +348,7 @@
                       AND src.thread_id=dest.thread_id AND src.grant_version=dest.grant_version
                       AND (t.id=#{turnId} OR EXISTS(SELECT FROM channel_owner_request r WHERE r.id=src.id))))
               AND ((t.entry &lt;&gt; 'EXTERNAL' AND wx_owner.owner_conversation_id IS NULL) OR t.id=#{turnId} OR wx.id IS NOT NULL
-                   OR EXISTS (SELECT FROM conversation_notice n WHERE n.reply_id=m.id AND n.target=m.conversation_id AND n.state='ACCEPTED'))
+                   OR sent.reply_id IS NOT NULL)
               <!-- A group intake routed to the owner is not ordinary participant history.
                    Its MAIN turn retains the existing same-origin checks above. -->
               AND (t.entry &lt;&gt; 'EXTERNAL' OR t.id=#{turnId} OR NOT EXISTS (

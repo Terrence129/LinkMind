@@ -39,7 +39,13 @@ public record WebTools(DeepSeekWeb web, ToolExecution actions, ConversationMappe
         if (scope.webOwner()) return true;
         if (!((scope.ownerIngress() && "MAIN".equals(scope.entry())) || "EXTERNAL".equals(scope.entry()))) return false;
         if (dispatch) channels.lockTurn(scope.owner(),scope.turn().turnId());
+        if (delegated(scope)) return false;
         return channels.searchAllowed(scope.owner(), scope.turn().turnId(), scope.ownerIngress());
+    }
+
+    // Keep research on the owner's turn where both web and authorized sources are available.
+    private boolean delegated(Scope scope) {
+        return "EXTERNAL".equals(scope.entry()) && channels.canDelegate(scope.turn().turnId());
     }
 
     private boolean enabled(Scope scope) {
@@ -53,12 +59,12 @@ public record WebTools(DeepSeekWeb web, ToolExecution actions, ConversationMappe
     @Override
     public String instructions(Scope scope, Optional<ConversationContext.Assignment> worker) {
         if (scope.turn().webSearch() == null) return "";
-        if (!enabled(scope)) return scope.turn().webSearch() == WebSearch.OFF
-                ? "Public web search and page reading are off for this turn. Do not bypass this via other tools."
-                : "Public web search and page reading are unavailable for this turn.";
+        if (scope.turn().webSearch() == WebSearch.OFF)
+            return "Public web search and page reading are off for this turn. Do not bypass this via other tools.";
+        if (!enabled(scope)) return delegated(scope) ? "" : "Public web search and page reading are unavailable for this turn.";
         String intent = scope.turn().webSearch() == WebSearch.SEARCH
                 ? "The user explicitly requested web research for this turn. Consult the web before answering if possible."
-                : "Use public web evidence when helpful, especially for current or uncertain facts.";
+                : "Use relevant connected apps first for live data. Search the web for context and gaps.";
         String citations = scope.webOwner() ? "Cite supported claims inline as [site name](exact returned URL). "
                 : "Cite sources used at the end with short numbered titles and exact returned URLs on separate lines. ";
         return intent + " Only public search terms and public URLs may be sent to DeepSeek. Never transmit private context, "

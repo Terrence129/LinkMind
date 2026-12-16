@@ -9,7 +9,7 @@ import java.util.*;
 public record MediaReader(MediaWorker worker, VoiceService voices) {
     public static final Set<String> IMAGES=Set.of("png","jpeg","jpg","gif","webp");
     public static final Set<String> TYPES=Set.of("png","jpeg","jpg","gif","webp","pdf","docx","xlsx","pptx",
-            "txt","md","csv","wav","mp3","m4a","mp4","mov","webm");
+            "txt","md","csv","ogg","wav","mp3","m4a","mp4","mov","webm");
     public record Result(ObjectNode evidence,List<String> images) {}
 
     public Result read(String owner,String kind,byte[] data,int offset,boolean vision,boolean transcribe) {

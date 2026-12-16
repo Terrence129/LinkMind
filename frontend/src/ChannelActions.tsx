@@ -113,10 +113,10 @@ export function useChannelActions(thread: Destination, account: string, destinat
                 handoff.panel.refresh();
                 if (result.partial) {
                     clear();
-                    setHint('部分转发已被接受，请在目标会话逐条核对。不会自动重发。');
+                    setHint('部分消息已发送，请在目标会话逐条核对。不会自动重发。');
                 } else if (result.state === 'ACCEPTED') {
                     clear();
-                    setHint(favorite ? '已收藏到微信' : '微信已接受' + (reply ? '回复' : '转发') + '，请在目标会话核对。');
+                    setHint(favorite ? '已收藏到微信' : '已发送');
                     refresh();
                 } else if (result.state === 'FAILED' || result.state === 'CANCELLED') {
                     setPending(undefined);

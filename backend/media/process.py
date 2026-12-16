@@ -85,7 +85,7 @@ def recording(data, kind, offset):
 
 
 def sample(ffmpeg, path, kind, offset):
-    fmt = {'mp4':'mov', 'mov':'mov', 'webm':'matroska', 'wav':'wav', 'mp3':'mp3', 'm4a':'mov'}[kind]
+    fmt = {'mp4':'mov', 'mov':'mov', 'webm':'matroska', 'wav':'wav', 'mp3':'mp3', 'm4a':'mov', 'ogg':'ogg'}[kind]
     cmd = [ffmpeg, '-nostdin', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe',
            '-max_alloc', '67108864', '-threads', '1', '-f', fmt, '-ss', str(offset), '-i', path]
     def run(args):

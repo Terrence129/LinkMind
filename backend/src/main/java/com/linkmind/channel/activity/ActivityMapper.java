@@ -27,17 +27,20 @@ public interface ActivityMapper {
                    execution.reason, (SELECT count(*) FROM conversation_model_call mc
                         WHERE mc.turn_id=execution.execution_id AND mc.retry_of IS NOT NULL) AS retries,
                    voice.verified, voice.total,
-                   (SELECT i.send_detail FROM channel_event i WHERE i.id=activity.id AND i.owner_id=activity.owner_id) AS send_detail
+                   (SELECT i.send_detail FROM channel_event i WHERE i.id=activity.id AND i.owner_id=activity.owner_id) AS send_detail, activity.notice_kind
             FROM (
-                SELECT * FROM assistant_activity_record WHERE owner_id=#{owner}
+                SELECT *, NULL::text AS notice_kind FROM assistant_activity_record WHERE owner_id=#{owner}
                 UNION ALL
                 SELECT n.id,n.owner_id,c.application,n.target,n.title,h.kind,coalesce(n.target_turn,n.source_turn),
-                       n.material,'NOTICE',n.output,
+                       CASE WHEN n.composition->>'kind'='TEXT' AND n.mode IN ('SEND','EXACT')
+                            THEN coalesce(n.dispatch_payload->>'text',n.output,n.material) ELSE n.material END,
+                       'NOTICE',coalesce(n.dispatch_payload->>'text',n.output),
                        CASE WHEN n.state='REVIEW' AND n.composition->>'auto'='true' THEN 'READY' ELSE n.state END,
                        t.state,n.created_at,
                        CASE WHEN w.grant_version=m.fixture_tools_version THEN w.id END,
                        CASE WHEN w.grant_version=m.fixture_tools_version THEN w.title END,
                        """ + NOTICE_PENDING + """
+                       ,n.composition->>'kind'
                 FROM conversation_notice n JOIN channel_connection c ON c.id=n.connection_id
                 JOIN channel_resource h ON h.conversation_id=n.target JOIN conversation m ON m.id=n.main_id AND m.owner_id=n.owner_id
                 LEFT JOIN delegated_work w ON w.id=n.work_id
@@ -101,7 +104,7 @@ public interface ActivityMapper {
 
     record Entry(UUID id, String application,String label, UUID threadId, String threadTitle, String threadKind, UUID turn, String text,
                  String decision, String decisionText, String sendState, String turnState, OffsetDateTime receivedAt,
-                 UUID workId, String workTitle, boolean replyAllowed, String reason, int retries, Integer voiceVerified, Integer voiceTotal,String sendDetail) {}
+                 UUID workId, String workTitle, boolean replyAllowed, String reason, int retries, Integer voiceVerified, Integer voiceTotal,String sendDetail,String noticeKind) {}
     @Select("SELECT DISTINCT application, label FROM channel_connection WHERE owner_id=#{owner} ORDER BY application,label")
     List<App> applications(String owner);
     record App(String application,String label) {}

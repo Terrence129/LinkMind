@@ -107,7 +107,8 @@ public class ChannelOperations {
         var row = mapper.findTool(work.turnId(), callId).orElseThrow();
         if (!"PROPOSED".equals(row.state())) return journal.progress(row);
         boolean question = ChannelTools.ASK_OWNER.equals(row.tool());
-        String decision = question ? "ASK" : args.path("decision").asString("");
+        boolean delegate = ChannelTools.DELEGATE.name().equals(row.tool());
+        String decision = delegate ? "OWNER" : question ? "ASK" : args.path("decision").asString("");
         String reason = guard.toolDenial(work, step, row, stop.get(), false, () -> true);
         boolean internal = notices.internal(work.turnId());
         if (reason == null && (connection.isEmpty() || !guard.externalInputCurrent(work) || !guard.callInputsCurrent(work,step)))
@@ -117,7 +118,9 @@ public class ChannelOperations {
         var body=args.path(question ? "question" : "text");
         String text = body.isString() ? body.asString().strip() : null;
         var inbound=internal ? null : channel.turn(work.turnId()).orElseThrow();
-        boolean valid = args.isObject() && (question
+        boolean valid = args.isObject() && (delegate
+                ? args.isEmpty() && !internal && channel.ownerFollowUp(inbound) && turns.channelReplyAllowed(work.owner(),inbound)
+                : question
                 ? args.size() == 1 && Session.validText(text,2000)
                 : args.size() == 2 && switch (decision) {
             case "QUOTE","MENTION","QUOTE_AND_MENTION" -> !internal && Session.validText(text,2000)
@@ -126,14 +129,12 @@ public class ChannelOperations {
                         .filter(t -> "group".equals(t.kind())).isPresent());
             case "IGNORE" -> args.path("text").isNull();
             case "ACK" -> !internal && args.path("text").isNull();
-            case "OWNER" -> !internal && args.path("text").isNull() && channel.ownerFollowUp(inbound)
-                    && turns.channelReplyAllowed(work.owner(),inbound);
             default -> false;
         });
         if (!valid) return journal.settle(row, new Outcome("SKIPPED","TOOL_ARGUMENTS",null));
         boolean nativeReply=Set.of("QUOTE","MENTION","QUOTE_AND_MENTION").contains(decision);
         int changed;
-        if ("OWNER".equals(decision)) {
+        if (delegate) {
             // Only the original message can enter MAIN. The tool has no target or replacement text.
             turns.startOwnerRequest(work.owner(),inbound.connectionId(),work.turnId(),inbound.id(),inbound.text());
             changed = 1;

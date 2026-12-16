@@ -124,7 +124,7 @@ public class WorkInbox {
         var id=n.id();
         if (n.workId()==null) {
             String result = switch (n.state()) {
-                case "ACCEPTED" -> "平台已接受，未确认对方实收。";
+                case "ACCEPTED" -> "已发送。";
                 case "FAILED" -> "发送失败，没有自动重发。";
                 case "UNKNOWN" -> "发送结果待核对，请勿重复发送。";
                 case "CANCELLED", "SKIPPED" -> "已停止，未发送。";

@@ -50,7 +50,9 @@ public final class NoticeTools implements LocalReadTool {
                 false);
         propose = new Definition(PROPOSE, """
                 Propose a message to a find_conversations target (ownerDm.target for the owner).
-                SEND adapts phrasing, EXACT uses the user's literal text. DRAFT and ASSESS cannot send.
+                For SEND, material is your complete final message to the recipient, with channel formatting only.
+                Use read_channel first when relevant and permitted. Never pass instructions for someone else to compose.
+                EXACT sends the user's literal text unchanged. DRAFT and ASSESS request private assistance and cannot send.
                 Share only intended facts, never private reasons. review means the owner wants to inspect the draft before sending.
                 Explicit instructions to send use directTextEnabled without another approval. A new message is independent of prior unresolved receipts.
                 replyTo uses a read_channel message ID from that thread this turn or null.
@@ -62,7 +64,7 @@ public final class NoticeTools implements LocalReadTool {
                     "material":{"type":"string","maxLength":2000},"replyTo":{"type":["string","null"]},
                     "mentions":{"type":"array","items":{"type":"string"}},"review":{"type":"boolean"}},
                     "required":["target","mode","material","replyTo","mentions","review"],"additionalProperties":false}
-                    """), 2);
+                    """), 3);
         action = new Definition(ACTION, """
                 Propose for a find_conversations target. Only private owner requests to FORWARD, COMBINE or FAVORITE can use standing grants.
                 Use ordered messageIds from read_channel this turn. FORWARD/COMBINE need sourceThread.

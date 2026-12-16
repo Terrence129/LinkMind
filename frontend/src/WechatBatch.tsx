@@ -111,7 +111,7 @@ export function WechatBatch({status, grants, directory, disabled, error, apply}:
             {setting('history', '授权读取历史', '允许私人助手及各会话回看记录。关闭不影响账号级授权。')}
             {kind === 'direct' && <>
                 {setting('explore', '允许查看个人资料', '允许查询昵称和签名。后台查看资料和朋友圈还需要开启私聊学习和自动探索，平台可能保留访问记录。')}
-                {setting('observeMemory', '从私聊中学习', '记住开启后对方发来的消息和已被平台接受的助手回复。关闭后停用这些来源。')}
+                {setting('observeMemory', '从私聊中学习', '记住开启后对方发来的消息和助手已发送的回复。关闭后停用这些来源。')}
             </>}
             {kind === 'group' && <>
                 {setting('naturalReplies', '允许自然接话', grants.receiveReplies

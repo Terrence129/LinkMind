@@ -10,11 +10,11 @@ export type ChannelReplies = {connection: string; revision: number; provider: st
 export type ChannelStatus = {application?: string; label: string; replies: ChannelReplies | null; status: string; enabled: boolean; directoryStatus: 'LOADING' | 'READY' | 'PARTIAL' | 'UNAVAILABLE' | 'UNCONFIGURED';
     permissions: Grants | null; overrides: ResourceAccess[]; account: string | null; ownerSubject: string | null; questionMode?: 'AUTO' | 'PREFER' | 'MUTE' | null; threads: ChannelThread[]};
 export type ChannelRecord = {id: string; turn: string; text: string; decision: string | null; decisionText: string | null;
-    sendDetail?: string | null; reason?: string | null; retries?: number; voiceVerified?: number | null; voiceTotal?: number | null; sendState: string | null; turnState: string; canAnswer: boolean; receivedAt: string; application: string; label: string;
+    noticeKind?: string | null; sendDetail?: string | null; reason?: string | null; retries?: number; voiceVerified?: number | null; voiceTotal?: number | null; sendState: string | null; turnState: string; canAnswer: boolean; receivedAt: string; application: string; label: string;
     threadId: string; threadTitle: string; threadKind: ChannelThread['kind']; workId: string | null; workTitle: string | null};
 
 const receipts: Record<string, string> = {
-    QUEUED: '待发送', DISPATCHED: '已提交，等待回执', ACCEPTED: '平台已接受',
+    QUEUED: '待发送', DISPATCHED: '已提交，等待回执', ACCEPTED: '已发送',
     FAILED: '发送失败', UNKNOWN: '发送结果未知', CANCELLED: '已取消',
 };
 
@@ -32,7 +32,7 @@ function deliveryStatus(item: ChannelRecord) {
     }
     if (item.sendState && ['FAILED', 'INTERRUPTED'].includes(item.turnState)) {
         const status = item.turnState === 'INTERRUPTED' ? '任务中断' : '任务未完成';
-        const delivery = item.sendState === 'ACCEPTED' ? '平台已接受提示消息'
+        const delivery = item.sendState === 'ACCEPTED' ? '提示消息已发送'
             : '进度通知' + (receipts[item.sendState] ?? '等待核对');
         return status + ' · ' + delivery;
     }

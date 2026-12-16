@@ -117,7 +117,7 @@ export function DouyinSettings({models, account, refresh}: {models: AvailableMod
                             <strong>发信 · {!data.enabled ? '已关闭' : state!=='ONLINE' ? '等待重连' : data.restricted ? '暂停'
                                 : data.web==='INBOX' ? '会话列表已加载' : data.web==='READY' ? '后台已连接' : '客户端'}</strong>
                             {replies?.latest && <details>
-                                <summary>近 24 小时回复 · 平台接受 {replies.accepted} · 失败 {replies.failed} · 待核对 {replies.uncertain}</summary>
+                                <summary>近 24 小时回复 · 已发送 {replies.accepted} · 失败 {replies.failed} · 待核对 {replies.uncertain}</summary>
                                 <small>最近生成于 {new Date(replies.latest).toLocaleString('zh-CN',{hour12:false})}。仅统计收到消息后生成的回复，详情见活动记录。</small>
                             </details>}
                             {data.enabled && data.web==='INBOX' && <small>发送时自动定位会话，再核对账号与收件人。</small>}

@@ -22,7 +22,14 @@ import java.util.UUID;
 
 @Service
 record DouyinDelivery(DouyinAccounts accounts, OwnerContact contact, ChannelMapper mapper, ChannelInbox inbox, NoticeMapper notices,
-                      NoticeService instructions, DouyinProcess child, ObjectMapper json, com.linkmind.media.MediaMapper media) {
+                      NoticeService instructions, DouyinProcess child, ObjectMapper json, com.linkmind.media.MediaMapper media) implements com.linkmind.channel.ChannelEndpoint.ManualText {
+    public int limit() { return 16000; }
+    public String block() { return child.sendBlock(); }
+    public boolean available(Connection c,String thread) { return verify(c,thread,null); }
+    public DeliveryReceipt sendText(Connection c,UUID operation,String thread,String text,java.util.function.BooleanSupplier current) {
+        return submit(c,operation,thread,text,null,current,null);
+    }
+
     void run(Connection c) {
         for (var e:mapper.unsettled(c)) {
             if (mapper.checkReply(e.id(),e.sendState())==1) finish(e,submit(c,e.id(),e.destination(),null));
@@ -45,16 +52,20 @@ record DouyinDelivery(DouyinAccounts accounts, OwnerContact contact, ChannelMapp
 
     private void reply(Connection c,Inbound e) {
         String text=e.privateTurnId()==null ? e.decisionText() : mapper.privateReply(e.id()).orElse(null);
-        var blocked=child.sendBlock();
-        if (blocked!=null) {
-            accounts.blocked(e.id(),blocked);
+        var sending=child.sending();
+        if (sending.block()!=null) {
+            // Only wait before dispatch. A later pass still checks the source, grant and outbox head.
+            if (sending.loading() && e.decisionAt()!=null &&
+                    e.decisionAt().plusSeconds(30).isAfter(java.time.OffsetDateTime.now())) return;
+            accounts.blocked(e.id(),sending.loading() ? "发信会话列表加载超时，未提交" : sending.block());
             return;
         }
-        if (text==null || text.isBlank() || !verify(c,e.destination(),source(e))) {
+        var verified=verification(c,e.destination(),source(e));
+        if (text==null || text.isBlank() || !verified.path("ok").asBoolean(false)) {
             mapper.stopQueuedReply(e.id(),"CANCELLED");
             return;
         }
-        String body=ChannelText.PLAIN_TEXT.render(text,20000);
+        String body=format(verified).render(text,20000);
         if (body.length()>16000) {
             mapper.stopQueuedReply(e.id(),"CANCELLED");
             return;
@@ -86,13 +97,13 @@ record DouyinDelivery(DouyinAccounts accounts, OwnerContact contact, ChannelMapp
                 else notices.cancel(n.id(),n.version());
                 return;
             }
-            text="EXACT".equals(n.mode())?n.output():ChannelText.PLAIN_TEXT.render(n.output(),2000);
+            text=n.text(format(verification));
             var payload=json.writeValueAsString(Map.of("thread",n.threadId(),"text",text));
             if (!instructions.claim(c,n,payload)) return;
         }
         var r=text==null ? lookup(c,n.id(),n.threadId(),n.createdAt().toInstant().toEpochMilli())
                 : submit(c,n.id(),n.threadId(),text,null,()->mapper.automatic(c.id(),n.id()) && notices.current(n.id(),n.version()+1),null);
-        notices.receipt(n.id(),r);
+        instructions.receipt(n.id(),r);
     }
 
     private void report(Connection c, WorkNotice n) {
@@ -107,11 +118,12 @@ record DouyinDelivery(DouyinAccounts accounts, OwnerContact contact, ChannelMapp
             if (n.messageId()!=null) {
                 origin=Map.of("id",n.messageId(),"thread",n.threadId(),"sender",n.senderId(),"text",n.original());
             }
-            if (n.text()==null || n.text().length()>16000 || !verify(c,n.threadId(),origin)) {
+            var verified=verification(c,n.threadId(),origin);
+            if (n.text()==null || n.text().length()>16000 || !verified.path("ok").asBoolean(false)) {
                 mapper.cancelQueuedWorkNotice(n.id());
                 return;
             }
-            text=ChannelText.PLAIN_TEXT.render(n.text(),16000);
+            text=format(verified).render(n.text(),16000);
             if (!inbox.claimWorkNotice(c,n.id())) return;
         }
         var r=submit(c,n.id(),n.threadId(),text,null,()->inbox.currentReply(c,n.id(),true),null);
@@ -124,6 +136,11 @@ record DouyinDelivery(DouyinAccounts accounts, OwnerContact contact, ChannelMapp
 
     boolean verify(Connection c,String thread,Map<String,String> source) {
         return verification(c,thread,source).path("ok").asBoolean(false);
+    }
+
+    // The web editor folds empty paragraphs. Render once, before journaling and exact draft checks.
+    private static ChannelText format(JsonNode verification) {
+        return verification.path("web").asBoolean(false) ? ChannelText.COMPACT_PLAIN_TEXT : ChannelText.PLAIN_TEXT;
     }
 
     private JsonNode verification(Connection c,String thread,Map<String,String> source) {

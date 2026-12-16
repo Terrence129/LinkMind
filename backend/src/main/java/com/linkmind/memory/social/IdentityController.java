@@ -62,10 +62,6 @@ record IdentityController(AccountAccess access, CollaborationSources sources, Co
         }
     }
 
-    private String directId(ChannelMapper.Connection c,ChannelMapper.Thread t,Map<String,String> ids) {
-        return "wechat".equals(c.application()) ? t.threadId() : ids.get(t.threadId());
-    }
-
     private boolean external(ChannelMapper.Connection c,String id,String ownerId) {
         return id!=null && !id.isBlank() && !id.equals(c.ownUsername()) && !id.equals(c.accountId()) && !id.equals(ownerId);
     }
@@ -89,7 +85,7 @@ record IdentityController(AccountAccess access, CollaborationSources sources, Co
             if (reader==null) continue;
             var ids=reader.contactIds(c);
             var linked=channels.ownerLink(owner,c.id()).map(ChannelMapper.OwnerLink::threadId).orElse(null);
-            String ownerId="wechat".equals(c.application()) ? linked : ids.getOrDefault(linked==null?"":linked,"");
+            String ownerId=linked==null ? null : ids.apply(linked);
             var people=new LinkedHashMap<String,Person>();
             for (var p:actors.values()) {
                 var a=p.actor;
@@ -101,12 +97,12 @@ record IdentityController(AccountAccess access, CollaborationSources sources, Co
             for (var t:channels.threads(owner,c.id())) {
                 if ("direct".equals(t.kind())) {
                     if (t.threadId().equals(linked)) continue;
-                    String id=directId(c,t,ids);
+                    String id=ids.apply(t.threadId());
                     if (id==null) rows.add(new Entry(null,c.application(),t.title(),t.threadId(),"好友",null,null,null,true,true,List.of(),null));
                     else if (external(c,id,ownerId)) person(people,c,id).include(t,t.title());
                     continue;
                 }
-                boolean roster="douyin".equals(c.application());
+                boolean roster=reader.listsGroupMembers();
                 var pending=missing.getOrDefault(t.conversationId(),List.of());
                 if (!roster && pending.stream().noneMatch(p->!p.friend)) continue;
                 try {
@@ -136,7 +132,7 @@ record IdentityController(AccountAccess access, CollaborationSources sources, Co
                 .map(ChannelEndpoint::reader).findFirst().orElse(null);
     }
 
-    // Re-resolve the selected UID against the owner's current thread before entering the write transaction.
+    // Re-resolve the selected account against the owner's current thread before entering the write transaction.
     private CollaborationSources.Contact resolve(String owner,Reference ref) {
         if (ref==null) return null;
         for (var c:channels.connections(owner)) {
@@ -144,13 +140,13 @@ record IdentityController(AccountAccess access, CollaborationSources sources, Co
             if (reader==null) continue;
             var ids=reader.contactIds(c);
             var linked=channels.ownerLink(owner,c.id()).map(ChannelMapper.OwnerLink::threadId).orElse(null);
-            String ownerId="wechat".equals(c.application()) ? linked : ids.getOrDefault(linked==null?"":linked,"");
+            String ownerId=linked==null ? null : ids.apply(linked);
             if (!external(c,ref.account(),ownerId)) continue;
             for (var t:channels.threads(owner,c.id())) {
                 if (!t.conversationId().equals(ref.thread()) || t.threadId().equals(linked)) continue;
                 String label=null;
-                if ("direct".equals(t.kind()) && ref.account().equals(directId(c,t,ids))) label=t.title();
-                if ("group".equals(t.kind()) && "douyin".equals(c.application()))
+                if ("direct".equals(t.kind()) && ref.account().equals(ids.apply(t.threadId()))) label=t.title();
+                if ("group".equals(t.kind()) && reader.listsGroupMembers())
                     label=reader.memberLabels(c,t.threadId()).get(ref.account());
                 if (label!=null) return new CollaborationSources.Contact(c.application(),c.accountId(),ref.account(),label);
             }

@@ -92,7 +92,7 @@ public class ActivityController {
         return new Record(row.id(), row.turn(), row.text(), row.decision(), row.decisionText(), row.sendState(),
                 row.turnState(), configured && row.replyAllowed() && "ASK".equals(row.decision()), row.receivedAt(),
                 row.application(), row.label(), row.threadId(), row.threadTitle(), row.threadKind(), row.workId(), row.workTitle(),row.reason(),row.retries(),
-                row.voiceVerified(),row.voiceTotal(),row.sendDetail());
+                row.voiceVerified(),row.voiceTotal(),row.sendDetail(),row.noticeKind());
     }
 
     private String owner(HttpServletRequest request) {
@@ -103,7 +103,7 @@ public class ActivityController {
     public record Record(UUID id, UUID turn, String text, String decision, String decisionText, String sendState,
                   String turnState, boolean canAnswer, OffsetDateTime receivedAt, String application, String label, UUID threadId,
                   String threadTitle, String threadKind, UUID workId, String workTitle, String reason, int retries,
-                  Integer voiceVerified, Integer voiceTotal,String sendDetail) {}
+                  Integer voiceVerified, Integer voiceTotal,String sendDetail,String noticeKind) {}
     record Page(List<Record> entries, Cursor next) {}
     record Cursor(OffsetDateTime before, UUID beforeId) {}
     record Filters(List<ActivityMapper.ThreadRef> threads, List<ActivityMapper.WorkRef> work,List<ActivityMapper.App> applications) {}

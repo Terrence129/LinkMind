@@ -2,6 +2,7 @@ package com.linkmind.conversation.notice;
 
 import com.linkmind.account.AccountAccess;
 import com.linkmind.channel.ChannelMapper;
+import com.linkmind.channel.DeliveryReceipt;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.channel.ChannelTurns;
 import com.linkmind.conversation.session.Session;
@@ -12,7 +13,6 @@ import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -49,8 +49,8 @@ public class NoticeService {
             if (answer && !Session.validText(action.answer(),2000)) throw conflict();
             if (!valid(n)) {
                 notices.cancel(id,n.version());
-            } else if (!json.readTree(n.composition()).path("kind").asString("TEXT").equals("TEXT")) {
-                if (notices.approveAction(id,n.version())!=1) throw conflict();
+            } else if (n.forDispatch()) {
+                if (notices.approveDispatch(id,n.version())!=1) throw conflict();
             } else {
                 var instruction = json.createObjectNode().put("mode",n.mode()).put("approvedMaterial",n.material());
                 var composition=json.readTree(n.composition());
@@ -75,12 +75,11 @@ public class NoticeService {
         if (notices.automatic(n.id(),n.version())) review(owner,n.id(),new Action(n.version(),"APPROVE",null));
     }
 
-    /** Called after an eligible new group input is queued, under the account and group locks.
-     * The old proposal can no longer be dispatched. Only the original approved payload is reused. */
+    // Only private drafts and assessments can be re-evaluated after a new target input.
     @Transactional
     public void refresh(ChannelMapper.Connection connection, UUID target) {
         notices.affected(target).ifPresent(n -> {
-            if ("QUESTION".equals(n.state()) || n.targetTurn()==null) {
+            if (n.forDispatch() || "QUESTION".equals(n.state()) || n.targetTurn()==null) {
                 notices.cancel(n.id(),n.version());
                 return;
             }
@@ -108,12 +107,17 @@ public class NoticeService {
         if (routes.stream().noneMatch(c -> c.enabled() && c.id().equals(expected.id()) && c.version()==expected.version()
                 && c.accountId().equals(expected.accountId()))
                 || !channel.outboxHead(expected.id(),n.id())) return false;
-        if (!channel.automatic(expected.id(),n.id()) || !Set.of("EXACT","SEND").contains(n.mode()) || !valid(n)
-                || !Session.validText(n.output(),2000) || ("EXACT".equals(n.mode()) && !n.material().equals(n.output()))) {
+        if (!channel.automatic(expected.id(),n.id()) || !n.forDispatch() || !valid(n)
+                || !Session.validText(n.output(),2000) || !n.material().equals(n.output())) {
             notices.cancel(n.id(),n.version());
             return false;
         }
         return accounts.active(expected.ownerId()) && notices.claim(n.id(),n.version(),payload)==1;
+    }
+
+    @Transactional
+    public void receipt(UUID id, DeliveryReceipt result) {
+        if (notices.receipt(id,result)==1 && "ACCEPTED".equals(result.state())) notices.recordOutbound(id);
     }
 
     private static ResponseStatusException conflict() {

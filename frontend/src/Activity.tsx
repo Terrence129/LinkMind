@@ -274,7 +274,7 @@ function Records({selection, open, onChanged, onChannel}: {selection: ActivityLo
 }
 
 function recordState(record: ActivityRecord) {
-    if (record.decision === 'NOTICE') return '主动通知 · ' + noticeState(record.sendState);
+    if (record.decision === 'NOTICE') return '主动通知 · ' + noticeState(record.sendState, record.noticeKind);
     return record.threadId !== null ? channelRecordStatus(record) : workRecordLabels[record.decision ?? ''] ?? '事项记录';
 }
 

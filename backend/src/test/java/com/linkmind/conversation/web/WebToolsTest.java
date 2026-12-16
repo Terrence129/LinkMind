@@ -20,9 +20,14 @@ class WebToolsTest {
     private final ObjectMapper json = new ObjectMapper();
     private final DeepSeekWeb web = new DeepSeekWeb(json, "test");
     private UUID authorizedTurn;
+    private UUID delegatedTurn;
     private final ChannelMapper channels = (ChannelMapper) java.lang.reflect.Proxy.newProxyInstance(
             ChannelMapper.class.getClassLoader(), new Class<?>[]{ChannelMapper.class}, (proxy, method, args) ->
-                    method.getName().equals("searchAllowed") && args[1].equals(authorizedTurn));
+                    switch (method.getName()) {
+                        case "searchAllowed" -> args[1].equals(authorizedTurn);
+                        case "canDelegate" -> args[0].equals(delegatedTurn);
+                        default -> throw new AssertionError(method.getName());
+                    });
     private final WebTools tools = new WebTools(web, null, null, json, channels);
 
     private AgentTool.Scope scope(String entry, WebSearch mode, boolean ownerChannel, boolean allowed, Protocol protocol) {
@@ -67,6 +72,17 @@ class WebToolsTest {
             authorizedTurn = null;
             assertTrue(tools.tools(scope).isEmpty());
         }
+    }
+
+    @Test
+    void ownerFollowUpDefersResearchUntilTheAuthorizedTurn() {
+        var request=scope("EXTERNAL", WebSearch.AUTO, false, false, Protocol.DEEPSEEK_CHAT);
+        authorizedTurn=delegatedTurn=request.turn().turnId();
+        assertTrue(tools.tools(request).isEmpty());
+        assertEquals("",tools.instructions(request,Optional.empty()));
+        var owner=scope("MAIN", WebSearch.AUTO, true, true, Protocol.DEEPSEEK_CHAT);
+        authorizedTurn=owner.turn().turnId();
+        assertEquals(2,tools.tools(owner).size());
     }
 
     @Test

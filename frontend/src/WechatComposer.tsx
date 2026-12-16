@@ -25,8 +25,9 @@ export function staleDraft(revision:number, status?:Status) {
     return newer.length!==status.control.revision-revision || newer.some(h=>h.action!=='EXTEND');
 }
 
-export function useHandoff(id:string,active:boolean,wechat=true) {
-    const path=(wechat?'/wechat':'/channel/douyin')+'/threads/'+id+'/actions';
+export function useHandoff(id:string,active:boolean,application='wechat') {
+    const wechat=application==='wechat';
+    const path=(wechat?'/wechat':'/channel/'+encodeURIComponent(application))+'/threads/'+id+'/actions';
     const panel=usePolling<Panel>(path+'/control',active,3000);
     const state=panel.data?.status.control;
     const [problem,setProblem]=useState('');
@@ -67,7 +68,7 @@ export function useHandoff(id:string,active:boolean,wechat=true) {
         if (Date.parse(current.expiresAt)-Date.now()<10000) void change('EXTEND',current.revision);
         else timer.current=window.setTimeout(()=>void change('EXTEND',current.revision),400);
     }
-    return {state,change,edit,path,panel,busy,problem,wechat};
+    return {state,change,edit,path,panel,busy,problem,wechat,application};
 }
 
 export function WechatComposer({account,thread,handoff,refresh}:{
@@ -145,7 +146,7 @@ export function WechatComposer({account,thread,handoff,refresh}:{
                     draft.current=null;
                     if (input.current) input.current.value='';
                 }
-                setHint((wechat?'微信':'抖音')+'已接受，请在对端核对。');
+                setHint('已发送');
                 refresh();
             } else if (['FAILED','CANCELLED'].includes(result.state)) {
                 if (!check || check===pending) setPending(undefined);
@@ -177,7 +178,7 @@ export function WechatComposer({account,thread,handoff,refresh}:{
         {panel.data?.sendBlock && <small role="status">{panel.data.sendBlock}</small>}
         {held && Date.parse(held)-clock<120000 && <small role="status">即将自动交还，仍在协调时可继续接管。</small>}
         {status?.uncertain.map(item=><small key={item.id} role="alert">助手{item.state==='UNKNOWN'?'结果待核对':'已提交'} · {item.text || '请查看活动记录'} · {item.id.slice(0,8)}</small>)}
-        <textarea id={draftKey} rows={2} maxLength={wechat?16384:16000} aria-label={wechat?"微信消息":"抖音消息"} disabled={working || !!pending || !!file}
+        <textarea id={draftKey} rows={2} maxLength={wechat?16384:handoff.application==="telegram"?4096:16000} aria-label={wechat?"微信消息":handoff.application==="telegram"?"Telegram 消息":"抖音消息"} disabled={working || !!pending || !!file}
             value={text} onChange={e=>{setText(e.target.value); edited();}} placeholder={'以'+(account||'助手账号')+'发送到「'+thread.title+'」'}/>
         <div className="wx-buttons">
             {wechat && thread.kind==='group' && !file && <>

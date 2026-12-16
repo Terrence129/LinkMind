@@ -53,6 +53,9 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
 
     public String application() { return "douyin"; }
     public String label() { return "抖音"; }
+    @Override public String accountIdType() { return "UID"; }
+    @Override public boolean listsGroupMembers() { return true; }
+    public ManualText manualText() { return delivery; }
     public Reader reader() { return this; }
     public boolean supports(ChannelMapper.Permissions grants, ChannelMapper.Access access) {
         if (grants==null || grants.archiveRead()) return false;
@@ -245,9 +248,9 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
         return names;
     }
 
-    @Override public Map<String,String> contactIds(Connection c) {
+    @Override public java.util.function.Function<String,String> contactIds(Connection c) {
         var current=cache;
-        return c.id().equals(current.connection()) && session.matches(c) ? current.contacts() : Map.of();
+        return c.id().equals(current.connection()) && session.matches(c) ? current.contacts()::get : thread -> null;
     }
 
     public Directory previews(Connection c, Set<String> threads) {

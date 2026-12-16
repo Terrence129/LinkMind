@@ -8,7 +8,7 @@ import {WechatBatch, type DirectoryThread} from './WechatBatch';
 import {DirectoryStatus, type Grants, type ResourceAccess, type ChannelThread, type ChannelStatus, type ChannelReplies} from './Channel';
 
 const statuses: Record<string, string> = {
-    ONLINE: '账号在线', UNAVAILABLE: '服务暂不可用', RECONNECTING: '正在重连', LOGIN_REQUIRED: '请重新登录',
+    CONFLICT: 'Bot 正被其他程序使用，请停掉其他轮询或改用专属 Bot', ONLINE: '账号在线', UNAVAILABLE: '服务暂不可用', RECONNECTING: '正在重连', LOGIN_REQUIRED: '请重新登录',
     OFF: '已关闭', CONNECTING: '正在连接', LISTENING: '正在接收新消息', DISCONNECTED: '连接中断，正在重连',
     RECOVERING: '正在补收已授权的历史消息', LISTENING_WITH_GAP: '正在接收，离线期间记录可能不完整',
     CURSOR_EXPIRED: '续读位置已失效。重新开启后从新消息开始',
@@ -25,17 +25,18 @@ function Permission({name, hint, checked, disabled, onChange}: {
     </div>;
 }
 
-export function ChannelSettings({models, threadId, account, directory, application}: {
-    application: 'wechat' | 'douyin';
+export function ChannelSettings({models, threadId, account, directory, application, refreshInbox}: {
+    application: string; refreshInbox?: () => void;
     models: AvailableModel[]; threadId?: string; account?: Face; directory?: DirectoryThread[];
 }) {
     const wechat = application === 'wechat';
-    const label = wechat ? '微信' : '抖音';
+    const telegram = application === 'telegram';
     const [working, setWorking] = useState(false);
     const [error, setError] = useState('');
     const [batchError, setBatchError] = useState('');
     const mutation = useRef(false);
     const {data: status, setData, error: loadError, refresh} = usePolling<ChannelStatus>('/channel?app=' + application, !working, 4000);
+    const label = status?.label || application;
     const options = models.filter(model => model.toolCalling);
     const replies = status?.replies;
     const choice = replies?.model ? options.find(m => m.provider === replies.provider && m.model === replies.model) : options[0];
@@ -98,14 +99,14 @@ export function ChannelSettings({models, threadId, account, directory, applicati
             {grants && access && !thread.ownerLinked && <div className="settings-card">
                 <Permission name="授权此会话读取历史" checked={access.history} disabled={working}
                     hint={wechat ? '允许私人助手及本会话回看记录。接待群消息时会带上最近的讨论。你在其他已授权群点名查询时，助手可在那里答复。关闭后仍保留账号级授权。'
-                        : thread.kind === 'direct' ? '允许助手按此会话回看私信。本人查询时可读取抖音历史。' : '本群接待只读本机缓存。你主动查询时，私人助手可向抖音只读查询本群历史，并在你发起查询的已授权群回复。'}
+                        : telegram ? '仅能读取 Bot 已接收并保留的文字记录。请先确认相关用户已同意。' : thread.kind === 'direct' ? '允许助手按此会话回看私信。本人查询时可读取抖音历史。' : '本群接待只读本机缓存。你主动查询时，私人助手可向抖音只读查询本群历史，并在你发起查询的已授权群回复。'}
                     onChange={() => updateAccess({history: !access.history})}/>
-                {thread.kind === 'direct' && <Permission name="允许查看个人资料"
+                {!telegram && thread.kind === 'direct' && <Permission name="允许查看个人资料"
                     checked={!!access.explore} disabled={working}
                     hint={wechat ? "控制个人资料和后台探索。你主动要求查看可见头像或朋友圈时无需开启。后台保存仍需开启私聊学习和自动探索。" : "控制个人资料和后台探索。你主动要求查看头像时无需开启。"}
                     onChange={() => updateAccess({explore: !access.explore})}/>}
                 {thread.kind === 'direct' && <Permission name="从这段私聊中学习" checked={access.observeMemory} disabled={working}
-                    hint="记住开启后对方发来的消息和平台已接受的助手回复。关闭或配对本人后，停用这些来源。"
+                    hint="记住开启后对方发来的消息和助手已发送的回复。关闭或配对本人后，停用这些来源。"
                     onChange={() => updateAccess({observeMemory: !access.observeMemory})}/>}
                 {thread.kind === 'group' && <Permission name="允许本群自然接话"
                     checked={access.naturalReplies} disabled={working || (!grants.receiveReplies && !access.naturalReplies)}
@@ -135,6 +136,8 @@ export function ChannelSettings({models, threadId, account, directory, applicati
     }
 
     return <>
+        {telegram && <TelegramBinding status={status} refresh={()=>{refresh(); refreshInbox?.();}}/>}
+        {(!telegram || grants) && <>
         <h3>账号连接</h3>
         <div className="settings-card">
             <div className="settings-row">
@@ -143,7 +146,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
                     <strong>{label}{wechat?'自动接待':'收发'}</strong>
                     <small>{status?.account ? 'Agent 账号 · ' + (account?.name || '本账号') : '扫码登录独立助手账号后可开启收发。'}</small>
                     {status?.ownerSubject && <small title={status.ownerSubject}>已验证本人 · {paired?.title || '已关联私聊'}</small>}
-                    <small role="status">{working ? '正在保存…' : status ? !wechat && status.status === 'UNCONFIGURED' ? '抖音服务不可用' : statuses[status.status] || '请检查账号状态' : loadError ? '暂时无法读取状态' : '正在读取账号状态…'}</small>
+                    <small role="status">{working ? '正在保存…' : status ? !wechat && status.status === 'UNCONFIGURED' ? label+' 服务不可用' : statuses[status.status] || '请检查账号状态' : loadError ? '暂时无法读取状态' : '正在读取账号状态…'}</small>
                     {status?.status !== 'UNCONFIGURED' && status && !status.enabled && !choice &&
                         <small>选择可用模型后即可开启连接。</small>}
                 </div>
@@ -152,6 +155,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
                         aria-checked={status.enabled} disabled={working || (!status.enabled && !choice)} onClick={() => void change(status.enabled ? 'disable' : 'enable', status.enabled ? {connection: grants?.connection, version: grants?.version} : binding)}/>}
             </div>
         </div>
+        </>}
         {error && <p className="settings-error" role="alert">{error}</p>}
         {replies && <section className="settings-block" aria-labelledby="reply-heading">
             <h3 id="reply-heading">回复设置</h3>
@@ -215,7 +219,8 @@ export function ChannelSettings({models, threadId, account, directory, applicati
         {grants && <h3 className="channel-permissions">账号权限</h3>}
         {grants && <div className="settings-card">
             {wechat && grant('archiveRead', '读取账号全部聊天记录', '私人助手可按需查找此账号已保存的记录，包括接入前的消息。关闭后仍可逐个授权会话。')}
-            {!wechat && grant('mediaRead', '读取消息图片', '允许在已授权的抖音群聊中读取本机消息对应的可用图片。')}
+            {telegram && grant("mediaRead", "读取附件和语音", "在已授权的历史中按需查阅图片和文档。开启云端语音后，可转写符合接待或观察权限的短语音。")}
+            {application==='douyin' && grant('mediaRead', '读取消息图片', '允许在已授权的抖音群聊中读取本机消息对应的可用图片。')}
             {wechat && grant('mediaRead', '读取媒体和文章', '按授权读取聊天附件和文章。启用云端语音后，接待、事项观察和获准回查的语音可送往百炼转写。你主动查询的头像和朋友圈按账号可见范围读取。')}
             {grant('receiveReplies', wechat ? '接待新消息' : '自动回复新消息', wechat ? '接待好友私聊、群内 @ 和引用助手的消息。自然接话按群开启。本人配对和事项另按各自范围生效。' : '接待好友私信、群内原生 @ 和引用助手的消息。自然接话按群开启。本人配对与事项另按各自权限处理。')}
             {grant('canInitiate', '主动联系好友和群', '允许助手提出对外操作，默认每次由你核对。')}
@@ -235,6 +240,61 @@ export function ChannelSettings({models, threadId, account, directory, applicati
             <DirectoryStatus status={status} thread={status.threads[0]}/>
         </section>}
     </>;
+}
+
+function TelegramBinding({status, refresh}: {status?: ChannelStatus; refresh: () => void}) {
+    const local=usePolling<boolean>('/channel/telegram/local');
+    const [pending,setPending]=useState(false);
+    const [error,setError]=useState('');
+    const [confirm,setConfirm]=useState(false);
+    const binding=status?.permissions;
+    async function update(payload:object) {
+        setPending(true);
+        setError('');
+        try {
+            await api('/channel/telegram/'+(binding?'unbind':'bind'),{
+                method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)
+            },50000);
+            setConfirm(false);
+        } catch (e) { setError(errorMessage(e)); }
+        finally { setPending(false); refresh(); }
+    }
+    if (!status) return <p role="status">正在读取 Telegram 连接…</p>;
+    return <section className="settings-block">
+        <h3>Telegram Bot</h3>
+        <div className="settings-card">
+            {binding ? <div className="settings-row">
+                <span className="settings-label"><strong>@{status.account}</strong>
+                    <small>开启收发后，先给 Bot 发一条私聊，再回到会话配置完成本人配对。</small>
+                    {confirm && <small>解绑会移除已保存的凭据和配对。重新连接需要重新授权。</small>}
+                </span>
+                {!status.enabled && <button type="button" className="settings-button" disabled={pending}
+                    onClick={()=>confirm ? void update({connection:binding.connection,version:binding.version}) : setConfirm(true)}>
+                    {confirm?'确认解除绑定':'解除绑定'}</button>}
+                {confirm && <button type="button" className="settings-button" onClick={()=>setConfirm(false)}>取消</button>}
+            </div> : <>
+                {local.data && <div className="settings-row">
+                    <span className="settings-label"><strong>使用本机 Bot</strong><small>已为当前账号配置 Token，无需再次填写。</small></span>
+                    <button type="button" className="settings-button" disabled={pending} onClick={()=>void update({local:true})}>连接本机 Bot</button>
+                </div>}
+                <form className="settings-row" onSubmit={event=>{
+                    event.preventDefault();
+                    const token=new FormData(event.currentTarget).get('token');
+                    event.currentTarget.reset();
+                    void update({token});
+                }}>
+                    <label className="settings-label"><strong>{local.data?'或手动输入 Token':'Bot Token'}</strong>
+                        <small>在 Telegram 的 @BotFather 创建独立 Bot，连接后再开启收发。</small>
+                        <input required name="token" type="password" autoComplete="off" maxLength={160} aria-label="Bot Token"/>
+                    </label>
+                    <button type="submit" className="settings-button" disabled={pending}>验证并连接</button>
+                </form>
+            </>}
+        </div>
+        <p className="settings-note">仅将 Bot 加入已获相关用户同意的会话。开启收发后，本机会留存 Bot 收到的消息供你查看。自动回复和历史读取需另行授权。离线超过 24 小时可能缺失消息。</p>
+        {pending && <p role="status">正在更新连接…</p>}
+        {error && <p className="settings-error" role="alert">{error}</p>}
+    </section>;
 }
 
 function Upload({connection}: {connection: string}) {

@@ -83,7 +83,6 @@ interface ExplorationMapper {
         ) profile ON EXISTS (SELECT FROM memory_reference_source x WHERE x.owner_id=s.owner_id AND x.source_id=profile.id)
           AND NOT EXISTS (SELECT FROM memory_source_exclusion x WHERE x.owner_id=s.owner_id AND x.source_id=profile.id)
         WHERE s.owner_id=#{owner} AND r.explore AND r.kind='direct' AND h.observed_since IS NOT NULL
-          AND h.application IN ('wechat','douyin')
           AND (cue.occurred_at>greatest(s.changed_at,v.last_at)
             OR (s.mode='IDLE' AND (v.last_at IS NULL OR v.last_at<now()-interval '6 hours')))
         ORDER BY coalesce(cue.occurred_at>greatest(s.changed_at,v.last_at),false) DESC,

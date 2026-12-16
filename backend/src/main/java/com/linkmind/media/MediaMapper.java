@@ -54,6 +54,16 @@ public interface MediaMapper {
     @Select("SELECT kind,payload FROM message_media WHERE id=#{id} AND conversation_id=#{session} AND message_id IS NOT NULL")
     Optional<File> file(UUID session,UUID id);
 
+    record Preview(UUID id, String preview) {}
+
+    @MapKey("id")
+    @Select("""
+        SELECT a.id, a.preview FROM message_media a JOIN conversation_message m ON m.id=a.message_id
+        WHERE a.conversation_id=#{session} AND m.conversation_id=#{session} AND m.turn_id=#{turn}
+          AND m.role='user' AND a.preview IS NOT NULL
+        """)
+    Map<UUID, Preview> previews(UUID session, UUID turn);
+
     @Select("SELECT preview FROM message_media WHERE id=#{id} AND conversation_id=#{session} AND message_id IS NOT NULL")
     Optional<String> preview(UUID session,UUID id);
 

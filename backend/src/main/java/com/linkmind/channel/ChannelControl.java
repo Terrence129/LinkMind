@@ -33,7 +33,7 @@ public class ChannelControl {
 
     // Use the same lock as the inbox and every outbox claim, including split voice replies.
     private Control current(String owner,UUID resource) {
-        channels.lockThreadRoute(owner,resource).filter(c->"wechat".equals(c.application()) || "douyin".equals(c.application())).orElseThrow(ChannelInbox::missing);
+        channels.lockThreadRoute(owner,resource).orElseThrow(ChannelInbox::missing);
         var state=channels.control(resource).orElse(new Control(0,"AUTO",null,null));
         if (state.expiresAt()==null || state.expiresAt().isAfter(OffsetDateTime.now())) return state;
         var next=new Control(state.revision()+1,"EXPIRE",state.expiresAt(),null);

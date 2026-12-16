@@ -13,6 +13,9 @@ import tools.jackson.databind.ObjectMapper;
 public class ChannelTools {
     public static final String DECIDE = "decide_reply";
     public static final String ASK_OWNER = "ask_owner";
+    public static final Definition DELEGATE = AgentTool.define("use_personal_assistant",
+            "Handle the verified owner's request with connected apps, live research or personal tools. "
+            + "The assistant receives the original message and replies here.", key -> null);
     public static final Definition QUESTION = AgentTool.define(ASK_OWNER,
             "Privately ask the owner one necessary question and wait. Describe the decision in context. "
             + "Resolve routine details within the existing grant. A question never authorizes an action.",
@@ -38,10 +41,6 @@ public class ChannelTools {
     }
 
     public Definition decision(String application, boolean internal) {
-        return decision(application,internal,false);
-    }
-
-    public Definition decision(String application, boolean internal, boolean ownerFollowUp) {
         var options = json.createArrayNode();
         var instructions = new StringBuilder();
         options.add("IGNORE");
@@ -49,14 +48,6 @@ public class ChannelTools {
         if (!internal) {
             options.add("ACK");
             instructions.append("ACK is only for a reaction or acknowledgement of your reply. Stay silent and remain available. Pass null text.\n");
-        }
-        if (ownerFollowUp) {
-            options.add("OWNER");
-            instructions.append("""
-                    OWNER routes this verified owner's current words to their personal assistant in this group.
-                    Use for requests addressed to you that need personal context, tools or action, including
-                    reading avatars, social posts or contacting another conversation. Pass null text. You cannot rewrite the request or grant permission.
-                    """);
         }
         var features=capabilities.get(application);
         if (!internal && features!=null && !features.nativeReplies().isEmpty()) {

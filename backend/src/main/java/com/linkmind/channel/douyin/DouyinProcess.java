@@ -47,8 +47,11 @@ final class DouyinProcess {
     private Instant expires;
     private int failures;
     private Instant onlineSince;
-    private volatile String sendBlock="抖音尚未连接";
-    String sendBlock() { return sendBlock; }
+    record SendStatus(String block,boolean loading) {}
+    private static final SendStatus OFFLINE=new SendStatus("抖音尚未连接",false);
+    private volatile SendStatus sending=OFFLINE;
+    String sendBlock() { return sending.block(); }
+    SendStatus sending() { return sending; }
     private Instant restartAfter = Instant.MIN;
 
     DouyinProcess(ObjectMapper json, AccountAccess access,
@@ -161,9 +164,11 @@ final class DouyinProcess {
             if (Instant.now().isAfter(onlineSince.plusSeconds(60))) failures=0;
             if (pending==null) expires=null;
         } else onlineSince=null;
-        sendBlock=!"ONLINE".equals(status.path("state").asString("")) ? "抖音尚未连接"
+        var issue=status.path("webIssue").asString("");
+        boolean unverified="UNVERIFIED".equals(status.path("web").asString(""));
+        var block=!"ONLINE".equals(status.path("state").asString("")) ? OFFLINE.block()
                 : !status.path("restricted").asBoolean(false) ? null
-                : "UNVERIFIED".equals(status.path("web").asString("")) ? switch (status.path("webIssue").asString("")) {
+                : unverified ? switch (issue) {
                     case "VERIFYING" -> "验证期间发送已暂停，完成后请返回后台";
                     case "DRAFT" -> "有未发送的草稿、引用或附件，请先处理，旧回复不会自动重发";
                     case "CLOSED" -> "发送服务已停止，请重新连接";
@@ -171,6 +176,7 @@ final class DouyinProcess {
                     case "LOGIN" -> "请扫码验证发信账号";
                     case "UNAVAILABLE" -> "后台发送启动失败，请检查本机 Chrome 后重试";
                     case "PAGE" -> "需要验证发信账号，请检查登录状态";
+                    case "LOADING" -> "正在加载发信会话列表，恢复后会自动核验待发回复";
                     case "ROWS" -> "未加载发信会话列表，请打开验证窗口检查登录或加载提示";
                     case "INBOX_FIELDS" -> "会话列表已加载，但无法读取会话编号，已暂停发送";
                     case "INBOX_IDENTITY" -> "会话列表已加载，但无法核实发信账号，请打开验证窗口检查账号";
@@ -182,6 +188,7 @@ final class DouyinProcess {
                     default -> "暂时无法读取专用网页的账号信息";
                 }
                 : "抖音拒绝了当前客户端发信（10509），请在抖音设置中启用后台发送";
+        sending=new SendStatus(block,unverified && ("STARTING".equals(issue) || "LOADING".equals(issue)));
         return status;
     }
 
@@ -243,7 +250,7 @@ final class DouyinProcess {
             } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
             if (child.isAlive()) child.destroyForcibly();
         }
-        sendBlock="抖音尚未连接";
+        sending=OFFLINE;
         child=null;
         input=null;
         output=null;

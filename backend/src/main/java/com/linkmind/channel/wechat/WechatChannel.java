@@ -391,15 +391,15 @@ class WechatChannel {
                             || (mapper.ownerIngress(task.sourceTurn()) && !mapper.ownerTurnAllowed(task.sourceTurn())))
                         throw new IllegalArgumentException();
                 } catch (IllegalArgumentException | WechatClient.Unavailable failure) {
-                    notices.receipt(task.id(),new DeliveryReceipt("FAILED",null,null,null));
+                    instructions.receipt(task.id(),new DeliveryReceipt("FAILED",null,null,null));
                     return;
                 }
             }
             var response=ready ? client.submit(account,request,task.id().toString()) : dispatch.poll(account,task);
             var result=dispatch.result(account,task,response);
-            notices.receipt(task.id(),result);
+            instructions.receipt(task.id(),result);
         } catch (WechatClient.Unavailable failure) {
-            notices.receipt(task.id(),new DeliveryReceipt(
+            instructions.receipt(task.id(),new DeliveryReceipt(
                     ready && Set.of(400,403,404,410,422).contains(failure.status) ? "FAILED" : "UNKNOWN",
                     null,null,JsonNodeFactory.instance.objectNode().put("httpStatus",failure.status).toString()));
         }

@@ -21,9 +21,9 @@ record ChannelCapabilities(ChannelMapper channel, ChannelTools channels, Archive
         if ("EXTERNAL".equals(scope.entry())) {
             var app = channel.forTurn(turn.owner(),turn.turnId()).orElseThrow().application();
             boolean internal = notices.internal(turn.turnId());
-            boolean ownerFollowUp = !internal && channel.turn(turn.turnId()).filter(channel::ownerFollowUp).isPresent();
-            var definition = channels.decision(app, internal, ownerFollowUp);
-            result.add(AgentTool.local(definition, Policy.CLOSE, operations::decideChannel));
+            if (!internal && channel.canDelegate(turn.turnId()))
+                result.add(AgentTool.local(ChannelTools.DELEGATE, Policy.CLOSE, operations::decideChannel));
+            result.add(AgentTool.local(channels.decision(app,internal), Policy.CLOSE, operations::decideChannel));
             result.add(AgentTool.local(ChannelTools.QUESTION, Policy.CLOSE, operations::decideChannel));
         }
         archives.definition(turn.owner(),turn.conversationId(),scope.entry()).ifPresent(read ->

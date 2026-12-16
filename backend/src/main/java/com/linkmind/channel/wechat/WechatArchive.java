@@ -247,6 +247,10 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
                           Map<String,String> names,Map<String,String> publicNames) {}
     private volatile Roster roster;
 
+    @Override public java.util.function.Function<String,String> contactIds(ChannelMapper.Connection account) {
+        return java.util.function.Function.identity();
+    }
+
     @Override public Map<String,String> memberLabels(ChannelMapper.Connection account,String room) {
         verify(account);
         var labels=memberNames(account,room,false);

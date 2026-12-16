@@ -72,8 +72,8 @@ function MessageRow({message, mediaVersion, thread, manual, sent, original, acco
     </article>;
 }
 
-export function ChannelMessages({wechat, remoteHistory, thread, entry, active, account, destinations, refreshInbox, updatePreview}: {
-    wechat:boolean; remoteHistory:boolean; thread: Thread; entry?: string; active: boolean; account: Face; destinations: Destination[]; refreshInbox: () => void;
+export function ChannelMessages({application, wechat, remoteHistory, thread, entry, active, account, destinations, refreshInbox, updatePreview}: {
+    application:string; wechat:boolean; remoteHistory:boolean; thread: Thread; entry?: string; active: boolean; account: Face; destinations: Destination[]; refreshInbox: () => void;
     updatePreview: (id: string, preview: ChannelPreview | null) => void;
 }) {
     const base = '/channel/threads/' + encodeURIComponent(thread.id);
@@ -91,7 +91,7 @@ export function ChannelMessages({wechat, remoteHistory, thread, entry, active, a
     const wasTyping = useRef(false);
     // Older servers lack both manual receipts and the handoff endpoint.
     const supportsHandoff = Array.isArray(data?.manual);
-    const handoff=useHandoff(thread.id,active && supportsHandoff,wechat);
+    const handoff=useHandoff(thread.id,active && supportsHandoff,application);
     const {toolbar, panel, composing} = useChannelActions(thread, account.name, destinations, () => { refresh(); refreshInbox(); },handoff);
     const [find,setFind]=useState('');
     const [hit,setHit]=useState(0);

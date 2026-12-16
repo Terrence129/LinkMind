@@ -206,6 +206,8 @@ export function chatSurface({uid,imUid,thread,shortId,action,text,prior=[]}) {
   return null
 }
 
+const navigationTimeout=10000
+
 export class WebSender {
   failures=0
   retryAt=0
@@ -231,13 +233,37 @@ export class WebSender {
     this.page=this.context.pages()[0] || await this.context.newPage()
     const context=this.context
     this.page.on('crash',()=>void context.close().catch(()=>{}))
-    await this.page.goto('https://www.douyin.com/chat',{waitUntil:'commit',timeout:10000})
+    await this.page.goto('https://www.douyin.com/chat',{waitUntil:'commit',timeout:navigationTimeout})
   }
 
   async close() {
     this.closed=true
     await this.opening
     await this.context?.close()
+  }
+
+  // A committed navigation can leave the background shell mounted without a chat.
+  // Allow one normal load and one reload. Never navigate a verification or editing surface.
+  async recoverInbox(now=Date.now()) {
+    if (this.visible || this.issue!=='ROWS') {
+      this.stalledAt=undefined
+      return
+    }
+    this.stalledAt??=now
+    const elapsed=now-this.stalledAt
+    if (elapsed>=2*navigationTimeout) return
+    this.issue='LOADING'
+    if (elapsed<navigationTimeout || this.reloaded) return
+    const page=this.page
+    if (!await page.evaluate(()=>{
+      const guarded='textarea,[contenteditable],input:not([type="hidden"]),dialog,[role="dialog"],iframe,canvas,'+
+        '[data-e2e*="login"],[data-e2e*="captcha"],[data-e2e*="conversation-item"],[data-e2e*="message-item"]'
+      return window===top && ['https://www.douyin.com','https://douyin.com'].includes(location.origin) &&
+        location.pathname==='/chat' && document.readyState!=='loading' &&
+        ![...document.querySelectorAll(guarded)].some(el=>el.getClientRects().length)
+    })) return
+    this.reloaded=true
+    await page.reload({waitUntil:'commit',timeout:navigationTimeout})
   }
 
   async loginCode() {
@@ -304,6 +330,8 @@ export class WebSender {
       this.navigation=inboxes[0]
       this.inbox=!matches.length
       this.failures=0
+      this.reloaded=false
+      this.stalledAt=undefined
       this.issue=draft ? 'DRAFT' : undefined
       return matches[0] || this.navigation
     }

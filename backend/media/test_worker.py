@@ -32,6 +32,9 @@ with wave.open(audio,'wb') as w:
     w.writeframes(bytes(32000))
 assert read(audio.getvalue(),'wav',0)['wav']
 ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
+voice=subprocess.check_output([ffmpeg,'-loglevel','error','-f','wav','-i','pipe:0','-c:a','libopus','-f','ogg','pipe:1'],
+                              input=audio.getvalue())
+assert read(voice,'ogg',0)['wav']
 video=subprocess.check_output([ffmpeg,'-loglevel','error','-f','lavfi','-i','color=red:size=48x48:rate=2','-t','7',
     '-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1'])
 result=read(video,'mp4',0)
@@ -42,4 +45,4 @@ with tempfile.TemporaryDirectory() as folder:
     subprocess.run([ffmpeg,'-loglevel','error','-f','lavfi','-i','testsrc2=size=320x240:rate=10','-t','10','-threads','1','-c:v','mpeg4',path],check=True)
     with open(path,'rb') as f:
         assert read(f.read(),'mp4',7)['frameSeconds']==[7]
-print('PASS isolation, Office, PDF, WAV and sampled video')
+print('PASS isolation, Office, PDF, WAV, Ogg Opus and sampled video')

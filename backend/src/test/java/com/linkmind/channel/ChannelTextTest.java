@@ -21,6 +21,16 @@ class ChannelTextTest {
                 display("|主题|时间|\n|---|---|\n|会议|周五|\n|订单|周一|"));
     }
 
+    @Test void compactLayoutOnlyChangesGeneratedParagraphBreaks() {
+        var compact=ChannelText.COMPACT_PLAIN_TEXT;
+        String text="第一段。\r\n\r\n今天的**第二段**。";
+        assertEquals("第一段。\n今天的第二段。",compact.render(text,2000));
+        assertEquals("第一段。\n\n今天的第二段。",display(text));
+        assertEquals("• 一\n• 二\n│ 三\n│ 四",compact.render("- 一\n\n- 二\n\n> 三\n>\n> 四",2000));
+        assertEquals("列  甲\n列  乙",compact.render("|列|\n|---|\n|甲|\n|乙|",2000));
+        assertEquals("示例\nx\n\n  y",compact.render("示例\n\n~~~\nx\n\n  y\n~~~",2000));
+    }
+
     @Test void literalMaterialIsNotStrippedOrTruncated() {
         String literal = "a_b@example.org\n2 * 3 = 6\n@yaqi 😄\nhttps://example.org/a_b";
         assertEquals(literal,display(literal));

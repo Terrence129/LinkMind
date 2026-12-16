@@ -530,6 +530,10 @@ public interface ChannelMapper {
                 && event.decision()==null && ownerRequestAllowed(event.turnId());
     }
 
+    default boolean canDelegate(UUID turn) {
+        return turn(turn).filter(this::ownerFollowUp).isPresent();
+    }
+
     // An ordinary follow-up can see progress, never the target, submitted text or personal tool output.
     @Select("""
             SELECT t.state AS request_state,prev.send_state AS reply_state,n.state AS delivery_state,

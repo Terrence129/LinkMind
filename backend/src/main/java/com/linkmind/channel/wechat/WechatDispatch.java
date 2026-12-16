@@ -1,5 +1,6 @@
 package com.linkmind.channel.wechat;
 
+import com.linkmind.channel.ChannelText;
 import com.linkmind.channel.DeliveryReceipt;
 import com.linkmind.conversation.notice.NoticeMapper.Notice;
 import org.springframework.stereotype.Component;
@@ -73,7 +74,7 @@ record WechatDispatch(WechatClient client, ObjectMapper json, com.linkmind.media
     }
 
     Request prepare(String account, Notice task) {
-        return prepare(account, task.threadId(), task.kind(), task.output(), task.mode().equals("EXACT"),
+        return prepare(account, task.threadId(), task.kind(), task.text(ChannelText.PLAIN_TEXT), task.mode().equals("EXACT"),
                 json.readTree(task.composition()));
     }
 

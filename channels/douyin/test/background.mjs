@@ -8,13 +8,24 @@ export const chromium={
     const ctx=await engine.launchPersistentContext(profile,{...options,channel:undefined,
       executablePath:'CHROME',serviceWorkers:'block'})
     await ctx.exposeFunction('outbound',id=>appendFileSync('../browser-sent',id+'\n'))
-    await ctx.route('**/*',route=>route.fulfill({contentType:'text/html',body:`
+    let stall=existsSync('../browser-sent')
+    await ctx.route('**/*',route=>{
+      if (stall && route.request().resourceType()==='document') {
+        stall=false
+        appendFileSync('../stalled','1')
+        return route.fulfill({contentType:'text/html',body:'<main aria-busy="true"></main>'})
+      }
+      return route.fulfill({contentType:'text/html',body:`
       <style>textarea{margin-left:50%}</style>
       <div data-e2e="chat-header">Current chat</div>
       <textarea>${existsSync('../browser-sent')?'':'saved draft'}</textarea>
       <script>
       const header=document.querySelector('div')
       const input=document.querySelector('textarea')
+      // The web composer folds empty paragraphs and leaves a caret marker on each line.
+      input.oninput=()=>{
+        input.value=input.value.split(/\\n+/).map(line=>line+'\\u200B').join('\\n')
+      }
       const direct='0:1:10001:20002'
       // On restore there is only an inbox, without a selected chat or any message rows.
       if (input.value) header.__reactProps$test={currentUser:{uid:'10001'},conversation:{id:direct}}
@@ -38,14 +49,15 @@ export const chromium={
         row.dataset.e2e='message-item'
         row.textContent=input.value
         const message={isSelf:true,senderId:'10001',conversationId:id,clientMessageId:crypto.randomUUID(),
-            serverId:'0',parsedContent:{text:input.value}}
+            serverId:'0',parsedContent:{text:input.value.replaceAll('\\u200B','')}}
         row.__reactProps$test={message}
         document.body.appendChild(row)
         input.value=''
         window.outbound(id)
-        setTimeout(()=>message.serverId=id===direct?'908':'909',id===direct?130:1200)
+        setTimeout(()=>message.serverId=String(Date.now()),id===direct?130:1200)
       }
-      </script>`}))
+      </script>`})
+    })
     return ctx
   }
 }

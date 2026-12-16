@@ -337,6 +337,7 @@ export class Bridge {
       const webQr=!verified && ['PAGE','ROWS','IDENTITY'].includes(this.web?.issue) && this.ready()
           ? await this.web.loginCode().catch(()=>null) : null
       if (webQr) this.web.issue='LOGIN'
+      if (this.web && this.ready() && !verified) await this.web.recoverInbox().catch(()=>{this.web.issue='ROWS'})
       const web = !this.web ? 'OFF' : !verified ? 'UNVERIFIED' : this.web.inbox ? 'INBOX' : 'READY'
       const job=this.recovery
       const recovery=job && {total:job.total,unanchored:job.unanchored,checked:job.checked,pending:job.queue.length,

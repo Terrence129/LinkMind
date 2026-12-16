@@ -136,7 +136,7 @@ public class ChannelTurns {
         journal.endTurn(turn, "COMPLETED", "EXTERNAL_OBSERVED");
     }
 
-    private boolean finishNotice(Turn work, Step step, ChannelMapper.Connection connection) {
+    private boolean finishNotice(Turn work, Step step) {
         if (!guard.externalInputCurrent(work) || !guard.callInputsCurrent(work,step)) {
             notices.finish(work.turnId(),"CANCELLED",null,null);
             journal.endTurn(work.turnId(),"CANCELLED","EXTERNAL_ACCESS_CHANGED");
@@ -145,25 +145,18 @@ public class ChannelTurns {
         var notice = notices.running(work.turnId()).orElseThrow();
         var reply = mapper.listReplies(work.turnId()).stream().filter(r -> r.id().equals(step.assistant().id()))
                 .map(Message::text).findFirst().orElse("");
-        if (!Session.validText(reply,2000) || ("EXACT".equals(notice.mode()) && !notice.material().equals(reply))) {
+        if (!Session.validText(reply,2000) || notice.forDispatch()) {
             notices.finish(work.turnId(),"FAILED",null,null);
             journal.endTurn(work.turnId(),"FAILED","EXTERNAL_REPLY_INVALID");
             return false;
         }
-        String state = switch (notice.mode()) {
-            case "DRAFT", "ASSESS" -> notice.mode();
-            default -> "READY";
-        };
-        if (connection != null && "SEND".equals(notice.mode())) {
-            reply = tools.format(connection.application()).render(reply,2000);
-        }
-        if (notices.finish(work.turnId(),state,reply,step.assistant().id()) == 1) return true;
+        if (notices.finish(work.turnId(),notice.mode(),reply,step.assistant().id()) == 1) return true;
         journal.endTurn(work.turnId(),"CANCELLED","EXTERNAL_ACCESS_CHANGED");
         return false;
     }
 
     public boolean queueChannelReply(Turn work, Step step, ChannelMapper.Connection connection) {
-        if (notices.internal(work.turnId())) return finishNotice(work,step,connection);
+        if (notices.internal(work.turnId())) return finishNotice(work,step);
         var origin = channel.originRoute(work.turnId());
         if (origin.isPresent()) {
             if ("pending".equals(channel.reviewState(work.turnId()).orElse(null))) return true;

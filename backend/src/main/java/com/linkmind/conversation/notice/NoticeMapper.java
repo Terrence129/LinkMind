@@ -1,5 +1,6 @@
 package com.linkmind.conversation.notice;
 
+import com.linkmind.channel.ChannelText;
 import com.linkmind.channel.DeliveryReceipt;
 import org.apache.ibatis.annotations.*;
 
@@ -13,11 +14,21 @@ public interface NoticeMapper {
     record Notice(UUID id, UUID mainId, UUID sourceTurn, UUID workId, UUID target, String title,
                   String threadId, String mode, String material, String state, long version, UUID targetTurn,
                   String output, String sendId, String serverId, String kind, String application, String label,
-                  String composition,String failureReason,OffsetDateTime createdAt) {}
+                  String composition,String failureReason,OffsetDateTime createdAt) {
+        public boolean forDispatch() {
+            return "SEND".equals(mode) || "EXACT".equals(mode);
+        }
+
+        public String text(ChannelText format) {
+            return "SEND".equals(mode) ? format.render(material,2000) : material;
+        }
+    }
 
     String ROW = """
             SELECT n.id,n.main_id,n.source_turn,n.work_id,n.target,n.title,h.thread_id,
-                   n.mode,n.material,n.state,n.version,n.target_turn,n.output,n.send_id,n.server_id,h.kind,c.application,c.label,
+                   n.mode,n.material,n.state,n.version,n.target_turn,
+                   CASE WHEN n.composition->>'kind'='TEXT' THEN coalesce(n.dispatch_payload->>'text',n.output)
+                        ELSE n.output END AS output,n.send_id,n.server_id,h.kind,c.application,c.label,
                    CASE WHEN EXISTS(SELECT FROM channel_stale_read x WHERE x.turn_id=n.source_turn)
                      THEN (n.composition-'preview'-'sources')::text ELSE n.composition::text END,n.failure_reason,n.created_at
             FROM conversation_notice n JOIN channel_thread h ON h.connection_id=n.connection_id AND h.conversation_id=n.target AND h.owner_id=n.owner_id
@@ -191,6 +202,11 @@ public interface NoticeMapper {
               LEFT JOIN delegated_work w ON w.id=n.work_id
               LEFT JOIN channel_subscription s ON s.id=n.watch_id
               WHERE n.id=#{id} AND n.version=#{version} AND t.state NOT IN ('CANCELLED','FAILED')
+                AND (n.mode NOT IN ('SEND','EXACT') OR n.target_turn IS NULL)
+                -- Older SEND calls carried instructions, not a final message. Never dispatch them as text.
+                AND (n.mode<>'SEND' OR EXISTS (SELECT FROM conversation_tool_call proposal
+                    WHERE proposal.operation_id=n.id AND proposal.turn_id=n.source_turn
+                      AND proposal.tool='propose_message' AND proposal.definition_version>=3))
                 AND (n.composition->>'ownerDm' IS DISTINCT FROM 'true'
                      OR n.target IN (""" + OWNER_TARGET + """
                      n.source_turn))
@@ -255,9 +271,9 @@ public interface NoticeMapper {
 
     @Update("""
             UPDATE conversation_notice SET state='READY',version=version+1,output=material
-            WHERE id=#{id} AND version=#{version} AND state='REVIEW' AND composition->>'kind'<>'TEXT'
+            WHERE id=#{id} AND version=#{version} AND state='REVIEW' AND mode IN ('SEND','EXACT') AND target_turn IS NULL
             """)
-    int approveAction(UUID id,long version);
+    int approveDispatch(UUID id,long version);
 
     @Update("""
             UPDATE conversation_notice SET state='FAILED',failure_reason=#{reason},version=version+1
@@ -267,9 +283,12 @@ public interface NoticeMapper {
 
     @Update("""
             UPDATE conversation_notice SET state='DISPATCHED',dispatch_payload=CAST(#{payload} AS jsonb),version=version+1,checked_at=now(),
+              output=CASE WHEN composition->>'kind'='TEXT' THEN CAST(#{payload} AS jsonb)->>'text' ELSE output END,
               composition=CASE WHEN composition->>'kind'='VOICE'
                   THEN composition || jsonb_build_object('voiceCheckUntil',now()+interval '2 minutes') ELSE composition END
-            WHERE id=#{id} AND version=#{version} AND state='READY'
+            WHERE id=#{id} AND version=#{version} AND state='READY' AND material=output
+              AND (composition->>'kind'<>'TEXT' OR (length(CAST(#{payload} AS jsonb)->>'text')>0
+                   AND (mode='SEND' OR material=CAST(#{payload} AS jsonb)->>'text')))
             """)
     int claim(UUID id, long version,String payload);
 
@@ -283,7 +302,32 @@ public interface NoticeMapper {
             WHERE id=#{id} AND state IN ('DISPATCHED','UNKNOWN')
               AND (send_id IS NULL OR CAST(#{result.sendId} AS text) IS NULL OR send_id=#{result.sendId})
             """)
-    void receipt(UUID id, DeliveryReceipt result);
+    int receipt(UUID id, DeliveryReceipt result);
+
+    // An accepted send is a public assistant message with no user input or model call.
+    // The receipt transition and history append share a transaction, including late confirmations.
+    @Update("""
+            WITH position AS (
+                UPDATE conversation c SET last_sequence=c.last_sequence+1,updated_at=now()
+                FROM conversation_notice n
+                WHERE n.id=#{id} AND n.state='ACCEPTED' AND n.composition->>'kind'='TEXT'
+                  AND n.target_turn IS NULL AND n.reply_id IS NULL AND n.dispatch_payload->>'text' IS NOT NULL
+                  AND c.id=n.target AND c.owner_id=n.owner_id AND c.entry='EXTERNAL'
+                RETURNING c.id,c.last_sequence
+            ), delivered AS (
+                INSERT INTO conversation_turn(id,conversation_id,entry,first_sequence,provider,model,configuration,state,reason)
+                SELECT gen_random_uuid(),id,'EXTERNAL',last_sequence,'channel','outbound','{}','COMPLETED','CHANNEL_SENT'
+                FROM position RETURNING id,conversation_id,first_sequence
+            ), speech AS (
+                INSERT INTO conversation_message(id,conversation_id,turn_id,sequence,role,text)
+                SELECT gen_random_uuid(),d.conversation_id,d.id,d.first_sequence,'assistant',n.dispatch_payload->>'text'
+                FROM delivered d JOIN conversation_notice n ON n.id=#{id}
+                RETURNING id,turn_id
+            )
+            UPDATE conversation_notice SET target_turn=s.turn_id,reply_id=s.id FROM speech s
+            WHERE conversation_notice.id=#{id}
+            """)
+    int recordOutbound(UUID id);
 
     @Update("""
             UPDATE conversation_notice n SET state='FAILED',version=version+1

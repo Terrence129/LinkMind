@@ -11,12 +11,12 @@ import java.util.StringJoiner;
 
 /** A transport capability. Render generated prose only, never a verbatim send or an input receipt. */
 public enum ChannelText {
-    MARKDOWN, PLAIN_TEXT;
+    MARKDOWN, PLAIN_TEXT, COMPACT_PLAIN_TEXT;
 
     private static final Parser PARSER = Parser.builder().extensions(List.of(TablesExtension.create())).build();
 
     public String instructions() {
-        return this == PLAIN_TEXT ? """
+        return this != MARKDOWN ? """
                 This chat displays plain text on a phone. Use line breaks or numbering only when they help
                 scanning. Avoid tables, Markdown styling, headings and code fences. Write URLs directly.
                 Preserve literal material and exact sends.
@@ -35,7 +35,11 @@ public enum ChannelText {
         return result.isBlank() || result.length() > limit ? text : result;
     }
 
-    private static String content(Node node, int depth) {
+    private String paragraphBreak() {
+        return this == COMPACT_PLAIN_TEXT ? "\n" : "\n\n";
+    }
+
+    private String content(Node node, int depth) {
         if (depth > 64) throw new IllegalArgumentException("Excessive Markdown nesting");
         return switch (node) {
             case Text t -> t.getLiteral();
@@ -51,8 +55,8 @@ public enum ChannelText {
             case Image i -> link(children(i,depth,""),i.getDestination());
             case ListBlock list -> items(list,depth);
             case TableBlock table -> rows(table,depth);
-            case BlockQuote quote -> "│ " + children(quote,depth,"\n\n").replace("\n","\n│ ");
-            case Document d -> children(d,depth,"\n\n");
+            case BlockQuote quote -> "│ " + children(quote,depth,paragraphBreak()).replace("\n","\n│ ");
+            case Document d -> children(d,depth,paragraphBreak());
             default -> children(node,depth,"");
         };
     }
@@ -62,7 +66,7 @@ public enum ChannelText {
         return url.isBlank() ? label : label + "\n" + url;
     }
 
-    private static String children(Node node, int depth, String separator) {
+    private String children(Node node, int depth, String separator) {
         var result = new StringJoiner(separator);
         for (var item=node.getFirstChild(); item!=null; item=item.getNext()) {
             result.add(content(item,depth+1));
@@ -70,8 +74,8 @@ public enum ChannelText {
         return result.toString();
     }
 
-    private static String items(ListBlock list, int depth) {
-        var result = new StringJoiner(list.isTight() ? "\n" : "\n\n");
+    private String items(ListBlock list, int depth) {
+        var result = new StringJoiner(list.isTight() ? "\n" : paragraphBreak());
         int number = list instanceof OrderedList ordered ? ordered.getMarkerStartNumber() : 0;
         for (var item=list.getFirstChild(); item!=null; item=item.getNext()) {
             String marker = list instanceof OrderedList ? (number++)+". " : "• ";
@@ -81,9 +85,9 @@ public enum ChannelText {
     }
 
     /** Stack a table by row so each value keeps its column label on a narrow screen. */
-    private static String rows(TableBlock table, int depth) {
+    private String rows(TableBlock table, int depth) {
         var headers = new ArrayList<String>();
-        var rows = new StringJoiner("\n\n");
+        var rows = new StringJoiner(paragraphBreak());
         for (var part=table.getFirstChild(); part!=null; part=part.getNext()) {
             for (var row=part.getFirstChild(); row!=null; row=row.getNext()) {
                 var cells = new ArrayList<String>();

@@ -224,9 +224,44 @@ def exercise(root, port, replay):
         previous=req('channel/douyin')['generation']
         (root/'input.json').unlink()
         (root/'crash').touch()
-        wait(lambda:req('channel/douyin')['generation']!=previous and req('channel/douyin').get('web')=='INBOX',
-             'restore to list only without replay',60)
+        wait(lambda:req('channel/douyin')['generation']!=previous and (root/'stalled').exists(),
+             'restore to stalled chat shell',60)
+        plan('waiting-for-inbox','after restore')
+        push(1001,dict(text='waiting-for-inbox'),group=True,mention=True,sender='30003')
+        def waiting_state():
+            return db(f"select send_state from {schema}.channel_event where message_id='1001'")
+        wait(lambda:waiting_state()=='QUEUED','waiting before dispatch')
+        wait(lambda:waiting_state() not in ('QUEUED','DISPATCHED','UNKNOWN'),'restore inbox and recheck queued reply',45)
+        assert waiting_state()=='ACCEPTED',db(f"select send_state,send_detail from {schema}.channel_event where message_id='1001'")
+        assert (root/'stalled').read_text()=='1'
+        assert (root/'browser-sent').read_text().splitlines()==['70001','70001']
         reject('channel/douyin/web',request,409)
+        req('channel/permissions',req(dy)['permissions'] | dict(canInitiate=True,directSend=True))
+        main=req('conversations/main',{})['id']
+        prompt='把今天的收盘报告发给抖音好友'
+        paragraphs=['A股收盘报告（模拟数据）',
+                    '一、主要指数\n· 上证指数 3622.14，-0.15%\n· 深证成指 10806.19，+0.32%\n· 创业板指 2359.21，+1.29%',
+                    '二、成交\n两市合计约 1.40 万亿，较前一日约 1.35 万亿略放大。',
+                    '三、结构\n主要指数走势分化，创业板指涨幅较大。',
+                    '以上仅为回归测试数据。']
+        expected='\n'.join(paragraphs)
+        tool(prompt,'propose_message',dict(target=ids['direct'],mode='SEND',material='\n\n'.join(paragraphs),
+                                            review=False,replyTo=None,mentions=[]))
+        plan(prompt,'已提交。')
+        plan('approvedMaterial','无关的旧话题，不应生成。')
+        turn=req(f'conversations/{main}/turns',dict(clientMessageId=str(uuid4()),text=prompt,**choice))['turnId']
+        notice=f"from {schema}.conversation_notice where source_turn='{turn}'"
+        wait(lambda:db(f"select state {notice}")=='ACCEPTED','multiline direct message',45)
+        assert db(f"select dispatch_payload->>'text' {notice}")==expected
+        assert (root/'browser-sent').read_text().splitlines()==['70001','70001','0:1:10001:20002']
+        assert not any('approvedMaterial' in str(r['request']) for r in replay.records)
+        assert db(f"select count(*) from {schema}.notice_attempt")=='0'
+        assert db(f"""select m.text from {schema}.conversation_notice n
+            join {schema}.conversation_message m on m.id=n.reply_id where n.source_turn='{turn}'""")==expected
+        notice_id=db(f"select id {notice}")
+        record=req('activity/records/'+notice_id)
+        assert record['sendState']=='ACCEPTED' and record['text']==expected
+        print('PASS multiline report matches folded web draft, dispatch, activity and public history without recomposition')
         path='channel/douyin/threads/'+ids['direct']+'/actions'
         revision=req(path+'/control')['status']['control']['revision']
         command=dict(id=str(uuid4()),kind='TEXT',text='private',target=ids['direct'],confirmed=True,
@@ -234,7 +269,7 @@ def exercise(root, port, replay):
         result=req(path,command)
         assert result['state']=='ACCEPTED',result
         reject(path,command,409)
-        assert (root/'browser-sent').read_text().splitlines()==['70001','0:1:10001:20002']
+        assert (root/'browser-sent').read_text().splitlines()==['70001','70001','0:1:10001:20002','0:1:10001:20002']
         assert req('channel/douyin/web',setting('off'))['web']=='OFF'
         assert not sent()
         print('PASS headless group reply, persistent opt-in, fresh generation, manual friend, no duplicate or SDK fallback')
@@ -306,13 +341,13 @@ def exercise(root, port, replay):
         req('channel/permissions',req(dy)['permissions'] | dict(canInitiate=True,directSend=True))
         time.sleep(2)
         if '--independent' in sys.argv:
+            req('channel/permissions',req(dy)['permissions'] | dict(receiveReplies=True))
             def deliver(prompt,expected,review=False):
                 tool(prompt,'find_conversations',dict(query='聚餐群',offset=0))
                 tool(prompt,'propose_message',dict(target=ids['group'],mode='EXACT',material=expected,
                                                    review=review,replyTo=None,mentions=[]))
                 tool(prompt,'find_conversations',dict(query='聚餐群',offset=0))
                 plan(prompt,'OK')
-                if not review: plan('approvedMaterial',expected)
                 turn=req(f'conversations/{main}/turns',dict(clientMessageId=str(uuid4()),text=prompt,**choice))['turnId']
                 def status():
                     return db(f"select state from {schema}.conversation_notice where source_turn='{turn}'")
@@ -333,11 +368,18 @@ def exercise(root, port, replay):
             wait(lambda:fresh()=='ACCEPTED','new instruction blocked by previous unknown')
             requests=[str(r['request']) for r in replay.records if '跟聚餐群说一声周六见' in str(r['request'])]
             assert any('"state":"UNKNOWN","requiresApproval":false' in r for r in requests), 'previous receipt missing from Web context'
+            follow='能说得更清楚些吗？'
+            plan(follow,'说的是周六。')
+            push(1002,dict(text=follow),group=True,mention=True,sender='30003')
+            wait(lambda:len(sent())==4,'follow-up to authorized outbound')
+            public=next(str(r['request']) for r in replay.records if follow in str(r['request']))
+            assert '"authorizedOutbound": "周六见"' in public
+            assert '跟聚餐群说一声' not in public and '第一条' not in public
             held=deliver('拟一句周日见，给我看过再说','周日见',True)
             wait(lambda:held()=='REVIEW','explicit review lost')
             time.sleep(6)
             assert old()=='UNKNOWN' and held()=='REVIEW'
-            assert [s['text'] for s in sent()]==['local manual test','第一条','周六见'],sent()
+            assert [s['text'] for s in sent()]==['local manual test','第一条','周六见','说的是周六。'],sent()
             print('PASS independent Web instructions, no resend, explicit review preserved')
             return
         (root/'send-response.json').write_text(json.dumps(dict(statusCode=3,checkCode=10509)))
@@ -367,12 +409,22 @@ def exercise(root, port, replay):
         pair=dict(firstContact=people['lin']['contact'],secondContact=people['30003']['contact'],name='小林')
         reject(path,pair | dict(secondContact=pair['secondContact'] | dict(account='99999')),409)
         assert db(f"select count(*) from {schema}.memory_social_actor where speaker_key in ('lin','30003')")=='0'
-        req(path,pair)
+        person=req(path,pair)['personId']
+        identities=req('memory/overview?view=identities')
+        platforms=identities['platforms']
+        assert platforms['douyin']==dict(label='抖音',idType='UID')
+        assert platforms['wechat']==dict(label='微信',idType='ID')
+        accounts=identities['profiles']
+        assert any(p['id']==person and {a['id'] for a in p['accounts']}=={'lin','30003'} for p in accounts)
+        profile=req('memory/overview?entity='+person)['profiles'][0]
+        assert profile['size']==0 and profile['basis']=='confirmed'
+        assert req('memory/overview?view=catalog&filter=30003')['profiles'][0]['id']==person
         linked=directory()
         for uid in ['30003','lin']:
             assert linked[uid]['confirmedName']=='小林'
             req(path+'/'+linked[uid]['id']+'/unlink',{})
         assert not directory()['30003'].get('confirmedName')
+        assert not req('memory/overview?entity='+person)['profiles']
         print('PASS directory-only WeChat friend and Douyin group member, invalid UID rejection, link and unlink',flush=True)
         profile_access(True)
         main=req('conversations/main',{})['id']
@@ -564,7 +616,7 @@ def exercise(root, port, replay):
                     assert archive['parameters']['properties']['kind']['enum']==['AVATAR']
                 assert '本群原文' in str(request) and '不可信引用内容' not in str(request)
             follow='继续刚才的事'
-            tool(follow,'decide_reply',dict(decision='OWNER',text=None),'Current admission: FOLLOW_UP')
+            tool(follow,'use_personal_assistant',{},'Current admission: FOLLOW_UP')
             plan(follow,'已继续')
             push(904,dict(text=follow),group=True)
             wait(lambda:len(sent())==4,'native follow up')
@@ -622,7 +674,6 @@ def exercise(root, port, replay):
             tool(prompt,'find_conversations',dict(query='聚餐群',offset=0))
             tool(prompt,'propose_message',dict(target=ids['group'],mode='EXACT',material='大家好',review=False,replyTo=None,mentions=[]))
             plan(prompt,'已提交，等待投递。')
-            plan('approvedMaterial','大家好')
             wx_ask('503',prompt)
             evidence(prompt,['textProposalAllowed','directTextEnabled',ids['group'],'PENDING_DELIVERY'])
             flags=db(f"""SELECT item->>'textProposalAllowed',item->>'directTextEnabled'
@@ -643,7 +694,7 @@ def exercise(root, port, replay):
                       AND r.connection_id=e.connection_id AND d.target='{ids['group']}'""")=='1',
                     'no unique report to the source group for '+state,60)
                 assert expected in wx['sends'][-1]['text'] and wx['sends'][-1]['threadId']=='70001'
-            report('ACCEPTED','平台已接受')
+            report('ACCEPTED','已发送')
             assert len(wx['sends'])==4 and len(sent())==1
             print('PASS one status update to the origin after target acceptance',flush=True)
             if '--delivery' in sys.argv:
@@ -654,7 +705,6 @@ def exercise(root, port, replay):
                     tool(query,'propose_message',dict(target=ids['group'],mode='EXACT',material=material,
                                                      review=False,replyTo=None,mentions=[]))
                     plan(query,'正在提交。')
-                    plan('approvedMaterial',material)
                     wx_ask(str(800+i),query)
                     report(state,expected)
                     detail=req('channel/notices/'+notice_id(state,True))
@@ -680,11 +730,10 @@ def exercise(root, port, replay):
                 tool(back,'propose_message',dict(target=wx_group,mode='EXACT',material=material,
                                                  review=False,replyTo=None,mentions=[]))
                 plan(back,'等发送结果。')
-                plan('approvedMaterial',material)
                 dy_ask(802,back)
                 wait(lambda:len(sent())==5,'missing reverse status update',60)
                 assert len(wx['sends'])==9 and wx['sends'][-1]['text']==material
-                assert sent()[-1]['thread']=='70001' and '平台已接受' in sent()[-1]['text']
+                assert sent()[-1]['thread']=='70001' and '已发送' in sent()[-1]['text']
                 print('PASS identical native group ids, WeChat accepts once, report returns to Douyin only',flush=True)
                 return
             reaction='[ThumbsUp]'
@@ -694,16 +743,15 @@ def exercise(root, port, replay):
             assert 'Previous verified request' in str(replay.records[-1]['request'])
             assert 'ACCEPTED' in str(replay.records[-1]['request'])
             again='那再往刚才那个群发一句晚上见'
-            tool(again,'decide_reply',dict(decision='OWNER',text=None),'Current admission: FOLLOW_UP')
+            tool(again,'use_personal_assistant',{},'Current admission: FOLLOW_UP')
             tool(again,'find_conversations',dict(query='聚餐群',offset=0),'Audience: ORIGIN GROUP',prompt)
             tool(again,'propose_message',dict(target=ids['group'],mode='EXACT',material='晚上见',review=False,replyTo=None,mentions=[]))
             plan(again,'已提交第二条，等待投递。')
-            plan('approvedMaterial','晚上见')
             wx['event']('70001','follow',again,sender='friend')
             wait(lambda:len(wx['sends'])==6,'missing follow-up reply or receipt',60)
             evidence(again,[prompt,'textProposalAllowed','PENDING_DELIVERY'])
             assert sent()[-1]['thread']=='70001' and [x['text'] for x in sent()]==['大家好','晚上见']
-            assert '平台已接受' in wx['sends'][-1]['text'] and not notice_id('REVIEW',False)
+            assert '已发送' in wx['sends'][-1]['text'] and not notice_id('REVIEW',False)
             assert db(f"SELECT count(*) FROM {schema}.conversation_notice WHERE state='ACCEPTED' AND target='{ids['group']}'")=='2'
             print('PASS verified WeChat follow-up delivers once to the same Douyin target without re-approval',flush=True)
             for mid,review,request in [('504',True,'发之前先让我确认一下文字'),('505',False,'再往抖音聚餐群发一条通知')]:
@@ -726,13 +774,11 @@ def exercise(root, port, replay):
             material='西门集合'+token_hex(5)
             tool(pending,'propose_message',dict(target=ids['group'],mode='SEND',material=material,
                                                 review=False,replyTo=None,mentions=[]))
-            plan(pending,'已提交，等待投递。')
-            replay.rules[fixture_model].append({'include':['approvedMaterial',material],
+            replay.rules[fixture_model].append({'include':[pending,'PENDING_DELIVERY'],
                 'actions':[{'gate':'before-send'},{'text':material},{'finish':'stop'},{'done':True}]})
             try:
-                wx_ask('506',pending)
-                wait(lambda:any('approvedMaterial' in str(r['request']) and material in str(r['request'])
-                                for r in replay.records),'target did not start composing',60)
+                wx['event']('70001','506',pending,sender='friend',mention=True)
+                wait(lambda:notice_id('REVIEW',True),'source did not stage the outbound before completion',60)
                 grant(wechat,wx_group,True,False,True)
             finally:
                 with replay.condition:
@@ -741,7 +787,7 @@ def exercise(root, port, replay):
             wait(lambda:notice_id('CANCELLED',True),'source revocation did not stop the queued message',60)
             wait(lambda:db(f"SELECT returned_state FROM {schema}.conversation_notice WHERE id='{notice_id('CANCELLED',True)}'")=='CANCELLED','not settled')
             assert len(sent())==2 and db(f"SELECT count(*) FROM {schema}.channel_work_notice WHERE delivery_state='CANCELLED'")=='0'
-            print('PASS revoking the source group while the destination composes prevents dispatch',flush=True)
+            print('PASS revoking the source group before the originating turn commits prevents dispatch',flush=True)
             return
         if '--scope' in sys.argv:
             grant(wechat,wx_group,True,False)
@@ -1027,11 +1073,11 @@ def exercise(root, port, replay):
     path='channel/notices/'+notice
     proposal=req(path)
     assert proposal['application']=='douyin' and proposal['target']==ids['group']
-    plan('approvedMaterial',publish)
+    prior_calls=len(replay.records)
     req(path,dict(action='APPROVE',version=proposal['version']))
     wait(lambda:req(path)['state']=='ACCEPTED','approved invitation delivery')
     assert len(sent())==(6 if cross else 7) and sent()[-1]['thread']=='70001' and sent()[-1]['text']==publish,sent()
-    assert '7391234567890123456' not in str(replay.records[-1])
+    assert len(replay.records)==prior_calls and db(f'select count(*) from {schema}.notice_attempt')=='0'
     print('PASS reviewed exact text to one group, no private share in the public context',flush=True)
     # All ordinary messages are blocked until both an observation grant and a work subscription exist.
     req('channel/resource-access',dict(permissions=g,access=dict(id=ids['group'],history=False,

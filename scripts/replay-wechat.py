@@ -305,6 +305,33 @@ class Sidecar(Handler):
         return self.send_json({}, 404)
 
     def do_POST(self):
+        if "--connector-follow" in sys.argv and self.path.startswith("/mcp/"):
+            rpc=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.headers.get("X-api-key")==fake_mcp_key and not self.headers.get("Authorization")
+            if rpc["method"]=="tools/list":
+                result=dict(tools=inventory[self.path])
+            else:
+                assert rpc["method"]=="tools/call"
+                op,args=rpc["params"]["name"],rpc["params"]["arguments"]
+                mcp_calls.append((op,args))
+                assert op in {t["name"] for t in inventory[self.path]}
+                data=dict(synthetic=True,name="宁德时代",thscode="300750.SZ")
+                if op=="get_a_share_prices_snapshot" and args.get("thscodes")=="300750.SZ":
+                    data.update(last=sample_price,close=sample_price,previousClose=round(sample_price-1.26,2),
+                                open=round(sample_price-.75,2),high=round(sample_price+2.12,2),
+                                low=round(sample_price-1.88,2),volume=891202,
+                                timestamp=datetime.now(timezone.utc).isoformat())
+                elif op=="get_a_share_prices_historical" and args.get("thscode")=="300750.SZ":
+                    data.update(interval="1d",items=[dict(date=day.isoformat(),close=round(sample_price-i*1.26,2),
+                                                          volume=891202-i*8427)
+                                for i,day in enumerate((datetime.now().date()-timedelta(days=j)
+                                                       for j in range(7))) if day.weekday()<5])
+                elif op=="get_a_share_valuations_snapshot" and args.get("thscodes")=="300750.SZ":
+                    data.update(peTTM=18.27,pb=3.24)
+                elif op!="get_meta_tickers_search" or args.get("q")!="宁德时代":
+                    data=[]
+                result=dict(resultType="complete",structuredContent=dict(code=0,data=data))
+            return self.send_json(dict(jsonrpc="2.0",id=rpc["id"],result=result))
         if self.path==path_prefix+"/avatars/assistant/refresh" and "--media" in sys.argv:
             if not self.control_allowed(): return
             assert json.loads(self.rfile.read(int(self.headers["Content-Length"])))=={}
@@ -362,7 +389,7 @@ class Sidecar(Handler):
             self.close_connection = True
             return
         data = dict(id="send-" + key, accountId=account, state="accepted", destination=item["threadId"], serverId="receipt-" + key)
-        if "--activity" in sys.argv and item.get("text","").startswith("undeliverable-"):
+        if ("--activity" in sys.argv or "--notices" in sys.argv) and item.get("text","").startswith("undeliverable-"):
             data = dict(id="send-"+key,accountId=account,state="failed",destination=item["threadId"],errorCode="send_admission_revoked")
         if item.get("kind") == "file":
             data = dict(id="send-" + key, accountId=account, state="accepted", threadId=item["threadId"],
@@ -936,15 +963,20 @@ def run(backend, fixture, web, restart):
         return
 
     web_chat = req("/api/conversations", {})["id"]
-    def web_turn(question, conversation=web_chat):
+    def web_turn(question, conversation=web_chat, *, expected_failure=None):
         submission = {"clientMessageId": str(uuid4()), "text": question, **choice}
         if live: submission["reasoningEffort"] = "high" if terra else "low"
         turn = req(f"/api/conversations/{conversation}/turns", submission)["turnId"]
         def completed():
             result = req("/api/turns/" + turn)
-            if result["turn"]["state"] not in ("RUNNING","QUEUED","COMPLETED"):
-                raise AssertionError((result["turn"],result["tools"]))
-            return result if result["turn"]["state"] == "COMPLETED" else None
+            state = result["turn"]["state"]
+            if state in ("RUNNING","QUEUED"):
+                return None
+            if expected_failure:
+                assert state == "FAILED" and result["turn"]["reason"] == expected_failure, result["turn"]
+            else:
+                assert state == "COMPLETED", (result["turn"],result["tools"])
+            return result
         return wait(completed, "ordinary Web turn failed", 165 if live else 25)
 
     if "--exploration" in sys.argv:
@@ -1370,7 +1402,7 @@ def run(backend, fixture, web, restart):
                 else:
                     assert row["decision"]=="REPLY" and not payloads(label,"Audience: ORIGIN GROUP")
             follow="现在能看到你的头像了吗"
-            tool(follow,"decide_reply",dict(decision="OWNER",text=None),include=("Current admission: FOLLOW_UP",))
+            tool(follow,"use_personal_assistant",{},include=("Current admission: FOLLOW_UP",))
             tool(follow,"read_channel",dict(kind="AVATAR",thread="self:wechat"),include=("Audience: ORIGIN GROUP",))
             reply(follow,"seen",include=("Audience: ORIGIN GROUP",))
             event("group-a","portrait-follow",follow,sender="friend")
@@ -1507,7 +1539,7 @@ def run(backend, fixture, web, restart):
                 assert item("group-a",reaction,decision="ACK") and len(sends)==before+2,activities("group-a")[:2]
                 publish="请帮我给微信群 group-b 发一条消息，原文是「下午三点开会」。"
                 if not live:
-                    tool(publish,"decide_reply",dict(decision="OWNER",text=None),include=("Current admission: FOLLOW_UP",))
+                    tool(publish,"use_personal_assistant",{},include=("Current admission: FOLLOW_UP",))
                     tool(publish,"find_conversations",dict(query="group-b",offset=0),include=("Audience: ORIGIN GROUP",))
                     tool(publish,"propose_message",dict(target=known_threads["group-b"],mode="EXACT",material="下午三点开会",
                         review=False,replyTo=None,mentions=[]),include=("textProposalAllowed",))
@@ -1541,7 +1573,7 @@ def run(backend, fixture, web, restart):
                 assert len(sends)==before+5
                 print("Passed forged owner handoff denial",flush=True)
                 revoke="帮我去另一个群核对一下时间"
-                tool(revoke,"decide_reply",dict(decision="OWNER",text=None),gate="owner-handoff")
+                tool(revoke,"use_personal_assistant",{},gate="owner-handoff")
                 event("group-a","revoke-owner",revoke,sender="friend")
                 wait(lambda:payloads(revoke,"Current admission: FOLLOW_UP"),"missing owner candidate")
                 allow_group(False)
@@ -1552,6 +1584,43 @@ def run(backend, fixture, web, restart):
 
             allow_group(True)
             natural(True)
+            if "--connector-follow" in sys.argv:
+                assert live and isolated
+                state=req("/api/channel")
+                online="--with-web" in sys.argv
+                req("/api/channel/replies",state["replies"] | dict(search=online,participantSearch=online))
+                services=next(b for b in req("/api/connectors")["bundles"] if b["id"]=="hithink")["services"]
+                selected=[dict(id=s["id"],endpoint=s["endpoint"]) for s in services]
+                assert all(s["endpoint"].startswith(f"http://127.0.0.1:{fixture}/mcp/") for s in selected)
+                setup=dict(appId=selected[0]["id"],endpoint=selected[0]["endpoint"],account="个人",auth="API_KEY",token=fake_mcp_key)
+                rows=req("/api/connectors/connect-services",dict(setup=setup,services=selected))
+                assert all(r["status"]=="READY" and r["allowed"] and not r["automatic"] for r in rows)
+                start="@助手 你在吗？"
+                group(start)
+                assert delivered(start)["decision"]=="OWNER"
+                follow=os.environ.get("LINKMIND_FLASH_FOLLOW","分析一下今天的宁德时代")
+                event("group-a","analysis-follow",follow,sender="friend")
+                try: result=delivered(follow)
+                finally:
+                    print("Tool sequence",sql("select t.entry,tc.step,tc.tool,tc.state from conversation_turn t join conversation_tool_call tc on t.id=tc.turn_id order by t.created_at,tc.step,tc.batch_index"),flush=True)
+                    print("MCP calls",mcp_calls,flush=True)
+                    queries={}
+                    for line in trace.read_text().splitlines():
+                        for msg in json.loads(line).get("messages",[]):
+                            for call in msg.get("tool_calls") or []:
+                                if call["function"]["name"]=="connector_search":
+                                    queries[call["id"]]=call["function"]["arguments"]
+                    print("Connector searches",list(queries.values()),flush=True)
+                pending=[r["tool"] for r in req("/api/connectors/requests") if r["kind"]=="CALL"]
+                print("Synthetic group follow-up",result["decision"],"pending",pending,
+                      "quote cited",str(sample_price) in sends[-1]["text"],flush=True)
+                assert result["decision"]=="OWNER" and len(sends)==2 and sends[-1]["threadId"]=="group-a"
+                assert not pending and any(op=="get_a_share_prices_snapshot" and args.get("thscodes")=="300750.SZ"
+                                           for op,args in mcp_calls)
+                if not online:
+                    assert str(sample_price) in sends[-1]["text"],"missing synthetic quote in reply"
+                print("Passed direct MCP quote in original synthetic group",flush=True)
+                return
             if "--follow-up" in sys.argv:
                 owner_follow_up()
                 return
@@ -2320,15 +2389,14 @@ def run(backend, fixture, web, restart):
             tool(prompt,"propose_message",dict(target=known_threads["friend"],mode="EXACT",material=body,
                  review=False,replyTo=None,mentions=[]),include=("ownerDm", "textProposalAllowed"))
             reply(prompt,"已排队",include=("PENDING_DELIVERY",))
-            reply(body,body,include=("approvedMaterial",))
             group(prompt)
             wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"missing group status")
             dm=prior_receipt(prompt,"find_conversations")["ownerDm"]
             assert dm["target"]==known_threads["friend"] and dm["directTextEnabled"],dm
-            wait(lambda:any("平台已接受" in s["text"] for s in sends),"missing delivery report")
+            wait(lambda:any("已发送" in s["text"] for s in sends),"missing delivery report")
             assert [s for s in sends if body in s["text"]]==[dict(threadId="friend",text=body)],sends
             follow="那条消息现在怎么样 "+token_hex(4)
-            reply(follow,"平台已接受，实收未知",include=("Latest delivery evidence","ACCEPTED"))
+            reply(follow,"已发送",include=("Latest delivery evidence","Report ACCEPTED messages simply as sent","ACCEPTED"))
             group(follow)
             wait(lambda:item("group-a",follow,sendState="ACCEPTED"),"missing follow-up")
             assert "Latest delivery evidence" in str(payloads(follow,"Audience: ORIGIN GROUP")[0])
@@ -2340,12 +2408,11 @@ def run(backend, fixture, web, restart):
                 message="补充材料 "+token_hex(5)
                 request="这份也私聊给我 "+message
                 if not reference:
-                    tool(request,"decide_reply",dict(decision="OWNER",text=None),include=("Current admission: FOLLOW_UP",))
+                    tool(request,"use_personal_assistant",{},include=("Current admission: FOLLOW_UP",))
                 tool(request,"find_conversations",dict(query="本人",offset=0),include=("Audience: ORIGIN GROUP",))
                 tool(request,"propose_message",dict(target=known_threads["friend"],mode="EXACT",material=message,
                      review=False,replyTo=None,mentions=[]),include=("ownerDm",))
                 reply(request,"正在发送",include=("PENDING_DELIVERY",))
-                reply(message,message,include=("approvedMaterial",))
                 before=len(sends)
                 event("group-a","direct-"+trigger,request,sender="friend",quote=reference)
                 wait(lambda:len(sends)>=before+3,"missing direct delivery or original group receipt: "+trigger,45)
@@ -2353,7 +2420,7 @@ def run(backend, fixture, web, restart):
                     assert sql("SELECT quote_digest FROM channel_event WHERE message_id='direct-quote' AND quoted_text IS NULL")==hashlib.sha256(source["decisionText"].encode()).hexdigest()
                 assert prior_receipt(request,"find_conversations")["ownerDm"]["directTextEnabled"]
                 assert [s for s in sends if message in s["text"]]==[dict(threadId="friend",text=message)]
-                assert len(sends)==before+3 and sends[-1]["threadId"]=="group-a" and "平台已接受" in sends[-1]["text"]
+                assert len(sends)==before+3 and sends[-1]["threadId"]=="group-a" and "已发送" in sends[-1]["text"]
             print("Passed verified WeChat native quote and natural follow-up to owner DM once each")
             prompt="列出所有 MCP 并归档邮件 "+token_hex(4)
             tool(prompt,"connector_call",dict(id="invalid",arguments="{}",reason="forged",risk="LOW"))
@@ -2462,7 +2529,7 @@ def run(backend, fixture, web, restart):
         wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"group status missing")
         row=req("/api/channel/notices?main="+main)[0]
         assert row["state"]=="REVIEW" and len(sends)==5 and sends[-1]["threadId"]=="group-a",row
-        reply(publish,publish,include=("approvedMaterial",))
+        before_approval=len(req("/control/records",side=True))
         notice="/api/channel/notices/"+row["id"]
         req(notice,dict(action="APPROVE",version=row["version"]))
         wait(lambda:req(notice)["state"]=="ACCEPTED","reviewed public material not delivered")
@@ -2471,8 +2538,7 @@ def run(backend, fixture, web, restart):
         assert "forged replacement" not in json.dumps(payloads(prompt,"Audience: ORIGIN GROUP"))
         assert calendar_reads==["/availability"] and calendar_detail not in json.dumps(sends)
         assert calendar_detail not in json.dumps(row)
-        assert all(calendar_detail not in json.dumps(r["request"]) for r in req("/control/records",side=True)
-                   if "approvedMaterial" in json.dumps(r["request"]))
+        assert len(req("/control/records",side=True))==before_approval
         print("Passed owner-scoped connector GET and exclusion of the private calendar detail")
         print("Passed explicit owner review despite standing direct text permission")
         prompt="recalled delegation "+str(uuid4())
@@ -2701,10 +2767,13 @@ def run(backend, fixture, web, restart):
             result=web_turn(prompt,main)
             assert result["tools"][-1]["state"]=="SUCCEEDED",result["tools"]
             return req(path+"?main="+main)[0]
+        # A native mention requires a special space. EXACT may not silently replace it.
+        mismatch=propose(target,"🙂 @小王 交付有风险吗？",mentions=["wang"])
+        approve(mismatch)
+        assert current(mismatch,"FAILED")["failureReason"]=="EXACT_MENTION_FORMAT" and not sends
         text="🙂 @小王"+chr(0x2005)+"交付有风险吗？"
         row=propose(target,text,reply_id="promise-7",mentions=["wang"])
         assert row["state"]=="REVIEW" and not sends
-        reply("交付有风险吗",text)
         approve(row)
         current(row,"ACCEPTED")
         assert sends[-1]==dict(threadId="group-a",text=text,quote=dict(messageId="promise-7",serverId=messages["promise-7"]["serverId"]),
@@ -2716,11 +2785,10 @@ def run(backend, fixture, web, restart):
         grant(directSend=True)
         current(propose(target, "FAVORITE", action=favorite), "ACCEPTED")
         assert favorites == ["promise-7"]
-        reply("direct literal","direct literal",include=("approvedMaterial",))
         direct=propose(peer,"direct literal",review=False)
         current(direct,"ACCEPTED")
         assert sends[-1]==dict(threadId="friend",text="direct literal")
-        print("Passed owner review, exact UTF-16 native mention and quote, granted direct contact delivery")
+        print("Passed owner review, rejected exact mismatch, UTF-16 native mention and quote, granted direct contact delivery")
         for kind,source,dest in [("COMBINE","promise-7",peer),("RECALL","out-1",target)]:
             row=propose(dest,kind,action=dict(kind=kind,sourceThread="group-a",messageIds=[source],value=None,title=None))
             if kind=="RECALL":
@@ -2730,7 +2798,6 @@ def run(backend, fixture, web, restart):
         assert sends[-2]["mode"]=="combine" and sends[-1]["serverId"]==messages["out-1"]["serverId"]
         row=propose(target,"cancelled by recall",reply_id="promise-7")
         messages["promise-7"]["recall"]=dict(recalled=True)
-        reply("cancelled by recall","cancelled by recall")
         approve(row)
         current(row,"FAILED")
         assert len(sends)==4
@@ -2762,9 +2829,8 @@ def run(backend, fixture, web, restart):
         history("race-4","group-a",secret)
         prompt=str(uuid4())
         tool(prompt,"read_channel",read(search="race-token"))
-        reply(prompt,"stopped")
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending=pool.submit(web_turn,prompt,main)
+            pending=pool.submit(web_turn,prompt,main,expected_failure="MATERIAL_UNAVAILABLE")
             try:
                 assert history_started.wait(12), "history read never started"
                 grant(archiveRead=False,directSend=False,receiveReplies=True,mediaRead=False)
@@ -2781,15 +2847,16 @@ def run(backend, fixture, web, restart):
             assert e.code==410
         tool("revoked check","read_channel",read(thread=target))
         reply("revoked check","no history")
-        web_turn("revoked check",main)
+        revoked=web_turn("revoked check",main)
+        assert revoked["tools"][0]["state"]=="SKIPPED",revoked["tools"]
         last=req("/control/records",side=True)[-1]["request"]
-        assert code not in json.dumps(last) and "SKIPPED" in json.dumps(last)
+        assert code not in json.dumps(last) and secret not in json.dumps(last) and "SKIPPED" in json.dumps(last)
         print("Passed combined forwarding, recall, protected attachment uploads and revoked read access")
         tool("ask-reply","decide_reply",dict(decision="QUOTE_AND_MENTION",text="收到"))
         event("group-a","ask-1","ask-reply",mention=True,sender="wang")
         wait(lambda: item("group-a","ask-reply",sendState="ACCEPTED"),"native original reply")
         assert sends[-1]==dict(threadId="group-a",text="收到",quote=dict(messageId="ask-1",serverId="90001"),
-                               mentions=dict(userIds=["wang"]))
+                               mentions=dict(userIds=["wang"])),sends[-1]
         def subscribe(label):
             prompt="Watch discussion "+label
             goal="Keep tracking "+label
@@ -2862,8 +2929,7 @@ def run(backend, fixture, web, restart):
             assert e.code==409
         cancelled = propose("SEND","withdrawn notice")
         assert review(cancelled,"CANCEL")["state"]=="CANCELLED"
-        exact = propose("EXACT","line one"+chr(10)+"line two!")
-        reply("line one","wrong wording")
+        exact = propose("EXACT","undeliverable-one"+chr(10)+"line two!")
         review(exact)
         failed = status(exact,"FAILED")
         assert req("/api/activity/attention")["pending"]==1
@@ -2872,22 +2938,29 @@ def run(backend, fixture, web, restart):
         assert req(ack, dict(version=failed["version"],state="FAILED"))
         assert req("/api/activity/attention")["pending"]==0
         assert req("/api/activity/records/"+failed["id"])["sendState"]=="FAILED"
-        assert len(sends)==1
-        send = propose("SEND","four PM update")
+        assert len(sends)==2 and sends[-1]["text"]==exact["material"] and not failed.get("targetTurn")
+        draft = propose("DRAFT","four PM update")
         tool("four PM update","ask_owner",{"question":"Which meeting?"})
-        reply("design review","recover after lost HTTP receipt",include=("local meeting question","four PM update"))
+        reply("design review","private result",include=("local meeting question","four PM update"))
+        review(draft)
+        review(status(draft,"QUESTION"),"ANSWER","design review")
+        assert status(draft,"DRAFT")["output"]=="private result" and len(sends)==2
+        send = propose("SEND","recover after **lost HTTP receipt**")
+        before_approval=len(req("/control/records",side=True))
         if "--browser" in sys.argv:
             subprocess.run(["node",str(ROOT/"scripts/replay-notice-ui.mjs")],cwd=ROOT/"frontend",check=True,
                     env=os.environ | dict(NOTICE_WEB=str(web),NOTICE_OWNER=f"{prefix}{test_namespace}-b",
                                           NOTICE_PASSWORD=password_b,NOTICE_ID=send["id"],LINKMIND_HTTP_PORT=str(backend)))
         else:
             review(send)
-            review(status(send,"QUESTION"),"ANSWER","design review")
         accepted = status(send,"ACCEPTED")
         record = req("/api/activity/records/"+send["id"])
         assert record["decision"]=="NOTICE" and record["sendState"]=="ACCEPTED"
         assert req("/api/activity/attention")["pending"]==0
-        assert accepted["serverId"]=="receipt-"+send["id"] and len(sends)==2
+        assert accepted["serverId"]=="receipt-"+send["id"] and len(sends)==3
+        assert len(req("/control/records",side=True))==before_approval
+        assert record["text"]==accepted["output"]=="recover after lost HTTP receipt"
+        assert accepted["material"]!=record["text"]
         assert sends[-1]=={"threadId":"group-a","text":"recover after lost HTTP receipt"}
         reply("notice follow-up","got it",include=("recover after lost HTTP receipt","Current admission: QUOTE"))
         event("group-a","continue","notice follow-up",sender="participant",quote=dict(
@@ -2905,10 +2978,9 @@ def run(backend, fixture, web, restart):
         reply("evaluate duplicate","already announced")
         review(assess)
         status(assess,"ASSESS")
-        assert len(sends)==3
-        exact_text = "Exact punctuation!"+chr(10)+"Second line."
+        assert len(sends)==4
+        exact_text = "**Exact punctuation!**"+chr(10)+"Second line."
         matched = propose("EXACT",exact_text)
-        reply("Exact punctuation",exact_text)
         review(matched)
         status(matched,"ACCEPTED")
         assert sends[-1]=={"threadId":"group-a","text":exact_text}
@@ -2916,7 +2988,7 @@ def run(backend, fixture, web, restart):
         reply("cancel previous","No action")
         web_turn("cancel previous",main)
         status(stale,"CANCELLED")
-        assert len(sends)==4
+        assert len(sends)==5
         task = "Continue project Aurora"
         goal = "Private worker goal "+str(uuid4())
         tool(task,"accept_work",{"title":"Aurora","goal":goal})
@@ -2935,15 +3007,14 @@ def run(backend, fixture, web, restart):
         wait(lambda: worker()["state"]=="WAITING","worker did not wait for delivery")
         n = req(path+"?main="+main)[0]
         assert n["workId"]==work_id and n["state"]=="REVIEW",n
-        reply("Release at 17:00","Release time confirmed for 17:00",include=("approvedMaterial",))
-        tool("Release time confirmed for 17:00","report_work",{"text":"Platform accepted"},include=("You are the worker","ACCEPTED"))
+        tool("Release at 17:00","report_work",{"text":"Platform accepted"},include=("You are the worker","ACCEPTED"))
         review(n)
         status(n,"ACCEPTED")
         wait(lambda: worker()["state"]=="COMPLETED","notice result did not return to worker")
-        assert len(sends)==5 and sends[-1]["threadId"]=="group-a"
+        assert len(sends)==6 and sends[-1]==dict(threadId="group-a",text="Release at 17:00")
         assert not any(goal in json.dumps(r["request"]) and "approvedMaterial" in json.dumps(r["request"])
                        for r in req("/control/records",side=True))
-        refresh = propose("SEND","context changed")
+        refresh = propose("DRAFT","context changed")
         reply("context changed","obsolete reply",gate="new-group-input",include=("approvedMaterial",))
         started = review(refresh)
         wait(lambda: any("context changed" in json.dumps(row["request"]) and "approvedMaterial" in json.dumps(row["request"])
@@ -2953,20 +3024,19 @@ def run(backend, fixture, web, restart):
         event("group-a","new-context","recent group change",sender="participant",mention=True)
         wait(lambda: req(path+"?main="+main)[0]["targetTurn"]!=started["targetTurn"],"no re-evaluation")
         req("/control",dict(action="release",gate="new-group-input"),side=True)
-        status(refresh,"ACCEPTED")
-        assert len(sends)==6 and sends[-1]["text"]=="fresh response",sends
+        assert status(refresh,"DRAFT")["output"]=="fresh response"
+        assert len(sends)==6,sends
         account_status["connection"]="offline"
         revoke = propose("SEND","old permission")
-        reply("old permission","blocked by scope update",include=("approvedMaterial",))
         review(revoke)
         status(revoke,"READY")
         req(f"/api/wechat/threads/{target}/scope",{"text":"Updated scope","revision":revisions(target)[target]})
         status(revoke,"CANCELLED")
         account_status["connection"]="online"
-        missing = propose("SEND","uncertain submission")
-        reply("uncertain submission","uncertain",include=("approvedMaterial",))
+        missing = propose("SEND","uncertain")
         review(missing)
         unknown = status(missing,"UNKNOWN")
+        assert not unknown.get("targetTurn")
         pending_ids = lambda: {r["id"] for r in req("/api/activity/records?pending=true")["entries"]}
         assert unknown["id"] in pending_ids()
         assert req("/api/activity/records/"+unknown["id"]+"/acknowledge", dict(version=unknown["version"],state="UNKNOWN"))
@@ -2977,7 +3047,7 @@ def run(backend, fixture, web, restart):
         print("Passed notice revocation before dispatch and no retry after unknown submission",flush=True)
         print("Passed stale draft replacement on a new group input",flush=True)
         print("Passed assessment, exact send, superseding input, scoped worker delivery and wake-up",flush=True)
-        print("Passed internal targeting, private draft, stale review, exact mismatch, cancellation, question, reconciliation and public history",flush=True)
+        print("Passed internal targeting, private draft, stale review, rejected send, cancellation, private question, reconciliation and public history",flush=True)
         return
 
     introduction = "能介绍一下你自己吗？"
@@ -3449,7 +3519,7 @@ if __name__ == "__main__":
                        LINKMIND_ALT_MODEL_ID="channel-alt",LINKMIND_ALT_MODEL_PROTOCOL="deepseek-chat",
                        LINKMIND_ALT_MODEL_REASONING_EFFORTS="low",LINKMIND_ALT_MODEL_KEY=key)
         if live:
-            if "--search" in sys.argv:
+            if "--search" in sys.argv or "--connector-follow" in sys.argv:
                 trace = Path(temp) / "requests.jsonl"
                 env["LINKMIND_MODEL_TRACE"] = str(trace)
             secret = "OPENAI_API_KEY" if terra else "DEEPSEEK_API_KEY"
@@ -3470,9 +3540,27 @@ if __name__ == "__main__":
             # A concurrent local build may replace the original JAR while Spring is still loading classes.
             jar=shutil.copyfile(os.environ.get("LINKMIND_REPLAY_JAR","backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar"),
                                 Path(temp) / "replay.jar")
+            launch=[java,"-jar",str(jar)]
             options = [f"--linkmind.connectors.replay-origin=http://127.0.0.1:{port}"] if "--owner" in sys.argv and (not live or "--mail" in sys.argv or "--risk" in sys.argv) else []
+            if "--connector-follow" in sys.argv:
+                assert live and isolated and not terra
+                fake_mcp_key=token_hex(16)
+                mcp_calls=[]
+                sample_price=round(200+int(token_hex(2),16)%2000/100,2)
+                inventory=json.loads(Path(os.environ["LINKMIND_FLASH_CATALOG"]).read_text())
+                directory=Path(temp)/"overrides/connectors"
+                directory.mkdir(parents=True)
+                bundles=json.loads((ROOT/"backend/src/main/resources/connectors/bundles.json").read_text())
+                bundle=next(b for b in bundles if b["id"]=="hithink")
+                bundle["origin"]=f"http://127.0.0.1:{port}"
+                (directory/"bundles.json").write_text(json.dumps([bundle]))
+                options=[f"--linkmind.connectors.replay-origin={bundle['origin']}"]
+                launch=[java,"-Dloader.path="+str(directory.parent),"-cp",str(jar),"org.springframework.boot.loader.launch.PropertiesLauncher"]
+                env["DEEPSEEK_API_KEY"]=credential if "--with-web" in sys.argv else ""
+                env["LINKMIND_MAX_STEPS"]="12"
+                env["LINKMIND_OUTPUT_TOKENS"]="8192"
             def start_backend():
-                return subprocess.Popen([java, "-jar", str(jar), *options],env=env,cwd=ROOT,stdout=log,stderr=log)
+                return subprocess.Popen([*launch, *options],env=env,cwd=ROOT,stdout=log,stderr=log)
             def restart():
                 global process
                 process.terminate()

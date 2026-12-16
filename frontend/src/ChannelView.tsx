@@ -32,7 +32,7 @@ type Inbox = Pick<ChannelStatus, 'status' | 'directoryStatus' | 'account'> & {
 };
 const filters = [{label: '全部', kind: undefined}, {label: '私聊', kind: 'direct'}, {label: '群聊', kind: 'group'}] as const;
 const states: Record<string, string> = {
-    STARTING: '正在启动', VERIFY: '待验证', SCAN: '待扫码', EXPIRED: '登录已过期', ACCOUNT_MISMATCH: '账号不符',
+    CONFLICT: 'Bot 正被其他程序使用', STARTING: '正在启动', VERIFY: '待验证', SCAN: '待扫码', EXPIRED: '登录已过期', ACCOUNT_MISMATCH: '账号不符',
     ONLINE: '账号在线', RECONNECTING: '正在重连', UNAVAILABLE: '服务暂不可用', LOGIN_REQUIRED: '请重新登录',
     LISTENING: '正在接收', CONNECTING: '连接中', OFF: '自动接待已关闭', DISCONNECTED: '正在重连',
     RECOVERING: '正在补收已授权的历史消息', LISTENING_WITH_GAP: '正在接收，离线期间记录可能不完整',
@@ -94,7 +94,7 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
     const wechat = !application || application === 'wechat';
     const douyin = application === 'douyin';
     const label = data?.apps.find(item => item.id === application)?.label ?? '';
-    const configurable = application === 'wechat' || application === 'douyin' ? application : undefined;
+    const configurable = data?.apps.find(item => item.id === application)?.id;
     const [search,setSearch]=useState('');
     useEffect(()=>setSearch(''),[application]);
     // Platform history is read-only and never populates the SDK directory cache.
@@ -174,7 +174,7 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
                     {wechat && <WechatDevice refresh={refresh}/>}
                     <Suspense fallback={<p role="status">正在打开设置…</p>}>
                         {wechat ? <ChannelSettings application="wechat" models={models} account={account} directory={data?.threads}/>
-                            : douyin ? <DouyinSettings models={models} account={account} refresh={refresh}/> : <p>此应用暂无可用的设置。</p>}
+                            : douyin ? <DouyinSettings models={models} account={account} refresh={refresh}/> : configurable && <ChannelSettings application={configurable} models={models} account={account} refreshInbox={refresh}/>}
                     </Suspense>
                 </div>
             </div>
@@ -197,7 +197,9 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
                 {configurable && <button type="button" onClick={configure}>打开{label}设置</button>}
             </div> : <>
                 {directory === 'LOADING' && <p className="channel-hint" role="status">正在同步会话…</p>}
-                {directory === 'PARTIAL' && <p className="channel-hint" role="status">目录同步不完整，已保留可用会话。</p>}
+                {directory === 'PARTIAL' && <p className="channel-hint" role="status">{application==='telegram'
+                    ? empty ? '开启收发后，请先私聊 Bot，再选择该私聊完成本人配对。' : '仅显示 Bot 实际收到的会话与消息。'
+                    : '目录同步不完整，已保留可用会话。'}</p>}
                 {(directory === 'UNAVAILABLE' || (data.account !== null && !data.previewsAvailable)) &&
                     <div className="channel-hint" role="status">{data.status === 'LISTENING' ? '会话目录同步失败，正在自动重试。' : '同步暂不可用，请检查应用登录状态。'}
                         <button type="button" className="channel-action" onClick={refresh}>刷新</button>
@@ -244,7 +246,7 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
                             </div>}
                             <div className="channel-feed" hidden={configuring && !!configurable}>
                                 <Suspense fallback={<p role="status">正在打开会话…</p>}>
-                                    <ChannelMessages wechat={wechat} remoteHistory={douyin} key={selected.id + (entry ?? '')} thread={selected} entry={entry}
+                                    <ChannelMessages application={application!} wechat={wechat} remoteHistory={douyin} key={selected.id + (entry ?? '')} thread={selected} entry={entry}
                                         active={!settings && !configuring} account={account} destinations={data.threads} refreshInbox={refresh} updatePreview={updatePreview}/>
                                 </Suspense>
                             </div>

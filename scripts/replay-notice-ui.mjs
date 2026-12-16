@@ -219,7 +219,7 @@ try {
             assert.equal(writes.length, 1);
             await shot('reply');
             await button('确认发送').click();
-            await page.getByText(/微信已接受回复/).waitFor();
+            await page.getByText('已发送', {exact:true}).waitFor();
             await page.setViewportSize({width:390, height:844});
             await button('转发', today).click();
             assert(await button('确认转发').isDisabled());
@@ -232,7 +232,7 @@ try {
             assert.equal(writes.length, 2);
             await shot('forward');
             await button('确认转发').click();
-            await page.getByText(/微信已接受转发/).waitFor();
+            await page.getByText('已发送', {exact:true}).waitFor();
             assert.deepEqual(writes.map(r => r.kind), ['FAVORITE','REPLY','FORWARD']);
             assert(writes.every(r => r.confirmed));
             await button('关闭提示').click();
@@ -250,7 +250,7 @@ try {
             await composer.getByLabel('微信消息').fill('我确认后再发时间。');
             assert.equal(writes.length,3);
             await button('接管并发送',composer).click();
-            await composer.getByText('微信已接受，请在对端核对。').waitFor();
+            await composer.getByText('已发送').waitFor();
             await button('交还助手',composer).waitFor();
             assert.equal(writes[3].kind,'TEXT');
             assert.equal(writes[3].target,writes[1].target);
@@ -368,25 +368,26 @@ try {
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
             console.log('Passed desktop and narrow-screen channel settings and independent history grants');
         } else {
-            const card = page.locator('[data-notice="' + NOTICE_ID + '"]');
-            await card.getByText('four PM update', {exact:true}).waitFor();
+            const card = page.locator('article[data-notice="' + NOTICE_ID + '"]');
+            await card.getByText('recover after **lost HTTP receipt**', {exact:true}).waitFor();
             assert((await card.innerText()).includes('group-a'));
             await card.getByRole('button', {name:'授权本次发送'}).click();
-            await card.getByText('Which meeting?', {exact:true}).waitFor();
-            const submit = card.getByRole('button', {name:'授权本次发送'});
-            assert(await submit.isDisabled());
-            await card.getByLabel('本次通知的公开答复').fill('design review');
-            await submit.click();
-            await card.getByText('平台已接受，未核实对方实收', {exact:true}).waitFor();
+            await card.waitFor({state:'hidden'});
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
             const receipt = page.locator('.message-block button[data-notice="' + NOTICE_ID + '"]');
-            assert(!(await receipt.innerText()).includes('four PM update'));
+            assert(!(await receipt.innerText()).includes('recover after'));
             await receipt.click();
             const detail = page.locator('article[data-notice="' + NOTICE_ID + '"]:visible');
+            await detail.getByText('已发送', {exact:true}).waitFor();
+            await detail.getByText('recover after lost HTTP receipt', {exact:true}).waitFor();
+            const original=detail.getByText('recover after **lost HTTP receipt**',{exact:true});
+            assert(!await original.isVisible());
+            await detail.getByText('查看原始委托',{exact:true}).click();
+            await original.waitFor();
             await detail.getByText('发送凭证', {exact:true}).click();
             await detail.getByText('平台消息编号 receipt-' + NOTICE_ID, {exact:true}).waitFor();
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-            console.log('Passed mobile notice review, private answer, inline receipt and activity detail');
+            console.log('Passed mobile notice review, final text, collapsed original, inline receipt and activity detail');
         }
     } finally { await browser.close(); }
 } finally { await server.close(); }

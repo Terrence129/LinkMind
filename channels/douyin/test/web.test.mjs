@@ -145,6 +145,15 @@ test('dedicated web chat checks identity, drafts, target and pending-to-server c
   assert.equal((await web.send('10001',direct,'test','seven')).state,'UNKNOWN')
   await page.evaluate(()=>window.fast='now')
   assert.deepEqual(await web.send('10001',direct,'test','eight'),{state:'ACCEPTED',server:'802',send:'eight'})
+  for (const changed of ['第一段第二段','第一段\n第三段','第一段\n\n第二段']) {
+    const result=await web.send('10001',direct,'第一段\n第二段','changed',null,async()=>{
+      await page.fill('textarea',changed)
+      return true
+    })
+    assert.equal(result.webIssue,'COMPOSE')
+    assert.equal(await page.inputValue('textarea'),changed)
+    await page.fill('textarea','')
+  }
   assert.equal(await page.evaluate(()=>window.submissions),2)
 })
 
@@ -176,6 +185,38 @@ test('background startup stops after bounded failures',async()=>{
   }
   assert.equal(web.issue,'UNAVAILABLE')
   assert.equal(calls,3)
+})
+
+test('an empty background inbox reloads at most once and leaves interactive pages alone',
+    {skip:!process.env.LINKMIND_CHROMIUM},async t=>{
+  const {chromium}=await import('../../../frontend/node_modules/playwright-core/index.mjs')
+  const browser=await chromium.launch({executablePath:process.env.LINKMIND_CHROMIUM,chromiumSandbox:true})
+  t.after(()=>browser.close())
+  const web=new WebSender()
+  const page=web.page=await browser.newPage({serviceWorkers:'block'})
+  let loads=0
+  await page.route('**/*',route=>{
+    if (route.request().resourceType()==='document') loads++
+    return route.fulfill({contentType:'text/html',body:'<main></main>'})
+  })
+  await page.goto('https://www.douyin.com/chat')
+  async function inspect(time) {
+    await web.surface('10001')
+    await web.recoverInbox(time)
+    return web.issue
+  }
+  assert.equal(await inspect(0),'LOADING')
+  for (const content of ['<textarea>mine</textarea>','<div role="dialog">verify</div>','<canvas></canvas>']) {
+    await page.evaluate(html=>document.body.innerHTML=html,content)
+    await inspect(11000)
+    assert.equal(loads,1)
+  }
+  await page.evaluate(()=>document.body.replaceChildren())
+  assert.equal(await inspect(12000),'LOADING')
+  await page.waitForLoadState()
+  await inspect(15000)
+  assert.equal(await inspect(22000),'ROWS')
+  assert.equal(loads,2)
 })
 
 test('login QR is only exposed on a dedicated login surface', {skip:!process.env.LINKMIND_CHROMIUM},async t=>{
