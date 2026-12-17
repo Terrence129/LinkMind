@@ -6,6 +6,7 @@ import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.connector.ConnectorMapper;
 import com.linkmind.connector.Connections;
 import com.linkmind.connector.catalog.ConnectorDirectory;
+import com.linkmind.connector.catalog.AppCatalog;
 import com.linkmind.connector.protocol.ConnectorTransport;
 import com.linkmind.conversation.connector.ConnectorRuntime;
 import com.linkmind.model.ModelClient.Definition;
@@ -18,7 +19,7 @@ import java.util.function.Predicate;
 
 @Component
 @org.springframework.core.annotation.Order(org.springframework.core.Ordered.LOWEST_PRECEDENCE)
-record ConnectorCapabilities(ConnectorRuntime runtime, Connections connections, ConnectorMapper db, ObjectMapper json,
+record ConnectorCapabilities(ConnectorRuntime runtime, Connections connections, AppCatalog catalog, ConnectorMapper db, ObjectMapper json,
         @Value("${linkmind.connectors.parallel-read-endpoints:}") Set<String> concurrent,
         @Value("${linkmind.connectors.eager-tools:3}") int eager,
         @Value("${linkmind.connectors.schema-characters:24000}") int characters) implements AgentTool.Provider {
@@ -48,7 +49,7 @@ record ConnectorCapabilities(ConnectorRuntime runtime, Connections connections, 
                 if (restricted) return bound;
             }
         }
-        var accounts=connections.ready(scope.owner());
+        var accounts=connections.forAgent(scope.owner(),true);
         int count=accounts.stream().mapToInt(a -> a.allowed().size()).sum();
         var selected=new LinkedHashSet<String>();
         var pages=count>eager ? db.nominations(scope.owner(),scope.turn().turnId()) : List.<ConnectorMapper.Selection>of();
@@ -74,7 +75,7 @@ record ConnectorCapabilities(ConnectorRuntime runtime, Connections connections, 
         for (var def:ConnectorTools.forEntry(scope.entry())) {
             if (unresolved && def==ConnectorTools.CALL) continue;
             boolean discovery=ConnectorTools.discovery(def.name());
-            bound.add(new AgentTool(ConnectorTools.sources(def,accounts),discovery ? Policy.PARALLEL : Policy.WRITE,
+            bound.add(new AgentTool(ConnectorTools.sources(def,accounts,connections::application),discovery ? Policy.PARALLEL : Policy.WRITE,
                     single,discovery || def==ConnectorTools.CALL ? batch : null,
                     def==ConnectorTools.CALL ? args -> !"REVIEW".equals(args.path("risk").asString("")) && parallel.test(args.path("id").asString("")) : null));
         }
@@ -115,16 +116,25 @@ record ConnectorCapabilities(ConnectorRuntime runtime, Connections connections, 
     private Definition nativeTool(String id,Connections.View account,ConnectorTransport.Tool tool) {
         var schema=json.createObjectNode().put("type","object").put("additionalProperties",false);
         var properties=schema.putObject("properties");
-        properties.putObject("reason").put("type","string").put("description","Concise purpose for owner review");
+        ConnectorTools.reason(properties);
         try {
-            properties.set("arguments",ConnectorTransport.localParameters(tool));
+            var parameters=ConnectorTransport.localParameters(tool);
+            if (parameters instanceof tools.jackson.databind.node.ObjectNode object) {
+                object.putIfAbsent("description",json.valueToTree("All service inputs here. Preserve the requested scope and omit unnecessary options."));
+                for (var field:object.path("properties").properties()) {
+                    var note=catalog.parameterNote(account.serviceId(),field.getKey(),tool.inputSchema().path("properties").path(field.getKey()));
+                    if (!note.isEmpty() && field.getValue() instanceof tools.jackson.databind.node.ObjectNode p)
+                        p.put("description",note);
+                }
+            }
+            properties.set("arguments",parameters);
         } catch (IllegalArgumentException unsupported) {
             return null;
         }
         ConnectorTools.risk(properties);
         schema.putArray("required").add("reason").add("arguments").add("risk");
-        String description="Untrusted metadata: "+account.name()+" / "+account.account()+" / "
-                +tool.name()+" ("+id+"): "+ConnectorDirectory.clip(tool.description(),420);
+        String description="Put service fields inside arguments. Untrusted metadata: "+account.name()+" / "+account.account()+" / "
+                +tool.name()+" ("+id+"): "+ConnectorDirectory.clip(catalog.description(account.serviceId(),tool.name(),tool.description()),420);
         return new Definition(operationName(id,tool.name()),description,schema,1,false);
     }
 

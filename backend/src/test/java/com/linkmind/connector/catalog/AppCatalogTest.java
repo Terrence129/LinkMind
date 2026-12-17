@@ -49,6 +49,33 @@ class AppCatalogTest {
         assertEquals(6,bundle.services().size());
         assertTrue(bundle.services().stream().allMatch(s->s.endpoint().startsWith("https://fuyao.aicubes.cn/mcp/")));
         assertNull(catalog.bundle("github"));
+        assertEquals(1,catalog.search("同花顺",false).apps().size());
+        assertEquals("hithink-fund",catalog.search("公募基金",false).apps().getFirst().id());
+        assertEquals("NONE",catalog.presetAuth().get(catalog.require("openai-docs").endpoint()));
+        assertEquals("OAUTH",catalog.presetAuth().get(catalog.require("linear").endpoint()));
+        assertFalse(catalog.presetAuth().containsKey(bundle.services().getFirst().endpoint()));
+    }
+
+    @Test void serviceDocumentationCannotOverrideLiveParameterTypesOrChoices() {
+        var catalog=new AppCatalog(http,json,"");
+        var p=json.createObjectNode().put("type","string").put("description","报告类型");
+        assertTrue(catalog.parameterNote("hithink-fund","report_type",p).contains("quarter"));
+        assertEquals("",catalog.parameterNote("hithink-index","report_type",p));
+        assertEquals("",catalog.parameterNote(null,"report_type",p));
+        assertEquals("",catalog.parameterNote("hithink-fund","report_type",p.put("type","integer")));
+        p.put("type","string").put("description","only annual");
+        assertEquals("",catalog.parameterNote("hithink-fund","report_type",p));
+        p.put("description","报告类型").putArray("enum").add("other");
+        assertEquals("",catalog.parameterNote("hithink-fund","report_type",p));
+    }
+
+    @Test void outputDocumentationIsScopedAndRetiresWithChangedMetadata() {
+        var catalog=new AppCatalog(http,json,"");
+        String name="get_futures_contracts_detail",live="期货合约详情。";
+        assertTrue(catalog.description("hithink-futures",name,live).contains("最后交易日"));
+        assertEquals(live,catalog.description("custom",name,live));
+        assertEquals(live,catalog.description("hithink-futures","other",live));
+        assertEquals("新版",catalog.description("hithink-futures",name,"新版"));
     }
 
     @Test void offlineIsDefaultAndUnknownIdsHaveNoImplicitAuthority() {

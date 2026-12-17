@@ -17,8 +17,21 @@ import java.util.*;
 @Service
 public class Connections {
     public record View(UUID id,String name,String account,String endpoint,String auth,String kind,String status,
-                       long version,List<Tool> tools,List<String> allowed,List<String> automatic,String error,UUID credentialId,String serviceId) {}
-    public record Setup(String appId,String name,String account,String endpoint,String auth,String token,String spec,UUID requestId) {}
+                       long version,List<Tool> tools,List<String> allowed,List<String> automatic,String error,UUID credentialId,
+                       String serviceId,String appScope) {}
+    public String application(View view) {
+        var bundle=view.serviceId()==null?null:catalog.bundle(view.serviceId());
+        return bundle==null?view.name():bundle.name();
+    }
+
+    public record Setup(String appId,String name,String account,String endpoint,String auth,String token,String spec,
+                        UUID requestId,Boolean resume) {
+        public Setup { resume=Boolean.TRUE.equals(resume); }
+        public Setup(String appId,String name,String account,String endpoint,String auth,String token,String spec,UUID requestId) {
+            this(appId,name,account,endpoint,auth,token,spec,requestId,false);
+        }
+    }
+    public record Login(View connection,UUID requestId) {}
     public record Selection(String id,String endpoint) {}
     public record Batch(Setup setup,List<Selection> services,UUID reuse,Long version) {}
     public record Change(long version,List<String> allowed,List<String> automatic,UUID requestId,String token,Boolean enableAll) {}
@@ -81,7 +94,7 @@ public class Connections {
                 error=oauth.warning(a.owner(),a.secret());
             } catch (ConnectorOAuth.AuthorizationLost lost) {
                 return new View(a.id(),a.name(),a.account(),a.endpoint(),a.auth(),a.spec()==null?"MCP":"OPENAPI",
-                        "INVALID",a.version(),List.of(),List.of(),List.of(),lost.getMessage(),a.credentialId(),a.serviceId());
+                        "INVALID",a.version(),List.of(),List.of(),List.of(),lost.getMessage(),a.credentialId(),a.serviceId(),appScope(a));
             }
         }
         return grant(a,error);
@@ -92,15 +105,24 @@ public class Connections {
     private View grant(Account a,String error) {
         return new View(a.id(),a.name(),a.account(),a.endpoint(),a.auth(),a.spec()==null?"MCP":"OPENAPI",
                 a.status(),a.version(),definitions(a),
-                List.of(json.readValue(a.allowed(),String[].class)),List.of(json.readValue(a.automatic(),String[].class)),error,a.credentialId(),a.serviceId());
+                List.of(json.readValue(a.allowed(),String[].class)),List.of(json.readValue(a.automatic(),String[].class)),error,a.credentialId(),a.serviceId(),appScope(a));
     }
 
     // Read current grant versions first. A stale snapshot cannot authorize dispatch.
     private final Map<SchemaKey,View> readyViews=Collections.synchronizedMap(new LinkedHashMap<>(64,0.75f,true) {
         @Override protected boolean removeEldestEntry(Map.Entry<SchemaKey,View> entry) { return size()>128; }
     });
-    public List<View> ready(String owner) {
-        return views(owner,true);
+    // Keep the saved grant in settings and the cache. Only advertise effective automatic reads to the agent.
+    public List<View> forAgent(String owner,boolean onlyReady) {
+        var rows=views(owner,onlyReady);
+        if (rows.stream().noneMatch(a->!a.automatic().isEmpty())) return rows;
+        var modes=preferences(owner);
+        if (modes.isEmpty()) return rows;
+        return rows.stream().map(a->{
+            if (a.automatic().isEmpty() || !"ASK".equals(mode(modes,a.id(),a.credentialId(),a.appScope()))) return a;
+            return new View(a.id(),a.name(),a.account(),a.endpoint(),a.auth(),a.kind(),a.status(),a.version(),
+                    a.tools(),a.allowed(),List.of(),a.error(),a.credentialId(),a.serviceId(),a.appScope());
+        }).toList();
     }
 
     public List<View> list(String owner) {
@@ -141,6 +163,30 @@ public class Connections {
             case "NONE" -> null;
             default -> throw missing();
         };
+    }
+
+    String appScope(Account a) {
+        var bundle=a.serviceId()==null?null:catalog.bundle(a.serviceId());
+        if (bundle!=null) return "bundle/"+bundle.id();
+        // Different OpenAPI contracts can share a gateway. Account labels and credentials never define an app.
+        if (a.spec()!=null) return "OPENAPI/"+com.linkmind.Sha256.hex(a.endpoint()+"\n"+a.spec());
+        return "MCP/"+com.linkmind.Sha256.hex(a.endpoint());
+    }
+
+    public static String accountScope(UUID id,UUID credential) {
+        return "account/"+(credential==null?id:credential);
+    }
+
+    private JsonNode preferences(String owner) {
+        return db.approval(owner).map(p->json.readTree(p.modes())).orElseGet(json::createObjectNode);
+    }
+
+    private static String mode(JsonNode modes,UUID id,UUID credential,String app) {
+        return modes.path(accountScope(id,credential)).asString(modes.path(app).asString(modes.path("default").asString("LOW")));
+    }
+
+    public String reviewMode(Account a) {
+        return mode(preferences(a.owner()),a.id(),a.credentialId(),appScope(a));
     }
 
     private String keyContext(String owner,String app,UUID key) {
@@ -188,7 +234,14 @@ public class Connections {
             }
             return selected;
         });
-        return rows.stream().map(row->discover(row).connection()).toList();
+        return discoverServices(rows);
+    }
+
+    // Only the selected, catalog-bound directory reads are independent. No tool is invoked here.
+    private List<View> discoverServices(List<Account> rows) {
+        try (var workers=java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            return com.linkmind.agent.tool.AgentTool.Group.ordered(rows,workers,row->discover(row).connection());
+        }
     }
 
     private Result changeKey(Account selected,String action,Change change) {
@@ -215,7 +268,7 @@ public class Connections {
             return refresh;
         });
         if (!rotate) return null;
-        for (var row:active) discover(row);
+        discoverServices(active);
         return new Result(view(db.account(owner,selected.id()).orElseThrow(Connections::missing)),null);
     }
 
@@ -242,22 +295,40 @@ public class Connections {
         }
         String auth=required(input.auth(),8);
         UUID id=UUID.randomUUID();
-        var account=new Account(id,owner,name,required(input.account(),160),endpoint,auth,secret(owner,id,auth,input.token()),
+        // An explicitly requested automatic setup only probes the selected public MCP directory.
+        // Never downgrade an existing login or send a token until the owner selects that method.
+        List<Tool> publicTools=null;
+        if ("AUTO".equals(auth)) {
+            check(spec==null && input.token()==null);
+            try {
+                publicTools=transport.discover(endpoint,null,null);
+                check(!publicTools.isEmpty());
+                auth="NONE";
+            } catch (ConnectorTransport.AuthRequired challenge) {
+                auth="OAUTH";
+            }
+        }
+        String reference=secret(owner,id,auth,input.token());
+        // Only the server-created OAuth state can carry a consented continuation across the redirect.
+        if ("OAUTH".equals(auth) && input.resume() && input.requestId()!=null) reference+=":"+input.requestId();
+        var account=new Account(id,owner,name,required(input.account(),160),endpoint,auth,reference,
                 spec,"DRAFT",1,"[]","[]","[]",null,true,null,null);
         String url=auth.equals("OAUTH") ? oauth.start(owner,endpoint,account.secret()) : null;
         db.create(account);
+        if (publicTools!=null) return discovered(account,publicTools);
         return url==null ? discover(account) : new Result(view(account),url);
     }
 
-    public void complete(String owner,String state,String code,String issuer) {
+    public Login complete(String owner,String state,String code,String issuer) {
         String ref=oauth.finish(owner,state,code,issuer);
-        var id=UUID.fromString(ref.split(":",2)[0]);
+        var parts=ref.split(":");
+        var id=UUID.fromString(parts[0]);
         var a=db.account(owner,id).orElse(null);
         if (a==null || !a.status().equals("DRAFT") || !ref.equals(a.secret())) {
             oauth.revoke(owner,ref);
             throw missing();
         }
-        discover(a);
+        return new Login(discover(a).connection(),parts.length==3?UUID.fromString(parts[2]):null);
     }
 
     record Probe(long version,String tool,JsonNode arguments) {}
@@ -339,12 +410,10 @@ public class Connections {
     }
 
     private Result discover(Account a) {
-        String tools;
         List<Tool> found;
         try {
             found=transport.discover(a.endpoint(),credential(a),a.spec());
             check(!found.isEmpty() && found.stream().map(Tool::name).distinct().count()==found.size());
-            tools=json.writeValueAsString(found);
         } catch (ConnectorOAuth.AuthorizationLost lost) {
             return invalidate(a,lost.getMessage());
         } catch (ConnectorOAuth.TokenFailure temporary) {
@@ -355,13 +424,19 @@ public class Connections {
         } catch (RuntimeException failure) {
             return invalidate(a,"未能确认工具清单，请检查地址、凭据和服务支持范围后刷新");
         }
+        return discovered(a,found);
+    }
+
+    private Result discovered(Account a,List<Tool> found) {
+        String tools=json.writeValueAsString(found);
         if (a.initialDiscovery()) {
             var allowed=found.stream().map(Tool::name).sorted().toList();
             var automatic=found.stream().filter(t -> t.readOnly() && !t.destructive()).map(Tool::name).sorted().toList();
             return new Result(view(save(a,"READY",tools,json.writeValueAsString(allowed),
                     json.writeValueAsString(automatic),a.secret(),null)),null);
         }
-        if ("READY".equals(a.status()) && tools.equals(a.tools())) {
+        // A provider can reorder its pages. Keep the old order and version because tool keys contain indexes.
+        if ("READY".equals(a.status()) && (tools.equals(a.tools()) || new HashSet<>(found).equals(new HashSet<>(definitions(a))))) {
             var current=db.account(a.owner(),a.id()).orElseThrow(Connections::missing);
             check(current.version()==a.version());
             return new Result(view(current),null);

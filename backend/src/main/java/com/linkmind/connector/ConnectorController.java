@@ -28,6 +28,30 @@ public record ConnectorController(AccountAccess access, ConnectorMapper db,
         return db.preference(user).orElseThrow();
     }
 
+    record ApprovalChange(UUID revision, String scope, String mode, UUID connectionId, Long version) {}
+
+    @PostMapping("/approval")
+    Map<String,?> approval(HttpServletRequest req,@RequestBody ApprovalChange choice) {
+        String owner=access.requireWorkspace(req);
+        check(choice.scope()!=null && ("default".equals(choice.scope()) || choice.connectionId()!=null));
+        check(choice.mode()==null || Set.of("ASK","READ","LOW").contains(choice.mode()));
+        tx.executeWithoutResult(status->{
+            String scope="default";
+            if (!scope.equals(choice.scope())) {
+                var row=db.lock(owner,choice.connectionId()).orElseThrow(Connections::missing);
+                check(Objects.equals(row.version(),choice.version()));
+                scope=switch (choice.scope()) {
+                    case "account" -> accountScope(row.id(),row.credentialId());
+                    case "app" -> connections.appScope(row);
+                    default -> throw missing();
+                };
+            }
+            if (db.setApproval(owner,scope,choice.mode(),choice.revision())!=1)
+                throw new org.springframework.web.server.ResponseStatusException(HttpStatus.CONFLICT,"确认设置已更新，请刷新");
+        });
+        return Map.of();
+    }
+
     @GetMapping("/catalog")
     AppCatalog.Results catalog(HttpServletRequest req,@RequestParam(defaultValue="") String query,
                                @RequestParam(defaultValue="false") boolean remote) {
@@ -40,15 +64,22 @@ public record ConnectorController(AccountAccess access, ConnectorMapper db,
         String user=access.requireWorkspace(req);
         check(batch.setup()!=null);
         actions.checkSetup(user,batch.setup());
-        return connections.connectServices(user,batch);
+        var rows=connections.connectServices(user,batch);
+        var setup=batch.setup();
+        if (setup.resume()) rows.stream().filter(a->a.serviceId().equals(setup.appId())).findFirst()
+                .ifPresent(a->resume(user,setup.requestId(),a));
+        return rows;
     }
 
     @GetMapping({"","/activity"})
     Map<String,?> list(HttpServletRequest req) {
         String user=access.requireWorkspace(req);
         boolean activity=req.getRequestURI().endsWith("/activity");
-        return Map.of("bundles",activity?List.of():catalog.bundles(),
-                "connections",activity ? db.identities(user) : connections.list(user),
+        var rows=activity?List.<View>of():connections.list(user);
+        return Map.of("approval",activity?Map.of():db.approval(user).orElse(new ConnectorMapper.Approval("{}",null)),
+                "presetAuth",activity?Map.of():catalog.presetAuth(),
+                "bundles",activity?List.of():catalog.bundles(),
+                "connections",activity ? db.identities(user) : rows,
                 "missingOAuthClients",activity ? Set.of() : oauth.missingClients(catalog.requiredClients()),
                 "delivery",activity ? Map.of() : db.preference(user).orElse(new ConnectorMapper.Preference("",null)),
                 "requests",actions.requests(user,null),
@@ -70,7 +101,19 @@ public record ConnectorController(AccountAccess access, ConnectorMapper db,
     Result add(HttpServletRequest req,@RequestBody Setup setup) {
         String user=access.requireWorkspace(req);
         actions.checkSetup(user,setup);
-        return connections.add(user,setup);
+        var result=connections.add(user,setup);
+        if (setup.resume()) resume(user,setup.requestId(),result.connection());
+        return result;
+    }
+
+    private void resume(String owner,UUID request,View connection) {
+        if (request==null || !"READY".equals(connection.status())) return;
+        try {
+            // Reuse the same version, owner, target and current-instruction checks as manual selection.
+            actions.decide(owner,request,"use",connection.id(),connection.version(),null,false,false);
+        } catch (IllegalArgumentException stale) {
+            // A cancelled or superseded task cannot invalidate an independently completed login.
+        }
     }
 
     @PostMapping("/{id}/probe")
@@ -128,7 +171,7 @@ public record ConnectorController(AccountAccess access, ConnectorMapper db,
                     const statusText=document.querySelector('p');
                     fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},
                       body:JSON.stringify({state:q.get('state'),code:q.get('code'),issuer:q.get('iss')})})
-                      .then(r=>{if(!r.ok) throw Error();statusText.textContent='授权已返回。请关闭此页，回到 LinkMind 核对账号和可用工具。'})
+                      .then(r=>{if(!r.ok) throw Error();statusText.textContent='已收到授权，可返回 LinkMind 查看连接状态。';window.close()})
                       .catch(()=>{statusText.textContent='未完成授权或登录已过期。请返回 LinkMind 检查连接。'});
                     </script></html>
                     """.formatted(nonce));
@@ -137,7 +180,9 @@ public record ConnectorController(AccountAccess access, ConnectorMapper db,
     record Grant(String state,String code,String issuer) {}
     @PostMapping("/oauth/callback")
     Map<String,?> authorize(HttpServletRequest req,@RequestBody Grant grant) {
-        connections.complete(access.requireWorkspace(req),grant.state(),grant.code(),grant.issuer());
+        String owner=access.requireWorkspace(req);
+        var login=connections.complete(owner,grant.state(),grant.code(),grant.issuer());
+        resume(owner,login.requestId(),login.connection());
         return Map.of();
     }
 

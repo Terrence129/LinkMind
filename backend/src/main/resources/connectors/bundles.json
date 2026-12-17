@@ -2,16 +2,43 @@
   {
     "id": "hithink",
     "name": "同花顺金融数据",
+    "aliases": ["同花顺"],
+    "keyUrl": "https://fuyao.aicubes.cn/admin/",
     "origin": "https://fuyao.aicubes.cn",
     "codeZero": true,
     "services": [
       {"id":"meta","name":"证券搜索","path":"/mcp/meta","description":"跨市场查证券名称、代码与标的目录"},
       {"id":"a-share","name":"A 股","path":"/mcp/a-share",
-       "description":"股票行情、历史价格、财报、估值、分红、交易日历和集合竞价"},
-      {"id":"index","name":"指数与板块","path":"/mcp/a-share-index","description":"指数行情、板块目录和成分股"},
-      {"id":"fund","name":"公募基金","path":"/mcp/fund","description":"ETF 场内交易价格、净值、业绩、披露持仓与基金资料"},
-      {"id":"futures","name":"期货","path":"/mcp/futures","description":"期货品种、合约、持仓、基差与交易时段"},
-      {"id":"options","name":"期权","path":"/mcp/options","description":"期权合约、日线、分时行情与交易时段"}
+       "description":"股票行情、历史价格、财报、估值、分红、交易日历和集合竞价",
+       "outputs":{
+         "get_a_share_auction_snapshot":{"description":"查询一个或多个 A 股标的的集合竞价快照；timestamp 为接口响应组装时间戳。","fields":"A股集合竞价分实时阶段 live、终态 final。省略 stage 仅查询终态","source":"https://fuyao.aicubes.cn/docs/api-reference/auction/"},
+         "get_a_share_prices_snapshot":{"description":"A股市场行情快照。指定 thscodes 时按入参顺序批量返回；省略时遍历全量 A 股代码表并按 limit/offset 分页。","fields":"股票报价、最新价、当日开盘价、最高价、最低价、成交量和成交额","source":"https://fuyao.aicubes.cn/docs/api-reference/prices/"}
+       }},
+      {"id":"index","name":"指数与板块","path":"/mcp/a-share-index","description":"指数行情、板块目录和成分股",
+       "outputs":{
+         "get_a_share_index_prices_snapshot":{"description":"按 thscode 批量取指数最新行情。必传 thscodes（与 A 股版的差别，不支持全集枚举），覆盖上证/深证交易所指数（.SH/.SZ）与同花顺指数/板块/行业（.TI）。","fields":"指数最新点位、当日开盘点位、最高点、最低点和涨跌幅","source":"https://fuyao.aicubes.cn/docs/api-reference/a-share-index/"}
+       }},
+      {"id":"fund","name":"公募基金","path":"/mcp/fund","description":"ETF 场内交易价格、净值、业绩、披露持仓与基金资料",
+       "parameterNotes":{
+         "report_type":{"schema":{"type":"string","description":"报告类型"},"description":"持仓报告类型，季报为 quarter。报告期末已知时可直接取历史持仓，无须查询可用日期清单。","source":"https://fuyao.aicubes.cn/docs/api-reference/fund-portfolio/"},
+         "end_date":{"schema":{"type":"string","description":"报告截止日期"},"description":"持仓报告期末日期，格式 YYYY-MM-DD。","source":"https://fuyao.aicubes.cn/docs/api-reference/fund-portfolio/"}
+       },
+       "outputs":{
+         "get_fund_market_snapshot":{"description":"ETF/LOF最新行情，thscode接受最多100个原始完整代码，规范化稳定去重，一次原生数组请求，按首次有效代码顺序平铺返回固定11项报价。未知、不支持或缺报价项省略；单唯一基金类型不支持3004，其它全无效3001，有效目标全无报价3002；空段1002，原始超限1003。","fields":"场内基金 ETF/LOF 交易所最新成交价、开盘价、最高价、最低价、成交量和成交额","source":"https://fuyao.aicubes.cn/docs/api-reference/fund-market/"},
+         "get_fund_portfolio_stock_history":{"description":"查询基金历史股票持仓；timestamp 为接口响应时间戳。","fields":"指定报告期的基金重仓股、股票持仓占比、持仓变化","source":"https://fuyao.aicubes.cn/docs/api-reference/fund-portfolio/"},
+         "get_fund_portfolio_bond_history":{"description":"查询基金历史债券持仓；timestamp 为接口响应时间戳。","fields":"指定报告期的基金债券持仓和持仓占比","source":"https://fuyao.aicubes.cn/docs/api-reference/fund-portfolio/"},
+         "get_fund_portfolio_asset_allocation":{"description":"查询基金资产配置；timestamp 为接口响应时间戳。","fields":"基金资产配置中股票、债券、存款和其他资产的比例","source":"https://fuyao.aicubes.cn/docs/api-reference/fund-portfolio/"}
+       }},
+      {"id":"futures","name":"期货","path":"/mcp/futures","description":"期货品种、合约、持仓、基差与交易时段",
+       "outputs":{
+         "get_futures_prices_daily":{"description":"固定1d期货日K。","fields":"期货日线开盘价、最高价、最低价和收盘价。只传合约代码即返回最近100根日K。指定区间的 start、end 为 Unix 毫秒，现代日期通常为13位","source":"https://fuyao.aicubes.cn/docs/api-reference/futures-prices/"},
+         "get_futures_contracts_detail":{"description":"期货合约详情。","fields":"期货合约的品种、交易所、上市日期、最后交易日和最后交割日","source":"https://fuyao.aicubes.cn/docs/api-reference/futures-reference/"}
+       }},
+      {"id":"options","name":"期权","path":"/mcp/options","description":"期权合约、日线、分时行情与交易时段",
+       "outputs":{
+         "get_options_prices_daily":{"description":"固定1d期权日K。","fields":"期权日线开盘价、最高价、最低价和收盘价。只传合约代码即返回最近100根日K。指定区间的 start、end 为 Unix 毫秒，现代日期通常为13位","source":"https://fuyao.aicubes.cn/docs/api-reference/options-prices/"},
+         "get_options_contracts_detail":{"description":"期权合约详情。","fields":"期权合约标的、方向、行权价、行权方式、最后交易日和合约单位","source":"https://fuyao.aicubes.cn/docs/api-reference/options-reference/"}
+       }}
     ]
   }
 ]

@@ -131,6 +131,8 @@ public class ConnectorActions {
         } else out.put("detail",op.detail()).put("requested",payload.path("reason").asString());
         if (op.result()!=null && Set.of("RETURNED","ACTIVE","RETRYING","RESUMED").contains(op.state()))
             out.set("data",json.readTree(op.result()));
+        if ("CALL".equals(op.kind()) && "RETURNED".equals(op.state()))
+            out.put("coverage","RETURNED 仅代表服务已响应。按 data 回答，标明必要局限，省略内部编号。已取得所问数据就结束查询。补查仅限仍缺的必要事实，避免主动扩大范围或交叉验证。");
         if ("WATCH".equals(op.kind())) {
             out.put("coverage","查询快照只证明检查时可见的内容。未覆盖的变化和删除无法据此确认。");
             if (op.checkedAt()!=null) out.put("checkedAt",op.checkedAt().toString());
@@ -161,6 +163,15 @@ public class ConnectorActions {
         return out;
     }
 
+    private boolean permitted(Target t,String risk,BooleanSupplier direct) {
+        if (!automatic(t,risk,direct)) return false;
+        return switch (connections.reviewMode(t.account())) {
+            case "LOW" -> true;
+            case "READ" -> t.automatic();
+            default -> false;
+        };
+    }
+
     static boolean automatic(Target target,String risk,BooleanSupplier ownerInstruction) {
         if (target.tool().destructive() || "REVIEW".equals(risk)) return false;
         if (target.tool().readOnly()) return target.automatic();
@@ -168,7 +179,7 @@ public class ConnectorActions {
         return "LOW".equals(risk) && ownerInstruction.getAsBoolean();
     }
 
-    public JsonNode propose(Turn work,long cutoff,UUID id,String action,JsonNode args,boolean worker,BooleanSupplier running) {
+    public JsonNode propose(Turn work,long cutoff,UUID id,String action,JsonNode args,String request,boolean worker,BooleanSupplier running) {
         boolean watch="connector_watch".equals(action);
         boolean connect="connector_request".equals(action);
         String reason=required(args.path("reason").asString(null),1500);
@@ -182,7 +193,12 @@ public class ConnectorActions {
                         target.key(),target.automatic()));
             }
             JsonNode input=ConnectorTransport.parseArguments(required(args.path("arguments").asString(null),131072));
-            transport.validate(target.tool(),input);
+            try {
+                transport.validate(target.tool(),input);
+            } catch (ConnectorTransport.InvalidArguments mismatch) {
+                if (mismatch.issues()!=null) db.read(id,target.account().id(),target.account().version());
+                throw mismatch;
+            }
             p.put("id",target.key()).put("tool",target.tool().name()).put("readOnly",target.tool().readOnly())
                     .put("name",target.account().name()+" · "+target.account().account()).set("arguments",input);
             if (watch) {
@@ -198,7 +214,19 @@ public class ConnectorActions {
         String risk=args.path("risk").asString("");
         if (target!=null && !watch) p.put("risk",risk);
         boolean auto=target!=null && !watch && !worker
-                && automatic(target,risk,()->db.ownerInstruction(work.turnId(),cutoff));
+                && permitted(target,risk,()->db.ownerInstruction(work.turnId(),cutoff));
+        // Veto a scope change after reading an explicitly identified account. This check never
+        // chooses a target or grants access. Comparing accounts remains possible in one request.
+        if (auto && target.tool().readOnly() && !request.isBlank()) {
+            var a=target.account();
+            if (!request.contains(a.account()) && db.previousAccounts(work.owner(),work.turnId(),a.id(),a.name(),
+                    target.tool().name(),p.path("arguments").toString()).stream()
+                    .anyMatch(label->!label.isBlank() && request.contains(label)))
+                return json.createObjectNode().put("status","ACCOUNT_SCOPE_CONFLICT")
+                        .put("message","已在用户指定的账号取得这项结果。未向其他账号重发。");
+        }
+        boolean automaticRead=auto && target.automatic();
+        if (automaticRead && args.path("fresh").asBoolean(false)) p.put("fresh",true);
         var op=new Operation(id,work.owner(),work.conversationId(),work.turnId(),cutoff,
                 connect?null:target.account().id(),connect?null:target.account().version(),
                 connect?"CONNECT":watch?"WATCH":"CALL",p.toString(),auto?"AUTOMATIC":"PENDING","",null,false,null,null,0,false,null,null,null,false,null);
@@ -207,7 +235,7 @@ public class ConnectorActions {
             if (op.connection()!=null) {
                 db.holdConversation(op).orElseThrow(Connections::missing);
                 connections.resolve(op.owner(),p.path("id").asString(),true);
-                var previous=auto && p.path("readOnly").asBoolean(false)?db.sameStepRead(op):db.duplicate(op);
+                var previous=automaticRead?db.existingRead(op):db.duplicate(op);
                 if (previous.isPresent()) return previous.get();
             }
             db.insert(op);
@@ -218,6 +246,10 @@ public class ConnectorActions {
             var outcome=invoke(op,running,null);
             if (!"PENDING".equals(outcome.state())) return evidence(outcome,work);
             saved=outcome;
+        }
+        if (automaticRead && "RETURNED".equals(saved.state())) {
+            db.read(id,saved.connection(),saved.revision());
+            return evidence(saved,work).put("reused",true);
         }
         if (!op.conversation().equals(saved.conversation())) return json.createObjectNode()
                 .put("status","CONFLICT").put("message","另有相同的待处理操作，请本人先核对应用记录。勿重复发起。");
@@ -360,7 +392,7 @@ public class ConnectorActions {
         boolean automaticRead=!reviewed && t.automatic();
         String risk=json.readTree(op.payload()).path("risk").asString("");
         BooleanSupplier direct=()->db.ownerInstruction(op.turn(),op.cutoff());
-        check(reviewed || automatic(t,risk,direct));
+        check(reviewed || permitted(t,risk,direct));
         var a=t.account();
         AtomicBoolean sent=new AtomicBoolean();
         String state,detail,result=null,invalid=null;
@@ -379,7 +411,7 @@ public class ConnectorActions {
                     var fresh=db.lockOperation(op.owner(),op.id()).orElseThrow(Connections::missing);
                     check(Objects.equals(fresh.result(),op.result()) && inbox.ownerActive(op));
                     if (reviewed) check(reply==null ? db.webReviewAllowed(op.id()) : db.replyCurrent(op.id(),reply));
-                    else check(automatic(current,risk,direct));
+                    else check(permitted(current,risk,direct));
                     check(db.transition(op.id(),op.state(),"DISPATCHED","已声明派发，等待服务响应",null,false)==1);
                 });
                 sent.set(true);

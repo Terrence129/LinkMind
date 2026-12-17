@@ -2,7 +2,7 @@ import {lazy, Suspense, useEffect, useLayoutEffect, useRef, useState} from 'reac
 import type {ReactNode, Ref} from 'react';
 import {api, errorMessage} from './api';
 import {usePolling} from './usePolling';
-import type {App, Change, Confirmation, Connection, Request, Snapshot} from './connector';
+import type {App, Bundle, Change, Confirmation, Connection, Request, Snapshot} from './connector';
 import {dateTime, frequency, logStatus, requestTitle, status} from './connector';
 import {Icon} from './WorkspaceControls';
 import './connectors.css';
@@ -16,8 +16,8 @@ const Setup = lazy(() => loadSetup().then(m => ({default: m.Setup})));
 
 const path = '/connectors';
 type View = {page: 'list' | 'catalog'} | {page: 'review'; requestId: string} |
-    {page: 'add'; app?: App; requestId?: string} |
-    {page: 'detail'; id: string; requestId?: string; authorizationUrl?: string};
+    {page: 'add'; app?: App; repeat?: Pick<Connection, 'name' | 'endpoint'>; credential?: string; requestId?: string} |
+    {page: 'detail'; id: string; service?: boolean; requestId?: string; authorizationUrl?: string};
 
 // A receipt can be enqueued shortly after approval. Refresh history when it arrives.
 // Ownership comes from the server, never a prefix in a user-authored message.
@@ -244,21 +244,57 @@ function Activity({data, connectionId, stop, acknowledge}: {
     </>;
 }
 
-// FreeHand's model-conn disclosure, using a native button for keyboard and pointer input.
-function AccountRow({item, active, toggle, ref, children}: {
-    item: Connection; active: boolean; toggle: () => void; ref?: Ref<HTMLButtonElement>; children?: ReactNode;
+type Application = {id: string; name: string; bundle?: Bundle; accounts: Map<string,Connection[]>};
+
+function groupApps(data: Snapshot, rows: Connection[]) {
+    const apps = new Map<string,Application>();
+    for (const row of rows) {
+        const bundle = data.bundles?.find(b => b.services.some(s => s.id === row.serviceId));
+        const id = row.appScope ?? bundle?.id ?? row.id;
+        const app = apps.get(id) ?? {id, name: bundle?.name ?? row.name, bundle, accounts: new Map<string,Connection[]>()};
+        const account = row.credentialId ?? row.id;
+        const services = app.accounts.get(account) ?? [];
+        services.push(row);
+        app.accounts.set(account, services);
+        apps.set(id, app);
+    }
+    return Array.from(apps.values());
+}
+
+const modes: Record<string,string> = {LOW:'允许低风险操作', READ:'仅自动读取', ASK:'每次询问'};
+function Approval({label, value, inherited, change}: {
+    label: string; value?: string; inherited?: string; change: (mode: string) => void;
 }) {
-    const state = item.status === 'READY' ? 'ok' : item.status === 'PAUSED' ? '' : 'warn';
+    return <label className="settings-row">
+        <span className="settings-label"><strong>{label}</strong></span>
+        <select aria-label={label} value={value ?? (inherited ? '' : 'LOW')} onChange={e => change(e.target.value)}>
+            {inherited && <option value="">沿用上级 · {modes[inherited]}</option>}
+            {Object.entries(modes).map(([key,title]) => <option key={key} value={key}>{title}</option>)}
+        </select>
+    </label>;
+}
+
+// FreeHand's model-conn disclosure, using a native button for keyboard and pointer input.
+function AccountRow({app, active, toggle, ref, children}: {
+    app: Application; active: boolean; toggle: () => void; ref?: Ref<HTMLButtonElement>; children?: ReactNode;
+}) {
+    const rows = Array.from(app.accounts.values()).flat();
+    const item = rows[0];
+    const label = app.accounts.size > 1 ? app.accounts.size + ' 个账号' : item.account;
+    const same = rows.every(a => a.status === item.status);
+    const warning = rows.some(a => a.status !== 'READY' && a.status !== 'PAUSED');
+    const summary = same ? status[item.status] : warning ? '部分需要检查' : '部分已暂停';
+    const state = warning ? 'warn' : same && item.status === 'READY' ? 'ok' : '';
     return <>
         <button type="button" ref={ref} className={'settings-row svc model-conn' + (active ? ' open' : '')}
-            aria-label={'管理 ' + item.name + ' ' + item.account} aria-expanded={active}
-            aria-description={status[item.status]} onClick={toggle}>
-            <ServiceMark name={item.name} endpoint={item.endpoint}/>
+            aria-label={'管理 ' + app.name + ' ' + label} aria-expanded={active}
+            aria-description={summary} onClick={toggle}>
+            <ServiceMark name={app.name} endpoint={item.endpoint}/>
             <span className="what">
-                <b>{item.name}</b>
+                <b>{app.name}</b>
                 <span className="svc-line">
-                    <span className="svc-detail" title={item.account}>{item.account}</span>
-                    <span className={'state ' + state}>{status[item.status]}</span>
+                    <span className="svc-detail" title={label}>{label}</span>
+                    <span className={'state ' + state}>{summary}</span>
                 </span>
             </span>
             <Icon name="down"/>
@@ -285,10 +321,11 @@ export function Connectors({children, initialRequest, finish}: {
     const home = view.page === 'list';
     const listing = home || (view.page === 'detail' && !requestId);
     const accounts = listing ? data?.connections ?? [] : detail ? [detail] : [];
+    const policies = data?.approval?.modes ?? {};
     const adding = view.page === 'catalog' || view.page === 'add';
     const heading = listing ? '你的连接' : view.page === 'catalog' ? '添加应用' :
-        view.page === 'add' ? '连接 ' + (view.app?.name || request?.name || '自定义服务') :
-        view.page === 'review' ? (request ? requestTitle[request.kind] : '应用请求') : '核对连接';
+        view.page === 'add' ? '连接 ' + (view.app?.name || view.repeat?.name || request?.name || '自定义服务') :
+        view.page === 'review' ? (request?.kind === 'CONNECT' ? '连接 ' + request.name : request ? requestTitle[request.kind] : '应用请求') : '核对连接';
 
     useEffect(() => {
         window.addEventListener('focus', refresh);
@@ -302,8 +339,16 @@ export function Connectors({children, initialRequest, finish}: {
         if (problem) alert.current?.focus();
     }, [problem]);
 
-    const bundle = view.page === 'add' ? data?.bundles?.find(b =>
-        b.services.some(s => s.id === (view.app?.id ?? request?.appId))) : undefined;
+    const appId = (view.page === 'add' && view.app?.id) || request?.appId;
+    const bundle = data?.bundles?.find(b => b.services.some(s => s.id === appId));
+    const inline = view.page === 'review' && request?.kind === 'CONNECT' && request.appId
+        && !request.compatibleIds?.length && (bundle || data?.presetAuth?.[request.endpoint ?? '']);
+
+    useEffect(() => {
+        if (view.page === 'detail' && view.requestId && data && !request && !busy) {
+            if (finish) finish(); else setView({page:'list'});
+        }
+    }, [view, request, data, busy, finish]);
 
     function open(next: View, success = '') {
         setView(next); setProblem(''); setNotice(success);
@@ -333,12 +378,16 @@ export function Connectors({children, initialRequest, finish}: {
             setBusy(false); refresh();
         }
     }
+    function approval(scope: string, mode: string, item?: Connection) {
+        void submit('/approval', {scope, mode:mode || null, revision:data?.approval?.revision,
+            connectionId:item?.id, version:item?.version}, () => setNotice('已保存确认设置。'));
+    }
     function show(result: Change) {
         const {connection, authorizationUrl} = result;
         setData(previous => previous && {...previous, connections: [
             connection, ...previous.connections.filter(item => item.id !== connection.id),
         ]});
-        open({page: 'detail', id: connection.id, requestId, authorizationUrl});
+        open({page: 'detail', id: connection.id, service:true, requestId, authorizationUrl});
     }
     async function startLogin(route: string, fields: object) {
         if (inFlight.current) return;
@@ -433,15 +482,19 @@ export function Connectors({children, initialRequest, finish}: {
                     review={() => open({page: 'review', requestId: item.id})}/>)}
                 {view.page === 'catalog' && <Directory bundles={data.bundles} add={app => open({page: 'add', app})}/>}
                 {requestId && !request ? <p role="status">该请求已失效或已处理。请查看原对话中的最新进展。</p> : <>
-                    {view.page === 'add' && bundle && <ServiceSetup bundle={bundle} request={request} accounts={data.connections}
+                    {(view.page === 'add' || inline) && bundle && <ServiceSetup bundle={bundle} request={request} accounts={data.connections} credential={view.page === 'add' ? view.credential : undefined}
                         connect={body => void submit<Connection[]>('/connect-services', body, rows => {
                             const target = rows.find(a => a.serviceId === request?.appId);
                             if (target) show({connection: target});
                             else exit('已启用 ' + rows.filter(a => a.status === 'READY').length + ' / ' + rows.length + ' 个服务。请核对各项状态。');
                         })}/>}
-                    {view.page === 'add' && !bundle && <Setup missingClients={data.missingOAuthClients} connect={body => body.auth === 'OAUTH'
-                        ? void startLogin('/connect', body) : void submit('/connect', body, show)} app={view.app} request={request}/>}
-                    {view.page === 'review' && request && <Review key={request.id} request={request} data={data} act={act} open={open}/>}
+                    {(view.page === 'add' || inline) && !bundle && <Setup repeat={view.page === 'add' ? view.repeat : undefined} accounts={data.connections} presetAuth={data.presetAuth} missingClients={data.missingOAuthClients} connect={body => (body.auth === 'OAUTH' || body.auth === 'AUTO')
+                        ? void startLogin('/connect', body) : void submit('/connect', body, show)} app={view.page === 'add' ? view.app : undefined} request={request}/>}
+                    {inline && <div className="settings-actions">
+                        <button className="settings-button quiet-btn" onClick={() => act('cancel')}>取消请求</button>
+                        <button className="settings-button" onClick={() => act('draft')}>先看草稿</button>
+                    </div>}
+                    {view.page === 'review' && request && !inline && <Review key={request.id} request={request} data={data} act={act} open={open}/>}
                     {view.page === 'detail' && !detail && <p role="status">此连接已断开或不可用。</p>}
                     {home && data.delivery && <details className="settings-card settings-disclosure">
                         <summary>默认收件邮箱{data.delivery.email && ' · 已设置'}</summary>
@@ -462,14 +515,71 @@ export function Connectors({children, initialRequest, finish}: {
                         还没有连接。选择「添加应用」，从目录选择服务或接入自定义服务。
                     </p>}
                     {!!accounts.length && <div className="settings-card cx-connections">
-                        {accounts.map(item => <AccountRow key={item.id} item={item} active={item === detail}
-                            ref={item === detail ? expanded : null}
-                            toggle={() => item === detail ? back() : open({page: 'detail', id: item.id})}>
-                            <Manage key={item.version} missingClient={data.missingOAuthClients?.includes(item.endpoint)} connection={item} change={update} forRequest={!!request}
-                                authorizationUrl={view.page === 'detail' ? view.authorizationUrl : undefined}/>
-                            <Activity data={data} connectionId={item.id} stop={stop} acknowledge={acknowledge}/>
-                        </AccountRow>)}
+                        {groupApps(data,accounts).map(app => {
+                            const account = detail?.credentialId ?? detail?.id;
+                            const services = account && app.accounts.get(account);
+                            const active = !!services && !!detail && view.page === 'detail';
+                            const first = Array.from(app.accounts.values())[0][0];
+                            const group = app.bundle;
+                            const mode = policies['account/'+account] ?? policies[app.id] ?? policies.default ?? 'LOW';
+                            return <AccountRow key={app.id} app={app} active={active} ref={active ? expanded : null}
+                                toggle={() => active ? back() : open({page:'detail', id:first.id})}>
+                                {active && <>
+                                    {app.accounts.size > 1 && <label className="settings-row">
+                                        <span className="settings-label">选择账号</span>
+                                        <select aria-label="选择账号" value={account} onChange={e => open({page:'detail',id:app.accounts.get(e.target.value)![0].id})}>
+                                            {Array.from(app.accounts, ([key, rows]) => <option key={key} value={key}>
+                                                {rows[0].account} · {key.slice(0,6)}</option>)}
+                                        </select>
+                                    </label>}
+                                    {!group && !request && detail.kind === 'MCP' && <div className="cx-row">
+                                        <button type="button" className="settings-button" onClick={() => open({page:'add',
+                                            repeat:{name:detail.name,endpoint:detail.endpoint}})}>添加账号</button>
+                                    </div>}
+                                    {group && !request && <>
+                                        <div className="cx-row">
+                                            <strong>已启用 {services.filter(a => a.status === 'READY').length} / {services.length} 项服务</strong>
+                                            <button type="button" className="settings-button" onClick={() => open({page:'add',
+                                                credential:services.length < group.services.length ? account : '',
+                                                app:{...group.services[0], name:group.name, provider:'预置目录'}})}>
+                                                {services.length < group.services.length ? '添加服务' : '添加账号'}
+                                            </button>
+                                        </div>
+                                        <div className="cx-services">
+                                            {group.services.map(service => {
+                                                const row = services.find(a => a.serviceId === service.id);
+                                                if (!row) return null;
+                                                const selected = view.service && row.id === detail.id;
+                                                return <button key={row.id} type="button" className="settings-row" aria-pressed={!!selected}
+                                                    onClick={() => open({page:'detail', id:row.id, service:!selected})}>
+                                                    <span>{service.name}</span><small>{status[row.status]}</small>
+                                                </button>;
+                                            })}
+                                        </div>
+                                        <Manage key={'shared'+detail.id+detail.version} connection={detail} change={update} forRequest={false} sharedOnly/>
+                                    </>}
+                                    {(!group || request || view.service) && <div className="cx-stack">
+                                        {group && <strong>{detail.name}</strong>}
+                                        <Manage key={detail.id + detail.version} missingClient={data.missingOAuthClients?.includes(detail.endpoint)}
+                                            connection={detail} change={update} forRequest={!!request} alwaysAsk={mode === 'ASK'} authorizationUrl={view.authorizationUrl}/>
+                                        <Activity data={data} connectionId={detail.id} stop={stop} acknowledge={acknowledge}/>
+                                    </div>}
+                                    {!request && data.approval && <details className="settings-disclosure">
+                                        <summary>操作确认 · {modes[mode]}</summary>
+                                        <Approval label="此应用" value={policies[app.id]} inherited={policies.default ?? 'LOW'}
+                                            change={mode => approval('app',mode,detail)}/>
+                                        <Approval label="此账号" value={policies['account/'+account]} inherited={policies[app.id] ?? policies.default ?? 'LOW'}
+                                            change={mode => approval('account',mode,detail)}/>
+                                    </details>}
+                                </>}
+                            </AccountRow>;
+                        })}
                     </div>}
+                    {listing && data.approval && <details className="settings-disclosure">
+                        <summary>默认操作确认 · {modes[policies.default ?? 'LOW']}</summary>
+                        <Approval label="所有应用的默认设置" value={policies.default} change={mode => approval('default',mode)}/>
+                        <p className="settings-note">仅适用于已授权的操作。仅自动读取限已允许自动读取的工具。高风险或风险不明时仍需确认。已单独批准的持续关注可在活动中停止。</p>
+                    </details>}
                     {listing && !detail && <Activity data={data} stop={stop} acknowledge={acknowledge}/>}
                 </>}
             </fieldset></Suspense>}

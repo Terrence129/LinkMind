@@ -38,7 +38,8 @@ public record ConnectorRuntime(TurnJournal journal, InputGuard guard, Conversati
         long begin=System.nanoTime();
         var admitted=tx.execute(s->{
             guard.lockToolScope(work);
-            boolean current=guard.callInputsCurrent(work,step);
+            // toolDenial checks the live scope for each call. Only share material checks within this lock.
+            boolean current=guard.materialsCurrent(work,step);
             return inputs.stream().map(input->admit(input,bindings.get(input.proposal().name()),current)).toList();
         });
         long ready=System.nanoTime();
@@ -46,7 +47,7 @@ public record ConnectorRuntime(TurnJournal journal, InputGuard guard, Conversati
         long received=System.nanoTime();
         var progress=tx.execute(s->{
             guard.lockToolScope(work);
-            boolean current=guard.callInputsCurrent(work,step);
+            boolean current=guard.materialsCurrent(work,step);
             var stale=guard.staleOperations(work,admitted.stream()
                     .map(p->p.progress().operationId()).toList());
             var ordered=new ArrayList<ToolProgress>();
@@ -97,6 +98,16 @@ public record ConnectorRuntime(TurnJournal journal, InputGuard guard, Conversati
         return new Pending(input,journal.progress(calls.dispatchTool(row.operationId()).orElseThrow()),binding);
     }
 
+    // Only the current, already-admitted user message may inform local scope checks. Never send it to a registry.
+    private static String requestText(Call input) {
+        var step=input.step();
+        for (var message:step.context().reversed()) {
+            if ("user".equals(message.role()) && input.turn().turnId().equals(message.turnId())
+                    && step.inputs().messages().contains(message.id())) return message.text();
+        }
+        return "";
+    }
+
     private Outcome execute(Pending item,Supplier<String> stop) {
         if (!"DISPATCHED".equals(item.progress().state())) return null;
         var input=item.input();
@@ -112,16 +123,17 @@ public record ConnectorRuntime(TurnJournal journal, InputGuard guard, Conversati
             }
             JsonNode receipt=switch(name) {
                 case "connector_search" -> directory.search(work.owner(),args.path("query").asString(),args.path("offset").asInt(),
-                        args.path("account").asString(""));
+                        args.path("account").asString(""),requestText(input));
                 case "connector_decide" -> actions.reply(work,op,args,
                         ()->stop.get()==null && guard.callInputsCurrent(work,input.step()));
                 case "connector_describe" -> actions.describe(work,op,args.path("id").asString());
-                default -> actions.propose(work,input.step().cutoff(),op,name,args,
+                default -> actions.propose(work,input.step().cutoff(),op,name,args,requestText(input),
                         "WORKER".equals(workItems.entry(work.conversationId())),()->stop.get()==null && calls.isRunning(work.turnId()));
             };
             return new Outcome("SUCCEEDED",null,receipt);
         } catch (com.linkmind.connector.protocol.ConnectorTransport.InvalidArguments invalid) {
-            return new Outcome("SKIPPED","TOOL_ARGUMENTS",null);
+            return new Outcome("SKIPPED","TOOL_ARGUMENTS",invalid.issues()==null?null:
+                    JsonNodeFactory.instance.objectNode().set("schemaErrors",invalid.issues()));
         } catch (IllegalArgumentException | tools.jackson.core.JacksonException bad) {
             return new Outcome("SKIPPED","CHECK_CONNECTOR_SCOPE_SCHEMA_AND_ARGUMENTS",null);
         } catch (IllegalStateException unavailable) {
@@ -136,6 +148,10 @@ public record ConnectorRuntime(TurnJournal journal, InputGuard guard, Conversati
         if (!args.isObject() || args.size()>properties.size()) return false;
         for (var key:args.propertyNames()) if (!properties.has(key)) return false;
         for (var key:properties.propertyNames()) {
+            if ("fresh".equals(key)) {
+                if (args.has(key) && !args.path(key).isBoolean()) return false;
+                continue;
+            }
             if (("risk".equals(key) || "account".equals(key)) && !args.has(key)) continue;
             var v=args.path(key);
             if ("integer".equals(properties.path(key).path("type").asString())) {

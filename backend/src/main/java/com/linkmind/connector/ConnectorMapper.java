@@ -9,6 +9,21 @@ import java.util.UUID;
 
 @Mapper
 public interface ConnectorMapper {
+    record Approval(@com.fasterxml.jackson.annotation.JsonRawValue String modes, UUID revision) {}
+
+    @Select("SELECT modes::text AS modes,revision FROM connector_approval WHERE owner_id=#{owner}")
+    Optional<Approval> approval(String owner);
+
+    @Insert("""
+            INSERT INTO connector_approval(owner_id,modes)
+            VALUES(#{owner},jsonb_strip_nulls(jsonb_build_object(#{scope}::text,#{mode}::text)))
+            ON CONFLICT(owner_id) DO UPDATE SET
+                modes=jsonb_strip_nulls(connector_approval.modes || jsonb_build_object(#{scope}::text,#{mode}::text)),
+                revision=excluded.revision
+            WHERE connector_approval.revision=#{revision}
+            """)
+    int setApproval(String owner,String scope,String mode,UUID revision);
+
     record Preference(String email,UUID revision) {}
 
     @Select("SELECT email,revision FROM delivery_preference WHERE owner_id=#{owner}")
@@ -159,6 +174,33 @@ public interface ConnectorMapper {
     @Select(OPS+" AND id=#{id}")
     Optional<Operation> operation(String owner, UUID id);
 
+    // A completed read is never an invitation to replay the same lookup in another account.
+    @Select("""
+            SELECT DISTINCT a.account FROM connector_current_operation o
+            JOIN app_connection a ON a.id=o.connection_id AND a.owner_id=o.owner_id
+            WHERE o.owner_id=#{owner} AND o.source_turn=#{turn} AND o.state='RETURNED' AND o.kind='CALL'
+              AND a.version=o.revision AND a.status='READY' AND a.id<>#{connection}
+              AND a.name=#{name} AND o.payload::jsonb->>'tool'=#{tool}
+              AND o.payload::jsonb->'arguments'=CAST(#{args} AS jsonb)
+            """)
+    List<String> previousAccounts(String owner,UUID turn,UUID connection,String name,String tool,String args);
+
+    record Evidence(String source,String tool,OffsetDateTime received,String data) {}
+
+    // Only a result already delivered to this turn. Never reopen hidden, reviewed or stale operation bodies.
+    @Select("""
+            SELECT tc.receipt->>'source' AS source,tc.receipt->>'tool' AS tool,o.changed_at AS received,
+                   (tc.receipt->'data')::text AS data
+            FROM connector_current_operation o
+            JOIN conversation_tool_call tc ON tc.operation_id=o.id
+            JOIN app_connection a ON a.id=o.connection_id AND a.owner_id=o.owner_id
+            WHERE o.id=#{id} AND o.owner_id=#{owner} AND o.source_turn=#{turn}
+              AND o.kind='CALL' AND o.state='RETURNED' AND tc.state='SUCCEEDED'
+              AND a.status='READY' AND a.version=o.revision
+              AND tc.receipt->>'requestId'=o.id::text
+            """)
+    Optional<Evidence> evidence(String owner,UUID turn,UUID id);
+
     @Select(OPS+" AND id=#{id} FOR UPDATE")
     Optional<Operation> lockOperation(String owner, UUID id);
 
@@ -250,17 +292,28 @@ public interface ConnectorMapper {
             """)
     Optional<Operation> duplicate(Operation proposal);
 
-    // Native and generic calls can name the same read in one model response. A later step can read again.
+    // Collapse duplicates in the same response. Across steps, reuse only completed automatic reads
+    // under unchanged instructions, with no possible intervening application write.
     @Select(OPS+"""
             AND source_turn=#{turn} AND connection_id=#{connection} AND revision=#{revision} AND kind='CALL'
             AND payload::jsonb->>'id'=CAST(#{payload} AS jsonb)->>'id'
             AND payload::jsonb->'arguments'=CAST(#{payload} AS jsonb)->'arguments'
             AND EXISTS (SELECT 1 FROM conversation_tool_call prev JOIN conversation_tool_call proposed
-                ON prev.turn_id=proposed.turn_id AND prev.step=proposed.step
-                WHERE prev.operation_id=o.id AND proposed.operation_id=#{id})
-            LIMIT 1
+                ON prev.turn_id=proposed.turn_id AND prev.access_version=proposed.access_version
+                WHERE prev.operation_id=o.id AND proposed.operation_id=#{id}
+                AND (prev.step=proposed.step OR (
+                    prev.step<proposed.step AND prev.state='SUCCEEDED' AND o.state='RETURNED'
+                    AND o.payload::jsonb->>'readOnly'='true'
+                    AND NOT EXISTS (SELECT FROM conversation_message m WHERE m.conversation_id=o.conversation_id
+                        AND m.role='user' AND m.sequence>o.cutoff)
+                    AND o.payload::jsonb->>'risk' IS DISTINCT FROM 'REVIEW'
+                    AND CAST(#{payload} AS jsonb)->>'fresh' IS NULL
+                    AND NOT EXISTS (SELECT FROM connector_operation w WHERE w.source_turn=o.source_turn
+                        AND w.kind='CALL' AND w.changed_at>=o.created_at AND w.payload::jsonb->>'readOnly' IS DISTINCT FROM 'true')
+                )))
+            ORDER BY created_at DESC LIMIT 1
             """)
-    Optional<Operation> sameStepRead(Operation proposal);
+    Optional<Operation> existingRead(Operation proposal);
 
     String LOG = """
             SELECT id,owner_id,conversation_id,source_turn,cutoff,connection_id,revision,kind,

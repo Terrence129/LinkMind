@@ -36,6 +36,7 @@ class ConnectorGrantTest {
                 if ("retire".equals(method.getName())) return 0;
                 if (!"user".equals(args[0])) throw new AssertionError("unexpected owner");
                 return switch (method.getName()) {
+                    case "approval" -> Optional.empty();
                     case "revisions" -> rows.values().stream()
                             .filter(a->!(boolean)args[1] || "READY".equals(a.status()))
                             .map(a->new ConnectorMapper.Revision(a.id(),a.version())).toList();
@@ -140,17 +141,27 @@ class ConnectorGrantTest {
         return Connections.key(connections.view(row),0);
     }
 
+    @Test void onlyMatchingContractsAtTheSameGatewayShareAppPreferences() {
+        java.util.function.BiFunction<String,String,Account> account=(label,spec)->
+                new Account(UUID.randomUUID(),"user","Gateway",label,"https://example.org/api","TOKEN",null,
+                        spec,"READY",1,"[]","[]","[]",null,false,null,null);
+        String scope=connections.appScope(account.apply("work","specA"));
+        assertEquals(scope,connections.appScope(account.apply("personal","specA")));
+        assertNotEquals(scope,connections.appScope(account.apply("work","specB")));
+        assertNotEquals(scope,connections.appScope(account.apply("work",null)));
+    }
+
     @Test void searchReusesOnlyTheCurrentVersionOfAnAccount() {
         var id=UUID.randomUUID();
         grant(id,1,"work",true);
-        assertEquals(1,connections.ready("user").getFirst().allowed().size());
+        assertEquals(1,connections.forAgent("user",true).getFirst().allowed().size());
         assertEquals(1,connections.list("user").getFirst().allowed().size());
         assertEquals(1,accountLoads);
         grant(id,2,"work",false);
         assertTrue(connections.list("user").getFirst().allowed().isEmpty());
         assertEquals(2,accountLoads);
         rows.clear();
-        assertTrue(connections.ready("user").isEmpty());
+        assertTrue(connections.forAgent("user",true).isEmpty());
     }
 
     // OpenClaw tool-search and selection regression cases, ported to a versioned account grant.
@@ -196,8 +207,11 @@ class ConnectorGrantTest {
             assertEquals("lookup",next.path("query").asString());
             assertEquals(0,next.path("offset").asInt(-1));
             assertFalse(choice.has("id"));
+            assertTrue(page.has("accountScope"));
             var scoped=search.search("user","lookup",0,next.path("account").asString());
             assertEquals(1,scoped.path("tools").size());
+            assertFalse(scoped.at("/tools/0").has("endpoint"));
+            assertFalse(scoped.has("accountScope"));
             var selected=connections.resolve("user",scoped.at("/tools/0/id").asString(),false);
             assertEquals(choice.path("account").asString(),selected.account().account());
             assertTrue(search.search("user","lookup",0,"private").path("tools").isEmpty());
@@ -214,6 +228,7 @@ class ConnectorGrantTest {
         assertEquals("lookup",scoped.at("/availableTools/0").asString());
         assertTrue(scoped.path("tools").isEmpty());
         var miss=directory.search("user","unknownref482",0,"Service");
+        assertEquals(1,miss.path("grantedTools").asInt());
         assertEquals(scoped.path("availableTools"),miss.path("availableTools"));
         assertTrue(miss.path("tools").isEmpty());
         assertTrue(directory.search("user","lookup",0,"Service").at("/tools/0/id").isString());

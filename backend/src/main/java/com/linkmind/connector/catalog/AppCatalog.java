@@ -30,11 +30,40 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 public class AppCatalog {
     public record App(String id, String name, String description, String endpoint, String provider) {}
     public record Service(String id,String name,String endpoint,String description) {}
-    public record Bundle(String id,String name,List<Service> services,boolean codeZero) {}
+    public record Bundle(String id,String name,List<Service> services,boolean codeZero,List<String> aliases,String keyUrl) {
+        boolean matches(String text) {
+            return name.equalsIgnoreCase(text) || id.equalsIgnoreCase(text) || aliases.stream().anyMatch(text::equalsIgnoreCase);
+        }
+    }
+    private final Map<String,String> presetAuth = new LinkedHashMap<>();
+    public Map<String,String> presetAuth() { return Map.copyOf(presetAuth); }
     private final Map<String,Bundle> groups=new LinkedHashMap<>();
+    private final Map<String,JsonNode> documentation=new LinkedHashMap<>();
+
+    // Documentation supplements incomplete descriptions only. The live schema always controls validation.
+    public String parameterNote(String service,String field,JsonNode property) {
+        var docs=documentation.get(service);
+        if (docs==null) return "";
+        var note=docs.path("parameterNotes").path(field);
+        if (!property.isObject() || !property.equals(note.path("schema"))) return "";
+        return note.path("description").asString("");
+    }
+
+    // Searchable output fields supplement a matching service description. No operation is registered here.
+    public String description(String service,String name,String live) {
+        var docs=documentation.get(service);
+        if (docs==null) return live;
+        var note=docs.path("outputs").path(name);
+        if (!note.isObject() || !note.path("description").asString("").equals(live)) return live;
+        return note.path("fields").asString("")+" · "+live;
+    }
 
     public List<Bundle> bundles() { return groups.values().stream().distinct().toList(); }
     public Bundle bundle(String service) { return groups.get(service); }
+    boolean matches(String service,String source) {
+        var group=bundle(service);
+        return group!=null && group.matches(source);
+    }
 
     public record Results(List<App> apps, String warning) {}
     private record Candidate(App app, Instant expires) {}
@@ -62,6 +91,7 @@ public class AppCatalog {
             var rows = json.readTree(in);
             load(bundled, rows, "预置目录");
             for (var row : rows) {
+                presetAuth.put(row.path("endpoint").asString(),row.path("auth").asString("OAUTH"));
                 if (row.path("requiresOAuthClient").asBoolean(false))
                     requiredClients.add(row.path("endpoint").asString());
             }
@@ -87,10 +117,16 @@ public class AppCatalog {
                     String url=http.endpoint(origin+path).toString();
                     var service=new Service(key,row.path("name").asString(),url,row.path("description").asString());
                     services.add(service);
+                    if (row.has("parameterNotes") || row.has("outputs")) documentation.put(key,row);
                     var app=new App(key,name+" · "+service.name(),service.description(),url,"预置目录");
                     if (bundled.putIfAbsent(key,app)!=null) throw new IllegalStateException("重复的服务标识");
                 }
-                var bundle=new Bundle(id,name,List.copyOf(services),group.path("codeZero").asBoolean(false));
+                var aliases=new java.util.ArrayList<String>();
+                for (var alias:group.path("aliases")) aliases.add(alias.asString());
+                String keyUrl=group.path("keyUrl").asString(null);
+                if (keyUrl!=null) http.endpoint(keyUrl);
+                var bundle=new Bundle(id,name,List.copyOf(services),group.path("codeZero").asBoolean(false),
+                        List.copyOf(aliases),keyUrl);
                 for (var service:services) groups.put(service.id(),bundle);
             }
         } catch (IOException failure) {
@@ -139,9 +175,12 @@ public class AppCatalog {
         if (q.length() > 200) throw new IllegalArgumentException("请缩短应用搜索词");
         var candidates = new LinkedHashMap<String,App>();
         var directory = directory();
+        var listed=new LinkedHashSet<String>();
         directory.apps().values().stream()
-                .filter(a -> q.isEmpty() || (a.name()+" "+a.id()+" "+a.description()).toLowerCase(Locale.ROOT).contains(q))
+                .filter(a -> q.isEmpty() || (a.name()+" "+a.id()+" "+a.description()).toLowerCase(Locale.ROOT).contains(q)
+                        || matches(a.id(),q))
                 .sorted(Comparator.comparing(a -> !a.id().equalsIgnoreCase(q) && !a.name().equalsIgnoreCase(q)))
+                .filter(a -> bundle(a.id())==null || listed.add(bundle(a.id()).id()))
                 .limit(LIMIT + 1).forEach(a -> candidates.putIfAbsent(a.endpoint(),a));
         String warning = null;
         if (remote) {
@@ -178,6 +217,8 @@ public class AppCatalog {
                 if (!"streamable-http".equals(remote.path("type").asString(""))) continue;
                 var urlText = remote.path("url").asString("");
                 if (urlText.length() > 2048 || candidates.containsKey(urlText)) continue;
+                // Registry listings cannot reintroduce another service of a curated application.
+                if (groups.values().stream().anyMatch(b->b.services().stream().anyMatch(s->s.endpoint().equals(urlText)))) continue;
                 try {
                     ConnectorHttp.validate(urlText);
                 } catch (IllegalArgumentException unsupported) {

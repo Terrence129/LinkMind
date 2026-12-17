@@ -14,7 +14,7 @@ class ToolSearchTest {
     private View account(String label,List<Tool> tools) {
         var allowed=tools.stream().map(Tool::name).filter(n->!n.equals("private")).toList();
         return new View(UUID.randomUUID(),"服务",label,"https://example.org/mcp","NONE","MCP","READY",1,
-                tools,allowed,allowed,null,null,null);
+                tools,allowed,allowed,null,null,null,"MCP/test");
     }
 
     // Hermes TestRelevanceFloor, adapted to versioned LinkMind grants.
@@ -61,6 +61,36 @@ class ToolSearchTest {
         var source=Map.of(view,ToolSearch.index(view));
         assertEquals(1,ToolSearch.rank("展品全称",source).getFirst().index());
         assertTrue(ToolSearch.rank("全称",source).isEmpty());
+    }
+
+    @Test void contextRefinesExistingHitsWithoutNominatingToolsOrCreatingMatches() {
+        var schema=json.createObjectNode().put("type","object");
+        var tools=List.of(new Tool("courier","包裹配送公司",schema,true),
+                new Tool("location","包裹最后中转站",schema,true));
+        var first=account("西区",tools);
+        var second=account("东区",tools);
+        var sources=Map.of(first,ToolSearch.index(first),second,ToolSearch.index(second));
+        var hits=ToolSearch.rank("包裹",sources,"东区的包裹最后到哪个中转站");
+        assertEquals(4,hits.size());
+        assertEquals(1,hits.getFirst().index());
+        assertEquals(second,hits.getFirst().view());
+        assertTrue(ToolSearch.rank("missing",sources,"包裹最后中转站").isEmpty());
+        assertTrue(ToolSearch.rank("西区",sources,"包裹配送公司").stream().noneMatch(ToolSearch.Hit::nominate));
+        assertEquals(0,ToolSearch.rank("courier",sources,"中转站").getFirst().index());
+    }
+
+    @Test void recoverRareFieldWithinNamedAccountWithoutGrantingExecution() {
+        var schema=json.createObjectNode().put("type","object");
+        var tools=new ArrayList<Tool>();
+        for (int i=0;i<8;i++) tools.add(new Tool("log_"+i,"借阅记录"+i,schema,true));
+        tools.add(new Tool("fee","预估费用元",schema,true));
+        var a=account("南馆",tools);
+        var b=account("北馆",tools);
+        var sources=Map.of(a,ToolSearch.index(a),b,ToolSearch.index(b));
+        var hits=ToolSearch.rank("借阅 预算",sources,"南馆借阅的预算多少元");
+        assertTrue(hits.stream().limit(5).anyMatch(h->h.view()==a && h.index()==8 && !h.nominate()));
+        assertTrue(ConnectorDirectory.ambiguous(sources.keySet(),a,"fee"));
+        assertTrue(ToolSearch.rank("missing",sources,"南馆借阅的预算多少元").isEmpty());
     }
 
     @Test void datesCannotPromoteUnrelatedNumberedTools() {

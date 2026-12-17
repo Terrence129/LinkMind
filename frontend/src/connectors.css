@@ -173,3 +173,10 @@
     .cx .cx-tool summary { padding-block: 12px; }
     .settings-dialog .cx :is(input:not([type="checkbox"]), textarea, select) { font-size: 16px; }
 }
+
+.cx-services { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,175px),1fr)); gap: 6px; }
+.cx-services button.settings-row { display:flex; justify-content:space-between; gap:8px; padding:11px 12px; background:var(--settings-card); border:var(--line); border-radius:10px; color:var(--ink); font-size:13px; }
+.cx-services button:is(:hover,[aria-pressed="true"]) { background:var(--fill); }
+.cx-services button[aria-pressed="true"] { outline:1px solid var(--ink); }
+.cx-services small { color:var(--soft); }
+.cx .settings-row select { min-width:0; max-width:100%; }

@@ -1,10 +1,10 @@
 export type App = {id: string; name: string; description: string; provider: string; endpoint: string};
-export type Bundle = {id: string; name: string; services: {id: string; name: string; endpoint: string; description: string}[]};
+export type Bundle = {keyUrl?: string; id: string; name: string; services: {id: string; name: string; endpoint: string; description: string}[]};
 export type Catalog = {apps: App[]; warning?: string};
 type Tool = {name: string; description: string; readOnly: boolean; destructive?: boolean; inputSchema: object};
 export type Auth = 'API_KEY' | 'NONE' | 'TOKEN' | 'OAUTH';
 export type Connection = {
-    credentialId?: string; serviceId?: string;
+    credentialId?: string; serviceId?: string; appScope?: string;
     id: string; name: string; account: string; endpoint: string; auth: Auth; kind: 'MCP' | 'OPENAPI';
     status: 'DRAFT' | 'READY' | 'PAUSED' | 'REVIEW' | 'INVALID'; version: number;
     tools: Tool[]; allowed: string[]; automatic: string[]; error?: string;
@@ -23,6 +23,8 @@ type Watch = {
 };
 export type Snapshot = {
     bundles?: Bundle[];
+    approval?: {revision?: string; modes: Record<string,string>};
+    presetAuth?: Record<string, 'NONE' | 'OAUTH'>;
     missingOAuthClients?: string[];
     delivery?: {email: string; revision: string | null};
     connections: Connection[]; requests: Request[]; watches: Watch[];

@@ -34,7 +34,13 @@ public class ConnectorTransport {
     }
 
     public static final class InvalidArguments extends IllegalArgumentException {
-        InvalidArguments(String message) { super(message); }
+        private final JsonNode issues;
+        InvalidArguments(String message) { this(message,null); }
+        InvalidArguments(String message,JsonNode issues) {
+            super(message);
+            this.issues=issues;
+        }
+        public JsonNode issues() { return issues; }
     }
 
     public static final class AuthRequired extends IllegalArgumentException {
@@ -158,8 +164,23 @@ public class ConnectorTransport {
             if (arguments != null && arguments.isObject() && arguments.toString().length() <= 131072
                     && tool.inputSchema().toString().length() <= 131072) {
                 var schema = localParameters(tool);
-                if (SCHEMAS.getSchema(schema).validate(arguments).isEmpty()) return;
+                var errors=SCHEMAS.getSchema(schema).validate(arguments);
+                if (errors.isEmpty()) return;
+                // Report the failed schema constraint only. Validator prose and instance paths can contain private input.
+                var issues=JSON.createArrayNode();
+                for (var error:errors) {
+                    var path=error.getEvaluationPath().toString();
+                    var issue=issues.addObject().put("rule",error.getKeyword());
+                    if (path.length()<=240) issue.put("schemaPath",path);
+                    if ("required".equals(error.getKeyword()) && error.getProperty()!=null
+                            && schema.path("properties").has(error.getProperty()) && error.getProperty().length()<=80)
+                        issue.put("missing",error.getProperty());
+                    if (issues.size()==4) break;
+                }
+                throw new InvalidArguments("参数不符合所选工具的定义",issues);
             }
+        } catch (InvalidArguments mismatch) {
+            throw mismatch;
         } catch (RuntimeException invalid) {
             throw new InvalidArguments("当前参数定义无法安全校验，请检查工具或更新连接");
         }

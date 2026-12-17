@@ -37,6 +37,21 @@ class ConnectorTransportTest {
     private final AtomicInteger calls = new AtomicInteger();
     private final AtomicReference<String> observed = new AtomicReference<>();
 
+    @Test void invalidArgumentsReportConstraintsWithoutEchoingPrivateInputs() {
+        var tool=new Tool("get","Read",JSON.readTree("""
+                {"type":"object","properties":{"mode":{"enum":["one","many"]},"range":{"type":"integer"}},
+                 "required":["range"],"additionalProperties":false}
+                """),true);
+        var errors=assertThrows(InvalidArguments.class,()->transport.validate(tool,
+                JSON.readTree("""
+                {"mode":"hidden-value","hidden-key":32}
+                """))).issues();
+        assertTrue(errors.toString().contains("enum"));
+        assertTrue(errors.toString().contains("range"));
+        assertFalse(errors.toString().contains("hidden"));
+        assertTrue(errors.size()<=4);
+    }
+
     @BeforeEach
     void setup() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);

@@ -31,7 +31,9 @@ final class ToolSearch {
         return result;
     }
 
-    static List<Entry> index(View view) {
+    static List<Entry> index(View view) { return index(view,null); }
+
+    static List<Entry> index(View view,AppCatalog catalog) {
         var allowed=new HashSet<>(view.allowed());
         var entries=new ArrayList<Entry>();
         var source=terms(view.name()+" "+view.account());
@@ -39,11 +41,14 @@ final class ToolSearch {
             var tool=view.tools().get(i);
             if (!allowed.contains(tool.name())) continue;
             var name=tool.name().toLowerCase(Locale.ROOT);
-            var text=clip(tool.description(),1000).toLowerCase(Locale.ROOT);
+            String description=catalog==null?tool.description():catalog.description(view.serviceId(),tool.name(),tool.description());
+            var text=clip(description,1000).toLowerCase(Locale.ROOT);
             var weights=new HashMap<String,Integer>();
             for (var field:tool.inputSchema().path("properties").properties()) {
                 if (weights.size()>128) break;
-                for (var t:terms(clip(field.getKey(),80)+" "+clip(field.getValue().path("description").asString(""),80))) weights.put(t,1);
+                String note=catalog==null?"":catalog.parameterNote(view.serviceId(),field.getKey(),field.getValue());
+                String hint=note.isEmpty()?field.getValue().path("description").asString(""):note;
+                for (var t:terms(clip(field.getKey(),80)+" "+clip(hint,80))) weights.put(t,1);
             }
             for (var t:source) weights.put(t,1);
             // An operation's opening description usually states its purpose. Long notes,
@@ -57,6 +62,15 @@ final class ToolSearch {
     }
 
     static List<Hit> rank(String query,Map<View,List<Entry>> sources) {
+        return rank(query,sources,"");
+    }
+
+    static List<Hit> rank(String query,Map<View,List<Entry>> sources,String request) {
+        String excerpt=clip(request,240);
+        var context=new HashSet<>(terms(excerpt));
+        context.removeIf(t->t.codePoints().noneMatch(Character::isLetter));
+        int[] characters=excerpt.codePoints().filter(c->Character.UnicodeScript.of(c)==Character.UnicodeScript.HAN)
+                .distinct().limit(48).toArray();
         var terms=new LinkedHashSet<>(terms(query));
         // Dates and resource numbers are often rarer than the operation itself. Preserve exact identifiers
         // below but do not let a stray year nominate unrelated functions in a natural-language search.
@@ -82,13 +96,25 @@ final class ToolSearch {
         // parameter examples help ranking but cannot nominate an operation by themselves.
         String gate=terms.stream().filter(direct::contains).min(Comparator.comparingInt(frequencies::get)).orElse("");
         int required=direct.size()<4?1:(direct.size()+1)/2;
-        // Unpaired Han characters can refine a match, never create or nominate one.
+        // Single characters refine a matching source. Only direct terms can nominate a schema.
         int[] han=query.codePoints().filter(c->Character.UnicodeScript.of(c)==Character.UnicodeScript.HAN).distinct().toArray();
         var hits=new ArrayList<Hit>();
+        var named=sources.keySet().stream().filter(v->!v.account().isBlank() && excerpt.contains(v.account()))
+                .limit(2).toList();
         for (var source:sources.entrySet()) {
             var view=source.getKey();
             String label=(view.name()+" "+view.account()).toLowerCase(Locale.ROOT);
             boolean scoped=label.contains(query);
+            boolean accountMatch=named.size()==1 && named.getFirst()==view;
+            var rarity=new HashMap<Integer,Double>();
+            // A word rare across the catalog may be boilerplate within this account.
+            if (accountMatch && source.getValue().stream().anyMatch(e->!Collections.disjoint(terms,e.terms.keySet()))) {
+                for (int c:characters) {
+                    int n=0;
+                    for (var e:source.getValue()) if (e.text.indexOf(c)>=0) n++;
+                    if (n>0) rarity.put(c,Math.log((source.getValue().size()+1.0)/n));
+                }
+            }
             for (var e:source.getValue()) {
                 boolean exact=e.name.equals(query);
                 boolean partial=e.name.contains(query) || e.text.contains(query);
@@ -101,7 +127,7 @@ final class ToolSearch {
                     if (tf>1) matched++;
                     score+=w.getValue()*(tf==1?0.5:tf*2.2/(tf+norm));
                 }
-                if (matched>0 && han.length>0) {
+                if (score>0 && han.length>0) {
                     int common=0;
                     for (int c:han) if (e.text.indexOf(c)>=0) common++;
                     score+=6.0*common/han.length;
@@ -109,12 +135,24 @@ final class ToolSearch {
                 if (exact) score=Double.MAX_VALUE;
                 else if (partial) score+=8;
                 if (scoped) score+=6;
+                // Within a matching account, recover fields omitted by a paraphrased search.
+                // Context terms cannot nominate a schema or resolve account ambiguity.
+                if ((score>0 || !rarity.isEmpty()) && !exact && !context.isEmpty()) {
+                    int shared=0;
+                    for (var term:context) if (e.terms.getOrDefault(term,0)>1) shared++;
+                    double common=0;
+                    for (int c:characters) if (e.text.indexOf(c)>=0) common+=rarity.getOrDefault(c,1.0);
+                    if (score>0 || shared>0 || common>=1.5)
+                        score+=!rarity.isEmpty()?10+Math.min(40,common*4):Math.min(15,shared*4+common*1.5);
+                }
                 // Keep weaker summaries searchable across languages. Apply the floor to schema loading only.
                 boolean nominate=exact || e.terms.getOrDefault(gate,0)>1 && matched>=required;
                 if (score>0) hits.add(new Hit(view,e.index,score,nominate));
             }
         }
-        hits.sort(Comparator.comparingDouble(Hit::score).reversed());
+        hits.sort(Comparator.comparingDouble(Hit::score).reversed()
+                .thenComparing(h->h.view.name()).thenComparing(h->h.view.account())
+                .thenComparing(h->h.view.tools().get(h.index).name()));
         // Offer at most one prerequisite after the best direct match. It grants no extra authority.
         if (!hits.isEmpty()) {
             var first=hits.getFirst();

@@ -7,6 +7,14 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ConnectorCapabilitiesTest {
     @Test
+    void strictCallsDeclareAllFieldsIncludingRefresh() {
+        var schema=ConnectorTools.CALL.parameters();
+        assertTrue(ConnectorTools.CALL.strict());
+        assertEquals("boolean",schema.at("/properties/fresh/type").asString());
+        assertEquals(schema.path("properties").size(),schema.path("required").size());
+    }
+
+    @Test
     void modelNamesStayValidAcrossTheTruncationBoundary() {
         for (String tool : new String[]{"getJiraIssue","team.read-issue","a".repeat(34),"a".repeat(35),
                 "searchJiraIssuesUsingJql",".".repeat(128)}) {
