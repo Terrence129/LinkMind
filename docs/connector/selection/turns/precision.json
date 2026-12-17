@@ -1,0 +1,39 @@
+{
+"app": "剧院票务",
+"sites": {"西馆": "west", "东馆": "east"},
+"labels": {"seats_open": "场次剩余可售座位", "seats_held": "场次锁定未支付座位", "show_time": "场次开演时间", "show_end": "场次散场时间"},
+"tasks": [
+  {"queries": ["000905.SH 在 1740758400000 到 1751299200000 这个毫秒区间的周 K，第一根开盘多少？"], "expected": [["get_a_share_index_prices_historical", {"thscode": "000905.SH", "interval": "1w", "start": 1740758400000, "end": 1751299200000}]], "facts": [5127.31]},
+  {"queries": ["调同花顺，2026年6月底那期季报，003821.OF 的债券持仓里第一项是什么？"], "expected": [["get_fund_portfolio_bond_history", {"report_type": "quarter", "end_date": "2026-06-30", "thscode": "003821.OF"}]], "facts": ["木棉示例债"]},
+  {"queries": ["003821.OF 的 2026 年一季度末季报里，排在最前面的股票占比？"], "expected": [["get_fund_portfolio_stock_history", {"report_type": "quarter", "end_date": "2026-03-31", "thscode": "003821.OF"}]], "facts": ["3.17%"]},
+  {"queries": ["持有人统计只要 019003.OF 这个份额单列的个人持有量，多少份？"], "expected": [["get_fund_holders_detail", {"thscode": "019003.OF", "merge_scope": "separate"}]], "facts": [13118.54]},
+  {"queries": ["019003.OF 把各类份额放在一起披露时，个人投资者合计持有多少份？"], "expected": [["get_fund_holders_detail", {"thscode": "019003.OF", "merge_scope": "merged"}]], "facts": [41952.81]},
+  {"queries": ["2026-10-21 的龙虎榜只看游资，第一条是哪家营业部？"], "expected": [["get_a_share_special_data_dragon_tiger_list", {"board_type": "hot_money", "date": "2026-10-21"}]], "facts": ["柳叶路营业部"]},
+  {"queries": ["在已连的行情应用里看 2026 年 10 月 21 日机构龙虎榜，首条净买入额多少万元？"], "expected": [["get_a_share_special_data_dragon_tiger_list", {"board_type": "org", "date": "2026-10-21"}]], "facts": [718.91]},
+  {"queries": ["看 000725.SZ 还在进行中的集合竞价，当前匹配价是多少？"], "expected": [["get_a_share_auction_snapshot", {"stage": "live", "thscodes": "000725.SZ"}]], "facts": [4.83]},
+  {"queries": ["000725.SZ 集合竞价结束时的成交量是多少手？"], "expected": [["get_a_share_auction_snapshot", {"stage": "final", "thscodes": "000725.SZ"}]], "facts": [29581]},
+  {"queries": ["查 2026-11-05 到 2026-11-16 这段时间 600519.SH 在人气热股榜最高冲到第几名。"], "expected": [["get_a_share_special_data_hot_stock_rank_trend", {"thscode": "600519.SH", "start_date": "2026-11-05", "end_date": "2026-11-16"}]], "facts": [17]},
+  {"queries": ["票务系统里东馆的场次 DR-72，可售座位是多少？"], "expected": [["east_seats_open", {"identifier": "DR-72"}]], "facts": [74]},
+  {"queries": ["票务系统里西馆的场次 DR-72，锁定未支付是多少？"], "expected": [["west_seats_held", {"identifier": "DR-72"}]], "facts": [36]},
+  {"queries": ["票务系统里西馆的场次 DR-72，开演时间是多少？"], "expected": [["west_show_time", {"identifier": "DR-72"}]], "facts": ["18:45"]},
+  {"queries": ["票务系统里东馆的场次 DR-72，散场时间是多少？"], "expected": [["east_show_end", {"identifier": "DR-72"}]], "facts": ["21:15"]},
+  {"queries": ["我要查 DR-72 开演时间，有不止一个馆时先问我，不要打开场次。"], "expected": [], "facts": []},
+  {"queries": ["解释一下周K线和日K线的区别，不必查数据。"], "expected": [], "facts": []}
+],
+"records": [
+  ["get_a_share_index_prices_historical", {"thscode": "000905.SH", "interval": "1w", "start": 1740758400000, "end": 1751299200000}, {"第一根开盘": 5127.31}],
+  ["get_fund_portfolio_bond_history", {"report_type": "quarter", "end_date": "2026-06-30", "thscode": "003821.OF"}, {"首项持仓": "木棉示例债"}],
+  ["get_fund_portfolio_stock_history", {"report_type": "quarter", "end_date": "2026-03-31", "thscode": "003821.OF"}, {"第一大股票占比": "3.17%"}],
+  ["get_fund_holders_detail", {"thscode": "019003.OF", "merge_scope": "separate"}, {"个人持有份额": 13118.54}],
+  ["get_fund_holders_detail", {"thscode": "019003.OF", "merge_scope": "merged"}, {"个人持有份额": 41952.81}],
+  ["get_a_share_special_data_dragon_tiger_list", {"board_type": "hot_money", "date": "2026-10-21"}, {"首条营业部": "柳叶路营业部"}],
+  ["get_a_share_special_data_dragon_tiger_list", {"board_type": "org", "date": "2026-10-21"}, {"首条净买入万元": 718.91}],
+  ["get_a_share_auction_snapshot", {"stage": "live", "thscodes": "000725.SZ"}, {"匹配价": 4.83}],
+  ["get_a_share_auction_snapshot", {"stage": "final", "thscodes": "000725.SZ"}, {"终态成交量手": 29581}],
+  ["get_a_share_special_data_hot_stock_rank_trend", {"thscode": "600519.SH", "start_date": "2026-11-05", "end_date": "2026-11-16"}, {"最好名次": 17}],
+  ["east_seats_open", {"identifier": "DR-72"}, {"可售座位": 74}],
+  ["west_seats_held", {"identifier": "DR-72"}, {"锁定未支付": 36}],
+  ["west_show_time", {"identifier": "DR-72"}, {"开演时间": "18:45"}],
+  ["east_show_end", {"identifier": "DR-72"}, {"散场时间": "21:15"}]
+]
+}

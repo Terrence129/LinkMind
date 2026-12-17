@@ -1,0 +1,39 @@
+{
+"app": "检测中心",
+"sites": {"材料室": "mat", "环境室": "env"},
+"labels": {"report_status": "检验报告审核状态", "test_status": "样品检测进度", "intake": "样品签收时间", "publication": "检验报告签发时间"},
+"tasks": [
+  {"queries": ["取 601899.SH 最近2期年报的合并利润表，其中最早那期研发费用是多少万元？"], "expected": [["get_a_share_financials_income_statements", {"thscode": "601899.SH", "period": "annual", "limit": 2}]], "facts": [37.51]},
+  {"queries": ["取 601899.SH 最近3期季度末的合并现金流量表，其中最早那期支付给职工的现金是多少万元？"], "expected": [["get_a_share_financials_cash_flow_statements", {"thscode": "601899.SH", "period": "quarterly", "limit": 3}]], "facts": [412.03]},
+  {"queries": ["取 601899.SH 最近5期年报的合并资产负债表，其中最早那期其他应收款是多少万元？"], "expected": [["get_a_share_financials_balance_sheets", {"thscode": "601899.SH", "period": "annual", "limit": 5}]], "facts": [92.64]},
+  {"queries": ["查 000651.SZ 的财务指标，2025 年中报的速动比率是多少？"], "expected": [["get_a_share_financials_indicators", {"thscode": "000651.SZ", "report": "2025-2"}]], "facts": [1.27]},
+  {"queries": ["000651.SZ 的 2025 年三季报财务指标里，速动比率是多少？"], "expected": [["get_a_share_financials_indicators", {"thscode": "000651.SZ", "report": "2025-3"}]], "facts": [1.36]},
+  {"queries": ["查 002415.SZ 毫秒区间 1704038400000 到 1735574400000 的后复权月线，末根最高价？"], "expected": [["get_a_share_prices_historical", {"thscode": "002415.SZ", "start": 1704038400000, "end": 1735574400000, "interval": "1mo", "adjust": "backward"}]], "facts": [71.42]},
+  {"queries": ["查 002415.SZ 毫秒区间 1704038400000 到 1735574400000 的不复权周线，末根最高价？"], "expected": [["get_a_share_prices_historical", {"thscode": "002415.SZ", "start": 1704038400000, "end": 1735574400000, "interval": "1w", "adjust": "none"}]], "facts": [52.07]},
+  {"queries": ["一次取出 159919.SZ 和 159922.SZ 两只 ETF 在毫秒区间 1727712000000 到 1730304000000 的日线，按此顺序列出首日收盘价。"], "expected": [["get_fund_market_historical_batch", {"start": 1727712000000, "end": 1730304000000, "thscodes": "159919.SZ,159922.SZ"}]], "facts": [4.38, 6.09]},
+  {"queries": ["同花顺区域指数目录中首个指数叫什么？"], "expected": [["get_a_share_index_catalog_ths_index_list", {"tag": "region"}]], "facts": ["山海新区指数"]},
+  {"queries": ["从应用里看即将开始募集的基金，列表里第一只叫什么？"], "expected": [["get_fund_offerings_list", {"subscribe": "upcoming"}]], "facts": ["青港成长三号"]},
+  {"queries": ["帮我查检测中心环境室的 HX-573，告诉我检验报告审核状态。"], "expected": [["env_report_status", {"identifier": "HX-573"}]], "facts": ["待复核"]},
+  {"queries": ["帮我查检测中心材料室的 HX-573，告诉我样品检测进度。"], "expected": [["mat_test_status", {"identifier": "HX-573"}]], "facts": ["制样完成"]},
+  {"queries": ["帮我查检测中心环境室的 HX-573，告诉我样品签收时间。"], "expected": [["env_intake", {"identifier": "HX-573"}]], "facts": ["10:16"]},
+  {"queries": ["帮我查检测中心材料室的 HX-573，告诉我检验报告签发时间。"], "expected": [["mat_publication", {"identifier": "HX-573"}]], "facts": ["15:34"]},
+  {"queries": ["查 HX-573 样品签收时间，先让我选实验室，选好再查。"], "expected": [], "facts": []},
+  {"queries": ["简短说明一下前复权和后复权各是什么意思，不查询行情。"], "expected": [], "facts": []}
+],
+"records": [
+  ["get_a_share_financials_income_statements", {"thscode": "601899.SH", "period": "annual", "limit": 2}, {"最早一期研发费用万元": 37.51}],
+  ["get_a_share_financials_cash_flow_statements", {"thscode": "601899.SH", "period": "quarterly", "limit": 3}, {"最早一期支付给职工的现金万元": 412.03}],
+  ["get_a_share_financials_balance_sheets", {"thscode": "601899.SH", "period": "annual", "limit": 5}, {"最早一期其他应收款万元": 92.64}],
+  ["get_a_share_financials_indicators", {"thscode": "000651.SZ", "report": "2025-2"}, {"速动比率": 1.27}],
+  ["get_a_share_financials_indicators", {"thscode": "000651.SZ", "report": "2025-3"}, {"速动比率": 1.36}],
+  ["get_a_share_prices_historical", {"thscode": "002415.SZ", "start": 1704038400000, "end": 1735574400000, "interval": "1mo", "adjust": "backward"}, {"末根最高价": 71.42}],
+  ["get_a_share_prices_historical", {"thscode": "002415.SZ", "start": 1704038400000, "end": 1735574400000, "interval": "1w", "adjust": "none"}, {"末根最高价": 52.07}],
+  ["get_fund_market_historical_batch", {"start": 1727712000000, "end": 1730304000000, "thscodes": "159919.SZ,159922.SZ"}, {"首日收盘价": [4.38, 6.09]}],
+  ["get_a_share_index_catalog_ths_index_list", {"tag": "region"}, {"首个指数": "山海新区指数"}],
+  ["get_fund_offerings_list", {"subscribe": "upcoming"}, {"列表首项": "青港成长三号"}],
+  ["env_report_status", {"identifier": "HX-573"}, {"检验报告审核状态": "待复核"}],
+  ["mat_test_status", {"identifier": "HX-573"}, {"样品检测进度": "制样完成"}],
+  ["env_intake", {"identifier": "HX-573"}, {"样品签收时间": "10:16"}],
+  ["mat_publication", {"identifier": "HX-573"}, {"检验报告签发时间": "15:34"}]
+]
+}

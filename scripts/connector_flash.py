@@ -1,5 +1,7 @@
 """Opt-in DeepSeek Flash acceptance. Real LinkMind turns, synthetic user, simplified contracts and loopback data only."""
-import json, time, uuid, os, urllib.request, socket, re
+import json, time, uuid, os, urllib.request, socket
+import connector_scoring as scoring
+from connector_scoring import contains_fact, equivalent
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 
@@ -60,6 +62,7 @@ tasks = [
 ]
 suite_path=os.getenv('LINKMIND_FLASH_BLIND')
 suite=json.loads(Path(suite_path).read_text()) if suite_path else None
+legacy_args = []
 calls = []
 requests = []
 batches = []
@@ -100,13 +103,14 @@ warehouse = dict(available_inventory='库存可售数量',reserved_inventory='�
                  return_receipt='退货入库收货凭证',refund_status='退款进度与实退金额')
 
 def business(op,args):
+    canonical,_=equivalent(op,args)
     if suite:
         calls.append((op,args))
         batches.append(len(requests))
         if 'records' in suite:
             # The same fixture database serves every task, independent of the answer key.
             for name,params,data in suite['records']:
-                if name==op and matches([(op,args)],[(name,params)]):
+                if name in (op,canonical) and matches([(op,args)],[(name,params)]):
                     return dict(code=0,data=data)
             return dict(code=0,data=None)
         return dict(code=0,data=suite['data'].get(op,{}))
@@ -116,9 +120,10 @@ def business(op,args):
     if op=='get_a_share_index_prices_historical' and (args.get('interval'),args.get('start'),args.get('end'))!=('1d',1716105600000,1747641600000):
         code='wrong range'
     calls.append((op,code))
+    legacy_args.append(args)
     batches.append(len(requests))
-    return dict(code=0,data=dict(verification=values[op],identifier=code,synthetic=True,asOf='2026-12-15',
-                                    **samples.get(op,{'value':42})))
+    return dict(code=0,data=dict(verification=values[canonical],identifier=code,synthetic=True,asOf='2026-12-15',
+                                    **samples.get(canonical,{'value':42})))
 
 def mcp(operations,method,params):
     if method=='tools/list':
@@ -136,6 +141,7 @@ def fixture(handler):
         return True
     code=parse_qs(url.query).get('identifier',[''])[0]
     calls.append((op,code))
+    legacy_args.append(dict(identifier=code))
     batches.append(len(requests))
     handler.reply(json.dumps({'verification':values[op],'identifier':code,'data':samples.get(op,{'value':42}),'asOf':'2026-12-15','synthetic':True}).encode())
     return True
@@ -148,16 +154,20 @@ def model(request):
     if not key:
         key=next(line.split('=',1)[1].strip().strip('"\'') for line in (root/'.env.local').read_text().splitlines()
                  if line.removeprefix('export ').startswith('DEEPSEEK_API_KEY='))
+    assert request.get('reasoning_effort')=='high' and request.get('thinking',{}).get('type')=='enabled'
     data=dict(request,model='deepseek-flash')
     req=urllib.request.Request('https://api.deepseek.com/chat/completions',json.dumps(data).encode(),
           headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
-    for attempt in range(3):
+    for attempt in range(5):
         try:
             with urllib.request.urlopen(req,timeout=65) as resp:
                 raw=resp.read()
             break
+        except urllib.error.HTTPError as error:
+            if error.code!=429 or attempt==4: raise
+            time.sleep(2**(attempt+1))
         except urllib.error.URLError as error:
-            if not isinstance(error.reason,(socket.gaierror,ConnectionRefusedError)) or attempt==2: raise
+            if not isinstance(error.reason,(socket.gaierror,ConnectionRefusedError)) or attempt==4: raise
             time.sleep(2**(attempt+1))
     assert b'deepseek-flash' in raw
     requests[-1]['_reply']=raw.decode()
@@ -194,32 +204,8 @@ def first_proposals(bindings):
     return []
 
 def matches(batch,expected):
-    if not expected: return not batch
-    if not batch or len(set(k for k,_ in batch))!=len(batch):return False
-    for op,params in batch:
-        wanted=dict(expected).get(op)
-        if wanted is None or not isinstance(params,dict) or not wanted.items()<=params.items():return False
-        # Optional arguments cannot change a requested scope, stage or period.
-        properties=metadata.get(op,{}).get('inputSchema',{}).get('properties',{})
-        for k in params.keys()-wanted.keys():
-            if suite and 'records' in suite:
-                if k=='limit' and type(params[k]) is int and params[k]>0:continue
-                if k not in properties or params[k]!=properties[k].get('default'):return False
-                continue
-            if params[k]!=properties.get(k,{}).get('default') and k not in ('limit','offset'): return False
-    return True
+    return scoring.matches(batch,expected,metadata,suite)
 
-def contains_fact(answer,value):
-    """Formatting tolerance for offline evidence checks only. Never infer unit conversions."""
-    text=str(value)
-    date=re.fullmatch(r'(\d{4})-(\d{2})-(\d{2})',text)
-    if date:
-        y,m,d=map(int,date.groups())
-        return bool(re.search(rf'(?<!\d){y}(?:年0?{m}月0?{d}日|[-/]0?{m}[-/]0?{d})(?!\d)',re.sub(r'\s+','',answer)))
-    if re.fullmatch(r'-?\d+(?:\.\d+)?%?',text):
-        answer=re.sub(r'(?<=\d),(?=\d{3}(?!\d))','',answer.replace('−','-'))
-        return bool(re.search(r'(?<![.\d-])'+re.escape(text)+r'(?!\d|\.\d|\s*%)',answer))
-    return text in answer
 
 def run(api,origin,count,shared):
     assert count in [100,1500,10000]
@@ -237,7 +223,7 @@ def run(api,origin,count,shared):
     unseen=os.getenv('LINKMIND_FLASH_HOLDOUT')=='unseen'
     sites={'北区':'north','南区':'south'}
     if suite:
-        assert snapshot and count==10000
+        assert snapshot and count>=100
         sites=suite.get('sites',{'东站':'east','西站':'west'})
         blind=True
         cases=[(q,None,None) for task in suite['tasks'] for q in task['queries']]
@@ -318,13 +304,17 @@ def run(api,origin,count,shared):
         assert not start_case, 'Cannot skip context in a thread'
         assert int(os.getenv('LINKMIND_FLASH_SHARDS',1))==1, 'Keep follow-ups on the same backend'
     passed=total=0
-    for idx,(text,op,code) in enumerate(cases):
-        if idx < start_case:continue
+    rounds=int(os.getenv('LINKMIND_FLASH_ROUNDS',1))
+    if rounds>1 and suite:assert not any(t.get('thread') for t in checks)
+    for case,(text,op,code) in enumerate(cases*rounds):
+        repeat,idx=divmod(case,len(cases))
+        if idx < start_case or idx>=int(os.getenv('LINKMIND_FLASH_UNTIL',len(cases))):continue
         if idx % int(os.getenv('LINKMIND_FLASH_SHARDS',1)) != int(os.getenv('LINKMIND_FLASH_SHARD',0)): continue
         if op and op not in values:
             assert count==100 and op.startswith(('north_','south_'))
             continue
         calls.clear()
+        legacy_args.clear()
         batches.clear()
         requests.clear()
         thread=checks[idx].get('thread') if suite else None
@@ -332,7 +322,7 @@ def run(api,origin,count,shared):
             paths[thread]='conversations/'+api('conversations',{})['id']
         path=paths[thread]
         start=time.monotonic()
-        tid=api(path+'/turns',dict(clientMessageId=str(uuid.uuid4()),text=text,provider='DeepSeek',model='replay'))['turnId']
+        tid=api(path+'/turns',dict(clientMessageId=str(uuid.uuid4()),text=text,provider='DeepSeek',model='replay',reasoningEffort='high'))['turnId']
         while time.monotonic()-start<130:
             turn=next(t for t in api(path+'/messages')['turns'] if t['id']==tid)
             if turn['state'] not in ['QUEUED','RUNNING']:break
@@ -379,13 +369,15 @@ def run(api,origin,count,shared):
             if not unseen and idx==12: expected.append(('get_a_share_prices_snapshot','300750.SZ'))
             if not unseen and idx==13: expected.append(('get_fund_performance_nav_snapshot','510300.SH'))
             independent=idx==13
-            first=(calls[:1]==expected[:1]) if not independent else bool(calls and calls[0] in expected)
-            exact=(calls==expected if not independent else sorted(calls)==sorted(expected))
+            scored=[(equivalent(k,v)[0],code) for (k,code),v in zip(calls,legacy_args,strict=True)]
+            first=(scored[:1]==expected[:1]) if not independent else bool(scored and scored[0] in expected)
+            exact=(scored==expected if not independent else sorted(scored)==sorted(expected))
             evidence=bool(answer) and all(values[k] in answer for k,_ in expected)
             if unseen and op:
                 results=[next(iter(samples[k].values())) for k,_ in expected]
                 evidence=all(str(v[-1] if isinstance(v,list) else v) in answer for v in results)
             allowed=expected if independent else expected[:1]
+            batch=scored[:len(batch)]
             first_batch=bool(batch) and len(set(batch))==len(batch) and all(pair in allowed for pair in batch) if expected else not calls
         ok=turn['state']=='COMPLETED' and exact and evidence
         queries=[]
@@ -395,11 +387,11 @@ def run(api,origin,count,shared):
                     if call['function']['name']=='connector_search':
                         try: queries.append(json.loads(call['function']['arguments']).get('query'))
                         except (ValueError,AttributeError): pass
-        ranks5=[any(k in page[:5] for page in ranks) for k,_ in expected]
-        report=dict(queries=queries,case=idx,ok=ok,first=first,firstBatch=first_batch,thinking=requests[0]['thinking']['type'],
+        ranks5=scoring.recall_at_five(expected,ranks)
+        report=dict(effort=requests[0]['reasoning_effort'],queries=queries,case=idx,ok=ok,first=first,firstBatch=first_batch,thinking=requests[0]['thinking']['type'],
                     tokens=sum(u.get("total_tokens",0) for u in usages),state=turn['state'],
                     calls=calls,steps=len(requests),seconds=round(time.monotonic()-start,2),
-                    top=next((r[:5] for r in ranks if r),[]),answer=answer[:500],recall5=ranks5,
+                    top=next((r[:5] for r in ranks if r),[]),pages=[list(g) for g in dict.fromkeys(map(tuple,ranks))],answer=answer[:500],recall5=ranks5,
                     evidence=evidence,proposals=proposals,batch=batch,
                     selected=matches(proposals,expected) if suite else first_batch,
                     schemas=[sum(t['function']['name'].startswith('connector_op_')
@@ -409,9 +401,14 @@ def run(api,origin,count,shared):
                           firstReadStep=batches[0] if batches else None,
                           toolsPerStep=[[c['function']['name'] for c in m.get('tool_calls',[])]
                                         for m in requests[-1]['messages'] if m['role']=='assistant' and m.get('tool_calls')])
+        report.update(repeat=repeat)
+        calculations=[json.loads(m['content']).get('receipt') for m in requests[-1]['messages'] if m['role']=='tool']
+        report['calculations']=[r for r in calculations if isinstance(r,dict) and ('statements' in r or 'enterpriseValues' in r)]
+        if not suite:report.update(arguments=legacy_args,exact=exact)
         print(json.dumps(report,ensure_ascii=False),flush=True)
         total+=1
         passed+=((first_batch and report['selected']) if suite else ok)
         if not requests or '_reply' not in requests[-1]:raise RuntimeError('No live model response')
     print('DeepSeek Flash',count,passed,'/',total,flush=True)
-    assert passed==total
+    # Multi-round acceptance checks the complete matrix offline, including all misses.
+    if rounds==1:assert passed==total

@@ -97,6 +97,9 @@ class Provider:
             h.reply(encode(dict(token_type='Bearer', access_token=self.access, expires_in=10)))
 
     def mcp(self, h, request):
+        if not h.headers['Authorization']:
+            assert request['method']=='tools/list'
+            return h.send_error(401)
         assert h.headers['Authorization'] == 'Bearer ' + self.access and request['jsonrpc'] == '2.0'
         method = request['method']
         if h.headers['MCP-Protocol-Version'] == '2026-07-28':
@@ -159,17 +162,17 @@ def handle(handler):
     return _active is not None and _active.serve(handler)
 
 
-def check(api, fixture, url):
+def check(api, fixture, url, request_id, resumed):
     global _active
     provider = _active = Provider(fixture, url)
     try:
-        replay(api, provider)
+        replay(api, provider, request_id, resumed)
     finally:
         _active = None
 
 
-def replay(api, provider):
-    start = api('connectors/connect', dict(name='案件查询', endpoint=provider.endpoint, account='team', auth='OAUTH'))
+def replay(api, provider, request_id, resumed):
+    start = api('connectors/connect', dict(name='案件查询', endpoint=provider.endpoint, account='team', auth='AUTO', requestId=request_id, resume=True))
     draft = start['connection']
     assert draft['status'] == 'DRAFT' and draft['kind'] == 'MCP', draft['status']
     path = 'connectors/'+draft['id']+'/'
@@ -197,6 +200,8 @@ def replay(api, provider):
     assert not provider.grants
     api('connectors/oauth/callback', callback)
     denied(0)
+    resumed(request_id)
+    assert not api('connectors/requests')
     assert provider.grants == ['authorization_code','refresh_token'], provider.grants
     row = next(a for a in api('connectors')['connections'] if a['id']==draft['id'])
     assert row['status'] == 'READY' and not provider.calls, row['status']

@@ -191,23 +191,24 @@ def test():
         request=Request(url+'/api/'+path,None if body is None else payload(body),
                         headers={'Origin':url,'Content-Type':'application/json'})
         try:
-            with clients[which].open(request,timeout=20) as response:
+            with clients[which].open(request,timeout=60) as response:
                 return json.load(response)
         except HTTPError as error:
+            # Concurrent isolated migrations can briefly report unavailable before readiness.
+            if path=='health' and error.code==503:return False
             raise AssertionError((path,error.code,error.read()[:300])) from error
     def login():
         if child.poll() is not None: raise AssertionError('Backend exited')
         try: return api('health')
         except OSError: return False
     def sign_in():
-        wait(login,45)
+        wait(login,90)
         for i,password in enumerate(passwords):
             api('session',dict(username='replay-'+('ab'[i]),password=password),i)
     sign_in()
     if flash: return flash.run(api,fixture,int(sys.argv[3]),shared)
     path='connectors'
     if not directory_timing:
-        helper.check(api,fixture,url)
         assert api(path+'/catalog?query=linear')['apps']
         assert api(path+'/catalog?query=Gmail')['apps'][0]['endpoint']=='https://gmailmcp.googleapis.com/mcp/v1'
     conversation=api('conversations/main',{})['id']
@@ -255,6 +256,9 @@ def test():
         except AssertionError as e:
             assert e.args[0][1] in (400,403,404,409)
         else: raise AssertionError('Stale/foreign action accepted')
+    oauth_request=dict(name='案件查询',endpoint=fixture+'/mcp',spec='',appId='',reason='查询工单')
+    submit('请连接案件查询',('connector_request',oauth_request),'等待登录')
+    helper.check(api,fixture,url,pending('CONNECT'),resumed)
     bundle=next(b for b in api(path)['bundles'] if b['id']=='hithink')
     selected=[dict(id=s['id'],endpoint=s['endpoint']) for s in bundle['services']]
     assert len(selected)==6 and all(s['endpoint'].startswith(fixture) for s in selected)
@@ -266,6 +270,11 @@ def test():
     setup=dict(appId=selected[0]['id'],endpoint=selected[0]['endpoint'],account='shared',auth='API_KEY',token=shared['key'])
     blocked(path+'/connect-services',dict(setup=setup,services=[selected[0],dict(id=selected[1]['id'],endpoint=fixture+'/different')]))
     blocked(path+'/connect',setup)
+    def directory(query,scope=''):
+        submit('检查可用来源',('connector_search',dict(query=query,account=scope,offset=0)),'完成')
+        return next(json.loads(m['content'])['receipt'] for m in reversed(received[-1]['messages']) if m['role']=='tool')
+    candidates=directory('同花顺')['candidates']
+    assert len(candidates)==1 and len(candidates[0]['services'])==6
     group=connect(selected[:-1])
     assert len({a['credentialId'] for a in group})==1
     reuse=group[0]
@@ -276,6 +285,10 @@ def test():
     assert all(a['kind']=='MCP' and a['credentialId']==reuse['credentialId'] for a in group)
     def modify(a,action,**fields):
         return api(path+'/'+a['id']+'/'+action,dict(version=a['version'],**fields)).get('connection')
+    submit('核对可用服务','收到')
+    summary=next(t['function']['description'] for t in received[-1]['tools'] if t['function']['name']=='connector_search')
+    assert group[0]['name'] in summary and group[-1]['name'] not in summary
+    assert shared['key'] not in summary and group[0]['endpoint'] not in summary
     shared['denied']=False
     group[-1]=modify(group[-1],'refresh')
     assert all(a['allowed']==sorted(a['automatic']+['unknown']) for a in group)
@@ -295,14 +308,73 @@ def test():
         submit('查询已授权的记录',('connector_call',dict(id=a['id']+':'+str(a['version'])+':0',arguments='{}',reason='核对已授权的单次读取',risk='LOW')),'完成')
         result=next(m['content'] for m in reversed(received[-1]['messages']) if m['role']=='tool')
         assert shared['key'] not in result
+        receipt=json.loads(result).get('receipt',{})
+        if receipt.get('status')=='RETURNED':
+            assert '仅代表服务已响应' in receipt['coverage']
         return 'evidence' in result and shared['answer'] in result
     account=group[-1]
     assert verify(account)
     assert not verify(old)
+    previous=shared['answer']
+    shared['answer']='125.35'
+    journal={}
+    def compute(request):
+        op=next(json.loads(m['content'])['receipt']['requestId'] for m in reversed(request['messages']) if m['role']=='tool')
+        journal['input']=dict(entity='示例',scope='合并',unit='万元',periods=[
+            dict(end='2025-12-31',basis='annual',netIncome=op+'#/data/evidence',operatingCash=100)])
+        return 'financial_analysis',journal['input']
+    submit('按当轮回执复算现金差额',('connector_call',dict(id=account['id']+':'+str(account['version'])+':0',
+           arguments='{}',reason='读取已授权的金额',risk='LOW')),compute,'完成')
+    def latest():
+        return json.loads(next(m['content'] for m in reversed(received[-1]['messages']) if m['role']=='tool'))
+    checked=latest()['receipt']
+    assert checked['statements']['2025-12-31']['netIncomeMinusOperatingCash']==25.35
+    assert len(checked['sources'])==1 and shared['key'] not in str(checked)
+    submit('不能跨轮读取旧回执',('financial_analysis',journal['input']),'收到')
+    assert not latest().get('receipt') and '125.35' not in str(latest())
+    shared['answer']=previous
+    print('PASS: statement calculation from this turn, private source binding, rejected prior turn receipt')
+    before=group[0]
+    refreshed=modify(before,'refresh')
+    assert refreshed['version']==before['version'] and refreshed['id']==before['id']
+    inventory=directory('',bundle['name'])['connections']
+    assert len(inventory)==1 and len(inventory[0]['services'])==6
+    for scope in ['同花顺',bundle['name'],'hithink']:
+        found=directory(account['tools'][0]['name'],scope)
+        assert found['tools'][0]['id'].startswith(account['id']+':')
+    assert not directory('同花顺')['candidates']
+    def approval(scope,mode):
+        revision=api(path)['approval'].get('revision')
+        update=dict(scope=scope,mode=mode,connectionId=account['id'],version=account['version'],revision=revision)
+        api(path+'/approval',update)
+        blocked(path+'/approval',update)
+        return api(path)['approval']['modes']
+    assert len({a['appScope'] for a in group})==1
+    assert approval('default','ASK')=={'default':'ASK'}
+    assert directory('',bundle['name'])['connections'][0]['automaticReads']==0
+    assert not directory(account['automatic'][0],bundle['name'])['tools'][0].get('automaticRead')
+    assert not verify(account)
+    api(path+'/requests/'+pending('CALL')+'/cancel',{})
+    assert not api(path,which=1)['approval']['modes']
+    blocked(path+'/approval',dict(scope='app',connectionId=account['id'],version=account['version'],mode='LOW'),1)
+    approval('app','READ')
+    assert directory(account['automatic'][0],bundle['name'])['tools'][0]['automaticRead']
+    assert verify(account)
+    approval('account','ASK')
+    assert not verify(group[0])
+    api(path+'/requests/'+pending('CALL')+'/cancel',{})
+    approval('account',None)
+    assert verify(account)
     # Missing read-only annotations do not confer a standing grant. The current direct request can be low risk.
     index=next(i for i,t in enumerate(account['tools']) if t['name']=='unknown')
     args=dict(id=f"{account['id']}:{account['version']}:{index}",arguments='{}',reason='本人委托核对单条记录')
     first=len(shared['calls'])
+    submit('本人要求核对单条记录',('connector_call',dict(args,risk='LOW')),'请确认')
+    assert len(shared['calls'])==first
+    api(path+'/requests/'+pending('CALL')+'/cancel',{})
+    approval('app',None)
+    assert not approval('default',None)
+    print('PASS: application discovery, alias scope, versioned defaults, app and account approval overrides')
     submit('帮我核对单条记录',('connector_call',dict(args,risk='LOW')),'完成')
     assert shared['calls'][first:]==[(urlsplit(account['endpoint']).path,'unknown')]
     assert not api(path+'/requests?conversationId='+conversation)
@@ -330,6 +402,18 @@ def test():
     assert not api(path)['connections']
     sql(f"DO $$ BEGIN IF EXISTS(SELECT 1 FROM {schema}.connector_credential) THEN RAISE EXCEPTION 'key retained'; END IF; END $$")
     print('PASS: one encrypted key, six dynamic MCP services, changed inventory, unknown tool, partial recovery, isolation, rotation and deletion')
+    item=selected[0]
+    proposal=dict(name=bundle['name'],appId=item['id'],spec='',endpoint='',reason='查资料')
+    submit('连接并继续',('connector_request',proposal),'等待连接')
+    rid=pending('CONNECT')
+    quick=dict(setup=dict(appId=item['id'],endpoint=item['endpoint'],account='new',auth='API_KEY',
+                          token=shared['key'],requestId=rid,resume=True),services=[item])
+    quickRow=api(path+'/connect-services',quick)[0]
+    resumed(rid)
+    assert not api(path)['requests']
+    blocked(path+'/connect-services',quick)
+    modify(quickRow,'disconnectAll')
+    print('PASS: connect and continue once, stale request rejected')
     sources=[]
     for route,source in workspace.items():
         service=route[1:]
@@ -345,7 +429,7 @@ def test():
     submit('列出已配置的 MCP',('connector_search',dict(query='',offset=0)),'已列出')
     result=next(json.loads(m['content'])['receipt'] for m in reversed(received[-1]['messages']) if m['role']=='tool')
     assert all(dict(name=a['name'],account=a['account'],kind='MCP',status='READY',grantedTools=len(a['allowed']),
-                    automaticReads=len(a['automatic'])) in result['connections']
+                    automaticReads=len(a['automatic']),operations=[a['allowed'][0]+' '+a['tools'][0]['description']]) in result['connections']
                for a,_ in sources) and not workspace_calls
     print('PASS: MCP inventory covers both grants without invoking either service')
     submit('核对会议与材料',[call for account,call in sources],'已查到')
@@ -357,7 +441,7 @@ def test():
     submit('原查询已撤权',sources[0][1],'无权限')
     assert len(workspace_calls)==2 and 'fixture-meeting-41' not in json.dumps(received[-1])
     print('PASS: Calendar and Drive catalog endpoint binding, parallel loopback reads, no implicit watch, disconnected source excluded')
-    mailbox=api(path+'/connect',dict(name='审批测试',account='fixture',endpoint=fixture+'/stateless',auth='NONE'))['connection']
+    mailbox=api(path+'/connect',dict(name='审批测试',account='fixture',endpoint=fixture+'/stateless',auth='AUTO'))['connection']
     base=path+'/'+mailbox['id']+'/'
     mailbox=api(base+'activate',dict(version=mailbox['version'],allowed=['submit'],automatic=[]))['connection']
     for n in [1,2,3]:
@@ -603,9 +687,39 @@ def test():
     assert 'FAILED' in reply and all('result-'+str(i) in reply for i in range(10) if i!=3)
     assert reply.index('result-1')<reply.index('result-2')
     print('PASS: native and generic reads, single discovery retry, ordered partial success',metrics,'seconds',round(time.monotonic()-start,2))
+    ident=row['id']+':'+str(row['version'])+':2'
+    def lookup(n,**extra):
+        return 'connector_call',dict(id=ident,reason='核对记录',arguments=json.dumps(dict(item=n)),risk='LOW',**extra)
+    submit('按相同条件核对并汇总',lookup(21),lookup(21),lookup(22),'已核对')
+    assert metrics['calls'].count(21)==1 and metrics['calls'].count(22)==1,metrics
+    receipts=[json.loads(m['content']).get('receipt',{}) for m in received[-1]['messages'] if m['role']=='tool']
+    assert any(r.get('reused') and 'result-21' in str(r) for r in receipts)
+    submit('刷新后再次比较',lookup(21),lookup(21,fresh=True),'已核对')
+    assert metrics['calls'].count(21)==3,metrics
+    submit('校验类型后纠正',lookup('private-bad-value'),lookup(23),'已纠正')
+    errors=[json.loads(m['content']).get('receipt',{}).get('schemaErrors') for m in received[-1]['messages'] if m['role']=='tool']
+    assert any('type' in str(e) for e in errors) and 'private-bad-value' not in str(errors)
+    assert 'private-bad-value' not in metrics['calls'] and metrics['calls'].count(23)==1
+    print('PASS: same-turn read reuse, changed input, fresh measurement, schema error without value disclosure')
     api(group+'pause',dict(version=row['version']))
     submit('已撤销绑定',(selected[0],dict(reason='fixture',arguments={'item':99})),'无权限')
     assert 99 not in metrics['calls'] and selected[0] not in json.dumps(received[-1]['tools'])
+    # A valid grant and a second valid tool ID still cannot expand a completed named lookup.
+    siblings=[]
+    identical=json.dumps({'openapi':'3.1.0','paths':{'/items':{'get':{'operationId':'list_items'}}}})
+    for label in ['晨班','晚班']:
+        sibling=api(path+'/connect',dict(name='值班室',account=label,endpoint=fixture,auth='NONE',spec=identical))['connection']
+        siblings.append(sibling)
+    def items(a):
+        return 'connector_call',dict(id=f"{a['id']}:{a['version']}:0",reason='检查记录',arguments='{}',risk='LOW')
+    count=len(sent)
+    submit('读取晨班的记录',items(siblings[0]),items(siblings[1]),'已核对')
+    assert len(sent)==count+1 and 'ACCOUNT_SCOPE_CONFLICT' in str(received[-1])
+    submit('对比晨班和晚班的记录',items(siblings[0]),items(siblings[1]),'已比较')
+    assert len(sent)==count+3
+    for sibling in siblings:
+        api(path+'/'+sibling['id']+'/disconnect',dict(version=sibling['version']))
+    print('PASS: block repeated lookup in a different account and allow explicit comparison')
     # 50 accounts with identically named operations. Only local descriptions are involved.
     before=list(sent)
     submit('小目录普通对话','收到')
@@ -645,7 +759,7 @@ def test():
     assert not any(t['function']['name'].startswith('connector_op_') for t in received[-1]['tools'])
     submit('限定单账号无匹配时提示已授权工具名',('connector_search',dict(query='unmatchedword',offset=0,account='team-49')),'收到')
     empty=json.loads(next(m['content'] for m in reversed(received[-1]['messages']) if m['role']=='tool'))['receipt']
-    assert not empty['tools'] and len(empty['availableTools'])==10 and set(empty['availableTools'])<=set(names) and before==sent
+    assert not empty['tools'] and len(empty['availableTools'])==len(names) and set(empty['availableTools'])==set(names) and before==sent
     print('PASS: 50 active accounts, 1500 scoped operations, compact service names, no external calls')
     print('PASS: restart before activation, unknown receipt across turns, explicit reconciliation, reuse version, draft-only, cancellation, revoked context')
     print('PASS: catalog, learned OpenAPI, single GET probe, 403/404, duplicate proposal, account isolation, grant review, continuation, discovery, actual loopback GET, idempotent reviewed POST, receipt, correction, Worker watch, stop and pause')
@@ -673,6 +787,9 @@ if __name__=='__main__':
         LINKMIND_WEB_ORIGIN=url,LINKMIND_HTTP_PORT=port,SPRING_PROFILES_ACTIVE='replay',
         LINKMIND_CUSTOM_CONTEXT_WINDOW='131072',LINKMIND_CUSTOM_MAX_OUTPUT='16384',
         SPRING_DATASOURCE_URL='jdbc:postgresql://127.0.0.1:'+pgport+'/linkmind_demo?currentSchema='+schema)
+    if flash:
+        env.update(LINKMIND_MODEL_REASONING_EFFORTS='high',LINKMIND_MODEL_DEFAULT_EFFORT='high',
+                   SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE='5',JAVA_TOOL_OPTIONS='-Xmx384m -XX:ActiveProcessorCount=2')
     with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryFile() as log:
         sql('CREATE SCHEMA '+schema)
         try:

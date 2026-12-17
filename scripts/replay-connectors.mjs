@@ -28,7 +28,7 @@ async function review(viewport, colorScheme) {
     const bundle = {id:'finance', name:'行情服务', services:['行情','公告'].map((name,i) => ({
         id:'finance-'+i, name, endpoint:'https://data.invalid/mcp/'+i, description:name+'查询'
     }))};
-    const state = {bundles:[bundle], missingOAuthClients:['https://manual.invalid/mcp'], requests:[request], history:[], watches:[], connections:[]};
+    const state = {bundles:[bundle],approval:{modes:{}},presetAuth:{}, missingOAuthClients:['https://manual.invalid/mcp'], requests:[request], history:[], watches:[], connections:[]};
     const posts = [];
     let remote = 0;
     await page.route('**/*', async route => {
@@ -59,7 +59,7 @@ async function review(viewport, colorScheme) {
         if (path === '/api/connectors') return ok(state);
         if (path === '/api/connectors/catalog') {
             if (url.searchParams.get('remote') === 'true') remote++;
-            return ok({apps:[app,{...app,id:'manual',name:'需预配置',endpoint:'https://manual.invalid/mcp'}, ...bundle.services], warning:remote ? '公共目录不可用，保留本地匹配。' : undefined});
+            return ok({apps:[app,{...app,id:'manual',name:'需预配置',endpoint:'https://manual.invalid/mcp'}, bundle.services[0]], warning:remote ? '公共目录不可用，保留本地匹配。' : undefined});
         }
         if (path.startsWith('/api/connectors/') && r.method() === 'POST') {
             const fields = r.postDataJSON();
@@ -71,7 +71,15 @@ async function review(viewport, colorScheme) {
                     : {status:'DENIED',detail:'凭据不足'});
             }
             if (path === '/api/connectors/connect-services') {
-                return ok(fields.services.map(s => ({...connection,serviceId:s.id})));
+                const rows=fields.services.map(s => ({...connection,id:s.id,endpoint:s.endpoint,auth:'API_KEY',
+                    name:bundle.name+' · '+bundle.services.find(x=>x.id===s.id).name,account:'个人',credentialId:'shared',serviceId:s.id}));
+                state.connections = rows;
+                if (fields.setup.resume) state.requests = [];
+                return ok(rows);
+            }
+            if (path === '/api/connectors/approval') {
+                state.approval.modes[fields.scope==='account'?'account/shared':fields.scope]=fields.mode;
+                return ok({});
             }
             if (path === '/api/connectors/connect') {
                 if (fields.auth === 'OAUTH') {
@@ -245,6 +253,8 @@ async function review(viewport, colorScheme) {
     await button('添加应用').click();
     await button('连接 项目工具').click();
     await page.getByLabel('账号或工作区备注').fill('另一个账号');
+    assert.equal(await page.getByLabel('认证方式').inputValue(),'AUTO');
+    await page.getByLabel('认证方式').selectOption('OAUTH');
     await page.getByRole('checkbox',{name:/我信任/}).check();
     await page.context().route('https://auth.invalid/authorize', route => route.fulfill({body:'Login'}));
     const popup = page.waitForEvent('popup');
@@ -333,14 +343,64 @@ async function review(viewport, colorScheme) {
     await button('添加应用').click();
     await button('连接 行情服务').click();
     await page.getByLabel('API Key',{exact:true}).fill('synthetic-secret');
-    await page.getByLabel('选择全部 MCP 服务').check();
-    await page.getByRole('checkbox',{name:/我同意将 API Key/}).check();
+    assert(await page.getByText('连接范围 · 行情、公告').isVisible());
+    await page.getByText('连接范围 · 行情、公告').click();
+    const all = page.getByLabel('选择全部服务');
+    assert(await all.isChecked());
+    await all.uncheck();
+    assert(await button('同意连接').isDisabled());
+    await all.check();
     await noOverflow();
-    await button('连接所选服务（2）').click();
+    await page.getByText('连接范围 · 行情、公告').click();
+    if (process.env.LINKMIND_UI_EVIDENCE) await page.screenshot({path:process.env.LINKMIND_UI_EVIDENCE+'/connect-'+viewport.width+'.png'});
+    await button('同意连接').click();
     await page.getByText(/已启用 2 \/ 2/).waitFor();
     assert.equal(posts[12].fields.services.length,2);
     assert.equal(posts[12].fields.setup.token,'synthetic-secret');
     assert.equal(posts[12].fields.setup.auth,'API_KEY');
+    const group=button('管理 行情服务 个人');
+    await group.click();
+    assert.equal(await page.locator('.cx-connections .model-conn').count(),1);
+    if (process.env.LINKMIND_UI_EVIDENCE) await page.screenshot({path:process.env.LINKMIND_UI_EVIDENCE+'/group-'+viewport.width+'.png'});
+    await page.locator('.cx-services button').first().click();
+    assert.equal(await button('更换共享 Key').count(),1);
+    assert.equal(await button('断开此服务').count(),1);
+    await page.getByText('操作确认 · 允许低风险操作',{exact:true}).click();
+    await page.getByLabel('此账号',{exact:true}).selectOption('ASK');
+    await page.getByText('操作确认 · 每次询问',{exact:true}).waitFor();
+    assert.equal(posts[13].fields.scope,'account');
+    await noOverflow();
+    state.connections[1].status='INVALID';
+    state.connections.push({...state.connections[0],id:'extra',credentialId:'second',account:'工作'});
+    state.presetAuth[app.endpoint]='NONE';
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.getByText('部分需要检查',{exact:true}).waitFor();
+    await page.getByLabel('选择账号').selectOption('second');
+    assert.equal(await page.locator('.cx-services button').count(),1);
+    await noOverflow();
+    await button('添加应用').click();
+    await button('连接 项目工具').click();
+    assert.equal(await page.getByLabel('认证方式').count(),0);
+    assert.equal(await page.getByLabel('账号或工作区备注').count(),0);
+    await button('同意启用').click();
+    await button('管理 项目工具 工作账号').waitFor();
+    assert.equal(posts[14].fields.auth,'NONE');
+    assert.equal(posts[14].fields.account,'默认账号');
+    await button('添加账号').click();
+    assert.equal(await page.getByLabel('账号或工作区备注').inputValue(),'账号 2');
+    assert.equal(await page.getByLabel('认证方式').count(),0);
+    await page.locator('.section-tools').getByRole('button',{name:'取消',exact:true}).click();
+    state.connections=[];
+    state.requests=[{...request, id:'scope-request',appId:bundle.services[1].id,endpoint:bundle.services[1].endpoint,name:bundle.name}];
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.getByRole('dialog').getByRole('button',{name:'查看请求'}).click();
+    await page.getByText('连接范围 · 公告',{exact:true}).waitFor();
+    await page.getByLabel('API Key',{exact:true}).fill('synthetic');
+    await button('同意连接并继续原任务').click();
+    await button('管理 行情服务 个人').waitFor();
+    assert.equal(posts[15].fields.setup.resume,true);
+    assert.equal(posts[15].fields.setup.requestId,'scope-request');
+    assert.deepEqual(posts[15].fields.services.map(s=>s.id),['finance-1']);
     assert.deepEqual(errors,[]);
     await page.close();
     console.log('Passed connector UI on ' + viewport.width + 'px in ' + colorScheme);
