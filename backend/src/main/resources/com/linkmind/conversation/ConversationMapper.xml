@@ -296,23 +296,6 @@
             SELECT mc.turn_id,t.state,mc.assistant_message_id,mc.tool_result_ids,mc.message_ids,mc.source_message_ids
             FROM conversation_turn t JOIN conversation_model_call mc ON mc.turn_id=t.id
             WHERE t.conversation_id=#{conversationId}
-        ), material AS MATERIALIZED (
-            SELECT d.message_id,d.operation_id FROM conversation_message m
-            JOIN conversation_memory_material d ON d.message_id=m.id
-            WHERE m.conversation_id=#{conversationId}
-        ), relevant_operations AS MATERIALIZED (
-            SELECT DISTINCT operation_id AS id FROM material
-        ), invalid_operations AS MATERIALIZED (
-            SELECT id FROM memory_stale_operations(ARRAY(SELECT id FROM relevant_operations))
-        ), necessary_background AS MATERIALIZED (
-            SELECT b.message_id,b.item_id,b.revision,c.owner_id
-            FROM conversation_background b JOIN conversation_message m ON m.id=b.message_id
-            JOIN conversation c ON c.id=m.conversation_id
-            WHERE m.conversation_id=#{conversationId} AND NOT b.independent
-        ), invalid_background AS MATERIALIZED (
-            SELECT DISTINCT b.owner_id,b.item_id,b.revision FROM necessary_background b
-            WHERE NOT EXISTS (SELECT FROM memory_current_background v WHERE v.owner_id=b.owner_id
-                AND v.item_id=b.item_id AND v.revision=b.revision)
         ), eligible AS MATERIALIZED (
             SELECT m.id, m.turn_id, m.sequence, m.role,
                    CASE WHEN t.id=#{turnId} AND t.entry='MAIN' AND wx.quoted_text IS NOT NULL
@@ -396,9 +379,29 @@
             ) link
             JOIN eligible dst ON dst.id=link.message_id
             LEFT JOIN eligible src ON src.id=link.source_id
+        ), required(id) AS (
+            <!-- Start at this audience's messages. Even a hidden input or a summary source
+                 can invalidate a visible descendant. Never cache validity across statements. -->
+            SELECT id FROM eligible
+            UNION
+            SELECT src.id::uuid FROM required r JOIN conversation_calls mc ON mc.assistant_message_id=r.id
+            CROSS JOIN LATERAL jsonb_array_elements_text(mc.message_ids || mc.source_message_ids) src(id)
+        ), material AS MATERIALIZED (
+            SELECT d.message_id,d.operation_id FROM required m JOIN conversation_memory_material d ON d.message_id=m.id
+        ), invalid_operations AS MATERIALIZED (
+            SELECT id FROM memory_stale_operations(ARRAY(SELECT DISTINCT operation_id FROM material))
+        ), necessary_background AS MATERIALIZED (
+            SELECT b.message_id,b.item_id,b.revision,c.owner_id
+            FROM conversation_background b JOIN required m ON m.id=b.message_id
+            JOIN conversation c ON c.id=#{conversationId} WHERE NOT b.independent
+        ), invalid_background AS MATERIALIZED (
+            SELECT DISTINCT b.owner_id,b.item_id,b.revision FROM necessary_background b
+            WHERE NOT EXISTS (SELECT FROM memory_current_background v WHERE v.owner_id=b.owner_id
+                AND v.item_id=b.item_id AND v.revision=b.revision)
         ), excluded_message(id) AS (
             SELECT mc.assistant_message_id
-            FROM conversation_calls mc JOIN conversation c ON c.id=#{conversationId}
+            FROM conversation_calls mc JOIN required r ON r.id=mc.assistant_message_id
+            JOIN conversation c ON c.id=#{conversationId}
             WHERE EXISTS (
                 SELECT 1 FROM jsonb_array_elements_text(mc.tool_result_ids) AS used(id)
                 JOIN conversation_tool_call tc ON tc.operation_id=used.id::uuid
@@ -413,8 +416,8 @@
                            c.entry='EXTERNAL' AND tc.turn_id=#{turnId} AND mc.turn_id=#{turnId} AND mc.state='RUNNING')))
             )
             UNION
-            SELECT m.id FROM conversation_message m JOIN conversation c ON c.id=m.conversation_id
-            WHERE c.id=#{conversationId} AND (
+            SELECT m.id FROM required r JOIN conversation_message m ON m.id=r.id
+            JOIN conversation c ON c.id=m.conversation_id WHERE c.id=#{conversationId} AND (
                 EXISTS (SELECT FROM necessary_background b JOIN invalid_background v USING(owner_id,item_id,revision)
                     WHERE b.message_id=m.id)
                 OR EXISTS (SELECT FROM material d JOIN invalid_operations op ON op.id=d.operation_id

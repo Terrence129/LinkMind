@@ -1186,6 +1186,22 @@ class MemoryStoreTest {
         jdbc.update("UPDATE memory_social_actor SET person_id=null,person_name=null WHERE person_id=?",other);
         assertTrue(jdbc.queryForObject("SELECT conversation_memory_operation_current(?)",Boolean.class,op));
         assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM memory_stale_operations(ARRAY[?]::uuid[])",Integer.class,op));
+        var actor=jdbc.queryForObject("SELECT id FROM memory_social_actor WHERE person_id=? AND application='alpha'",UUID.class,person);
+        var ref=json.createObjectNode();
+        var fact=ref.putArray("history").addObject().putObject("collaboration");
+        fact.put("personId",person.toString()).put("actorId",actor.toString()).put("confirmedName","Shared display name");
+        UUID valid=UUID.randomUUID(),wrong=UUID.randomUUID();
+        for (var id:List.of(valid,wrong)) {
+            if (id.equals(wrong)) fact.putArray("aliases").add("stale alias");
+            jdbc.update("""
+                INSERT INTO conversation_tool_call(turn_id,step,batch_index,call_id,tool,access_version,argument_hash,operation_id,state,receipt,memory_version)
+                VALUES(?,1,?,?,'memory_search',1,'test',?,'SUCCEEDED',CAST(? AS jsonb),0)
+                """,turn,id.equals(valid)?1:2,id.toString(),id,ref.toString());
+        }
+        assertEquals(List.of(wrong),jdbc.queryForList("SELECT id FROM memory_stale_identities(ARRAY[?,?,?]::uuid[])",UUID.class,op,valid,wrong));
+        jdbc.update("UPDATE memory_social_actor SET person_name='Changed' WHERE person_id=?",person);
+        assertEquals(2,jdbc.queryForObject("SELECT count(*) FROM memory_stale_identities(ARRAY[?,?]::uuid[])",Integer.class,valid,wrong));
+        jdbc.update("UPDATE memory_social_actor SET person_name='Shared display name' WHERE person_id=?",person);
         jdbc.update("UPDATE channel_connection SET enabled=false WHERE owner_id=? AND application='beta'",owner);
         assertFalse(jdbc.queryForObject("SELECT conversation_memory_operation_current(?)",Boolean.class,op));
         assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM memory_stale_operations(ARRAY[?]::uuid[])",Integer.class,op));
