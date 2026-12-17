@@ -39,6 +39,17 @@ class RunFeedbackTest {
     private final UUID user = UUID.randomUUID();
     private final RunFeedback feedback = new RunFeedback();
 
+    @Test void budgetReservesTheLastObservedRoundOnlyForToolContinuations() {
+        assertFalse(feedback.reserveAnswer(177_000, false));
+        for (long remaining : List.of(161_000L, 136_000L, 91_000L, 60_000L))
+            assertFalse(feedback.reserveAnswer(remaining, true));
+        assertTrue(feedback.reserveAnswer(40_000, true));
+        assertFalse(feedback.reserveAnswer(35_000, false));
+        var fast = new RunFeedback();
+        assertFalse(fast.reserveAnswer(42_000, false));
+        assertFalse(fast.reserveAnswer(40_000, true));
+    }
+
     private Step step(int n, UUID input, UUID... visible) {
         var message = new Message(input, turn, 1, "user", "question", null, null);
         var assistant = new Message(UUID.randomUUID(), turn, n + 1, "assistant", "", n, null);

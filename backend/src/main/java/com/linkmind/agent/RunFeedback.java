@@ -15,6 +15,16 @@ import java.util.UUID;
 /** Turn-local counters only. Never reintroduce text from a revoked tool receipt. */
 final class RunFeedback {
     private final Map<String, Reads> reads = new HashMap<>();
+    private long previousBudget;
+    private long slowestRound;
+
+    // Measure a full model + tools round. Leave the last such interval for an answer.
+    boolean reserveAnswer(long remainingMillis, boolean afterTools) {
+        if (afterTools && previousBudget > 0)
+            slowestRound = Math.max(slowestRound, previousBudget - remainingMillis);
+        previousBudget = remainingMillis;
+        return afterTools && remainingMillis <= slowestRound;
+    }
 
     /** One counter per declared capability. Only fingerprints survive a batch. */
     private static final class Reads {
@@ -113,8 +123,8 @@ final class RunFeedback {
             }
         });
         if (remaining == 0) {
-            base.add(new Input("system", "This is the final decision within this turn's step budget. "
-                    + "Use the available evidence, preserve any uncertainties and identify unfinished work."));
+            base.add(new Input("system", "This is the final decision within this turn's budget. "
+                    + "Give a concise answer using available evidence, preserving uncertainty and identifying unfinished work."));
         } else if (repetitions > 0 && sameInput(step)) {
             base.add(new Input("system", "Recent read results appear unchanged. Remaining decisions after this one: " + remaining));
         }

@@ -42,7 +42,10 @@ record ModelStep(InputGuard guard, StepContext contexts, ModelRequests requestsL
         var materials = requests.assemble(turn, step, purpose);
         var base = materials.base();
         var entries = materials.entries();
-        var planningStep = budget.feedback.plan(step, decision, turn.settings().maxSteps(), base);
+        // Apply the final-step tool policy to the prompt only. Keep the actual decision number in the journal.
+        int limit = turn.settings().maxSteps();
+        boolean finish = budget.feedback.reserveAnswer(budget.remaining(), "TOOL_CONTINUATION".equals(purpose));
+        var planningStep = budget.feedback.plan(step, finish ? limit : decision, limit, base);
         var policy = turn.settings().context();
         int retries = policy == null ? 0 : policy.overflowRetries();
         for (int retry = 0; ; retry++) {
