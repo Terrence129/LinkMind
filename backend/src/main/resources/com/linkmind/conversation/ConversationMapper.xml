@@ -345,12 +345,12 @@
             WHERE m.conversation_id = #{conversationId} AND m.sequence &lt;= #{cutoff}
               AND (t.id=#{turnId} OR NOT (SELECT channel_limited_contact(#{turnId})))
               AND (NOT EXISTS (SELECT FROM channel_owner_origin WHERE turn_id=#{turnId})
-                OR EXISTS (SELECT FROM channel_owner_origin target JOIN channel_event dest ON dest.id=target.event_id
-                    JOIN channel_owner_origin previous ON previous.turn_id=t.id
-                    JOIN channel_event src ON src.id=previous.event_id
-                    WHERE target.turn_id=#{turnId} AND src.connection_id=dest.connection_id
-                      AND src.thread_id=dest.thread_id AND src.grant_version=dest.grant_version
-                      AND (t.id=#{turnId} OR EXISTS(SELECT FROM channel_owner_request r WHERE r.id=src.id))))
+                OR t.id IN (SELECT previous.turn_id FROM channel_owner_origin target JOIN channel_event dest ON dest.id=target.event_id
+                    JOIN channel_event src ON src.connection_id=dest.connection_id AND src.thread_id=dest.thread_id
+                      AND src.grant_version=dest.grant_version
+                    JOIN channel_owner_origin previous ON previous.event_id=src.id
+                    WHERE target.turn_id=#{turnId}
+                      AND (previous.turn_id=#{turnId} OR EXISTS(SELECT FROM channel_owner_request r WHERE r.id=src.id))))
               AND ((t.entry &lt;&gt; 'EXTERNAL' AND wx_owner.owner_conversation_id IS NULL) OR t.id=#{turnId} OR wx.id IS NOT NULL
                    OR sent.reply_id IS NOT NULL)
               <!-- A group intake routed to the owner is not ordinary participant history.

@@ -510,6 +510,18 @@ public interface ChannelMapper {
     @Select("SELECT EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=#{turn})")
     boolean ownerIngress(UUID turn);
 
+    record ToolStatus(int step,String tool,String state,String status) {}
+
+    // Only for a turn resolved by the owner-scoped activity query or the failure handler.
+    @Select("""
+            SELECT step, CASE WHEN starts_with(tool,'connector_op_') THEN 'connector_call' ELSE tool END AS tool,
+                   state, CASE WHEN receipt->>'status' IN ('REVIEW','PENDING','FAILED','CONFLICT','UNKNOWN','RETURNED')
+                               THEN receipt->>'status' END AS status
+            FROM conversation_tool_call WHERE turn_id=#{turn} AND state<>'PROPOSED'
+            ORDER BY step,batch_index
+            """)
+    List<ToolStatus> toolStatuses(UUID turn);
+
     @Select("SELECT NOT EXISTS(SELECT FROM channel_history_invalid WHERE worker_id=#{worker})")
     boolean readingCurrent(UUID worker);
 
@@ -945,7 +957,7 @@ public interface ChannelMapper {
     @Update("""
             UPDATE channel_event SET send_state=#{state}, send_id=coalesce(send_id,#{sendId}),
                 server_id=coalesce(#{serverId},server_id), checked_at=now(),
-                send_detail=CASE WHEN #{state}='ACCEPTED' THEN NULL ELSE coalesce(CAST(#{detail} AS text),send_detail) END
+                send_detail=CASE WHEN #{state}='ACCEPTED' THEN CAST(#{detail} AS text) ELSE coalesce(CAST(#{detail} AS text),send_detail) END
             WHERE id=#{id} AND send_state IN ('DISPATCHED','UNKNOWN')
               AND (send_id IS NULL OR CAST(#{sendId} AS text) IS NULL OR send_id=#{sendId})
             """)

@@ -1,6 +1,7 @@
 package com.linkmind.voice;
 
 import com.linkmind.agent.tool.AgentTool;
+import com.linkmind.channel.ChannelTools;
 import com.linkmind.conversation.tool.ToolExecution;
 import com.linkmind.model.ModelClient.Definition;
 import org.springframework.stereotype.Component;
@@ -11,7 +12,7 @@ import com.linkmind.voice.VoiceService.Mode;
 
 /** A turn-scoped presentation request. It cannot send, select a recipient or expose a voice id. */
 @Component
-record VoiceReplyTool(VoiceService voices, ToolExecution tools, ObjectMapper json) implements AgentTool.Provider {
+record VoiceReplyTool(VoiceService voices, ToolExecution tools, ObjectMapper json, ChannelTools channels) implements AgentTool.Provider {
     // A second delivery needs a separate user decision, independent of voice style.
     static Mode delivery(String medium, String textCopy, Mode preference) {
         if ("TEXT".equals(medium)) return "DEFAULT".equals(textCopy) ? Mode.TEXT : null;
@@ -32,7 +33,7 @@ record VoiceReplyTool(VoiceService voices, ToolExecution tools, ObjectMapper jso
 
     @Override public List<AgentTool> tools(AgentTool.Scope scope) {
         if (!scope.personal() && !"EXTERNAL".equals(scope.entry()) || !voices.enabled(scope.owner())) return List.of();
-        var choice = voices.replyChoice(scope.owner(),scope.turn().turnId(),scope.webOwner());
+        var choice = voices.replyChoice(scope.owner(),scope.turn().turnId(),scope.webOwner(),channels::voiceReplies);
         if (choice == null || !choice.enabled()) return List.of();
         var schema = json.createObjectNode();
         schema.put("type","object").put("additionalProperties",false);
@@ -66,7 +67,7 @@ record VoiceReplyTool(VoiceService voices, ToolExecution tools, ObjectMapper jso
                     && args.path("allowSplit").isBoolean() && args.path("dialect").isString() && args.path("tone").isString()
                     && style.valid(choice.voice()) && (mode!=Mode.TEXT || style.equals(SpeechStyle.DEFAULT));
             java.util.function.BooleanSupplier current = () -> choice.equals(
-                    voices.replyChoice(scope.owner(),scope.turn().turnId(),scope.webOwner()));
+                    voices.replyChoice(scope.owner(),scope.turn().turnId(),scope.webOwner(),channels::voiceReplies));
             var permission=tools.authorizeTool(call.turn(),call.step(),call.id(),definition,false,valid,
                     call.budget().stopped(),current);
             if (!permission.acquired()) return permission.progress();

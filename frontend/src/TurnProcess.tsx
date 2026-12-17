@@ -6,6 +6,7 @@ import {reasons} from './turnReasons';
 import {usePolling} from './usePolling';
 
 const toolNames: Record<string, string> = {
+    web_search: '网页搜索', web_fetch: '读取网页',
     connector_search: '查找应用工具', connector_describe: '查看工具说明', connector_request: '请求连接应用',
     connector_call: '提交应用操作', connector_watch: '申请持续关注',
     get_agent_profile: '读取助手资料', get_release_notes: '查看版本更新', get_engineering_notes: '查阅私人技术档案',
@@ -20,7 +21,7 @@ const toolNames: Record<string, string> = {
 };
 const memoryReadTools = new Set(['memory_search', 'memory_get', 'memory_list']);
 
-function toolStatus(tool: ToolProgress) {
+export function toolStatus(tool: Pick<ToolProgress, 'tool' | 'state' | 'reason' | 'receipt'>) {
     const operation = tool.tool === 'connector_call' || tool.tool.startsWith('connector_op_');
     const name = operation ? '应用操作' : toolNames[tool.tool] ?? '工具调用';
     if (tool.state === 'SUCCEEDED' && tool.reason === 'MATERIAL_UNAVAILABLE') return name + ' · 详情目前不可查看';

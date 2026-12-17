@@ -61,6 +61,10 @@
 .activity-question > summary span { display: block; margin: 4px 0 0 1em; }
 .activity-question > .activity-links, .activity-question > .work-item { margin: 0 14px 12px; }
 .activity-record { padding: 14px 16px; }
+.activity-tools { border-top: 1px solid var(--hair); margin-top: 14px; padding-block: 12px 2px; font-size: 14px; }
+.activity-tools summary { cursor: pointer; }
+.activity-tools ol { margin: 10px 0 0; padding: 0; }
+.activity-tools li { display: grid; grid-template-columns: 5em 1fr; padding-block: 4px; }
 .activity-list > li + li:has(> .activity-record) { border: 0; margin-top: 10px; }
 .activity-record h2 { margin: 10px 0 6px; font-size: 15px; font-weight: 600; }
 .activity-record blockquote { margin: 8px 0; padding-inline-start: 10px; border-inline-start: 2px solid var(--hair); color: var(--muted); }

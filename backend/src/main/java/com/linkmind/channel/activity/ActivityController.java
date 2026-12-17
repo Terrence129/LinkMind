@@ -69,8 +69,11 @@ public class ActivityController {
     @GetMapping("/api/activity/records/{id}")
     Record entry(HttpServletRequest request, @PathVariable UUID id) {
         String owner = owner(request);
-        return activity.entry(owner, id).map(row -> view(row, !inbox.connections(owner).isEmpty()))
+        var row = activity.entry(owner, id)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "找不到这条活动记录"));
+        var tools = row.turn() == null || "NOTICE".equals(row.decision()) || "PRIVATE".equals(row.decision())
+                ? List.<ChannelMapper.ToolStatus>of() : inbox.toolStatuses(row.turn());
+        return view(row, !inbox.connections(owner).isEmpty(), tools);
     }
 
     record Acknowledgement(long version, String state) {}
@@ -89,10 +92,14 @@ public class ActivityController {
     }
 
     public static Record view(ActivityMapper.Entry row, boolean configured) {
+        return view(row, configured, List.of());
+    }
+
+    private static Record view(ActivityMapper.Entry row, boolean configured, List<ChannelMapper.ToolStatus> tools) {
         return new Record(row.id(), row.turn(), row.text(), row.decision(), row.decisionText(), row.sendState(),
                 row.turnState(), configured && row.replyAllowed() && "ASK".equals(row.decision()), row.receivedAt(),
                 row.application(), row.label(), row.threadId(), row.threadTitle(), row.threadKind(), row.workId(), row.workTitle(),row.reason(),row.retries(),
-                row.voiceVerified(),row.voiceTotal(),row.sendDetail(),row.noticeKind());
+                row.voiceVerified(),row.voiceTotal(),row.sendDetail(),row.noticeKind(),tools);
     }
 
     private String owner(HttpServletRequest request) {
@@ -103,7 +110,7 @@ public class ActivityController {
     public record Record(UUID id, UUID turn, String text, String decision, String decisionText, String sendState,
                   String turnState, boolean canAnswer, OffsetDateTime receivedAt, String application, String label, UUID threadId,
                   String threadTitle, String threadKind, UUID workId, String workTitle, String reason, int retries,
-                  Integer voiceVerified, Integer voiceTotal,String sendDetail,String noticeKind) {}
+                  Integer voiceVerified, Integer voiceTotal,String sendDetail,String noticeKind,List<ChannelMapper.ToolStatus> tools) {}
     record Page(List<Record> entries, Cursor next) {}
     record Cursor(OffsetDateTime before, UUID beforeId) {}
     record Filters(List<ActivityMapper.ThreadRef> threads, List<ActivityMapper.WorkRef> work,List<ActivityMapper.App> applications) {}

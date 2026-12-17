@@ -70,6 +70,15 @@ interface TelegramStore {
     @Delete("DELETE FROM telegram_message WHERE connection_id=#{id} AND thread_id=#{thread} AND message_id=#{message}")
     void invalidate(UUID id,String thread,long message);
 
+    // Discard embedded previews and invalidate pending turns that relied on the previous text.
+    @Select(value="""
+        UPDATE telegram_message SET reply_context=NULL
+        WHERE connection_id=#{id} AND thread_id=#{thread} AND reply_context IS NOT NULL
+          AND reply_context::jsonb #>> '{reply,serverId}'=#{original}
+        RETURNING message_id::text
+        """,affectData=true)
+    List<String> detachReplies(UUID id,String thread,String original);
+
     String FIELDS="thread_id AS thread,message_id AS id,sender,display_name AS name,body AS text,sent_at AS sent,outgoing,media_kind AS media,file_id AS file,reply_context AS context";
     @Select("SELECT "+FIELDS+" FROM telegram_message WHERE connection_id=#{id} AND thread_id=#{thread} AND message_id=#{message}")
     Row message(UUID id,String thread,long message);

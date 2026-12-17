@@ -85,10 +85,14 @@ public class ChannelInbox {
 
     @Transactional
     public void changed(Connection observed,long previous,long cursor,String thread,String id,String serverId) {
+        changed(observed,previous,cursor,thread,id.isBlank() ? List.of(serverId)
+                : serverId.isBlank() || id.equals(serverId) ? List.of(id) : List.of(id,serverId));
+    }
+
+    @Transactional
+    public void changed(Connection observed,long previous,long cursor,String thread,List<String> ids) {
         var current=advance(observed,previous,cursor);
-        if (current==null) return;
-        if (!id.isBlank() || serverId.isBlank()) invalidate(current,cursor,thread,id);
-        if (!serverId.isBlank() && !serverId.equals(id)) invalidate(current,cursor,thread,serverId);
+        if (current!=null) for (String id:ids) invalidate(current,cursor,thread,id);
     }
 
     // The adapter proves the predecessor, including any provider-specific gaps.

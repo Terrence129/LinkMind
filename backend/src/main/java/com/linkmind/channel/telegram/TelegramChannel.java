@@ -20,8 +20,13 @@ record TelegramChannel(ChannelMapper channels,ChannelInbox inbox,ChannelReplies 
                        TelegramStore store,TelegramArchive archive,TelegramDelivery delivery,TransactionTemplate tx,
                        ConversationSchema schema,AccountAccess accounts,TelegramMedia media) implements ChannelEndpoint {
     @Bean
-    static ChannelTools.Features telegramFeatures() {
-        return new ChannelTools.Features("telegram",Set.of("TEXT"),Set.of("QUOTE","MENTION","QUOTE_AND_MENTION"),ChannelText.PLAIN_TEXT);
+    static ChannelTools.Features telegramFeatures(com.linkmind.media.MediaWorker worker) {
+        return new ChannelTools.Features("telegram",Set.of("TEXT"),Set.of("QUOTE","MENTION","QUOTE_AND_MENTION"),
+                ChannelText.PLAIN_TEXT,()->null,"""
+                Telegram 群内可直接向人或其他 Bot 说话。在正文中用独立的 @username 并用空格隔开，沿用用户给出的用户名。
+                MENTION 只提醒当前发言人。其他人没有用户名时可沿用本条原生点名的 @显示名。不要编造账号或指令。
+                @ 并不保证触发其他 Bot，本助手不会自动接续 Bot 消息。
+                """,worker::available);
     }
 
     public String application() { return "telegram"; }
@@ -122,7 +127,9 @@ record TelegramChannel(ChannelMapper channels,ChannelInbox inbox,ChannelReplies 
         if (route!=null && edit.path("message_id").asLong(0)>0) {
             long id=edit.path("message_id").asLong();
             store.invalidate(c.id(),route,id);
-            inbox.changed(c,c.cursor(),seq,route,Long.toString(id),"");
+            var changed=new ArrayList<>(store.detachReplies(c.id(),route,Long.toString(id)));
+            changed.add(Long.toString(id));
+            inbox.changed(c,c.cursor(),seq,route,changed);
             return true;
         }
         var m=TelegramMessage.read(update.path("message"),c,channels);

@@ -5,6 +5,7 @@ import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.ChannelMapper.Connection;
 import com.linkmind.channel.archive.ChannelArchive;
 import com.linkmind.channel.archive.HistoryWindow;
+import com.linkmind.media.MediaReader;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -14,7 +15,7 @@ import java.util.*;
 import java.util.function.Function;
 
 @Component
-record TelegramArchive(TelegramStore store,ObjectMapper json,TelegramApi api,com.linkmind.media.MediaReader reader) implements Reader,ChannelArchive {
+record TelegramArchive(TelegramStore store,ObjectMapper json,TelegramApi api,MediaReader reader) implements Reader,ChannelArchive {
     public String application() { return "telegram"; }
 
     public Function<String,String> contactIds(Connection c) {
@@ -49,19 +50,43 @@ record TelegramArchive(TelegramStore store,ObjectMapper json,TelegramApi api,com
     public List<String> inspect(Connection c,Query q,ObjectNode result,boolean vision) {
         var row=store.message(c.id(),q.thread(),Long.parseLong(q.message()));
         if (row==null || row.file()==null || !row.media().equals(result.path("kind").asString(""))) throw new IllegalArgumentException();
-        var data=api.download(c,row.file(),20*1024*1024);
-        var material=reader.read(c.ownerId(),row.media(),data,q.offset(),vision,true);
-        if (!row.equals(store.message(c.id(),row.thread(),row.id()))) throw new IllegalArgumentException();
+        var material=read(c,row,q.offset(),vision);
         result.set("contentEvidence",material.evidence());
         return material.images();
+    }
+
+    private MediaReader.Result read(Connection c,TelegramStore.Row row,int offset,boolean vision) {
+        var data=api.download(c,row.file(),20*1024*1024);
+        var material=reader.read(c.ownerId(),row.media(),data,offset,vision,true);
+        if (!row.equals(store.message(c.id(),row.thread(),row.id()))) throw new IllegalArgumentException();
+        return material;
+    }
+
+    public Optional<MediaReader.Result> quotedMedia(Connection c,Query current,JsonNode background,boolean vision) {
+        var row=store.message(c.id(),current.thread(),Long.parseLong(current.message()));
+        var quote=quote(row);
+        if (quote==null || !quote.text().equals(background.path("quote").asString(""))) return Optional.empty();
+        for (var line:background.path("recent")) {
+            if (!line.path("quoted").asBoolean(false) || !current.thread().equals(line.path("threadId").asString(""))
+                    || !quote.serverId().equals(line.path("id").asString(""))) continue;
+            var source=store.message(c.id(),current.thread(),Long.parseLong(quote.serverId()));
+            if (source!=null && source.file()!=null) return Optional.of(read(c,source,0,vision));
+        }
+        return Optional.empty();
+    }
+
+    private Quote quote(TelegramStore.Row row) {
+        if (row==null || row.context()==null) return null;
+        var reply=json.readTree(row.context()).path("reply");
+        return reply.isObject() ? json.treeToValue(reply,Quote.class) : null;
     }
     public Picture sticker(Connection c,ChannelMapper.Thread thread,String id) { return null; }
 
     private Message display(TelegramStore.Row r) {
         if (r==null) return null;
         String id=Long.toString(r.id());
-        return new Message(id,id,r.name(),null,r.outgoing()?"outgoing":"incoming",r.sent().toString(),r.text(),
-                null,false,Set.of("copy"),null);
+        return new Message(id,id,r.name(),r.outgoing()?null:r.sender(),r.outgoing()?"outgoing":"incoming",r.sent().toString(),r.text(),
+                quote(r),false,Set.of("copy"),null);
     }
 
     private List<TelegramStore.Row> page(Connection c,String thread,String cursor) {
@@ -115,6 +140,9 @@ record TelegramArchive(TelegramStore store,ObjectMapper json,TelegramApi api,com
         var item=json.createObjectNode().put("threadId",row.thread()).put("id",Long.toString(row.id()))
                 .put("senderId",row.sender()).put("senderName",row.name()).put("createdAt",row.sent().toInstant().toString())
                 .put("direction",row.outgoing()?"outgoing":"incoming").put("body",text.substring(start,end));
+        item.put("serverId",Long.toString(row.id()));
+        var quote=quote(row);
+        if (quote!=null && !quote.serverId().isBlank()) item.put("quotedServerId",quote.serverId());
         if (row.file()!=null) item.put("media",true);
         if (end<text.length()) item.put("truncated",true).put("nextOffset",end);
         return item;

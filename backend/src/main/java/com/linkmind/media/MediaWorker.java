@@ -6,6 +6,8 @@ import tools.jackson.databind.ObjectMapper;
 import java.util.*;
 import java.util.concurrent.*;
 import java.io.IOException;
+import java.io.OutputStream;
+import com.linkmind.voice.Wave;
 
 /** One disposable sandbox per operation. Only stdin/stdout cross the boundary. */
 @Component
@@ -59,25 +61,47 @@ public final class MediaWorker {
     }
 
     JsonNode run(Map<String,?> request) {
+        return json.readTree(process(out->json.writeValue(out,request),List.of("linkmind-media:1")));
+    }
+
+    // The existing media image ships FFmpeg. Stream one lossless recording without a host temp file.
+    public byte[] opus(Wave wave) {
+        byte[] data=process(out->out.write(wave.bytes()),List.of("--entrypoint=python","linkmind-media:1","-IBc",
+                "import os,imageio_ffmpeg as f,sys; os.execl(f.get_ffmpeg_exe(),'ffmpeg',*sys.argv[1:])",
+                "-nostdin","-loglevel","error","-protocol_whitelist","pipe","-f","wav","-i","pipe:0",
+                "-c:a","libopus","-b:a","32k","-application","voip","-f","ogg","pipe:1"));
+        if (data.length<36 || !new String(data,0,4,java.nio.charset.StandardCharsets.US_ASCII).equals("OggS")
+                || !new String(data,28,8,java.nio.charset.StandardCharsets.US_ASCII).equals("OpusHead"))
+            throw new IllegalArgumentException("Invalid Opus recording");
+        return data;
+    }
+
+    private interface Input { void write(OutputStream out) throws IOException; }
+
+    private byte[] process(Input input,List<String> args) {
         if (!available() || !slots.tryAcquire()) throw new IllegalStateException("Media worker unavailable");
         String name="linkmind-"+UUID.randomUUID();
 
         try (var pool=Executors.newVirtualThreadPerTaskExecutor()) {
-            var child=new ProcessBuilder("docker","run","--pull=never","--rm","--name",name,"-i","--network=none",
+            var command=new ArrayList<>(List.of("docker","run","--pull=never","--rm","--name",name,"-i","--network=none",
                     "--read-only","--user=65534:65534","--cap-drop=ALL","--security-opt=no-new-privileges",
                     "--pids-limit=32","--cpus=1","--memory=768m","--memory-swap=768m",
-                    "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=48m","--log-driver=none","linkmind-media:1")
+                    "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=48m","--log-driver=none"));
+            command.addAll(args);
+            var child=new ProcessBuilder(command)
                     .redirectError(ProcessBuilder.Redirect.DISCARD).start();
 
             try {
-                var result=pool.submit(()->{
-                    try (var out=child.getOutputStream()) { json.writeValue(out,request); }
-                    return child.getInputStream().readNBytes(9000001);
+                var writing=pool.submit(()->{
+                    try (var out=child.getOutputStream()) { input.write(out); }
+                    return null;
                 });
+                var result=pool.submit(()->child.getInputStream().readNBytes(9000001));
                 byte[] bytes=result.get(30,TimeUnit.SECONDS);
+                writing.get(2,TimeUnit.SECONDS);
                 if (bytes.length>9000000 || !child.waitFor(2,TimeUnit.SECONDS) || child.exitValue()!=0)
                     throw new IllegalArgumentException();
-                return json.readTree(bytes);
+                return bytes;
             } finally {
                 if (child.isAlive()) {
                     child.destroyForcibly();

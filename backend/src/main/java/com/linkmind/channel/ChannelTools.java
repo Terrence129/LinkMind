@@ -22,7 +22,12 @@ public class ChannelTools {
             key -> tools.jackson.databind.node.JsonNodeFactory.instance.objectNode().put("type","string"),"question");
 
     public record Features(String application,Set<String> outgoing,Set<String> nativeReplies,ChannelText format,
-                           java.util.function.Supplier<String> sendBlock) {
+                           java.util.function.Supplier<String> sendBlock,String replyGuide,
+                           java.util.function.BooleanSupplier voiceReplies) {
+        public Features(String application,Set<String> outgoing,Set<String> nativeReplies,ChannelText format,
+                        java.util.function.Supplier<String> sendBlock) {
+            this(application,outgoing,nativeReplies,format,sendBlock,"",()->false);
+        }
         public Features(String application,Set<String> outgoing,Set<String> nativeReplies,ChannelText format) {
             this(application,outgoing,nativeReplies,format,()->null);
         }
@@ -71,6 +76,11 @@ public class ChannelTools {
         return features==null ? null : features.sendBlock().get();
     }
 
+    public String replyInstructions(String application) {
+        var features=capabilities.get(application);
+        return features==null ? "" : features.format().instructions()+features.replyGuide();
+    }
+
     public ChannelText format(String application) {
         var features = capabilities.get(application);
         return features == null ? ChannelText.MARKDOWN : features.format();
@@ -79,6 +89,11 @@ public class ChannelTools {
     public boolean supports(String application,String action) {
         var features=capabilities.get(application);
         return features!=null && features.outgoing().contains(action);
+    }
+
+    public boolean voiceReplies(String application) {
+        var features=capabilities.get(application);
+        return features!=null && features.voiceReplies().getAsBoolean();
     }
 
     public boolean nativeReply(String application,String style) {

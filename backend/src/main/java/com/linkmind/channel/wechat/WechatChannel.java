@@ -4,6 +4,7 @@ import com.linkmind.channel.DeliveryReceipt;
 import com.linkmind.channel.ChannelInbox;
 import com.linkmind.channel.OwnerContact;
 import com.linkmind.channel.ChannelAudio;
+import com.linkmind.channel.ChannelVoice;
 import com.linkmind.channel.archive.RecentDiscussion;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.ChannelTools;
@@ -53,6 +54,7 @@ class WechatChannel {
     private final ChannelAudio arrivals;
     private final WechatAudio audio;
     private final WechatVoiceDelivery voice;
+    private final ChannelVoice delivery;
     private final AtomicBoolean reading = new AtomicBoolean();
     private final RecentDiscussion discussion;
     private final AccountAccess access;
@@ -76,6 +78,7 @@ class WechatChannel {
         this.arrivals = arrivals;
         this.audio = audio;
         this.voice = voice;
+        this.delivery = voice.delivery();
         this.access = access;
         this.replies = replies;
         this.discussion = discussion;
@@ -87,7 +90,7 @@ class WechatChannel {
         return new ChannelTools.Features("wechat",
                 Set.of("TEXT","QUOTE","MENTION","MENTION_ALL","FORWARD","COMBINE","FAVORITE","RECALL","MARK_READ",
                         "IMAGE","FILE","VOICE","VIDEO","STICKER","CONTACT","SHARE"),
-                Set.of("QUOTE","MENTION","QUOTE_AND_MENTION"),FORMAT);
+                Set.of("QUOTE","MENTION","QUOTE_AND_MENTION"),FORMAT,()->null,"",()->true);
     }
 
     boolean configuredFor(String user) {
@@ -441,13 +444,13 @@ class WechatChannel {
             }
             var artifact=dispatch.media().reply(item.id());
             if (artifact.isPresent()) {
-                voice.startArtifact(connection,voice.reply(item,false),request,artifact.get(),
+                voice.startArtifact(connection,delivery.reply(item,false),request,artifact.get(),
                         ()->online(connection) && recheck(connection,item)!=null);
                 return;
             }
-            if (voice.start(connection,voice.reply(item,current.spoken()),request.body().path("text").asString(),
+            if (delivery.start(connection,delivery.reply(item,current.spoken()),request.body().path("text").asString(),
                         !request.body().has("mentions") && !request.body().has("quote"),
-                        ()->online(connection) && recheck(connection,item)!=null)) return;
+                        ()->online(connection) && recheck(connection,item)!=null,voice)) return;
             if (online(connection)) submit(connection,item,request);
         } catch (IllegalArgumentException invalid) {
             mapper.stopQueuedReply(item.id(),"CANCELLED");
@@ -471,8 +474,8 @@ class WechatChannel {
     private void reconcile(Connection connection, Inbound item) {
         try {
             if (!sameIdentity(connection, client.read(connection.accountId(), ""))) return;
-            if (voice.resume(connection,voice.reply(item,arrivals.source(connection.ownerId(),connection.id(),item.threadId(),item.messageId()).isPresent()),
-                    ()->online(connection) && recheck(connection,item)!=null)) return;
+            if (delivery.resume(connection,delivery.reply(item,arrivals.source(connection.ownerId(),connection.id(),item.threadId(),item.messageId()).isPresent()),
+                    ()->online(connection) && recheck(connection,item)!=null,voice)) return;
             acceptReceipt(connection,item, client.read(connection.accountId(), "/sends/by-idempotency-key?key=" + item.id()));
         } catch (WechatClient.Unavailable failure) {
             mapper.sendState(item.id(), "UNKNOWN", null, null);
@@ -515,8 +518,8 @@ class WechatChannel {
                     mapper.cancelQueuedWorkNotice(notice.id());
                     return;
                 }
-                if (notice.questionEvent()==null && notice.questionRoute()==null && voice.start(connection,voice.work(notice),FORMAT.render(notice.text(),20000),true,
-                        ()->online(connection) && validWorkSource(connection,notice))) return;
+                if (notice.questionEvent()==null && notice.questionRoute()==null && delivery.start(connection,ChannelVoice.work(notice),FORMAT.render(notice.text(),20000),true,
+                        ()->online(connection) && validWorkSource(connection,notice),voice)) return;
                 submitWorkNotice(connection, notice);
             } catch (WechatClient.Unavailable failure) {
                 if (failure.status == 404) mapper.cancelQueuedWorkNotice(notice.id());
@@ -526,7 +529,7 @@ class WechatChannel {
 
         try {
             if (!sameIdentity(connection, client.read(connection.accountId(), ""))) return;
-            if (voice.resume(connection,voice.work(notice),()->online(connection) && validWorkSource(connection,notice))) return;
+            if (delivery.resume(connection,ChannelVoice.work(notice),()->online(connection) && validWorkSource(connection,notice),voice)) return;
             var result = receiptFor(connection.accountId(),notice.threadId(),notice.sendId(),
                     client.read(connection.accountId(), "/sends/by-idempotency-key?key=" + notice.id()));
             mapper.workNoticeState(notice.id(), result.state(), result.sendId(), result.serverId());

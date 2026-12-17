@@ -1,5 +1,6 @@
 package com.linkmind.channel.telegram;
 
+import com.linkmind.channel.ChannelEndpoint.Quote;
 import com.linkmind.channel.ChannelInbox;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.ChannelMapper.Connection;
@@ -7,16 +8,19 @@ import com.linkmind.channel.ChannelMapper.Trigger;
 import tools.jackson.databind.JsonNode;
 
 import java.time.*;
+import java.util.HashMap;
+import java.util.Map;
 
 record TelegramMessage(String thread,String kind,String title,String id,String sender,String senderName,
                        String text,OffsetDateTime occurredAt,Trigger trigger,String referenceServerId,
-                       String quote,boolean mentionsOthers,String media,String file,boolean spoken) implements ChannelInbox.Incoming {
+                       Quote reply,boolean mentionsOthers,Map<String,Long> targets,String media,String file,boolean spoken) implements ChannelInbox.Incoming {
     public boolean verifiedSender() { return true; }
+    public String quote() { return reply==null ? null : reply.text(); }
     public String serverId() { return id; }
 
     TelegramMessage transcript(String body) {
         return new TelegramMessage(thread,kind,title,id,sender,senderName,body,occurredAt,trigger,referenceServerId,
-                quote,mentionsOthers,media,file,spoken);
+                reply,mentionsOthers,targets,media,file,spoken);
     }
 
     static String thread(JsonNode m) {
@@ -69,12 +73,12 @@ record TelegramMessage(String thread,String kind,String title,String id,String s
         boolean group=thread.startsWith("-");
         String sender=Long.toString(author);
         if (!group && !sender.equals(thread)) return null;
-        String name=(from.path("first_name").asString("")+" "+from.path("last_name").asString("")).strip();
-        if (name.isBlank() || name.indexOf(0)>=0 || name.length()>200) name=sender;
+        String name=name(from,sender);
         String title=group ? m.path("chat").path("title").asString(thread) : name;
         if (title.isBlank() || title.indexOf(0)>=0 || title.length()>200) title=thread;
         if (thread.contains(":")) title+=" · #"+thread.substring(thread.indexOf(':')+1);
         boolean mention=false,others=false;
+        var targets=new HashMap<String,Long>();
         for (var entity:m.path(m.has("text")?"entities":"caption_entities")) {
             String type=entity.path("type").asString("");
             if (!type.equals("mention") && !type.equals("text_mention")) continue;
@@ -84,24 +88,70 @@ record TelegramMessage(String thread,String kind,String title,String id,String s
             boolean self=type.equals("mention") ? caption.substring(start,start+length).equalsIgnoreCase("@"+c.ownUsername())
                     : c.accountId().equals(entity.path("user").path("id").asString(""));
             if (self) mention=true;
-            else others=true;
+            else {
+                others=true;
+                // Usernames are resolved by Telegram. Only native text mentions carry an ID.
+                var user=entity.path("user");
+                long id=user.path("id").asLong(0);
+                if (group && type.equals("text_mention") && id>0 && !user.hasNonNull("username")) {
+                    String label=name(user,"");
+                    String visible=caption.substring(start,start+length);
+                    if (!label.isBlank() && (visible.equals(label) || visible.equals("@"+label)))
+                        targets.merge("@"+label,id,(a,b)->a.equals(b) ? a : 0L);
+                }
+            }
         }
+        targets.values().removeIf(id->id==0);
         Trigger trigger=!group ? Trigger.DIRECT : mention ? Trigger.MENTION : Trigger.OBSERVE;
-        String ref=null,quote=null;
+        String ref=null;
+        Quote quote=null;
         var reply=m.path("reply_to_message");
-        if (reply.isObject()) {
-            String original=reply.path("message_id").asString("");
-            if (group && thread.equals(thread(reply)) && c.accountId().equals(reply.path("from").path("id").asString("")))
-                quote=mapper.groupSpeech(c.ownerId(),c.id(),thread,original).orElse(null);
-            if (quote!=null) {
-                ref=original;
-                if (!mention) trigger=Trigger.QUOTE;
-            } else quote="[引用消息 ID "+original+"]";
-        } else if (group && !mention && !others && !m.has("external_reply")) {
+        boolean followable=!m.hasNonNull("external_reply") && !m.hasNonNull("quote");
+        if (reply.isObject() || !followable) {
+            // Keep a missing quote distinct from an unquoted owner confirmation.
+            quote=new Quote("","","","[引用内容不可用]");
+            followable=false;
+            long id=reply.path("message_id").asLong(0);
+            if (id>0 && id!=message && !m.hasNonNull("external_reply") && thread.equals(thread(reply))) {
+                String original=Long.toString(id);
+                var writer=reply.path("from");
+                boolean own=c.accountId().equals(writer.path("id").asString("")) && !reply.hasNonNull("sender_chat");
+                String speech=group && own ? mapper.groupSpeech(c.ownerId(),c.id(),thread,original).orElse(null) : null;
+                String body=speech!=null ? speech : excerpt(reply,m.path("quote"));
+                if (body!=null) {
+                    quote=new Quote(original,name(writer,""),own?"outgoing":"incoming",body);
+                    followable=!own && writer.path("id").asLong(0)>0 && !reply.hasNonNull("sender_chat");
+                }
+                // Only the direct parent's receipt can authenticate a reply to this assistant.
+                if (speech!=null) {
+                    ref=original;
+                    if (!mention) trigger=Trigger.QUOTE;
+                }
+            }
+        }
+        if (group && trigger==Trigger.OBSERVE && !others && followable) {
             ref=mapper.continuation(c.ownerId(),c.id(),thread,null).orElse(null);
             if (ref!=null) trigger=Trigger.FOLLOW_UP;
         }
         return new TelegramMessage(thread,group?"group":"direct",title,Long.toString(message),sender,name,text,
-                Instant.ofEpochSecond(date).atOffset(ZoneOffset.UTC),trigger,ref,quote,others,media,file,spoken);
+                Instant.ofEpochSecond(date).atOffset(ZoneOffset.UTC),trigger,ref,quote,others,Map.copyOf(targets),media,file,spoken);
+    }
+
+    private static String name(JsonNode from,String fallback) {
+        String name=(from.path("first_name").asString("")+" "+from.path("last_name").asString("")).strip();
+        return name.isBlank() || name.indexOf(0)>=0 || name.length()>200 ? fallback : name;
+    }
+
+    private static String excerpt(JsonNode reply,JsonNode selection) {
+        String text=reply.path("text").asString(reply.path("caption").asString(""));
+        if (text.indexOf(0)>=0 || text.length()>16384 || ChannelInbox.linkCode(text.strip())) return null;
+        String selected=selection.path("text").asString("");
+        if (!selected.isBlank() && text.contains(selected)) text=selected;
+        if (!text.isBlank()) return text.codePointCount(0,text.length())<=4000 ? text : text.substring(0,text.offsetByCodePoints(0,4000));
+        if (reply.hasNonNull("photo")) return "[引用图片]";
+        if (reply.hasNonNull("document")) return "[引用文件]";
+        if (reply.hasNonNull("voice")) return "[引用语音]";
+        if (reply.hasNonNull("video")) return "[引用视频]";
+        return null;
     }
 }

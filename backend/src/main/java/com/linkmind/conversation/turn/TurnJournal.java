@@ -101,7 +101,7 @@ public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.link
         mapper.endTurn(turnId, state, reason, replaySeconds);
         appendEvent(turnId, "terminal", new Transition(state, reason));
         if (("FAILED".equals(state) || "INTERRUPTED".equals(state)) && channel.ownerIngress(turnId)) {
-            String notice = com.linkmind.channel.OwnerFailure.describe(reason,mapper.listTurnTools(turnId));
+            String notice = com.linkmind.channel.OwnerFailure.describe(reason,channel.toolStatuses(turnId));
             if (notice!=null) channel.queueFailure(turnId,notice);
         }
     }

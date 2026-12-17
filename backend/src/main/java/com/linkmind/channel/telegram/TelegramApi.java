@@ -78,10 +78,18 @@ class TelegramApi {
 
     // One native message carries both the generated artifact and its caption. No partial sends.
     JsonNode upload(Connection c,ObjectNode body,MediaMapper.Artifact artifact) {
+        boolean photo="png".equals(artifact.kind());
+        return multipart(c,body,photo?"sendPhoto":"sendDocument",photo?"photo":"document",artifact.name(),
+                photo?"image/png":"application/octet-stream",artifact.payload());
+    }
+
+    JsonNode voice(Connection c,ObjectNode body,byte[] audio) {
+        return multipart(c,body,"sendVoice","voice","voice.ogg","audio/ogg",audio);
+    }
+
+    private JsonNode multipart(Connection c,ObjectNode body,String method,String fieldName,String name,String mime,byte[] data) {
         String token=vault.open(context(c),store.cipher(c.id()));
         String boundary="LinkMind"+UUID.randomUUID();
-        boolean photo="png".equals(artifact.kind());
-        String method=photo?"sendPhoto":"sendDocument";
         StringBuilder fields=new StringBuilder();
         for (var entry:body.properties()) {
             String field=switch (entry.getKey()) {
@@ -94,17 +102,17 @@ class TelegramApi {
                     .append(entry.getValue().isString()?entry.getValue().asString():entry.getValue().toString()).append("\r\n");
         }
         fields.append("--").append(boundary).append("\r\nContent-Disposition: form-data; name=\"")
-                .append(photo?"photo":"document").append("\"; filename=\"")
-                .append(artifact.name().replaceAll("[^a-zA-Z0-9_.-]","_")).append("\"\r\nContent-Type: ")
-                .append(photo?"image/png":"application/octet-stream").append("\r\n\r\n");
+                .append(fieldName).append("\"; filename=\"")
+                .append(name.replaceAll("[^a-zA-Z0-9_.-]","_")).append("\"\r\nContent-Type: ")
+                .append(mime).append("\r\n\r\n");
         var payload=HttpRequest.BodyPublishers.concat(HttpRequest.BodyPublishers.ofString(fields.toString()),
-                HttpRequest.BodyPublishers.ofByteArray(artifact.payload()),HttpRequest.BodyPublishers.ofString("\r\n--"+boundary+"--\r\n"));
+                HttpRequest.BodyPublishers.ofByteArray(data),HttpRequest.BodyPublishers.ofString("\r\n--"+boundary+"--\r\n"));
         return execute(HttpRequest.newBuilder(URI.create("https://api.telegram.org/bot"+token+"/"+method))
                 .timeout(Duration.ofSeconds(35)).header("Content-Type","multipart/form-data; boundary="+boundary)
                 .POST(payload).build());
     }
 
-    private JsonNode execute(HttpRequest request) {
+    JsonNode execute(HttpRequest request) {
         try {
             var response=http.send(request,HttpResponse.BodyHandlers.ofString());
             JsonNode body=json.readTree(response.body());

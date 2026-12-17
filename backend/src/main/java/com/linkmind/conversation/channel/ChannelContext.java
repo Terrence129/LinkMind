@@ -17,6 +17,9 @@ import java.util.Optional;
 record ChannelContext(ChannelMapper channel, ChannelTools tools, ArchiveTools archives, NoticeMapper notices, ObjectMapper json) implements ConversationContext.Source {
     private static final String SEND_STATUS =
             "Report ACCEPTED messages simply as sent. Discuss delivery or read status only when asked, based on evidence. ";
+    private static final String GROUP_REPLY = """
+            群内回复对全群可见。可以直接在本群向对方说话，无需另发私信。不要假定对方在群里、能收到或会回应。
+            """;
     private static final String MOBILE_REPLY = """
             对方在手机上看消息。用对话里的语言自然接话，追问只补所需信息，群聊尤其克制。按需给足分析和原文。
             只交代有依据的进展、风险和下一步。权限受限时说清当前会话无权查询或不便公开，不笼统说“看不到”“读不到”。
@@ -85,7 +88,7 @@ record ChannelContext(ChannelMapper channel, ChannelTools tools, ArchiveTools ar
         }
         return channel.forTurn(scope.turn().owner(),scope.turn().turnId()).map(c -> "Current channel: " + c.application() + " (" + c.label() + "). "
                 + "For a separate outbound request, use the selected application's target.\n"
-                + tools.format(c.application()).instructions())
+                + tools.replyInstructions(c.application()))
                 .orElse("") + MOBILE_REPLY + audience + questions + channel.background(scope.turn().turnId())
                 .map(data -> "\nmentionsYou is verified by the channel. A mention addressing you is not a delivery target. "
                         + "The quote belongs to the current message and identifies its topic even with only a mention. "
@@ -114,7 +117,7 @@ record ChannelContext(ChannelMapper channel, ChannelTools tools, ArchiveTools ar
                         for unrelated talk. An ambiguous answer cannot authorize action.
                         """;
 
-                return """
+                return GROUP_REPLY + """
                         Verified sender: OWNER. Audience: ORIGIN GROUP. The owner is addressing you in group %s.
                         Your final answer is delivered directly in this group. Use your available personal tools normally.
                         The owner's own request authorizes answering here with the requested information, including personal
@@ -182,8 +185,8 @@ record ChannelContext(ChannelMapper channel, ChannelTools tools, ArchiveTools ar
                     : "Sender: PARTICIPANT. ";
             String participation = "";
             if (thread.kind().equals("group")) {
-                participation = """
-                        Everyone in this group can read your reply. Use only this conversation's grants.
+                participation = GROUP_REPLY + """
+                        Use only this conversation's grants.
                         Only the verified owner can request private data or actions on their behalf. Keep accounts, private work
                         and earlier personal results private. A skipped call did not reach the platform and says nothing about available data.
                         A quote is context. FOLLOW_UP may continue a conversation after you spoke.
@@ -205,8 +208,9 @@ record ChannelContext(ChannelMapper channel, ChannelTools tools, ArchiveTools ar
                             ? "Owner tools are unavailable for this turn. The paired private chat is another entry.\n"
                             : """
                               The sender is verified but owner requests are disabled in this group.
-                              To use personal tools here, the owner can enable 会话配置 → 允许本人在本群使用私人助手
-                              and mention you or quote your reply. The paired private chat keeps results private.
+                              请求调用私人助手的应用或工具（含 MCP）时，简短说明本群未开启本人指令，这里无法调用私人助手的应用。
+                              可在已配对的私聊继续，或在本群「会话配置 → 允许本人在本群使用私人助手」开启后重新 @，结果全群可见。
+                              本轮工具和网页都不能证明账号的连接或密钥状态。不要猜测配置或要求重装。指定来源不可用时不要擅自换源。
                               """;
                 }
             }

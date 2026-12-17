@@ -4,6 +4,14 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ChannelTextTest {
+    @Test void timeoutDoesNotTreatAnUnknownApplicationResultAsSuccess() {
+        var notice=OwnerFailure.describe("TURN_TIMEOUT", java.util.List.of(
+                new ChannelMapper.ToolStatus(1,"connector_call","SUCCEEDED","UNKNOWN")));
+        assertTrue(notice.contains("时间已用完"));
+        assertTrue(notice.contains("待核对"));
+        assertFalse(notice.contains("connector_call"));
+    }
+
     private static String display(String value) {
         return ChannelText.PLAIN_TEXT.render(value,20000);
     }

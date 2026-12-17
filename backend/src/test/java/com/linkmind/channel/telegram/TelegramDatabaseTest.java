@@ -1,6 +1,7 @@
 package com.linkmind.channel.telegram;
 
 import com.linkmind.LinkMindApplication;
+import com.linkmind.voice.RecordingCloud;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.DeliveryReceipt;
 import com.linkmind.conversation.notice.NoticeService;
@@ -15,6 +16,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.net.*;
 import java.net.http.*;
@@ -33,12 +35,36 @@ class TelegramDatabaseTest {
     private String origin;
 
     static class Fixture {
+        @Bean @Primary RecordingCloud speechFixture() { return new RecordingCloud(); }
         @Bean @Primary Bot bot(TelegramStore store,ConnectorVault vault) { return new Bot(store,vault); }
     }
 
     static class Bot extends TelegramApi {
         final Queue<JsonNode> updates=new ConcurrentLinkedQueue<>();
+        final Queue<JsonNode> entities=new ConcurrentLinkedQueue<>();
         final List<JsonNode> sent=new CopyOnWriteArrayList<>();
+        final List<String> recordings=new CopyOnWriteArrayList<>();
+        volatile boolean wrongTopic;
+
+        @Override JsonNode execute(HttpRequest request) {
+            assertTrue(request.uri().getPath().endsWith("/sendVoice"));
+            var subscriber=HttpResponse.BodySubscribers.ofByteArray();
+            request.bodyPublisher().orElseThrow().subscribe(new java.util.concurrent.Flow.Subscriber<>() {
+                public void onSubscribe(java.util.concurrent.Flow.Subscription s) { subscriber.onSubscribe(s); }
+                public void onNext(java.nio.ByteBuffer bytes) { subscriber.onNext(List.of(bytes)); }
+                public void onError(Throwable e) { subscriber.onError(e); }
+                public void onComplete() { subscriber.onComplete(); }
+            });
+            String form=new String(subscriber.getBody().toCompletableFuture().join(),java.nio.charset.StandardCharsets.ISO_8859_1);
+            recordings.add(form);
+            var response=json.createObjectNode().put("date",Instant.now().getEpochSecond()).put("message_id",800+recordings.size());
+            response.putObject("from").put("id",12345);
+            response.putObject("chat").put("id",-99).put("type","supergroup");
+            response.put("is_topic_message",true).put("message_thread_id",wrongTopic?67:66);
+            response.putObject("voice").put("file_id","voice-asset").put("duration",70);
+            return response;
+        }
+
         Bot(TelegramStore store,ConnectorVault vault) { super(store,vault,json); }
 
         @Override JsonNode request(String key,String method,Object data) {
@@ -57,6 +83,8 @@ class TelegramDatabaseTest {
                     var result=json.createObjectNode().put("date",Instant.now().getEpochSecond()).put("message_id",500+sent.size())
                             .put("text",body.path("text").asString());
                     result.putObject("from").put("id",12345);
+                    var parsed=entities.poll();
+                    if (parsed!=null) result.set("entities",parsed);
                     long chat=body.path("chat_id").asLong();
                     result.putObject("chat").put("id",chat).put("type",chat>0?"private":"supergroup");
                     if (body.has("message_thread_id")) result.put("is_topic_message",true).put("message_thread_id",body.path("message_thread_id").asInt());
@@ -67,6 +95,10 @@ class TelegramDatabaseTest {
         }
 
         void update(int id,long chat,String text) {
+            updates.add(incoming(id,chat,text));
+        }
+
+        ObjectNode incoming(int id,long chat,String text) {
             var update=json.createObjectNode().put("update_id",id);
             var m=update.putObject("message").put("message_id",id).put("text",text).put("date",Instant.now().getEpochSecond()+1);
             m.putObject("from").put("id",71).put("first_name","测试").put("is_bot",false);
@@ -75,7 +107,7 @@ class TelegramDatabaseTest {
                 m.put("message_thread_id",66).put("is_topic_message",true);
                 if (text.startsWith("@LinkBot")) m.putArray("entities").addObject().put("type","mention").put("offset",0).put("length",8);
             }
-            updates.add(update);
+            return update;
         }
     }
 
@@ -103,23 +135,33 @@ class TelegramDatabaseTest {
                 System.getenv().getOrDefault("LINKMIND_DB_PASSWORD","")));
         var model=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
         var proposals=new ConcurrentLinkedQueue<String>();
+        var requests=new CopyOnWriteArrayList<JsonNode>();
+        var replies=new ConcurrentLinkedQueue<String>();
+        var formats=new ConcurrentLinkedQueue<String>();
+        var spokenScripts=new ConcurrentLinkedQueue<String>();
         model.createContext("/",exchange->{
-            var input=json.readTree(exchange.getRequestBody()).path("messages");
+            var request=json.readTree(exchange.getRequestBody());
+            // Ignore independent memory extraction calls that can finish after a chat reply.
+            if (!request.path("tools").isEmpty()) requests.add(request);
+            var input=request.path("messages");
             var last=input.path(input.size()-1);
             String proposal="user".equals(last.path("role").asString("")) && last.path("content").asString("").startsWith("发布测试")
                     ? proposals.poll() : null;
             exchange.getResponseHeaders().set("Content-Type","text/event-stream");
             exchange.sendResponseHeaders(200,0);
             try (var out=exchange.getResponseBody()) {
-                if (proposal!=null) {
-                    var call=Map.of("index",0,"id","notice-"+UUID.randomUUID(),"type","function",
-                            "function",Map.of("name","propose_message","arguments",proposal));
+                var format=request.path("tools").toString().contains("reply_format") ? formats.poll() : null;
+                var reply=format==null && request.path("tools").toString().contains("decide_reply") ? replies.poll() : format;
+                if (proposal!=null || reply!=null) {
+                    var call=Map.of("index",0,"id","call-"+UUID.randomUUID(),"type","function",
+                            "function",Map.of("name",format!=null?"reply_format":reply==null?"propose_message":"decide_reply","arguments",reply==null?proposal:reply));
                     var event=Map.of("choices",List.of(Map.of("index",0,"finish_reason","tool_calls",
                             "delta",Map.of("tool_calls",List.of(call)))));
                     out.write(("data: "+json.writeValueAsString(event)+"\n\ndata: [DONE]\n\n")
                             .getBytes(java.nio.charset.StandardCharsets.UTF_8));
                     return;
                 }
+                String answer="tool".equals(last.path("role").asString("")) ? spokenScripts.poll() : null;
                 out.write("""
                     data: {"choices":[{"index":0,"delta":{"content":"收到"},"finish_reason":null}]}
 
@@ -127,7 +169,7 @@ class TelegramDatabaseTest {
 
                     data: [DONE]
 
-                    """.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    """.replace("收到",answer==null?"收到":answer).getBytes(java.nio.charset.StandardCharsets.UTF_8));
             }
         });
         model.start();
@@ -173,13 +215,45 @@ class TelegramDatabaseTest {
             assertEquals(71,bot.sent.getFirst().path("chat_id").asLong());
             var grants=(tools.jackson.databind.node.ObjectNode)request("channel?app=telegram",null).path("permissions");
             request("channel/permissions?app=telegram",grants.put("receiveReplies",true));
-            bot.update(105,-99,"旁听");
-            bot.update(106,-99,"@LinkBot 请答复");
+            String handle="@Team"+UUID.randomUUID().toString().substring(0,8)+"Bot";
+            var originalText="请跟 "+handle+" 讨论排期";
+            String greeting=handle+" 周五方便吗？";
+            replies.add(json.writeValueAsString(Map.of("decision","QUOTE","text",greeting)));
+            bot.entities.add(json.valueToTree(List.of(Map.of("type","mention","offset",0,"length",handle.length()))));
+            var parent=bot.incoming(105,-99,originalText);
+            bot.updates.add(parent);
+            var mention=bot.incoming(106,-99,"@LinkBot");
+            ((ObjectNode)mention.get("message")).set("reply_to_message",parent.get("message"));
+            bot.updates.add(mention);
             await(()->bot.sent.stream().anyMatch(m->m.path("message_thread_id").asInt(0)==66));
             assertEquals(1,db.queryForObject("SELECT count(*) FROM channel_event WHERE thread_id='-99:66'",Integer.class));
             await(()->channels.groupSpeech("replay-a",id,"-99:66","502").isPresent());
-            var follow=json.createObjectNode().put("update_id",107);
-            var reply=follow.putObject("message").put("message_id",107).put("date",Instant.now().getEpochSecond())
+            var target=channels.thread("replay-a",id,"-99:66").orElseThrow().conversationId();
+            String messages="channel/threads/"+target+"/messages";
+            var page=request(messages,null).path("messages");
+            assertEquals(greeting,bot.sent.getLast().path("text").asString());
+            assertEquals("106",page.get(0).path("quote").path("serverId").asString());
+            assertTrue(requests.getLast().path("messages").toString().contains("@username"));
+            assertTrue(db.queryForObject("SELECT send_detail FROM channel_event WHERE thread_id='-99:66' AND message_id='106'",String.class).contains(handle));
+            var event=channels.message("replay-a",id,"-99:66","106").orElseThrow();
+            var calls=request("activity/records/"+event.id(),null).path("tools");
+            assertEquals("decide_reply",calls.get(calls.size()-1).path("tool").asString());
+            assertFalse(calls.toString().contains(greeting));
+            assertFalse(calls.get(calls.size()-1).has("receipt"));
+            var preview=page.get(1).path("quote");
+            assertEquals("105",preview.path("serverId").asString());
+            assertEquals(originalText,preview.path("text").asString());
+            assertTrue(requests.getLast().path("messages").toString().contains(originalText));
+            assertFalse(requests.getLast().path("tools").toString().contains("connector_search"));
+            bot.update(107,-99,"@LinkBot 请用已连接的行情 MCP 补充详情");
+            await(()->channels.message("replay-a",id,"-99:66","107").filter(e->"ACCEPTED".equals(e.sendState())).isPresent());
+            var limited=requests.getLast();
+            assertTrue(limited.path("messages").toString().contains("本群未开启本人指令"));
+            assertTrue(limited.path("messages").toString().contains("允许本人在本群使用私人助手"));
+            assertFalse(limited.path("tools").toString().contains("connector_search"));
+
+            var follow=json.createObjectNode().put("update_id",108);
+            var reply=follow.putObject("message").put("message_id",108).put("date",Instant.now().getEpochSecond())
                     .put("text","继续").put("is_topic_message",true).put("message_thread_id",66);
             reply.putObject("chat").put("id",-99).put("type","supergroup").put("title","群");
             reply.putObject("from").put("id",72).put("is_bot",false).put("first_name","测试");
@@ -189,10 +263,36 @@ class TelegramDatabaseTest {
             original.putObject("from").put("id",12345).put("is_bot",true);
             bot.updates.add(follow);
             await(()->db.queryForObject("SELECT count(*) FROM channel_event WHERE trigger_kind='QUOTE' AND NOT verified_owner",Integer.class)==1);
-            var edit=json.createObjectNode().put("update_id",108);
+            var edit=json.createObjectNode().put("update_id",109);
             edit.set("edited_message",reply.deepCopy().put("text","修改"));
             bot.updates.add(edit);
-            await(()->context.getBean(TelegramStore.class).message(id,"-99:66",107)==null);
+            var store=context.getBean(TelegramStore.class);
+            await(()->store.message(id,"-99:66",108)==null);
+            var changed=json.createObjectNode().put("update_id",110);
+            changed.set("edited_message",parent.get("message"));
+            bot.updates.add(changed);
+            await(()->store.message(id,"-99:66",105)==null);
+            assertFalse(request(messages,null).toString().contains(originalText));
+
+            var settings=request("channel?app=telegram",null).path("permissions");
+            request("channel/resource-access?app=telegram",Map.of("permissions",settings,
+                    "access",Map.of("id",target,"history",false,"observeAll",false,"naturalReplies",true,"ownerRequests",true)));
+            bot.update(111,-99,"@LinkBot 请看看日程");
+            await(()->channels.message("replay-a",id,"-99:66","111").filter(e->"ACCEPTED".equals(e.sendState())).isPresent());
+            assertTrue(requests.getLast().path("tools").toString().contains("connector_search"));
+            assertFalse(requests.getLast().path("messages").toString().contains("本群未开启本人指令"));
+            var next=bot.incoming(112,-99,"这份呢？");
+            var nextBody=(ObjectNode)next.get("message");
+            nextBody.set("reply_to_message",bot.incoming(98,-99,"下周的会议安排").get("message"));
+            ((ObjectNode)nextBody.get("from")).put("id",72);
+            bot.updates.add(next);
+            await(()->channels.message("replay-a",id,"-99:66","112").filter(e->"ACCEPTED".equals(e.sendState())).isPresent());
+            var continued=channels.message("replay-a",id,"-99:66","112").orElseThrow();
+            assertEquals(ChannelMapper.Trigger.FOLLOW_UP,continued.trigger());
+            assertNotEquals("98",continued.referenceServerId());
+            assertTrue(requests.getLast().path("messages").toString().contains("下周的会议安排"));
+            assertFalse(requests.getLast().path("tools").toString().contains("connector_search"));
+            assertFalse(requests.getLast().path("messages").toString().contains("允许本人在本群使用私人助手"));
             var control="channel/telegram/threads/"+thread+"/actions";
             var revision=request(control+"/control",null).path("status").path("control").path("revision").asLong();
             assertEquals("ACCEPTED",request(control,Map.of("kind","TEXT","target",thread,"confirmed",true,
@@ -200,7 +300,6 @@ class TelegramDatabaseTest {
             var publishing=(tools.jackson.databind.node.ObjectNode)request("channel?app=telegram",null).path("permissions");
             request("channel/permissions?app=telegram",publishing.put("canInitiate",true).put("directSend",true));
             var main=request("conversations/main",Map.of()).path("id").asString();
-            var target=channels.thread("replay-a",id,"-99:66").orElseThrow().conversationId();
             var notices=context.getBean(NoticeService.class);
             for (String mode:List.of("SEND","EXACT")) {
                 String material="**周六**\n\n下午三点集合。";
@@ -236,6 +335,66 @@ class TelegramDatabaseTest {
             assertEquals("CANCELLED",result.state());
             assertNull(result.targetTurn());
             assertTrue(bot.sent.stream().noneMatch(m->"请代拟通知".equals(m.path("text").asString())));
+
+            if ("1".equals(System.getenv("LINKMIND_TELEGRAM_VOICE"))) {
+                var cloud=context.getBean(RecordingCloud.class);
+                request("voice/settings",Map.of("enabled",true,"mode","AUTO","scope","global"));
+                int sent=bot.sent.size();
+                String script="今日天氣幾好。".repeat(138)+"多謝。";
+                String format=json.writeValueAsString(Map.of("mode","VOICE","textCopy","OMIT","allowSplit",false,
+                        "dialect","广东话","tone","平稳播报"));
+                formats.add(format);
+                spokenScripts.add(script);
+                var readAloud=bot.incoming(120,-99,"@LinkBot 請讀出嚟");
+                ((ObjectNode)readAloud.at("/message/from")).put("id",72);
+                bot.updates.add(readAloud);
+                await(()->channels.message("replay-a",id,"-99:66","120").filter(e->"ACCEPTED".equals(e.sendState())).isPresent());
+                assertEquals(script,String.join("",cloud.scripts));
+                assertEquals(List.of("广东话","广东话"),cloud.dialects);
+                assertEquals(1,bot.recordings.size());
+                String form=bot.recordings.getFirst();
+                assertTrue(form.contains("name=\"voice\"; filename=\"voice.ogg\"\r\nContent-Type: audio/ogg\r\n\r\nOggS"));
+                assertTrue(form.contains("OpusHead"));
+                assertTrue(form.contains("name=\"chat_id\"\r\n\r\n-99\r\n"));
+                assertTrue(form.contains("name=\"message_thread_id\"\r\n\r\n66\r\n"));
+
+                assertFalse(form.contains("name=\"caption\""));
+                assertEquals(sent,bot.sent.size());
+                var outgoing=store.message(id,"-99:66",801);
+                assertEquals("ogg",outgoing.media());
+                assertEquals("voice-asset",outgoing.file());
+                assertEquals(script,outgoing.text());
+                assertEquals(1,db.queryForObject("SELECT count(*) FROM channel_voice_part WHERE state='ACCEPTED' AND evidence->>'verified'='1'",Integer.class));
+
+                cloud.fail=true;
+                formats.add(format);
+                bot.update(121,-99,"@LinkBot 語音測試");
+                await(()->channels.message("replay-a",id,"-99:66","121").filter(e->"FAILED".equals(e.sendState())).isPresent());
+                assertEquals(sent,bot.sent.size());
+                assertEquals(1,bot.recordings.size());
+
+                cloud.fail=false;
+                formats.add(format.replace("OMIT","EXPLICITLY_REQUESTED"));
+                bot.update(122,-99,"@LinkBot 語音及文字");
+                await(()->channels.message("replay-a",id,"-99:66","122").filter(e->"ACCEPTED".equals(e.sendState())).isPresent());
+                assertEquals(2,bot.recordings.size());
+                assertEquals(sent+1,bot.sent.size());
+                assertEquals("收到",bot.sent.getLast().path("text").asString());
+
+                bot.wrongTopic=true;
+                formats.add(format.replace("OMIT","EXPLICITLY_REQUESTED"));
+                bot.update(123,-99,"@LinkBot 再一次");
+                await(()->channels.message("replay-a",id,"-99:66","123").filter(e->"UNKNOWN".equals(e.sendState())).isPresent());
+                assertEquals(3,bot.recordings.size());
+                assertNull(store.message(id,"-99:66",803));
+                var unknown=channels.message("replay-a",id,"-99:66","123").orElseThrow();
+                assertEquals(List.of("UNKNOWN","CANCELLED"),db.queryForList(
+                        "SELECT state FROM channel_voice_part WHERE operation_id=? ORDER BY part",String.class,unknown.id()));
+                db.update("UPDATE channel_event SET checked_at=NULL WHERE id=?",unknown.id());
+                context.getBean(TelegramDelivery.class).run(channels.connection("replay-a",id).orElseThrow());
+                assertEquals(3,bot.recordings.size());
+                assertEquals(sent+1,bot.sent.size());
+            }
 
             var p=request("channel?app=telegram",null).path("permissions");
             var off=request("channel/disable?app=telegram",Map.of("connection",id,"version",p.path("version")));

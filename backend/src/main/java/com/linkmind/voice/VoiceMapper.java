@@ -66,15 +66,18 @@ interface VoiceMapper {
 
     record Reply(String body,boolean spoken,boolean web,UUID turn) {}
 
+    record Route(String scope,String application,String parent) {}
+
     @Select("""
-        SELECT h.conversation_id::text AS scope,h.title AS label,h.connection_id::text AS parent
-        FROM channel_event e JOIN channel_thread h ON h.connection_id=e.connection_id
+        SELECT h.conversation_id::text AS scope,c.application,h.connection_id::text AS parent
+        FROM channel_event e JOIN channel_route c ON c.id=e.connection_id AND c.owner_id=e.owner_id AND c.enabled
+        JOIN channel_thread h ON h.connection_id=e.connection_id
           AND h.thread_id=CASE WHEN e.turn_id=#{turn} THEN e.thread_id ELSE coalesce(e.private_thread_id,e.thread_id) END
         WHERE h.owner_id=#{owner} AND h.available AND (e.turn_id=#{turn} OR e.private_turn_id=#{turn}
           OR e.id=(SELECT event_id FROM channel_owner_origin WHERE turn_id=#{turn}))
         LIMIT 1
         """)
-    Optional<Option> replyScope(String owner,UUID turn);
+    Optional<Route> replyScope(String owner,UUID turn);
 
     @Select("""
         SELECT receipt::jsonb->>'mode' AS mode,(receipt::jsonb->>'personal')::boolean AS personal,

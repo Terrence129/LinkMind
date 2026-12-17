@@ -47,8 +47,9 @@
 ### 实现边界
 
 - [适配器](../../backend/src/main/java/com/linkmind/channel/telegram/)使用官方 HTTPS 接口，无需额外进程。[V123](../../backend/src/main/resources/db/migration/V123__telegram.sql)将平台 offset 和内部单调游标分开，轮询租约防止同一数据库的多个后端竞争。按授权变更时间保守过滤旧输入，平台只有秒级时间，刚切换权限的同一秒来信可能被跳过。普通群与可定位的论坛话题分开，私聊话题、频道身份、匿名和转发内容暂不接待。
-- [历史](../../backend/src/main/java/com/linkmind/channel/telegram/TelegramArchive.java)仅覆盖启用后实际落库的消息。只保留最近 1000 条来信的未读统计范围。本人可按会话授权检索。头像、图片和支持的文档走受控读取，后台个人资料探索未开放。语音自动接待限时长不足 30 秒、无说明的 Ogg 语音，需要本机媒体镜像、媒体授权和云端语音开关，回复用文字。更长语音仅按授权分段读取。
-- [发送](../../backend/src/main/java/com/linkmind/channel/telegram/TelegramDelivery.java)支持原会话文字、原生引用和点名、直接文字通知及手动接管。文字上限按 4096 个 UTF-16 单元保守核对。原轮次生成的图片或文档使用单条带说明的消息，说明最多 1024 个单元。主动通知不提供任意附件、引用或点名。不能凭普通 Bot API 回查超时操作或对端已读。
+- [历史](../../backend/src/main/java/com/linkmind/channel/telegram/TelegramArchive.java)仅覆盖启用后实际落库的消息。只保留最近 1000 条来信的未读统计范围。本人可按会话授权检索。头像、图片和支持的文档走受控读取，后台个人资料探索未开放。语音自动接待限时长不足 30 秒、无说明的 Ogg 语音，需要本机媒体镜像、媒体授权和云端语音开关。更长语音仅按授权分段读取。
+- [语音回复](../../backend/src/main/java/com/linkmind/channel/ChannelVoice.java)与微信共用音色、回复方式、方言、合成、授权复核与逐条回执。Telegram 在本机媒体镜像中将整段录音编码为 Ogg/Opus，调用 [sendVoice](https://core.telegram.org/bots/api#sendvoice) 发送到原私聊、群或话题。保留原生引用与点名。仅语音时不附说稿，双发时先核对语音回执，再单独发文字。明确指定的语音合成失败不改发文字。回执须匹配 Bot、会话、话题及原生语音字段。结果未知不重发。
+- [发送](../../backend/src/main/java/com/linkmind/channel/telegram/TelegramDelivery.java)支持原会话文字和语音、原生引用和点名、直接文字通知及手动接管。文字上限按 4096 个 UTF-16 单元保守核对。原轮次生成的图片或文档使用单条带说明的消息，说明最多 1024 个单元。主动通知不提供任意附件、引用或点名。不能凭普通 Bot API 回查超时操作或对端已读。
 - [手动文字发送](../../backend/src/main/java/com/linkmind/channel/ChannelTextActions.java)由 Telegram 和抖音共同使用。两者分别实现可用性检查、输入限制与实际提交。微信沿用自己的客户端和多种手动操作。
 
 ### 复测入口
@@ -70,3 +71,15 @@ LINKMIND_TELEGRAM_PROBE=1 ./mvnw -o test -Dtest=TelegramTest
 - 前端生产构建、Java 构建和测试通过。最终打包运行 262 项，67 项按环境跳过，零失败。只读真实 Bot 探测另跑通过。离线媒体容器以合成 Ogg Opus 测通 WAV 解码，Office、PDF 与视频样本通过。
 - [受控回放](../../backend/src/test/java/com/linkmind/channel/telegram/TelegramDatabaseTest.java)使用模拟 Bot、模拟模型、真实 Spring Boot 和 PostgreSQL。通过[浏览器设置](../../scripts/replay-telegram-ui.mjs)核对 1280 和 390 像素宽度、本机配置绑定、默认关闭收发。后端覆盖配对码隐藏、本人 MAIN、重复更新、群话题回复、同名其他作者引用、编辑失效、手动接管和解绑。模拟回执不证明真实收件。
 - 已重启本机开发后端，迁移至 V123。真实 Bot 验证支持入群、读取普通群消息，检查时无 Webhook。登录 Chrome 后确认 Telegram 已处于 LISTENING。已确认一条真实普通私聊入站，轮次 COMPLETED，回复为 ACCEPTED 且有平台消息编号。该轮 owner_turn 为 false，未走本人 MAIN。真实本人配对、实群回复、跨渠道主动发送、接收端效果、云端语音与真实附件仍需分别取证。
+
+**2026-12-17 群聊与工具调用复核**
+
+- 引用同群同话题的消息再点名助手时，保留平台附带的选段、正文或附件说明。原消息被编辑后撤销关联预览。引用不授予执行权限。群内可在正文中直接 @ 用户名，包括其他 Bot。没有用户名时，仅按本条原生点名中能唯一确定的姓名绑定用户 ID。活动记录只依据平台返回的实体说明识别结果。[Bot 间通信](https://core.telegram.org/bots/features#bot-to-bot-communication)受平台设置和触发方式限制，不承诺对方响应。
+- 本人指令关闭时，已验证本人要求调用私人应用，助手应说明群内限制、已配对私聊和逐群开关。群友不能借此查出个人连接状态。启用后仍按本人授权和发送前复核执行。超时提示与任务结果分开，活动详情仅展示调用步骤、类型与状态，应用返回 UNKNOWN 会标为待核对。
+- 一次真实超时轮次有 13 条工具记录。对该轮 7 次请求的输入截止位置分别做只读对照，优化前后的可见消息、顺序一致。[可见性查询](../../backend/src/main/resources/com/linkmind/conversation/ConversationMapper.xml)只追溯当前受众可见消息及其依赖，包含隐藏输入和摘要来源。使用同一数据库快照和最后一次截止位置交替执行两版查询，各预热一次后各取 10 次。含结果摘要计算的中位数从 3,034 ms 降至 21 ms，P95 按最近秩从 3,840 ms 降至 321 ms。这组计时只替换查询，未包含后续 V125 的批量身份核验。没有重放线上业务请求，不能据此推算整轮耗时。
+- [模拟回放](../../backend/src/test/java/com/linkmind/channel/telegram/TelegramDatabaseTest.java)覆盖随机 Bot 用户名、引用与编辑、本人指令开关、群友权限和活动摘要。真实用户和其他 Bot 的收件情况仍待验证。
+
+
+### 2026-12-17 语音回复修复
+
+此前模型选中广东话语音后，发送端仍按文字投递。现已接入共用语音流程。后端目录运行 `LINKMIND_CONCURRENCY_TESTS=1 LINKMIND_TELEGRAM_VOICE=1 ./mvnw -Dtest=TelegramDatabaseTest test`，使用本机 PostgreSQL 和媒体镜像。回放用模拟模型、合成服务与 Bot，实际执行 Opus 编码并检查上传请求。覆盖 969 字说稿合并为一条语音、合成失败、双发和话题不匹配。真实 Telegram 收件与播放待验证。

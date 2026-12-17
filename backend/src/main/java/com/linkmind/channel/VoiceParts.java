@@ -45,7 +45,4 @@ public interface VoiceParts {
 
     @Update("UPDATE channel_voice_part SET state='CANCELLED' WHERE operation_id=#{operation} AND state='READY'")
     void stop(UUID operation);
-
-    @Select("SELECT source_turn_id FROM channel_work_notice WHERE id=#{id}")
-    UUID origin(UUID id);
 }

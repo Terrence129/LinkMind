@@ -8,14 +8,25 @@ import com.linkmind.media.MediaReader;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
 
+import java.util.Map;
+
 @Component
 record TelegramMedia(TelegramApi api,TelegramStore store,ChannelAudio audio,ChannelInbox inbox,
                      MediaReader reader,ObjectMapper json,RecentDiscussion recent) {
 
+    String context(ChannelEndpoint.Quote reply,Map<String,Long> targets) {
+        if (reply==null && targets.isEmpty()) return null;
+        var data=json.createObjectNode();
+        if (reply!=null) data.set("reply",json.valueToTree(reply));
+        if (!targets.isEmpty()) data.set("targets",json.valueToTree(targets));
+        return data.toString();
+    }
+
     TelegramStore.Row row(Connection c,TelegramMessage m) {
+        String context=m.spoken() || audio.waiting(c.id(),m.thread())
+                ? json.writeValueAsString(m) : context(m.reply(),m.targets());
         return new TelegramStore.Row(m.thread(),Long.parseLong(m.id()),m.sender(),m.senderName(),m.text(),
-                m.occurredAt(),false,m.media(),m.file(),
-                m.spoken() || audio.waiting(c.id(),m.thread()) ? json.writeValueAsString(m) : null);
+                m.occurredAt(),false,m.media(),m.file(),context);
     }
 
     // ChannelAudio holds subsequent messages behind a pending transcription in this thread.

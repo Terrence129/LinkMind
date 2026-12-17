@@ -3,7 +3,8 @@ import {reasons} from './turnReasons';
 import {useLayoutEffect, useRef, useState} from 'react';
 import type {ReactNode} from 'react';
 import {api, errorMessage} from './api';
-import type {AvailableModel, WorkItem, WorkSource} from './api';
+import type {AvailableModel, ToolProgress, WorkItem, WorkSource} from './api';
+import {toolStatus} from './TurnProcess';
 import {DirectoryStatus, ChannelQuestion, channelRecordStatus} from './Channel';
 import type {ChannelRecord, ChannelStatus} from './Channel';
 import type {ChannelLocation} from './ChannelView';
@@ -336,8 +337,21 @@ function Entries({path, open, pending, empty, onChanged, onChannel}: {
     </>;
 }
 
+type ToolStatus = Pick<ToolProgress, 'step' | 'tool' | 'state'> & {status: string | null};
+
+function ToolLog({tools}: {tools: ToolStatus[]}) {
+    const unknown = tools.filter(t => t.status === 'UNKNOWN' || t.state === 'UNKNOWN').length;
+    return <details className="activity-tools">
+        <summary>工具调用（{tools.length}）{unknown > 0 && ` · ${unknown} 项结果待核对`}</summary>
+        <ol>{tools.map((t, i) => <li key={i}>
+            <span className="muted">第 {t.step} 步</span>
+            {toolStatus({...t, reason: null, receipt: t.status ? {status: t.status} : null})}
+        </li>)}</ol>
+    </details>;
+}
+
 function RecordDetail({id, close, open, onChanged, onChannel}: {id: string; close: () => void; open: Open; onChanged: () => void; onChannel: OpenChannel}) {
-    const {data: item, error, refresh, setData} = usePolling<ActivityRecord>(`/activity/records/${encodeURIComponent(id)}`, true, 1800);
+    const {data: item, error, refresh, setData} = usePolling<ActivityRecord & {tools?: ToolStatus[]}>(`/activity/records/${encodeURIComponent(id)}`, true, 1800);
     return <>
         <div className="activity-links activity-detail-nav">
             <button type="button" onClick={close}>返回记录</button>
@@ -360,6 +374,7 @@ function RecordDetail({id, close, open, onChanged, onChannel}: {id: string; clos
                 {item.reason && ['FAILED','INTERRUPTED'].includes(item.turnState) &&
                     <p className="muted">{item.turnState === 'INTERRUPTED' ? '已中断，进度已保留' : '未完成'} · {reasons[item.reason] ?? item.reason}</p>}
                 {item.decisionText && <p className="activity-body">{item.decisionText}</p>}
+                {!!item.tools?.length && <ToolLog tools={item.tools}/>}
                 {item.canAnswer && <ChannelQuestion item={item} key={item.turn} onAnswered={() => {
                     setData({...item, decision: null, decisionText: null, turnState: 'QUEUED', canAnswer: false});
                     refresh();

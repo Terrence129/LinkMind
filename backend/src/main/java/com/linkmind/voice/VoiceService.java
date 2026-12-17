@@ -70,9 +70,10 @@ public class VoiceService {
         return cloud.configured() ? value : new Choice(value.voice(),value.mode(),false);
     }
 
-    Choice replyChoice(String owner,UUID turn,boolean web) {
+    Choice replyChoice(String owner,UUID turn,boolean web,java.util.function.Predicate<String> supported) {
         if (web) return choice(owner,"web",null);
-        return mapper.replyScope(owner,turn).map(s -> choice(owner,s.parent(),s.scope())).orElse(null);
+        return mapper.replyScope(owner,turn).filter(s->supported.test(s.application()))
+                .map(s -> choice(owner,s.parent(),s.scope())).orElse(null);
     }
 
     public record Format(Mode mode,boolean personal,boolean split,String dialect,String tone) {}
