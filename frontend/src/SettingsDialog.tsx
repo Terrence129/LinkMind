@@ -9,19 +9,13 @@ import {MemorySettings} from './MemorySettings';
 import {AssistantSettings, type AssistantState} from './AssistantSettings';
 import {AccountSettings, type Session} from './Account';
 import {Icon} from './WorkspaceControls';
+import {fontSizes, type Appearance} from './appearance';
 import './settings.css';
 
 const VoiceSettings = lazy(() => import('./VoiceSettings'));
 const UsageSettings = lazy(() => import('./UsageSettings'));
 
-export type Appearance = {
-    theme: 'system' | 'light' | 'dark';
-    font: 'system' | 'serif' | 'mono';
-    density: 'comfortable' | 'compact';
-    size: number;
-};
 type AppearanceProps = {appearance: Appearance; onAppearanceChange: (value: Appearance) => void};
-export const fontSizes = [12, 13, 14, 15, 16, 17, 18, 20, 22];
 const defaultAppearance: Appearance = {theme: 'system', font: 'system', density: 'comfortable', size: 14};
 export type SettingsSection = 'account' | 'general' | 'voice' | 'appearance' | 'models' | 'context' | 'connections' | 'memory' | 'audiences' | 'assistant' | 'usage';
 

@@ -1,6 +1,6 @@
 import type {ComposerPreferences} from './followUp';
 import {Brand, Splash} from './Brand';
-import {useEffect, useLayoutEffect, useRef, useState} from 'react';
+import {lazy, Suspense, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {CSSProperties, KeyboardEvent, PointerEvent} from 'react';
 import {createRoot} from 'react-dom/client';
 import {api, ApiError, bindOwner, errorMessage, post} from './api';
@@ -8,7 +8,11 @@ import type {AvailableModel, Choice, Conversation} from './api';
 import {Chat, type ChatModelContext} from './Chat';
 import {HistorySearch} from './HistorySearch';
 import {AssistantAvatar, useAssistantProfile} from './AssistantSettings';
-import {SettingsDialog, fontSizes, type Appearance, type SettingsSection} from './SettingsDialog';
+import type {SettingsSection} from './SettingsDialog';
+import {fontSizes, type Appearance} from './appearance';
+// Settings load on first open. Their styles stay here so the cascade order does not change.
+import './account.css';
+import './settings.css';
 import {ActionMenu, Icon} from './WorkspaceControls';
 import {Activity, activityLocation, type ActivityLocation} from './Activity';
 import {ChannelView, channelLocation, lastChannel, type ChannelLocation} from './ChannelView';
@@ -18,6 +22,8 @@ import {useReleases} from './Releases';
 import './activity.css';
 
 import {SignIn, type Session} from './Account';
+
+const SettingsDialog = lazy(() => import('./SettingsDialog').then(m => ({default: m.SettingsDialog})));
 
 function ConnectionStatus() {
     const {data, error, refresh} = usePolling<{status: string}>('/health');
@@ -95,6 +101,9 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     const [showConversations, setShowConversations] = useState(() => preference('conversations-folded') !== 'true');
     const [showSearch, setShowSearch] = useState(false);
     const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
+    // Once opened, the dialog stays mounted so it keeps its state between visits, as before.
+    const [settingsUsed, setSettingsUsed] = useState(false);
+    if (settingsSection !== null && !settingsUsed) setSettingsUsed(true);
     const [composerPreferences, setComposerPreferences] = useState<ComposerPreferences>(() => {
         const enter = preference('enter');
         return {
@@ -482,13 +491,13 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                 {title: '打开设置', detail: '通用设置', run: () => setSettingsSection('general')},
             ]}
             conversations={main ? [{...main, title: assistant.profile?.displayName || main.title}, ...conversations] : conversations}/>
-        <SettingsDialog composerPreferences={composerPreferences} onComposerChange={value => {
+        {settingsUsed && <Suspense fallback={null}><SettingsDialog composerPreferences={composerPreferences} onComposerChange={value => {
             setComposerPreferences(value);
             remember('followUp', value.followUp);
             remember('enter', value.enter);
         }} session={session} assistant={assistant} section={settingsSection} models={models} onModelsChange={setModels} choice={activeModel?.choice ?? choices[current ?? ''] ?? models[0]}
             onSelectModel={activeModel?.locked || !current ? undefined : selectModel} onClose={() => setSettingsSection(null)}
-            appearance={appearance} onAppearanceChange={setAppearance}/>
+            appearance={appearance} onAppearanceChange={setAppearance}/></Suspense>}
     </div>;
 }
 
