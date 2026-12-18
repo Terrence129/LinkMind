@@ -14,3 +14,5 @@ target/
 .memory-models/
 
 __pycache__/
+
+.secrets/
