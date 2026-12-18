@@ -11,6 +11,7 @@ import com.linkmind.conversation.turn.Turn.Transition;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelCatalog.Settings;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
@@ -22,7 +23,8 @@ import java.util.UUID;
 
 @Service
 public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.linkmind.channel.ChannelMapper channel,
-                          RuntimeSettings runtime, @Value("${linkmind.events.replay-seconds}") int replaySeconds) {
+                          RuntimeSettings runtime, ApplicationEventPublisher events,
+                          @Value("${linkmind.events.replay-seconds}") int replaySeconds) {
     public TurnJournal {
         if (replaySeconds < 1) throw new IllegalArgumentException("Invalid events.replay-seconds");
     }
@@ -86,6 +88,7 @@ public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.link
         UUID id = UUID.randomUUID();
         mapper.insertTurn(id, session, entry, sequence, choice.provider(), choice.model(),
                 json.writeValueAsString(runtime.bounded(entry, settings)), webSearch);
+        events.publishEvent(new Turn.Queued(id));
         return id;
     }
 

@@ -172,7 +172,7 @@ class InputGuardDatabaseTest {
             var active = rows.get(5).operationId();
             mapper.dispatchTool(active);
             mapper.settleTool(rows.getFirst().operationId(), "SUCCEEDED", null, "{}");
-            var journal = new com.linkmind.conversation.turn.TurnJournal(mapper, guard.json(), null, null, 60);
+            var journal = new com.linkmind.conversation.turn.TurnJournal(mapper, guard.json(), null, null, null, 60);
             journal.skipUnstarted(id, "CANCELLED_BY_USER");
             journal.skipUnstarted(id, "SECOND_STOP");
             var skipped = mapper.listTurnTools(id).stream().filter(r -> r.state().equals("SKIPPED")).toList();

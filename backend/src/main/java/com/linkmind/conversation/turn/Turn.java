@@ -37,6 +37,8 @@ public record Turn(UUID turnId, UUID conversationId, String owner, Choice choice
     }
     public record Event(long sequence, String kind, JsonNode payload) {}
     public record Ending(UUID id, String state) {}
+    /** Published when a turn is queued. Listeners hear it after the queueing transaction commits. */
+    public record Queued(UUID turnId) {}
     public record Transition(String state, String reason) {}
     public record Progress(int step, List<UUID> messageIds) {}
     public record ReasoningPart(@com.fasterxml.jackson.annotation.JsonIgnore UUID conversationId, UUID turnId, int call, String block, String text, String outcome) {}
