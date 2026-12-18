@@ -16,6 +16,22 @@ interface MemoryMapper {
         """)
     List<PersonalContext.Fact> background(String owner);
 
+    // A fixed number of notes, however long the owner has been talking. Others see only approved revisions.
+    @Select("""
+        SELECT item_id,revision,statement FROM memory_current_voice
+        WHERE owner_id=#{owner} AND (NOT #{shared} OR voice_approved_at IS NOT NULL)
+        ORDER BY created_at DESC,item_id LIMIT 4
+        """)
+    List<PersonalContext.Fact> voice(String owner,boolean shared);
+
+    @Update("""
+        UPDATE memory_topic_member t SET voice_approved_at=CASE WHEN #{approved} THEN now() END
+        FROM memory_current_voice v
+        WHERE v.owner_id=#{owner} AND v.item_id=#{item} AND v.revision=#{revision}
+          AND t.item_id=v.item_id AND t.revision=v.revision AND t.owner_id=v.owner_id
+        """)
+    int approveVoice(String owner,UUID item,int revision,boolean approved);
+
     String page(String owner, UUID after, OffsetDateTime asOf, UUID topic, UUID entity, Integer offset);
 
     @Select("""

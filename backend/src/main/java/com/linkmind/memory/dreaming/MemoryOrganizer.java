@@ -210,7 +210,7 @@ class MemoryOrganizer {
              "duplicateOf":null,"sameTopic":[],"related":[],"conflicts":[],"sameEpisode":null}.
             Use citations for attribution (direct/reported/observed/inferred), prior context for reference only.
             Experience uses only this record’s citations, in my voice (400 chars). Cues <=240. Prominence 1 active priority,
-            2 durable owner background, else 0. Only an equivalent target t# preserving every detail is a duplicate.
+            2 durable owner background, 3 how the owner talks shown by their own words, else 0. Only an equivalent target t# preserving every detail is a duplicate.
             Link members m# by continuing subject, related subject or conflict within topic. SameEpisode means
             the very same event or request including retries, regardless of topic or date.
             Profile lasting subjects, not descriptions or incidental mentions. Empty entities is fine.
@@ -282,7 +282,9 @@ class MemoryOrganizer {
         String experience=record.path("experience").isString() ? record.path("experience").asString().strip() : "";
         if (experience.length()>400) experience="";
         int weight=record.path("prominence").asInt(0);
-        if (weight<0 || weight>2) weight=0;
+        if (weight<0 || weight>3) weight=0;
+        // A style note must rest only on the owner's own words. memory_current_voice checks again on every read.
+        if (weight==3 && context.passages().stream().anyMatch(p->!p.cited() && !"owner".equals(p.speaker()))) weight=0;
         if (topic.isBlank() || topic.length()>96 || cues.length()>240)
             throw new IllegalArgumentException("Invalid topic proposal");
         // A participant is already on the fact. A distinct namesake must retain their own mention.
@@ -410,7 +412,8 @@ class MemoryOrganizer {
             mapper.bumpOwnerVersion(job.owner());
         } else if (decision.topic()!=null &&
                 mapper.sourceStatement(job.owner(),job.item(),job.revision()).isPresent()) {
-            int prominence=job.observed() ? 0 : decision.prominence();
+            // Channel events never become background, but the owner's own messages there can show how they talk.
+            int prominence=job.observed() && decision.prominence()!=3 ? 0 : decision.prominence();
             String entities=json.writeValueAsString(decision.entities());
             String links=json.writeValueAsString(decision.related());
             mapper.organize(job.owner(),job.item(),job.revision(),decision.topic(),decision.cues(),prominence,

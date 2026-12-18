@@ -23,6 +23,7 @@ type Overview = {
     experiences?: Experience[];
     moreExperiences?: boolean;
     background: Fact[];
+    voice?: {itemId:string; revision:number; statement:string; approved:boolean}[];
     revisions: (Fact & {topicId?: string; topic?: string; quote?: string})[];
     nextAfterItemId?: string; nextDirectory?: string;
 };
@@ -92,6 +93,27 @@ function MemoryRow({f,entity,inTopic,openTopic,platformName}: {
             </details>}
         </div>
     </div>;
+}
+
+function VoiceNotes({notes,onChange}:{notes:NonNullable<Overview['voice']>;onChange:()=>void}) {
+    const [error,setError]=useState('');
+    async function approve(n:NonNullable<Overview['voice']>[number],approved:boolean) {
+        setError('');
+        try { await post(`/memory/voice/${n.itemId}/${n.revision}`,{approved}); }
+        catch (e) { setError(errorMessage(e)); }
+        onChange();
+    }
+    return <details className="settings-disclosure" open>
+        <summary><Icon name="person"/>说话习惯 · {notes.length}</summary>
+        <div className="memory-body">
+            <p>助手在你自己的聊天里按这些习惯说话。勾选后，代你和别人聊天时也会用上。要修改或忘掉，直接在私聊里说。</p>
+            {notes.map(n=><label key={n.itemId} className="settings-row">
+                <input type="checkbox" checked={n.approved} onChange={e=>approve(n,e.target.checked)}/>
+                <span className="settings-label">{n.statement}</span>
+            </label>)}
+            {error && <p role="alert">{error}</p>}
+        </div>
+    </details>;
 }
 
 const memoryViews = [
@@ -289,6 +311,7 @@ export function MemorySettings() {
                 <button onClick={()=>setDirectory([...directory,page])}>加载更多档案和主题</button>
             </footer>}
         </> : <>
+        {!detail && !after && !!page.voice?.length && <VoiceNotes notes={page.voice} onChange={refresh}/>}
         {!detail && !after && !!page.background?.length && <details className="settings-disclosure">
             <summary><Icon name="person"/>基本认识 · {page.background.length}</summary>
             <div className="memory-body">

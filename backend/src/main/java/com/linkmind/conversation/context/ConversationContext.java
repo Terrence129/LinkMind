@@ -34,6 +34,8 @@ public record ConversationContext(List<Source> sources, MemoryService memory, Me
         var background = scope.personal() && worker.isEmpty() ? memory.background(scope.turn().owner()) : PersonalContext.EMPTY;
         var assignment = worker.map(item -> new Assignment(item.id(), item.title(), item.goal()));
         var inputs = new ArrayList<Input>();
+        // The same agent speaks everywhere. Outside the owner's own chats, only approved style notes apply.
+        inputs.add(new Input("system", memory.voice(scope.turn().owner(), !(scope.personal() && worker.isEmpty())).voicePrompt(json)));
         if (!background.facts().isEmpty()) inputs.add(new Input("system", background.prompt(json)));
         for (var source : sources) {
             String text = source.instructions(scope, assignment);

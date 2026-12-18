@@ -78,6 +78,10 @@ public class ConversationHistory {
         return memory.settings(owner,view,after,cursor,filter);
     }
 
+    public boolean approveVoice(String owner,UUID item,int revision,boolean approved) {
+        return memory.approveVoice(owner,item,revision,approved);
+    }
+
     public JsonNode memoryOverview(String owner,UUID after,UUID topic,UUID entity,int offset,UUID cursor,String filter) {
         return memory.overview(owner,after,topic,entity,offset,cursor,filter);
     }

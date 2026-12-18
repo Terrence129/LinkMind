@@ -181,6 +181,8 @@ OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-ca
 
 [V52](../backend/src/main/resources/db/migration/V52__personal_context.sql) 增加 `memory_topic_member` 和 `conversation_background`。前者按修订记录主题和背景级别，后者记录每条回复实际收到的背景及继承的依赖。背景失效默认停止回放依赖答复，原聊天仍可见。[V53](../backend/src/main/resources/db/migration/V53__topic_backfill.sql) 复用整理队列，存量索引由管理员按授权分批触发。
 
+[V127](../backend/src/main/resources/db/migration/V127__owner_voice.sql) 增加说话习惯（`prominence 3`）和按修订的本人勾选 `voice_approved_at`。`ConversationContext` 为每个会话统一提供一句说话方式；非本人私聊只取已勾选修订。可见范围由视图和勾选决定，模型的标注不能扩大读者。
+
 [V55](../backend/src/main/resources/db/migration/V55__topic_identity.sql) 增加稳定主题 ID、成员移动记录和可独立验证的背景标志。
 
 [V56](../backend/src/main/resources/db/migration/V56__memory_vectors.sql) 把向量迁到独立的 `memory_embedding`。本机 PostgreSQL 18 的 `public` 安装 pgvector，业务表仍按 schema 隔离。Dreaming 空闲时每批最多为 8 条当前有依据的修订补算 E5 向量，无需主题或云端调用。本人检索在账号和有效期内按余弦距离选 48 条，复核来源和对象后最多返回 12 条。默认精确扫描。大库可先对照召回，再在目标 schema 单独运行 [HNSW 脚本](../scripts/enable-memory-hnsw.sql)，查询使用严格顺序迭代扫描和 `ef_search=400`。

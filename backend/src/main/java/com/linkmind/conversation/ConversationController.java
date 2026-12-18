@@ -140,6 +140,15 @@ public class ConversationController {
                         : history.memorySettings(owner,view,after,cursor,filter));
     }
 
+    record VoiceApproval(boolean approved) {}
+
+    /** Only the owner decides whether a learned style note may shape replies others read. */
+    @PostMapping("/memory/voice/{item}/{revision}")
+    void approveVoice(HttpServletRequest request, @PathVariable UUID item, @PathVariable int revision, @RequestBody VoiceApproval input) {
+        if (!history.approveVoice(owner(request), item, revision, input.approved()))
+            throw new ResponseStatusException(HttpStatus.CONFLICT);
+    }
+
     @GetMapping("/memory/imports/{id}")
     JsonNode importReceipt(HttpServletRequest request, @PathVariable UUID id) {
         return requireImport(history.importReceipt(owner(request),id));

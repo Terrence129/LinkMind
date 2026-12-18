@@ -7,6 +7,7 @@ import com.linkmind.agent.tool.ToolRegistry;
 import com.linkmind.conversation.context.ConversationContext;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.work.WorkSearch;
+import com.linkmind.memory.MemoryService;
 import com.linkmind.memory.PersonalContext;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelCatalog.Settings;
@@ -57,12 +58,34 @@ class LocalToolTest {
     @Test void aNewSourceContributesOnlyToTheAudienceItSupports() {
         String marker = UUID.randomUUID().toString();
         ConversationContext.Source provider = (scope, worker) -> "EXTERNAL".equals(scope.entry()) ? marker : "";
-        var sources = new ConversationContext(List.of(provider), null, null, json);
+        var sources = new ConversationContext(List.of(provider), voices(), null, json);
         var empty = new ToolRegistry(List.of()).snapshot(scope("EXTERNAL", false));
         var group = sources.capture(scope("EXTERNAL", false), Optional.empty(), empty);
-        assertEquals(marker, group.instructions().getFirst().content());
+        assertEquals(marker, group.instructions().get(1).content());
         assertEquals(PersonalContext.EMPTY, group.background());
-        assertTrue(sources.capture(scope("WORKER", false), Optional.empty(), empty).instructions().isEmpty());
+        assertEquals(1, sources.capture(scope("WORKER", false), Optional.empty(), empty).instructions().size());
+    }
+
+    @Test void onlyTheOwnersOwnChatsUseUnapprovedStyleNotes() {
+        var sources = new ConversationContext(List.of(), voices(), null, json);
+        var empty = new ToolRegistry(List.of()).snapshot(scope("EXTERNAL", false));
+        for (String entry : List.of("WORKER", "EXTERNAL")) {
+            String voice = sources.capture(scope(entry, false), Optional.empty(), empty).instructions().getFirst().content();
+            assertTrue(voice.contains("approved-note") && !voice.contains("private-note"));
+        }
+        String own = sources.capture(scope("MAIN", false), Optional.empty(), empty).instructions().getFirst().content();
+        assertTrue(own.contains("private-note"));
+    }
+
+    private MemoryService voices() {
+        return new MemoryService(null, json, "") {
+            @Override public PersonalContext voice(String owner, boolean shared) {
+                var approved = new PersonalContext.Fact(UUID.randomUUID(), 1, "approved-note");
+                return new PersonalContext(shared ? List.of(approved)
+                        : List.of(approved, new PersonalContext.Fact(UUID.randomUUID(), 1, "private-note")));
+            }
+            @Override public PersonalContext background(String owner) { return PersonalContext.EMPTY; }
+        };
     }
 
     @Test void searchDoesNotAcceptScopeOrInvalidOffsetsFromModel() {

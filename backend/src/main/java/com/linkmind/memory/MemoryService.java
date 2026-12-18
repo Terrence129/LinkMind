@@ -89,6 +89,16 @@ public class MemoryService {
         return PersonalContext.select(db.background(owner), Math.min(6000,backgroundBytes), json);
     }
 
+    /** How the owner talks, under a fixed budget. Shared audiences get only revisions the owner approved. */
+    public PersonalContext voice(String owner, boolean shared) {
+        return PersonalContext.select(db.voice(owner, shared), 400, json);
+    }
+
+    @Transactional
+    public boolean approveVoice(String owner, UUID item, int revision, boolean approved) {
+        return db.approveVoice(owner, item, revision, approved) == 1;
+    }
+
     public boolean hasApplicablePrivateMemory(String owner) { return db.hasApplicablePrivateMemory(owner); }
 
     public long version(String owner) { return db.version(owner); }
@@ -308,7 +318,13 @@ public class MemoryService {
         switch (view) {
             case "notes" -> {
                 result=list(owner,after,null,null,0);
-                if (after==null) result.set("background",json.valueToTree(background(owner).facts()));
+                if (after==null) {
+                    result.set("background",json.valueToTree(background(owner).facts()));
+                    var approved=db.voice(owner,true);
+                    var voice=result.putArray("voice");
+                    for (var f:db.voice(owner,false)) voice.addObject().put("itemId",f.itemId().toString())
+                            .put("revision",f.revision()).put("statement",f.statement()).put("approved",approved.contains(f));
+                }
             }
             case "catalog" -> directory(owner,result,cursor,filter,null);
             case "identities" -> add(result,"profiles",db.linked(owner,null,null,"[]"));
