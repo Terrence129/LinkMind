@@ -14,6 +14,7 @@ import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.StandardEnvironment;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper;
+import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.context.ConversationContext;
 import com.linkmind.conversation.result.*;
 import com.linkmind.conversation.result.ResultProvider.ReaderContext;
@@ -36,7 +37,6 @@ import com.linkmind.memory.dreaming.DreamingJobs;
 import com.linkmind.memory.dreaming.DreamingJobsMapper;
 import com.linkmind.model.ModelCatalog;
 import com.linkmind.model.ModelDisclosure;
-import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
@@ -59,6 +59,7 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIfEnvironmentVariable(named="LINKMIND_DB_PORT", matches="[1-9][0-9]{3,4}")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class ResearchDatabaseTest {
+    private final String namespace = "memory_test_" + UUID.randomUUID().toString().replace("-","");
     private final ObjectMapper json = new ObjectMapper();
     private final AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
     private final Instant asOf = Instant.parse("2024-03-10T00:00:00Z");
@@ -81,10 +82,12 @@ class ResearchDatabaseTest {
 
     @BeforeAll void connect() {
         var env = System.getenv();
-        var schema = env.get("LINKMIND_MEMORY_TEST_SCHEMA");
         var ds = new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:" + env.get("LINKMIND_DB_PORT")
-                + "/linkmind_demo?currentSchema=" + schema, env.getOrDefault("LINKMIND_DB_USER", System.getProperty("user.name")), "");
-        Flyway.configure().dataSource(ds).schemas(schema).load().migrate();
+                + "/linkmind_demo?currentSchema=" + namespace, env.getOrDefault("LINKMIND_DB_USER", System.getProperty("user.name")),
+                env.getOrDefault("LINKMIND_DB_PASSWORD",""));
+        db = new JdbcTemplate(ds);
+        db.execute("CREATE SCHEMA " + namespace);
+        context.register(ConversationSchema.class);
         tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
         context.registerBean(DataSource.class, () -> ds);
         context.registerBean(ObjectMapper.class,() -> json);
@@ -93,7 +96,11 @@ class ResearchDatabaseTest {
         context.register(ResearchContext.class,ResearchEvidence.class,ResearchArchive.class,ResearchResults.class,ResultBindings.class);
         context.scan("com.linkmind.persistence");
         context.refresh();
-        db = new JdbcTemplate(ds);
+        // A premature scheduler invocation must not touch the still-empty schema.
+        context.getBean(ResearchArchive.class).purgeExpired();
+        var schema = context.getBean(ConversationSchema.class);
+        assertFalse(schema.isReady());
+        schema.ensureReady();
         mapper = context.getBean(ConversationMapper.class);
         research = context.getBean(ResearchMapper.class);
         rights = context.getBean(SourceRights.class);
@@ -105,7 +112,10 @@ class ResearchDatabaseTest {
                 context.getBeanProvider(TurnJournal.ProtectedTool.class).stream().toList());
     }
 
-    @AfterAll void close() { context.close(); }
+    @AfterAll void close() {
+        context.close();
+        if (db != null) db.execute("DROP SCHEMA IF EXISTS " + namespace + " CASCADE");
+    }
 
     @BeforeEach void start() {
         proposals = 0;

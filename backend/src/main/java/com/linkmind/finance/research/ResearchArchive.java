@@ -1,5 +1,6 @@
 package com.linkmind.finance.research;
 
+import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.assistant.Origin;
 import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.turn.Turn;
@@ -47,14 +48,16 @@ final class ResearchArchive implements ResearchAccess {
     private final ResearchEvidence evidence;
     private final ObjectMapper json;
     private final TransactionTemplate tx;
+    private final ConversationSchema schema;
 
     ResearchArchive(ResearchMapper db, OriginMapper origins, ResearchEvidence evidence,
-                    ObjectMapper json, TransactionTemplate tx) {
+                    ObjectMapper json, TransactionTemplate tx, ConversationSchema schema) {
         this.db = db;
         this.origins = origins;
         this.evidence = evidence;
         this.json = json;
         this.tx = tx;
+        this.schema = schema;
     }
 
     Origin origin(Turn turn, UUID operation) {
@@ -170,7 +173,9 @@ final class ResearchArchive implements ResearchAccess {
     }
 
     @org.springframework.scheduling.annotation.Scheduled(fixedDelay=60000)
-    public void purgeExpired() { db.purgeExpired(); }
+    public void purgeExpired() {
+        if (schema.isReady()) db.purgeExpired();
+    }
 
     boolean command(String owner, UUID conversation, Rev revision, String kind) {
         return Boolean.TRUE.equals(tx.execute(status -> {
