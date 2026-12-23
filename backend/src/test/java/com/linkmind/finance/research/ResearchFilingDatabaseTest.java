@@ -33,7 +33,7 @@ class ResearchFilingDatabaseTest extends PrivateInputFixture {
             """;
 
     @Override protected void configure(AnnotationConfigWebApplicationContext context) {
-        context.register(ResearchArchive.class,ResearchEvidence.class,ResearchResults.class,ResearchContext.class,
+        context.register(ResearchArchive.class,ResearchEvidence.class,ResearchResults.class,ResearchContext.class,ResearchSharing.class,
                 SourceResults.class,ResultBindings.class);
     }
 

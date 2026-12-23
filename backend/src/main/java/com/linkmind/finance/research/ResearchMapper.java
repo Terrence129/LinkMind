@@ -171,6 +171,22 @@ interface ResearchMapper {
             """)
     List<UUID> lockGrants(String owner, Research.Rev r);
 
+    @Select("""
+            SELECT id FROM finance_research WHERE owner_id=#{owner} AND id=#{r.researchId}
+              AND head_rev=#{r.rev} AND saved_rev=head_rev FOR SHARE
+            """)
+    Optional<UUID> lockSaved(String owner, Research.Rev r);
+
+    // A withdrawal event references the exact document via FK. Hold through the notice transaction.
+    @Select("""
+            SELECT d.id FROM finance_document d WHERE d.owner_id=#{owner} AND EXISTS (
+               SELECT FROM finance_evidence e WHERE e.owner_id=d.owner_id
+                 AND e.document_id=d.id AND e.document_rev=d.revision
+                 AND e.research_id=#{r.researchId} AND e.revision=#{r.rev})
+            ORDER BY d.id,d.revision FOR UPDATE
+            """)
+    List<UUID> lockDocuments(String owner, Research.Rev r);
+
     @Update("""
             UPDATE finance_research SET saved_rev=head_rev,draft_until=NULL,updated_at=clock_timestamp()
             WHERE owner_id=#{owner} AND id=#{r.researchId} AND conversation_id=#{conversation} AND head_rev=#{r.rev}

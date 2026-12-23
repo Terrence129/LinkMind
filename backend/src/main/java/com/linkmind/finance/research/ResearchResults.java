@@ -9,6 +9,7 @@ import com.linkmind.finance.research.ResearchArchive.Page;
 import com.linkmind.finance.result.FinanceResult;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -20,13 +21,15 @@ import static org.springframework.http.HttpStatus.*;
 
 /** The result contains only references and a validated arrangement. Rebuild values on each authorized read. */
 @Service
-record ResearchResults(ResearchArchive archive, ResearchMapper db, FinanceResult stored, ObjectMapper json)
+record ResearchResults(ResearchArchive archive, ResearchMapper db, FinanceResult stored, ObjectMapper json,
+                       ResearchSharing sharing)
         implements ResultProvider {
     private static final String VERSION = "research/1";
     private static final Set<String> OUTPUT = Set.of("copy","print","export","speech");
     record Target(Rev rev, Integer conflictAfter, Integer reviewFrom) {}
     private record Binding(UUID conversation, Research.Result result, Integer conflictAfter, Integer reviewFrom, JsonNode plan) {}
-    private record Read(Binding binding, Page page, Page prior, Access grant, Purpose purpose) {}
+    private record Read(Binding binding, Page page, Page prior, Access grant, Purpose purpose,
+                        ResearchSharing.Disclosure disclosure) {}
 
     public String name() { return Research.Result.PROVIDER; }
 
@@ -57,38 +60,61 @@ record ResearchResults(ResearchArchive archive, ResearchMapper db, FinanceResult
     }
 
     private Optional<Read> read(ResultRef ref, ReaderContext reader) {
-        if (ref.privacyRef() != null || reader.destinationRef() != null) return Optional.empty();
+        boolean delivery = reader.purpose().equals("share");
+        boolean recipient = delivery || reader.purpose().equals("sharePreview");
+        if (ref.privacyRef() != null || recipient != (reader.destinationRef() != null)) return Optional.empty();
         var purpose = OUTPUT.contains(reader.purpose()) ? Purpose.EXPORT : Purpose.DISPLAY;
-        if (purpose == Purpose.DISPLAY && !Set.of("display","evidence","save","deleteResearch").contains(reader.purpose()))
+        if (!recipient && purpose == Purpose.DISPLAY && !Set.of("display","evidence","save","deleteResearch").contains(reader.purpose()))
             return Optional.empty();
         var data = stored.read(ref.owner(),ref.resultId(),ref.rev(),name()).filter(r -> VERSION.equals(r.calcVersion()));
         if (data.isEmpty()) return Optional.empty();
         var binding = json.readValue(data.get().payload(),Binding.class);
         if (!binding.conversation().equals(ref.conversationId())) return Optional.empty();
         var revision = binding.result().revision();
-        if (reader.write()) db.lockGrants(ref.owner(),revision);
+        if (recipient && (binding.conflictAfter()!=null || binding.reviewFrom()!=null)) return Optional.empty();
+        if (reader.write()) {
+            if (!TransactionSynchronizationManager.isActualTransactionActive()) return Optional.empty();
+            if (recipient && db.lockSaved(ref.owner(),revision).isEmpty()) return Optional.empty();
+            db.lockGrants(ref.owner(),revision);
+            if (recipient) db.lockDocuments(ref.owner(),revision);
+        }
         var prior = binding.reviewFrom() == null ? null : archive.page(ref.owner(),revision.researchId(),
                 binding.reviewFrom(),null,purpose).orElseThrow(ResearchResults::missing);
         if (prior != null && purpose == Purpose.EXPORT && !prior.checked().unavailable().isEmpty()) return Optional.empty();
         return archive.page(ref.owner(),revision.researchId(),revision.rev(),null,purpose)
                 .filter(p -> binding.result().claimIds().equals(p.claims().stream().map(Claim::id).toList()))
                 .filter(p -> p.head().conversation().equals(ref.conversationId()) || p.head().saved() && !p.visible().isEmpty())
-                .filter(p -> purpose != Purpose.EXPORT || p.checked().unavailable().isEmpty()).map(page -> {
+                .filter(p -> purpose != Purpose.EXPORT || p.checked().unavailable().isEmpty()).flatMap(page -> {
+                    ResearchSharing.Disclosure disclosure = null;
+                    var expires = data.get().expiresAt();
+                    if (recipient) {
+                        if (!page.head().conversation().equals(ref.conversationId())) return Optional.empty();
+                        disclosure = sharing.authorize(ref.owner(),reader.destinationRef(),page,delivery).orElse(null);
+                        if (disclosure==null) return Optional.empty();
+                        if (disclosure.expires().isBefore(expires.toInstant()))
+                            expires = disclosure.expires().atOffset(ZoneOffset.UTC);
+                    }
                     // Only first-party archive coordinates go into this generation, never source values or raw hashes.
                     var epoch = Sha256.hex(revision + "/" + page.head().headRev() + "/" + page.head().saved() + "/" + page.ids()
-                            + "/" + (prior == null ? "" : prior.ids()));
-                    var grant = new Access(ref.resultId(),"base",0,epoch,data.get().expiresAt(),false);
-                    return new Read(binding,page,prior,grant,purpose);
+                            + "/" + (prior == null ? "" : prior.ids())
+                            + "/" + (disclosure == null ? "" : disclosure.generation()));
+                    var grant = new Access(ref.resultId(),"base",0,epoch,expires,false);
+                    return Optional.of(new Read(binding,page,prior,grant,purpose,disclosure));
                 });
     }
 
     public Optional<Access> access(ResultRef ref, ReaderContext reader) {
-        return read(ref,reader).map(Read::grant);
+        return reader.purpose().equals("share") ? Optional.empty() : read(ref,reader).map(Read::grant);
+    }
+
+    public Optional<Access> deliveryAccess(ResultRef ref, ReaderContext reader) {
+        return reader.purpose().equals("share") ? read(ref,reader).map(Read::grant) : Optional.empty();
     }
 
     public Projection project(ResultRef ref, ReaderContext reader, ResultLink link) {
         var view = read(ref,reader).orElseThrow(ResearchResults::missing);
         var page = view.page();
+        if (view.disclosure()!=null) return view.disclosure().project(page,link);
         var conflict = view.binding().conflictAfter();
         Set<UUID> changed = conflict != null
                 ? Set.copyOf(db.differences(ref.owner(),page.head().id(),conflict))
@@ -99,6 +125,7 @@ record ResearchResults(ResearchArchive archive, ResearchMapper db, FinanceResult
     }
 
     public Optional<Projection.Detail> evidence(ResultRef ref, ReaderContext reader, String item) {
+        if (reader.destinationRef()!=null) return Optional.empty();
         return read(ref,reader).flatMap(r -> ResearchPresentation.detail(r.page(),item));
     }
 
