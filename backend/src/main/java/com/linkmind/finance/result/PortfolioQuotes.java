@@ -84,7 +84,7 @@ public record PortfolioQuotes(EvidenceStore evidence, Observations db) {
             if (old.isPresent()) {
                 var market=readMembers(owner,old.get(),Purpose.CALCULATE);
                 require(market.quotes().size()+market.fx().size()==expected);
-                scenario.refresh(portfolio,market,PortfolioScenario.Policy.end,true);
+                validateRefresh(scenario,market);
                 return Optional.of(new Refresh(old.get(),market));
             }
             var now=Instant.now().truncatedTo(ChronoUnit.MICROS);
@@ -93,7 +93,7 @@ public record PortfolioQuotes(EvidenceStore evidence, Observations db) {
             require(rows.size()==expected);
             var facts=rows.stream().map(row->evidence.json().readValue(row,Fact.class)).toList();
             var market=market(facts,now);
-            scenario.refresh(portfolio,market,PortfolioScenario.Policy.end,true);
+            validateRefresh(scenario,market);
             var snapshot=new Snapshot(id,null,now,SYSTEM,facts.stream().map(Fact::ref).toList(),
                     facts.stream().map(Fact::rightsRef).distinct().sorted().toList(),
                     facts.stream().map(Fact::expiresAt).min(Instant::compareTo).orElseThrow());
@@ -102,6 +102,12 @@ public record PortfolioQuotes(EvidenceStore evidence, Observations db) {
         } catch (IllegalArgumentException | DateTimeException denied) {
             return Optional.empty();
         }
+    }
+
+    /** Actions stay with their private input revision. Never copy them to the market-only snapshot. */
+    private static void validateRefresh(PortfolioScenario scenario,Market market) {
+        var checked=new Market(market.asOf(),market.quotes(),market.fx(),scenario.base().actions());
+        scenario.refresh(scenario.portfolio(),checked,PortfolioScenario.Policy.end,true);
     }
 
     /** Resolve exact members, not the current market. A later withdrawal or a changed reader can invalidate replay. */

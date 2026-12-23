@@ -152,6 +152,23 @@ final class PortfolioProjection {
                 projection.summaryMarkdown(),null,projection.datasets(),controls,evidence,plan(projection));
     }
 
+    /** An inspection does not replace the active base or apply its simulation to the new quotes. */
+    static Projection inspected(Projection head,PortfolioScenario baseline,Market latest) {
+        if (!head.asOf().toInstant().equals(baseline.base().asOf()))
+            throw new IllegalArgumentException("inspection_base_changed");
+        var next=baseline.end().refresh(baseline.portfolio(),latest,null,false).inspected();
+        var view=next.hidden(baseline.base());
+        var at=TIME.format(latest.asOf().atZone(zone(view)));
+        String impact=view.change()==null ? "净值非正，无法比较整体变动率" : "较原基准约 "+percent(view.change(),true);
+        String note="另看 "+at+" 的"+delay(view.freshness())+"，未套用模拟，"+impact+"。原基准"
+                +(baseline.shocks().isEmpty() ? "" : "与当前模拟")+"保持不变。";
+        var labels=new ArrayList<>(head.sourceLabels());
+        for (var label:sources(view)) labels.add("新行情对照 · "+label);
+        return new Projection(head.schemaVersion(),head.link(),head.baseRef(),head.asOf(),head.freshness(),
+                head.hidden(),List.copyOf(labels),head.summaryMarkdown()+"\n\n"+note,null,
+                head.datasets(),head.controls(),head.evidence(),head.plan());
+    }
+
     private static String label(String group) {
         return switch (group) {
             case "CASH" -> "现金";

@@ -184,6 +184,24 @@ class PortfolioQuotesDatabaseTest {
         assertTrue(quotes.replay(owner,frozen,Purpose.DISPLAY).isEmpty());
     }
 
+    @Test void privateActionHistoryIsRequiredForValidationButNeverCopiedIntoSharedFacts() {
+        var before=start.minusSeconds(120);
+        var lot=new Position(UUID.randomUUID(),Kind.security,cn,"XSHG",TEN,null,"CNY",before,null);
+        var p=new Portfolio(UUID.randomUUID(),before,"CNY",List.of(lot));
+        var tick=new Tick("private",start,start,"UTC","regular",Delay.snapshot);
+        var action=new Action(cn,start,TWO,ONE,"CNY",tick);
+        var base=new Market(start,List.of(new Quote(cn,"CNY",valueOf(50),ONE,start,tick)),List.of(),List.of(action));
+        var adjusted=new PortfolioScenario(p,base,List.of());
+        observe(cn,"51",30,"realtime",0);
+        var result=quotes.refresh(owner,UUID.randomUUID(),adjusted).orElseThrow();
+        assertTrue(result.market().actions().isEmpty());
+        assertEquals(1,result.snapshot().members().size());
+        var replay=quotes.replay(owner,result.snapshot(),Purpose.DISPLAY).orElseThrow();
+        assertTrue(replay.actions().isEmpty());
+        var joined=new Market(replay.asOf(),replay.quotes(),replay.fx(),base.actions());
+        assertEquals(0,valueOf(1030).compareTo(new PortfolioScenario(p,joined,List.of()).value().net()));
+    }
+
     @Test void unchangedObservationTimesCannotBeRelabeledByTheCurrentCheck() {
         observe(cn,"100",0,"realtime",0);
         observe(hk,"100",0,"realtime",0);
