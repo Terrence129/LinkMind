@@ -4,6 +4,10 @@ import com.linkmind.Sha256;
 import com.linkmind.agent.ExecutionBudget;
 import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.channel.ChannelMapper;
+import com.linkmind.channel.ChannelTools;
+import com.linkmind.channel.ChannelText;
+import com.linkmind.conversation.notice.NoticeTools;
+import com.linkmind.conversation.tool.LocalTool;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.context.ConversationContext;
 import com.linkmind.conversation.context.InputGuard;
@@ -43,6 +47,9 @@ import static org.junit.jupiter.api.Assertions.*;
 class PortfolioResultsDatabaseTest extends PrivateInputFixture {
     @Profile("private-input-fixture")
     static class Journal {
+        @Bean ChannelTools channelTools(ObjectMapper json) {
+            return new ChannelTools(json,List.of(new ChannelTools.Features("synthetic",Set.of("TEXT"),Set.of(),ChannelText.MARKDOWN)));
+        }
         @Bean TurnJournal journal(ConversationMapper db,ObjectMapper json,ChannelMapper channel,
                                   List<TurnJournal.ProtectedTool> tools) {
             return new TurnJournal(db,json,channel,null,60,tools);
@@ -52,6 +59,7 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
     @Override protected void configure(AnnotationConfigWebApplicationContext web) throws Exception {
         web.register(Journal.class,InputGuard.class,ToolExecution.class,PortfolioTool.class,PortfolioResults.class,
                 ResultBindings.class,CalculationResults.class,CalculationSharing.class,PortfolioQuotes.class,
+                NoticeTools.class,Class.forName("com.linkmind.conversation.notice.NoticeAuthority"),
                 Class.forName("com.linkmind.conversation.result.ResultSharing"),
                 Class.forName("com.linkmind.finance.FinancialAnalysis"),Class.forName("com.linkmind.conversation.result.ResultController"));
     }
@@ -232,7 +240,7 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
                 INSERT INTO channel_connection(id,owner_id,account_id,own_username,enabled,version,cursor,
                     provider,model,application,label,selected,can_initiate)
                 VALUES(?,?,?,'local',true,1,0,'fixture','test',?,?,true,true)
-                """,route,owner,route.toString(),route.toString(),route.toString());
+                """,route,owner,route.toString(),"direct".equals(kind) ? "synthetic" : route.toString(),route.toString());
         sql.update("INSERT INTO conversation(id,owner_id,entry,title,fixture_tools_allowed) VALUES(?,?,'EXTERNAL','test',false)",
                 target,owner);
         sql.update("""
@@ -300,8 +308,24 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
             context.getBean(ResultBindings.class).select(owner,conversation,message.id(),new ResultLink.Selection(link.resultId(),1,null));
             assertFalse(sharing.permits(owner,turn,op,user.id(),"EXACT",text+"!",options));
             assertFalse(sharing.permits(owner,turn,op,team.id(),"EXACT",text,options));
-            assertTrue(sharing.permits(owner,turn,op,user.id(),"EXACT",text,options));
-            assertEquals(1,notices.propose(op,owner,conversation,turn,message.id(),null,null,user.id(),"EXACT",text,options,false));
+            var tool=context.getBean("noticeProposal",LocalTool.class);
+            var work=new Turn(turn,conversation,owner,null,null,null);
+            var scope=new AgentTool.Scope(work,"CHAT",1,false,true,false);
+            assertTrue(tool.available(scope));
+            assertTrue(NoticeTools.reviewOnly(tool.definition(scope)));
+            var directory=context.getBean(NoticeTools.class);
+            var matches=directory.read(scope,json.createObjectNode().put("query","test").put("offset",0)).orElseThrow();
+            assertEquals(1,matches.path("conversations").size(),matches.toString());
+            assertEquals(user.id().toString(),matches.at("/conversations/0/target").asString());
+            assertFalse(matches.has("notices") || matches.at("/conversations/0").has("threadId"));
+            var args=json.createObjectNode().put("target",user.id().toString());
+            assertEquals("SKIPPED",tool.execute(scope,work,1,op,args.deepCopy().put("material",text)).state());
+            assertFalse(sharing.permits(owner,turn,op,user.id(),"EXACT",text,options));
+            var proposal=tool.execute(scope,work,1,op,args);
+            assertEquals("SUCCEEDED",proposal.state(),proposal.reason());
+            assertTrue(proposal.receipt().path("requiresApproval").asBoolean());
+            assertFalse(proposal.receipt().toString().contains("40000"));
+            assertEquals(text,notices.find(owner,op).orElseThrow().material());
             mapper.settleTool(op,"SUCCEEDED",null,null).orElseThrow();
         });
         assertEquals("REVIEW",notices.find(owner,op).orElseThrow().state());

@@ -8,6 +8,7 @@ import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.memory.MemoryService;
 import com.linkmind.memory.PersonalContext;
+import com.linkmind.model.ModelClient.Definition;
 import com.linkmind.model.ModelClient.Input;
 import com.linkmind.model.ModelDisclosure;
 import com.linkmind.conversation.session.Session.Message;
@@ -34,6 +35,7 @@ public record ConversationContext(List<Source> sources, MemoryService memory, Me
     public interface Protection extends Source {
         boolean guards(AgentTool.Scope scope);
         boolean available(AgentTool.Scope scope, String tool);
+        default boolean available(AgentTool.Scope scope, Definition tool) { return available(scope,tool.name()); }
         boolean current(AgentTool.Scope scope, Turn.ToolProgress projection);
         boolean protects(String tool, int version);
         Turn.ToolProgress project(Step step, Turn.ToolProgress progress);
@@ -62,7 +64,7 @@ public record ConversationContext(List<Source> sources, MemoryService memory, Me
         var protection = protections().stream().filter(p -> p.guards(scope)).findFirst().orElse(null);
         if (protection != null) {
             var local = new java.util.LinkedHashMap<>(tools.tools());
-            local.keySet().removeIf(name -> !protection.available(scope,name));
+            local.values().removeIf(tool -> !protection.available(scope,tool.definition()));
             tools = new ToolRegistry.Snapshot(java.util.Collections.unmodifiableMap(local));
         }
         var background = protection == null && scope.personal() && worker.isEmpty()

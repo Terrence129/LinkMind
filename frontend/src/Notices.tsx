@@ -27,6 +27,8 @@ type Notice = {
 
 function noticeSummary(item: Notice) {
     const details: Composition = JSON.parse(item.composition);
+    if (details.withheld && item.state === 'REVIEW') return '无法批准分享 · 可撤回';
+    if (details.withheld && item.state === 'QUESTION') return '无法答复 · 可撤回';
     if (item.state === 'UNKNOWN' && details.evidence?.matchingOutgoing) return '已查到同文发出记录，原回执未关联';
     if (item.state === 'FAILED') return item.failureReason || details.evidence?.detail || status.FAILED;
     if (item.state === 'REVIEW' && details.auto) return '等待直接执行';
@@ -44,11 +46,11 @@ function NoticeCard({item, refresh, pending}: {item: Notice; pending?: boolean; 
     const operation = details.kind && operations[details.kind];
     const automatic = item.state === 'REVIEW' && details.auto;
     const review = item.state === 'REVIEW' && !automatic && !details.withheld;
-    const question = item.state === 'QUESTION';
+    const question = item.state === 'QUESTION' && !details.withheld;
     const canSend = item.mode === 'SEND' || item.mode === 'EXACT';
     const body = canSend && !question && !operation ? item.output ?? item.material : item.material;
     async function act(action: 'APPROVE' | 'CANCEL' | 'ANSWER' | 'ACKNOWLEDGE') {
-        if (saving || (stopped && (action === 'APPROVE' || action === 'ANSWER'))) return;
+        if (saving || ((stopped || details.withheld) && (action === 'APPROVE' || action === 'ANSWER'))) return;
         setSaving(true);
         setError('');
         try {
@@ -68,7 +70,7 @@ function NoticeCard({item, refresh, pending}: {item: Notice; pending?: boolean; 
             {details.sourceThread} · {source.author} · {source.id}{'\n'}{source.preview}</div>)}
         {operation ? <div className="message-text">{details.title || details.fileName} {details.value}</div>
             : <div className="message-text">{details.withheld ? '分享内容当前不可查看' : body}</div>}
-        {body !== item.material && <details><summary>查看原始委托</summary>
+        {!details.withheld && body !== item.material && <details><summary>查看原始委托</summary>
             <div className="message-text">{item.material}</div></details>}
         {details.generated && details.kind==='IMAGE' && <PreviewImage className="channel-thumbnail"
             src={'/api/conversations/'+item.mainId+'/media/'+details.value+'?preview=true'}
@@ -76,7 +78,7 @@ function NoticeCard({item, refresh, pending}: {item: Notice; pending?: boolean; 
         {details.generated && <a href={'/api/conversations/'+item.mainId+'/media/'+details.value} download={details.fileName}>下载核对后再发送</a>}
         {details.sha256 && <details><summary>附件 · {details.byteLength} 字节</summary>
             <div className="message-text">SHA-256 {details.sha256}</div></details>}
-        {item.output && item.output !== body && !operation && <div className="work-delivery"><div className="message-text">{item.output}</div></div>}
+        {!details.withheld && item.output && item.output !== body && !operation && <div className="work-delivery"><div className="message-text">{item.output}</div></div>}
         {(review || question) && <p className="muted">只提供允许目标会话使用的信息。{operation ? '确认后将执行上述操作。' : canSend
             ? '确认后，助手可按上述要求向此会话发送一次。' : '结果仅你可见。'}</p>}
         {(review || question) && stopped && <p role="status">助手当前不可用，不能继续派发。</p>}
@@ -102,7 +104,7 @@ function NoticeCard({item, refresh, pending}: {item: Notice; pending?: boolean; 
         </details>}
         {pending && (item.state === 'FAILED' || item.state === 'UNKNOWN') &&
             <button disabled={saving} onClick={() => act('ACKNOWLEDGE')}>已知晓</button>}
-        {(item.state === 'REVIEW' || question || item.state === 'READY' || item.state === 'RUNNING') && <div className="work-actions">
+        {(item.state === 'REVIEW' || item.state === 'QUESTION' || item.state === 'READY' || item.state === 'RUNNING') && <div className="work-actions">
             {(review || question) && <button disabled={stopped || saving || (question && !answer.trim())}
                 onClick={() => act(question ? 'ANSWER' : 'APPROVE')}>{operation ? '确认本次操作' : canSend ? '授权本次发送' : '交给目标会话处理'}</button>}
             <button disabled={saving} onClick={() => act('CANCEL')}>撤回指令</button>

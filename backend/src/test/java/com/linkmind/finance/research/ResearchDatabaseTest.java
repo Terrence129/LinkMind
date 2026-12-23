@@ -451,7 +451,7 @@ class ResearchDatabaseTest {
             assertFalse(sharing.permits(owner,work,op,target,"SEND",text,options));
             assertFalse(sharing.permits(owner,work,op,target,"EXACT",text,options.replace("false","true")));
             assertFalse(sharing.permits(owner,work,op,UUID.randomUUID(),"EXACT",text,options));
-            assertTrue(sharing.permits(owner,work,op,target,"EXACT",text,options));
+            assertEquals(text,sharing.prepare(owner,work,op,target,options).orElseThrow());
             assertEquals(1,notices.propose(op,owner,conversation,work,user.id(),null,null,target,"EXACT",text,options,false));
             mapper.settleTool(op,"SUCCEEDED",null,null).orElseThrow();
             complete("STOP");

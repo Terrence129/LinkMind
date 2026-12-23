@@ -2,6 +2,8 @@ package com.linkmind.finance.research;
 
 import com.linkmind.agent.tool.AgentTool.Scope;
 import com.linkmind.conversation.context.ConversationContext;
+import com.linkmind.conversation.notice.NoticeTools;
+import com.linkmind.model.ModelClient.Definition;
 import com.linkmind.conversation.session.Session.Message;
 import com.linkmind.conversation.turn.Turn.Step;
 import com.linkmind.conversation.turn.Turn.ToolProgress;
@@ -43,6 +45,13 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json, Researc
 
     public boolean guards(Scope scope) {
         return scope.webOwner() && ledger.guarded(scope.turn().turnId());
+    }
+
+    @Override public boolean available(Scope scope, Definition tool) {
+        // A name alone cannot distinguish the ordinary send schema from target-only review.
+        if (("find_conversations".equals(tool.name()) || "propose_message".equals(tool.name()))
+                && !NoticeTools.reviewOnly(tool)) return false;
+        return available(scope,tool.name());
     }
 
     public boolean available(Scope scope, String tool) {
@@ -197,7 +206,10 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json, Researc
                     JOIN conversation_result r ON r.owner_id=s.owner_id AND r.result_id=s.result_id
                     WHERE s.owner_id=#{owner} AND m.turn_id=#{turn} AND m.conversation_id=#{conversation}
                       AND m.role='user' AND s.dataset IS NULL AND r.conversation_id=m.conversation_id
-                      AND r.privacy_ref IS NULL AND s.rev=r.head_rev
+                      AND r.provider IN ('research','calculation') AND r.privacy_ref IS NULL AND s.rev=r.head_rev
+                      AND w.revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')
+                      AND NOT EXISTS(SELECT FROM conversation_message later WHERE later.turn_id=m.turn_id
+                          AND later.role='user' AND later.sequence>m.sequence)
                       AND r.expires_at>statement_timestamp()
                       AND NOT EXISTS(SELECT FROM finance_private_binding b JOIN conversation_message x ON x.id=b.message_id
                           WHERE x.turn_id=m.turn_id))

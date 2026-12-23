@@ -491,7 +491,9 @@ class NoticeAuthorizationDatabaseTest {
         });
     }
 
-    @Test void exactResultPreviewNeedsSeparateDeliveryPermissionUntilTransportSubmission() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"APPROVE","CANCEL"})
+    void exactResultPreviewNeedsSeparateDeliveryPermissionUntilTransportSubmission(String decision) {
         within(inbox -> {
             db.execute("""
                     CREATE TEMP TABLE notice_fixture_grant(owner_id text, result_id uuid, target uuid,
@@ -523,19 +525,42 @@ class NoticeAuthorizationDatabaseTest {
             var source=request.scope().turn();
             assertTrue(notices.usesResult(OWNER,source.turnId(),request.operation()));
             String text="指定受众摘要\n2026-06-10T00:00Z · 合成资料";
-            var args=JSON.createObjectNode().put("target",target.toString()).put("mode","EXACT")
-                    .put("material",text).put("review",true);
+            var args=JSON.createObjectNode().put("target",target.toString());
+            var directory=context.getBean(NoticeTools.class);
+            assertTrue(NoticeTools.reviewOnly(directory.definition(request.scope())));
+            assertTrue(NoticeTools.reviewOnly(proposal.definition(request.scope())));
+            assertEquals(Set.of("target"),proposal.definition(request.scope()).parameters().path("properties").propertyNames());
+            var query=JSON.createObjectNode().put("query","recipient").put("offset",0);
+            assertEquals("SHARE_NOT_AUTHORIZED",directory.execute(request.scope(),source,1,UUID.randomUUID(),query).reason());
             proposal.lockResource(OWNER);
             assertEquals("SHARE_NOT_AUTHORIZED",proposal.execute(request.scope(),source,1,request.operation(),args).reason());
             assertTrue(notices.list(OWNER,chat.id()).isEmpty());
             db.update("UPDATE notice_fixture_grant SET can_deliver=true");
+            var matches=directory.read(request.scope(),query).orElseThrow();
+            assertEquals(target.toString(),matches.at("/conversations/0/target").asString());
+            assertFalse(matches.has("notices"));
+            var supplied=args.deepCopy().put("mode","EXACT").put("material",text).put("review",true);
+            assertEquals("SKIPPED",proposal.execute(request.scope(),source,1,request.operation(),supplied).state());
+            assertTrue(notices.list(OWNER,chat.id()).isEmpty());
             var outcome=proposal.execute(request.scope(),source,1,request.operation(),args);
             assertEquals("SUCCEEDED",outcome.state(),outcome.reason());
+            assertTrue(outcome.receipt().path("requiresApproval").asBoolean());
+            assertEquals("REVIEW",outcome.receipt().path("state").asString());
+            assertFalse(outcome.receipt().toString().contains("指定受众摘要"));
             conversations.settleTool(request.operation(),outcome.state(),null,outcome.receipt().toString()).orElseThrow();
             db.update("UPDATE conversation_turn SET state='COMPLETED' WHERE id=?",source.turnId());
             var review=notices.find(OWNER,request.operation()).orElseThrow();
             assertEquals(text,service.find(OWNER,review.id()).orElseThrow().material());
-            assertEquals("READY",service.review(OWNER,review.id(),new NoticeService.Action(1,"APPROVE",null)).state());
+            service.activate(OWNER,review);
+            assertEquals("REVIEW",service.find(OWNER,review.id()).orElseThrow().state());
+            assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
+            var reviewed=service.review(OWNER,review.id(),new NoticeService.Action(1,decision,null));
+            if ("CANCEL".equals(decision)) {
+                assertEquals("CANCELLED",reviewed.state());
+                assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
+                return;
+            }
+            assertEquals("READY",reviewed.state());
             var ready=notices.find(OWNER,review.id()).orElseThrow();
             assertTrue(service.claim(connection,ready,JSON.writeValueAsString(Map.of("text",text))));
             assertTrue(service.currentDispatch(connection,ready));
