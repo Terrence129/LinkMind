@@ -1,5 +1,5 @@
 import {useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode} from 'react';
-import {resultApi, type Projection, type ResultRow, type ResultSelection} from '../api';
+import {resultApi, type Projection, type ResultDetail, type ResultRow, type ResultSelection} from '../api';
 import {Icon} from '../WorkspaceControls';
 import {denied, resultProblem} from './session';
 import {columnLabel, formatCell} from './values';
@@ -98,10 +98,24 @@ export function ResultDialog({title, close, children}: {title: string; close: ()
     </dialog>;
 }
 
+function validDetail(detail: ResultDetail, id: string) {
+    if (!detail || detail.id !== id || typeof detail.text !== 'string' || !detail.text.trim() || detail.text.length > 16384) return false;
+    if (!detail.breakdown) return true;
+    const {title, rows} = detail.breakdown;
+    const field = (s: string) => typeof s === 'string' && s.length <= 512 && !!s.trim();
+    if (!field(title) || !Array.isArray(rows) || !rows.length || rows.length > 32) return false;
+    let length = detail.text.length + title.length;
+    for (const row of rows) {
+        if (!row || !field(row.label) || !field(row.text)) return false;
+        length += row.label.length + row.text.length;
+    }
+    return length <= 16384;
+}
+
 export function Evidence({loaded, canSelect, onSelect, target, close}: Pick<ViewProps, 'loaded' | 'canSelect' | 'onSelect'> &
     {target: Cell | string; close: () => void}) {
     const {projection: p, signal, current, stop} = loaded;
-    const [body, setBody] = useState('');
+    const [body, setBody] = useState<ResultDetail>();
     const [failure, setFailure] = useState('');
     const [retry, increment] = useState(0);
     const cell = typeof target === 'string' ? undefined : target;
@@ -110,16 +124,18 @@ export function Evidence({loaded, canSelect, onSelect, target, close}: Pick<View
     const column = cell && data?.columns.find(c => c.id === cell.column);
     const id = typeof target === 'string' ? target : row?.evidence?.[target.column];
     const evidence = p.evidence.find(e => e.id === id);
+    const detail = body?.id === id ? body : undefined;
+    const breakdown = !p.hidden && detail?.breakdown;
     useEffect(() => {
         if (!id || !evidence || !current()) return;
         const local = new AbortController();
         const input = AbortSignal.any([signal, local.signal]);
+        setBody(undefined);
         setFailure('');
         void resultApi.evidence(p.link, id, input).then(detail => {
             if (input.aborted || !current()) return;
-            if (detail.id !== id || typeof detail.text !== 'string' || !detail.text || detail.text.length > 65536) {
-                setFailure('此处没有可核对的原文。');
-            } else setBody(detail.text);
+            if (validDetail(detail, id)) setBody(detail);
+            else setFailure('此处没有可核对的原文。');
         }).catch(error => {
             if (input.aborted) return;
             if (denied(error)) stop(resultProblem(error));
@@ -133,7 +149,15 @@ export function Evidence({loaded, canSelect, onSelect, target, close}: Pick<View
             <p className="result-meta">原值 {row.cells[column.id]}</p>}
         {column && evidence && <strong>{evidence.label}</strong>}
         {evidence && (failure ? <p role="status">{failure} <button type="button" onClick={() => increment(n => n + 1)}>重试</button></p>
-            : <p className="result-detail">{body || '正在核对依据…'}</p>)}
+            : <p className="result-detail">{detail?.text || '正在核对依据…'}</p>)}
+        {evidence && !failure && breakdown && <details className="result-breakdown" key={id}>
+            <summary>{breakdown.title}</summary>
+            <dl className="result-list">
+                {breakdown.rows.map((entry, i) => <div key={i}>
+                    <dt>{entry.label}</dt><dd>{entry.text}</dd>
+                </div>)}
+            </dl>
+        </details>}
         {cell && canSelect && row?.cells[cell.column] != null && <button type="button" className="result-primary" onClick={() => {
             if (!current()) return;
             close();

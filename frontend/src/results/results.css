@@ -196,6 +196,8 @@
 .result-dialog details p { margin-block: 6px; }
 .result-value { font-size: 1.5em; font-weight: 550; }
 .result-detail { max-height: 44dvh; overflow-y: auto; }
+.result-breakdown summary { color: var(--result-accent); font-size: 1em; font-weight: 550; }
+.result-breakdown dd { display: block; color: var(--ink); white-space: pre-wrap; line-height: 1.6; }
 @container (max-width: 480px) {
     .result-table :is(th, td) { padding-inline: 4px; min-width: 5.5em; }
     .result-bar { display: none; }
