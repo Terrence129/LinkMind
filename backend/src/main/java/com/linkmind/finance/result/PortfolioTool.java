@@ -112,12 +112,12 @@ record PortfolioTool(ToolExecution tools,PrivateInputs inputs,PortfolioResults p
         } else if (args.size()!=1) throw new IllegalArgumentException();
         var command=new Command(operation,ref.rev(),access.baseRef(),access.privacyEpoch(),kind,values);
         if (kind.equals("refresh")) {
-            if (!materials.isEmpty()) portfolio.imported(ref,command,materials);
-            else {
-                try { portfolio.refresh(ref,command,reader); }
-                catch (ResponseStatusException unavailable) {
-                    throw new IllegalArgumentException("PORTFOLIO_REFRESH_UNAVAILABLE");
-                }
+            try {
+                if (!materials.isEmpty()) portfolio.imported(ref,command,materials);
+                else portfolio.refresh(ref,command,reader);
+            } catch (ResponseStatusException unavailable) {
+                throw new IllegalArgumentException("PORTFOLIO_VERSION_CHANGED".equals(unavailable.getReason())
+                        ?"PORTFOLIO_VERSION_CHANGED":"PORTFOLIO_REFRESH_UNAVAILABLE");
             }
         }
         bindings.stage(owner,conversation,turn.turnId(),operation,portfolio.name(),ref.resultId(),ref.privacyRef(),command);
