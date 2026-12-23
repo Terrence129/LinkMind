@@ -105,9 +105,10 @@ class FinancialAnalysisDatabaseTest {
                 assertEquals(55,tool.read(scope,args).orElseThrow()
                         .at("/statements/2025-12-31/inputs/operatingCash/value").asInt());
                 assertTrue(tool.read(scope,json.readTree(args.toString().replace("/0/x","/0/restricted"))).isEmpty());
+                jdbc.execute("SAVEPOINT revoke_source");
                 jdbc.update("UPDATE finance_rights SET revoked_at=now() WHERE id=?",grant);
                 assertTrue(tool.read(scope,args).isEmpty());
-                jdbc.update("UPDATE finance_rights SET revoked_at=NULL WHERE id=?",grant);
+                jdbc.execute("ROLLBACK TO SAVEPOINT revoke_source");
                 data.put("code",4001);
                 jdbc.update("UPDATE connector_operation SET result=? WHERE id=?",data.toString(),request);
                 jdbc.update("UPDATE conversation_tool_call SET receipt=?::jsonb WHERE operation_id=?",receipt.toString(),request);
@@ -117,9 +118,10 @@ class FinancialAnalysisDatabaseTest {
                 jdbc.update("UPDATE conversation_tool_call SET receipt=?::jsonb WHERE operation_id=?",receipt.toString(),request);
                 assertTrue(db.evidence(owner,id,request).isPresent());
                 assertTrue(tool.read(new Scope(turn,"CHAT",1,true,true,false),args).isEmpty());
+                jdbc.execute("SAVEPOINT version_change");
                 jdbc.update("UPDATE app_connection SET version=2 WHERE id=?",connection);
                 assertTrue(db.evidence(owner,id,request).isEmpty());
-                jdbc.update("UPDATE app_connection SET version=1 WHERE id=?",connection);
+                jdbc.execute("ROLLBACK TO SAVEPOINT version_change");
                 jdbc.update("UPDATE connector_operation SET created_at=now()-interval '1 day' WHERE id=?",request);
                 assertTrue(tool.read(scope,args).isEmpty());
                 jdbc.update("UPDATE connector_operation SET created_at=now() WHERE id=?",request);
