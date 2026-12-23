@@ -24,6 +24,13 @@ public interface NoticeMapper {
         }
     }
 
+    // An immutable proposal pin survives a revoked selection. Never copy its payload into
+    // external model history or subsequent prompts.
+    String PINNED = """
+            EXISTS (SELECT FROM conversation_result_command pin
+                    WHERE pin.owner_id=n.owner_id AND pin.command_id=n.id AND pin.turn_id=n.source_turn)
+            """;
+
     String ROW = """
             SELECT n.id,n.main_id,n.source_turn,n.work_id,n.target,n.title,h.thread_id,
                    n.mode,n.material,n.state,n.version,n.target_turn,
@@ -75,6 +82,25 @@ public interface NoticeMapper {
             """)
     boolean currentSpeech(String owner, UUID event);
 
+    // Restrict the tool schema before the model call. ResultSharing rechecks the exact origin,
+    // revision, directory and provider permission inside the proposal transaction.
+    @Select("""
+            SELECT m.id FROM conversation_message m
+                JOIN channel_active_turn live ON live.id=m.turn_id AND live.owner_id=#{owner}
+                JOIN conversation_web_input w ON w.message_id=m.id AND w.conversation_id=m.conversation_id
+                    AND w.assistant_generation=live.assistant_generation
+                JOIN conversation_result_selection s ON s.message_id=m.id AND s.owner_id=w.owner_id
+                JOIN conversation_result r ON r.owner_id=s.owner_id AND r.result_id=s.result_id
+                    AND r.conversation_id=w.conversation_id AND r.head_rev=s.rev
+                WHERE w.owner_id=#{owner} AND m.turn_id=#{turn} AND m.role='user' AND s.dataset IS NULL
+                  AND w.revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')
+                  AND NOT EXISTS(SELECT FROM conversation_message later WHERE later.turn_id=m.turn_id
+                      AND later.role='user' AND later.sequence>m.sequence)
+                  AND NOT EXISTS(SELECT FROM conversation_message input
+                    JOIN finance_private_binding p ON p.message_id=input.id WHERE input.turn_id=m.turn_id)
+            """)
+    Optional<UUID> wholeResult(String owner, UUID turn);
+
     // A correction or a fork earns no new audience. Keep following the recorded sources
     // even when the old body is no longer readable. UNION visits each message only once.
     String USES_RESULT = """
@@ -118,8 +144,8 @@ public interface NoticeMapper {
                         WHERE op.operation_id=m.required_tool_result
                 ) src WHERE src.id IS NOT NULL
             )
-            SELECT EXISTS(SELECT FROM conversation_result_command cmd
-                    WHERE cmd.owner_id=n.owner_id AND cmd.command_id=n.id AND cmd.turn_id=n.source_turn)
+            SELECT
+            """ + PINNED + """
                 OR EXISTS(SELECT FROM sources s JOIN finance_private_binding p ON p.message_id=s.id WHERE p.owner_id=n.owner_id)
                 OR EXISTS(SELECT FROM sources s JOIN conversation_result_selection r ON r.message_id=s.id WHERE r.owner_id=n.owner_id)
                 OR EXISTS(SELECT FROM sources s JOIN conversation_result_binding b ON b.message_id=s.id WHERE b.owner_id=n.owner_id)
@@ -481,7 +507,7 @@ public interface NoticeMapper {
             """)
     int receipt(UUID id, DeliveryReceipt result);
 
-    // An accepted send is a public assistant message with no user input or model call.
+    // Result shares leave only a status in model history. The named recipient has a separate grant.
     // The receipt transition and history append share a transaction, including late confirmations.
     @Update("""
             WITH position AS (
@@ -497,7 +523,9 @@ public interface NoticeMapper {
                 FROM position RETURNING id,conversation_id,first_sequence
             ), speech AS (
                 INSERT INTO conversation_message(id,conversation_id,turn_id,sequence,role,text)
-                SELECT gen_random_uuid(),d.conversation_id,d.id,d.first_sequence,'assistant',n.dispatch_payload->>'text'
+                SELECT gen_random_uuid(),d.conversation_id,d.id,d.first_sequence,'assistant',
+                    CASE WHEN (""" + PINNED + """
+                         ) THEN '已发送经本人审核的结果。' ELSE n.dispatch_payload->>'text' END
                 FROM delivered d JOIN conversation_notice n ON n.id=#{id}
                 RETURNING id,turn_id
             )

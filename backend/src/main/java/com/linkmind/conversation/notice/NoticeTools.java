@@ -1,5 +1,6 @@
 package com.linkmind.conversation.notice;
 
+import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.agent.tool.AgentTool.Outcome;
 import com.linkmind.agent.tool.AgentTool.Scope;
 import com.linkmind.channel.ChannelMapper;
@@ -15,6 +16,7 @@ import com.linkmind.model.ModelClient.Definition;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.JsonNodeFactory;
 
 import java.util.*;
 
@@ -30,6 +32,21 @@ public final class NoticeTools implements LocalReadTool {
     private final NoticeAuthority authority;
     private final ObjectMapper json;
     private static final int DIRECTORY_PAGE = 12;
+    private static final Definition RECIPIENTS = new Definition("find_conversations",
+            "Find eligible recipients by a nonempty name supplied by the owner. Start at offset 0 and follow nextOffset. No history or notice bodies.",
+            LocalReadTool.search("find_conversations","",true).parameters(),2);
+    private static final Definition REVIEW = new Definition(PROPOSE,
+            "Only on an explicit request, propose the selected result for owner review at the named find_conversations target. The server prepares the permitted text. Nothing is sent.",
+            AgentTool.define(PROPOSE,"",key -> JsonNodeFactory.instance.objectNode().put("type","string"),"target").parameters(),4);
+
+    public static boolean reviewOnly(Definition definition) {
+        return REVIEW.equals(definition) || RECIPIENTS.equals(definition);
+    }
+
+    private Optional<UUID> selection(Scope scope) {
+        return scope.webOwner() && scope.allowed() ? notices.wholeResult(scope.owner(),scope.turn().turnId()) : Optional.empty();
+    }
+
     private final Definition directory;
     public static final String ACTION = "propose_channel_action";
     private final Definition action;
@@ -89,6 +106,7 @@ public final class NoticeTools implements LocalReadTool {
     }
 
     public Definition definition() { return directory; }
+    public Definition definition(Scope scope) { return selection(scope).isPresent() ? RECIPIENTS : directory; }
 
     @org.springframework.context.annotation.Bean
     LocalTool noticeProposal() { return proposal(false); }
@@ -118,6 +136,7 @@ public final class NoticeTools implements LocalReadTool {
     private LocalTool proposal(boolean operation) {
         return new LocalTool() {
             public Definition definition() { return operation ? action : propose; }
+            public Definition definition(Scope scope) { return !operation && selection(scope).isPresent() ? REVIEW : definition(); }
             public boolean available(Scope scope) {
                 return authorized(scope,true,operation);
             }
@@ -143,12 +162,45 @@ public final class NoticeTools implements LocalReadTool {
         return channel.watch(target,item.id()).filter(s -> item.id().equals(s.workId()) && s.replyScope() != null);
     }
 
+    // A selected result has a separate directory. No contact history, standing grants or
+    // previous notices enter this exchange. Bound provider checks even for a large roster.
+    private JsonNode recipients(Scope scope, UUID message, String query, int offset) {
+        var result=json.createObjectNode().put("requiresApproval",true);
+        var targets=result.putArray("conversations");
+        int skipped=0, checked=0;
+        for (var c:channel.connections(scope.owner())) {
+            if (!c.enabled() || !capabilities.supports(c.application(),"TEXT")
+                    || capabilities.sendBlock(c.application())!=null) continue;
+            for (var h:channel.threads(scope.owner(),c.id())) {
+                if (!h.available() || !h.title().toLowerCase(Locale.ROOT).contains(query)) continue;
+                if (skipped++<offset) continue;
+                if (checked++==DIRECTORY_PAGE) return result.put("nextOffset",(long)offset+DIRECTORY_PAGE);
+                if (authority.sharing().filter(s -> s.recipient(scope.owner(),scope.conversationId(),
+                        message,h.conversationId())).isEmpty()) continue;
+                targets.addObject().put("target",h.conversationId().toString()).put("title",h.title())
+                        .put("kind",h.kind()).put("application",c.label());
+            }
+        }
+        return result;
+    }
+
+    @Override public Outcome execute(Scope scope, Turn work, int step, UUID id, JsonNode args) {
+        var outcome=LocalReadTool.super.execute(scope,work,step,id,args);
+        var page=outcome.receipt();
+        if (page!=null && page.path("requiresApproval").asBoolean(false)
+                && page.path("conversations").isEmpty() && !page.has("nextOffset")) return denied();
+        return outcome;
+    }
+
     public Optional<JsonNode> read(Scope scope, JsonNode args) {
         var offset = args.path("offset");
         if (!LocalReadTool.validSearch(args)) return Optional.empty();
         var worker = worker(scope);
         if (!scope.personal() && worker.isEmpty()) return Optional.empty();
         var query = args.path("query").asString().toLowerCase(Locale.ROOT);
+        var selected=selection(scope);
+        if (selected.isPresent()) return query.isBlank() ? Optional.empty()
+                : Optional.of(recipients(scope,selected.get(),query,offset.asInt()));
         var result = json.createObjectNode();
         var targets = result.putArray("conversations");
         var routes=channel.connections(scope.owner()).stream().filter(ChannelMapper.Connection::enabled).toList();
@@ -235,25 +287,34 @@ public final class NoticeTools implements LocalReadTool {
         var origin=scope.webOwner()
                 ? origins.web(work.owner(),work.conversationId(),work.turnId(),id).map(Origin::messageId)
                 : works.origin(work.turnId(),step);
+        var selected=operation ? Optional.<UUID>empty() : selection(scope);
+        boolean review=selected.isPresent();
+        if (review && (!selected.equals(origin) || destination.isEmpty())) return denied();
         if (origin.isEmpty() || destination.isEmpty() || !args.isObject()) return invalid();
         if (scope.personal() && !notices.directTextInput(work.turnId(),origin.get())) return invalid();
-        String mode=operation ? "EXACT" : args.path("mode").asString("");
+        if (review && (!args.propertyNames().equals(Set.of("target"))
+                || !target.toString().equals(args.path("target").asString(null)))) return invalid();
+        String mode=operation || review ? "EXACT" : args.path("mode").asString("");
         String material=operation ? args.path("kind").asString("") : args.path("material").asString(null);
-        if (!Session.validText(material,2000) || !Set.of("SEND","EXACT","DRAFT","ASSESS").contains(mode)) return invalid();
+        if (!review && (!Session.validText(material,2000) || !Set.of("SEND","EXACT","DRAFT","ASSESS").contains(mode))) return invalid();
         var h=destination.get();
         var composition=json.createObjectNode().put("kind",operation ? material : "TEXT");
         var route=channel.connection(work.owner(),h.connectionId()).filter(ChannelMapper.Connection::enabled);
-        if (route.isEmpty()) return invalid();
+        if (route.isEmpty()) return review ? denied() : invalid();
         var permissions=channel.permissions(work.owner(),h.connectionId()).orElseThrow();
         String application=route.get().application();
-        if (!permissions.canInitiate() || !capabilities.supports(application,operation ? material : "TEXT")) return invalid();
+        if (!permissions.canInitiate() || !capabilities.supports(application,operation ? material : "TEXT"))
+            return review ? denied() : invalid();
         if (channel.ownerLink(work.owner(),h.connectionId()).filter(l -> h.threadId().equals(l.threadId())).isPresent()) {
+            if (review) return denied();
             if (operation || notices.ownerDm(work.turnId()).map(NoticeMapper.OwnerDm::target).filter(target::equals).isEmpty()) return invalid();
             composition.put("ownerDm",true);
         }
-        boolean direct=permissions.directSend() && scope.personal()
+        boolean direct=!review && permissions.directSend() && scope.personal()
                 && (!operation || !channel.privateContinuation(work.turnId()));
-        if (!operation) {
+        if (review) {
+            composition.put("auto",false);
+        } else if (!operation) {
             if (!Set.of("target","mode","material","mentions","replyTo","review").containsAll(args.propertyNames())) return invalid();
             if (args.hasNonNull("replyTo")) {
                 if (!capabilities.supports(application,"QUOTE")) return invalid();
@@ -341,8 +402,12 @@ public final class NoticeTools implements LocalReadTool {
             return new Outcome("SKIPPED","CHANNEL_SEND_UNAVAILABLE",json.createObjectNode()
                     .put("state","NOT_SENT").put("reason",block).put("reportToOrigin",false));
         String options=json.writeValueAsString(composition);
-        if (!authority.permits(work.owner(),work.turnId(),id,target,mode,material,options))
-            return new Outcome("SKIPPED","SHARE_NOT_AUTHORIZED",null);
+        if (review) {
+            material=authority.sharing().flatMap(s -> s.prepare(work.owner(),work.turnId(),id,target,options)).orElse(null);
+            if (!Session.validText(material,2000)) return denied();
+        } else if (notices.usesResult(work.owner(),work.turnId(),id)) {
+            return denied();
+        }
         int created = notices.propose(id,work.owner(),worker.map(WorkAccess.Item::originConversationId).orElse(work.conversationId()),
                 work.turnId(),origin.get(),worker.map(WorkAccess.Item::id).orElse(null),
                 watch.map(ChannelMapper.Watch::id).orElse(null),target,mode,material,options,direct && !operation);
@@ -351,6 +416,10 @@ public final class NoticeTools implements LocalReadTool {
                 : new Outcome("SUCCEEDED",null,json.createObjectNode().put("noticeId",id.toString()).put("state",
                         NoticeMapper.deliveryState("REVIEW",automatic)).put("requiresApproval",!automatic)
                         .put("reportToOrigin",composition.path("reportToOrigin").asBoolean(false)));
+    }
+
+    private static Outcome denied() {
+        return new Outcome("SKIPPED","SHARE_NOT_AUTHORIZED",null);
     }
 
     private static Outcome invalid() {

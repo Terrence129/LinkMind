@@ -183,13 +183,14 @@ class NoticeAuthorizationDatabaseTest {
         var scope=conversations.turnAccess(turn).scope(turn);
         var operation=UUID.randomUUID();
         conversations.insertTools(List.of(new ConversationMapper.ToolRow(conversation,operation,turn.turnId(),1,0,
-                "proposal",NoticeTools.PROPOSE,3,scope.grantVersion(),"fingerprint","PROPOSED",null,null)));
+                "proposal",NoticeTools.PROPOSE,proposal.definition(scope).version(),scope.grantVersion(),"fingerprint","PROPOSED",null,null)));
         return new Request(scope,message,operation,source);
     }
 
     private NoticeMapper.Notice propose(Request request,boolean review) {
         var scope=request.scope();
         assertTrue(proposal.available(scope));
+        assertFalse(NoticeTools.reviewOnly(proposal.definition(scope)));
         var args=JSON.createObjectNode().put("target",target.toString()).put("mode","EXACT").put("material","限定正文")
                 .putNull("replyTo").put("review",review);
         args.putArray("mentions");
