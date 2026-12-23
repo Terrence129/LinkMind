@@ -20,15 +20,13 @@ import static com.linkmind.finance.data.source.Access.OWNER_WEB;
 public final class SourceResults implements ResultProvider {
     private final SourceRights rights;
     private final PrivateInputs inputs;
-    private final FilingImport parser;
     private final EvidenceStore store;
     private final Map<ResultRef,Receipt> live=new ConcurrentHashMap<>();
     private static final Set<String> OUTPUT=Set.of("copy","print","export","speech");
 
-    public SourceResults(SourceRights rights,PrivateInputs inputs,FilingImport parser,EvidenceStore store) {
+    public SourceResults(SourceRights rights,PrivateInputs inputs,EvidenceStore store) {
         this.rights=rights;
         this.inputs=inputs;
-        this.parser=parser;
         this.store=store;
     }
 
@@ -157,10 +155,10 @@ public final class SourceResults implements ResultProvider {
             int n=0;
             for (var id:r.materials) {
                 String label="材料 "+(++n);
-                var m=inputs.read(ref.owner(),ref.conversationId(),id,reader.device(),OUTPUT.contains(reader.purpose())?"export":"display");
-                var parsed=m.saved()?Optional.<FilingImport.Parsed>empty():parser.review(ref.owner(),m.rightsRef());
+                var purpose=OUTPUT.contains(reader.purpose())?"export":"display";
+                var parsed=inputs.review(ref.owner(),ref.conversationId(),id,reader.device(),purpose);
                 var content=parsed.isPresent()?parsed.get().candidates().stream().map(c->candidate(label,c)):
-                        inputs.facts(ref.owner(),ref.conversationId(),id,reader.device(),OUTPUT.contains(reader.purpose())?"export":"display")
+                        inputs.facts(ref.owner(),ref.conversationId(),id,reader.device(),purpose)
                                 .stream().map(f->fact(label,f));
                 for (var it=content.filter(page::includes).iterator();it.hasNext();) {
                     var line=it.next();
