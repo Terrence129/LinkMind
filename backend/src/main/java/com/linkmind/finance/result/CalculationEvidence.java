@@ -34,10 +34,25 @@ interface CalculationEvidence {
             """)
     List<String> rows(String owner,String refs,Instant asOf,String view,String purpose,String destination);
 
+    // A withdrawal event references this row. Hold it through V's approval transaction so the event
+    // either precedes the final fact read or follows the decision, including for multi-document results.
+    @Select("""
+            SELECT d.id FROM finance_document d
+            WHERE d.owner_id=#{owner} AND (d.id,d.revision) IN (
+              SELECT "documentId",rev FROM jsonb_to_recordset(#{refs}::jsonb) AS keys("documentId" uuid,rev integer))
+            ORDER BY d.id,d.revision FOR UPDATE
+            """)
+    List<UUID> lockDocuments(String owner,String refs);
+
     default List<Fact> resolve(ObjectMapper json,String owner,Collection<FactRef> refs,Instant asOf,Purpose purpose) {
+        return resolve(json,owner,refs,asOf,purpose,OWNER_WEB);
+    }
+
+    default List<Fact> resolve(ObjectMapper json,String owner,Collection<FactRef> refs,Instant asOf,
+                               Purpose purpose,String destination) {
         if (refs.isEmpty()) return List.of();
         if (refs.size()>128) throw new IllegalArgumentException("evidence_limit");
-        var facts=rows(owner,json.writeValueAsString(refs),asOf,KnowledgeView.SYSTEM.wire(),purpose.name(),OWNER_WEB)
+        var facts=rows(owner,json.writeValueAsString(refs),asOf,KnowledgeView.SYSTEM.wire(),purpose.name(),destination)
                 .stream().map(row->json.readValue(row,Fact.class)).toList();
         if (facts.size()!=refs.size()) throw new IllegalArgumentException("unavailable_source");
         for (var f:facts) {

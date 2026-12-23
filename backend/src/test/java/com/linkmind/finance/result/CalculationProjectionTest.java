@@ -60,6 +60,8 @@ class CalculationProjectionTest {
         var grid=projection.datasets().get("sensitivity");
         assertEquals(3,grid.rows().size());
         assertEquals(4,grid.columns().size());
+        assertEquals(new Projection.CurrentCell("rate1","growth1"),grid.currentCell());
+        assertFalse(JSON.valueToTree(projection).at("/datasets/metrics0").has("currentCell"));
         var baseline=grid.rows().get(1);
         assertEquals("1000.00",baseline.cells().get("growth1"));
         // One explicit year. (100 + 101 / 0.09) / 1.10 at the +100 bp growth cell.
@@ -99,12 +101,45 @@ class CalculationProjectionTest {
     @Test void invalidCellsCarryReasonsAndExplicitValueRemainsAvailable() {
         var changed=CalculationProjection.change(sample(),Map.of("growth","0.10"));
         var projection=view(changed,link(true,"scenario"));
-        var row=projection.datasets().get("sensitivity").rows().get(1);
+        var grid=projection.datasets().get("sensitivity");
+        assertNull(grid.currentCell());
+        assertFalse(JSON.valueToTree(grid).has("currentCell"));
+        var row=grid.rows().get(1);
         assertFalse(row.cells().containsKey("growth1"));
         assertTrue(row.missing().get("growth1").contains("折现率"));
         assertTrue(row.cells().containsKey("growth0"));
         assertTrue(projection.summaryMarkdown().contains("折现率"));
         assertEquals("90.91",projection.datasets().get("metrics0").rows().getFirst().cells().get("value"));
+    }
+
+    @Test void currentCellUsesTheUnshiftedScenarioEvenForTiesAndReorderedGraphNodes() {
+        var input=CalculationProjection.change(sample(),Map.of("wacc","0.12","growth","0.02"));
+        var graph=Calculations.evaluate(input,VerifiedFacts.empty());
+        var reordered=new CalcResult(graph.nodes().reversed(),graph.notes());
+        var view=CalculationProjection.project(input,reordered,link(true,"scenario"),REF,AS_OF);
+        var grid=view.datasets().get("sensitivity");
+        var current=grid.currentCell();
+        var row=grid.rows().stream().filter(r->r.id().equals(current.row())).findFirst().orElseThrow();
+        assertEquals("1000.00",row.cells().get(current.column()));
+        assertEquals("1000.00",grid.rows().getFirst().cells().get("growth0"));
+        assertEquals("1000.00",grid.rows().getLast().cells().get("growth2"));
+        var item=row.evidence().get(current.column());
+        assertEquals("折现率 当前，增长率 当前",view.evidence().stream().filter(e->e.id().equals(item))
+                .findFirst().orElseThrow().label());
+        assertEquals(new Projection.CurrentCell("rate1","growth1"),current);
+    }
+
+    @Test void theLowerRateBoundaryDoesNotDropTheValidCurrentCellOrMarkAnInvalidNeighbor() {
+        var input=CalculationProjection.change(sample(),Map.of("wacc","0.0001","growth","-0.9999"));
+        var grid=view(input,link(true,"scenario")).datasets().get("sensitivity");
+        assertEquals(new Projection.CurrentCell("rate1","growth1"),grid.currentCell());
+        assertEquals("100.00",grid.rows().get(1).cells().get(grid.currentCell().column()));
+        assertEquals(3,grid.rows().getFirst().missing().size());
+        assertTrue(grid.rows().get(1).missing().containsKey("growth0"));
+        var invalid=CalculationProjection.change(input,Map.of("growth","1"));
+        var unavailable=view(invalid,link(true,"scenario")).datasets().get("sensitivity");
+        assertNull(unavailable.currentCell());
+        assertTrue(unavailable.rows().stream().allMatch(row->row.missing().size()==3));
     }
 
     @Test void rejectSubstitutionOfEvidenceUnknownRolesAndNonDecimalOrOffStepValues() {

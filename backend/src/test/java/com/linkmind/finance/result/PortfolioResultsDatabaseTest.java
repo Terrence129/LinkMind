@@ -1,5 +1,6 @@
 package com.linkmind.finance.result;
 
+import com.linkmind.Sha256;
 import com.linkmind.agent.ExecutionBudget;
 import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.channel.ChannelMapper;
@@ -7,6 +8,8 @@ import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.context.ConversationContext;
 import com.linkmind.conversation.context.InputGuard;
 import com.linkmind.conversation.result.*;
+import com.linkmind.conversation.notice.NoticeMapper;
+import com.linkmind.conversation.notice.NoticeSharing;
 import com.linkmind.conversation.tool.ToolExecution;
 import com.linkmind.conversation.turn.*;
 import com.linkmind.finance.input.PrivateInputFixture;
@@ -48,7 +51,8 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
 
     @Override protected void configure(AnnotationConfigWebApplicationContext web) throws Exception {
         web.register(Journal.class,InputGuard.class,ToolExecution.class,PortfolioTool.class,PortfolioResults.class,
-                ResultBindings.class,CalculationResults.class,PortfolioQuotes.class,
+                ResultBindings.class,CalculationResults.class,CalculationSharing.class,PortfolioQuotes.class,
+                Class.forName("com.linkmind.conversation.result.ResultSharing"),
                 Class.forName("com.linkmind.finance.FinancialAnalysis"),Class.forName("com.linkmind.conversation.result.ResultController"));
     }
 
@@ -164,6 +168,7 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
                  "dcf":{"fcff":[100,100],"wacc":0.10,"growth":0}}
                 """,List.of());
         var result=read(first,link);
+        assertEquals(new Projection.CurrentCell("case0","value"),result.datasets().get("sensitivity").currentCell());
         var rows=result.datasets().get("sensitivity").rows();
         assertEquals("1000.000000",rows.getFirst().cells().get("value"));
         assertEquals(9,rows.size());
@@ -171,17 +176,17 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         assertFalse(json.writeValueAsString(result).contains("anonymous"));
     }
 
-    @Test void currentLicensedPublicEvidenceIsQualifiedByOwnerTimePurposeAndRevision() throws Exception {
+    private ResultLink publicCash(UUID grant,Map<Purpose,Map<String,SourceRights.Decision>> extra) throws Exception {
         var rights=context.getBean(SourceRights.class);
         var store=context.getBean(EvidenceStore.class);
         var issuer=UUID.randomUUID();
-        var grant=UUID.randomUUID();
         var now=Instant.now().minusSeconds(3).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
         var expiry=now.plusSeconds(1800);
         var permissions=new EnumMap<Purpose,Map<String,SourceRights.Decision>>(Purpose.class);
         for (var purpose:List.of(Purpose.READ,Purpose.DISPLAY,Purpose.CALCULATE,Purpose.REPLAY,Purpose.RETAIN,
                 Purpose.RETAIN_RAW,Purpose.RETAIN_IDENTIFIER,Purpose.RETAIN_DERIVED))
             permissions.put(purpose,Map.of(Access.OWNER_WEB,SourceRights.Decision.ALLOW));
+        permissions.putAll(extra);
         var policy=new SourceRights.Policy(Set.of("operatingCash"),permissions,"synthetic","synthetic",0L,
                 "fixture",5,2,100,0,86400);
         rights.db().insert(new RightsMapper.Grant(owner,grant,1,"fixture","REST","CN","cash","local","test",
@@ -203,13 +208,122 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
             assertThrows(IllegalArgumentException.class,()->db.resolve(json,owner,List.of(ref),now.minusSeconds(1),Purpose.DISPLAY));
             assertThrows(IllegalArgumentException.class,()->db.resolve(json,"other",List.of(ref),now,Purpose.DISPLAY));
         }
-        var link=deliver(json.writeValueAsString(Map.of("method","quarter","version","2","operands",operands)),List.of());
+        return deliver(json.writeValueAsString(Map.of("method","quarter","version","2","operands",operands)),List.of());
+    }
+
+    @Test void currentLicensedPublicEvidenceIsQualifiedByOwnerTimePurposeAndRevision() throws Exception {
+        var grant=UUID.randomUUID();
+        var link=publicCash(grant,Map.of());
+        var rights=context.getBean(SourceRights.class);
         var view=read(first,link);
         assertTrue(view.summaryMarkdown().contains("40000.00 CNY"),view.summaryMarkdown());
         send(first,"POST",route(link)+"/projections",json.writeValueAsString(Map.of(
                 "revision",1,"privacyEpoch",0,"purpose","export","format","text")),404);
         assertTrue(rights.revoke(owner,grant,1));
         send(first,"GET",route(link)+"?revision=1","",404);
+    }
+
+    private record Destination(UUID route,UUID id,String key) {}
+
+    private Destination destination(String kind) {
+        var route=UUID.randomUUID();
+        var target=UUID.randomUUID();
+        sql.update("""
+                INSERT INTO channel_connection(id,owner_id,account_id,own_username,enabled,version,cursor,
+                    provider,model,application,label,selected,can_initiate)
+                VALUES(?,?,?,'local',true,1,0,'fixture','test',?,?,true,true)
+                """,route,owner,route.toString(),route.toString(),route.toString());
+        sql.update("INSERT INTO conversation(id,owner_id,entry,title,fixture_tools_allowed) VALUES(?,?,'EXTERNAL','test',false)",
+                target,owner);
+        sql.update("""
+                INSERT INTO channel_resource(owner_id,thread_id,conversation_id,title,kind,connection_id,available)
+                VALUES(?,'test',?,'test',?,?,true)
+                """,owner,target,kind,route);
+        var identity=json.writeValueAsString(List.of(route,1,route.toString(),"test"));
+        return new Destination(route,target,"CHANNEL:"+kind+":"+target+":"+Sha256.hex(identity));
+    }
+
+    private String share(HttpClient browser,ResultLink link,Destination destination,int status) throws Exception {
+        var body=json.writeValueAsString(new Projection.Output(link.rev(),link.privacyEpoch(),"sharePreview","text",destination.id()));
+        return json.readTree(send(browser,"POST",route(link)+"/projections",body,status)).path("copyText").asString("");
+    }
+
+    @Test void onlyTheAudienceApprovedForThisExactPublicCalculationCanReviewIt() throws Exception {
+        var user=destination("direct");
+        var team=destination("group");
+        var grant=UUID.randomUUID();
+        var allow=SourceRights.Decision.ALLOW;
+        var link=publicCash(grant,Map.of(Purpose.SHARE,Map.of(user.key(),allow),
+                Purpose.RETAIN_DERIVED,Map.of(Access.OWNER_WEB,allow,user.key(),allow),
+                Purpose.RETAIN_DIGEST,Map.of(Access.OWNER_WEB,allow)));
+        share(stranger,link,user,404);
+        share(first,link,team,404);
+        var text=share(first,link,user,200);
+        assertTrue(text.contains("40000.00 CNY"));
+        assertTrue(text.contains("synthetic"));
+        for (var marker:List.of(owner,grant.toString(),user.id().toString(),"80000","120000","cash/0","probe-secret"))
+            assertFalse(text.contains(marker));
+        assertEquals(0,sql.queryForObject("SELECT count(*) FROM conversation_notice WHERE target=?",Integer.class,user.id()));
+
+        // A proposal is a new Web turn. The actual V/P path must match the selection, route and text.
+        var mapper=context.getBean(ConversationMapper.class);
+        var sharing=context.getBean(NoticeSharing.class);
+        var notices=context.getBean(NoticeMapper.class);
+        var tx=context.getBean(TransactionTemplate.class);
+        var turn=UUID.randomUUID();
+        var op=UUID.randomUUID();
+        sql.update("""
+                INSERT INTO conversation_turn(id,conversation_id,entry,first_sequence,provider,model,configuration,state,worker_until)
+                VALUES(?,?,'CHAT',?,'fixture','fixture','{}','RUNNING',now()+interval '1 hour')
+                """,turn,conversation,++sequence);
+        var message=mapper.insertMessage(UUID.randomUUID(),conversation,turn,sequence,"user",UUID.randomUUID(),"synthetic");
+        sql.update("INSERT INTO conversation_web_input(owner_id,conversation_id,message_id,revision,assistant_generation) VALUES(?,?,?,?,1)",
+                owner,conversation,message.id(),message.revision());
+        var reply=mapper.insertMessage(UUID.randomUUID(),conversation,turn,++sequence,"assistant",null,"");
+        sql.update("UPDATE conversation SET last_sequence=? WHERE id=?",sequence,conversation);
+        mapper.insertModelCall(new ConversationMapper.ModelCall(turn,"INITIAL",message.sequence(),
+                json.writeValueAsString(List.of(message.id())),reply.id(),"[]","[]","[]",null,10,1,null,null));
+        mapper.acceptInput(turn,1,1);
+        mapper.insertTools(List.of(new ConversationMapper.ToolRow(conversation,op,turn,1,0,"call","propose_message",1,1,
+                "digest","PROPOSED",null,null)));
+        String options="{\"kind\":\"TEXT\",\"auto\":false}";
+        tx.executeWithoutResult(status->{
+            assertFalse(sharing.permits(owner,turn,op,user.id(),"EXACT",text,options));
+            context.getBean(ResultBindings.class).select(owner,conversation,message.id(),new ResultLink.Selection(link.resultId(),1,null));
+            assertFalse(sharing.permits(owner,turn,op,user.id(),"EXACT",text+"!",options));
+            assertFalse(sharing.permits(owner,turn,op,team.id(),"EXACT",text,options));
+            assertTrue(sharing.permits(owner,turn,op,user.id(),"EXACT",text,options));
+            assertEquals(1,notices.propose(op,owner,conversation,turn,message.id(),null,null,user.id(),"EXACT",text,options,false));
+            mapper.settleTool(op,"SUCCEEDED",null,null).orElseThrow();
+        });
+        assertEquals("REVIEW",notices.find(owner,op).orElseThrow().state());
+        tx.executeWithoutResult(status->assertTrue(sharing.permits(owner,turn,op,user.id(),"EXACT",text,options)));
+        assertTrue(context.getBean(SourceRights.class).revoke(owner,grant,1));
+        tx.executeWithoutResult(status->assertFalse(sharing.permits(owner,turn,op,user.id(),"EXACT",text,options)));
+        share(first,link,user,404);
+        assertNull(sql.queryForObject("SELECT dispatch_payload FROM conversation_notice WHERE id=?",String.class,op));
+        sql.update("UPDATE conversation_turn SET state='CANCELLED',reason='CANCELLED_BY_USER',worker_until=NULL WHERE id=?",turn);
+    }
+
+    @Test void previewOnlyCannotAuthorizeDeliveryOrFollowAReplacedGroupRoute() throws Exception {
+        var team=destination("group");
+        var grant=UUID.randomUUID();
+        var link=publicCash(grant,Map.of(Purpose.SHARE,Map.of(team.key(),SourceRights.Decision.ALLOW),
+                Purpose.RETAIN_DIGEST,Map.of(Access.OWNER_WEB,SourceRights.Decision.ALLOW)));
+        share(first,link,team,200);
+        var ref=new ResultProvider.ResultRef(owner,conversation,link.resultId(),link.rev(),null);
+        var reader=new ResultProvider.ReaderContext("share",team.id(),null,false);
+        assertTrue(context.getBean(CalculationResults.class).deliveryAccess(ref,reader).isEmpty());
+        sql.update("UPDATE channel_connection SET version=version+1 WHERE id=?",team.route());
+        share(first,link,team,404);
+        assertTrue(read(first,link).summaryMarkdown().contains("40000.00 CNY"));
+        var portfolio=material("portfolio",data("portfolio",false));
+        var holdings=deliver("{\"kind\":\"show\"}",List.of(portfolio));
+        command(first,read(first,holdings),"reveal");
+        share(first,holdings,team,404);
+        var privateRef=new ResultProvider.ResultRef(owner,conversation,holdings.resultId(),holdings.rev(),portfolio);
+        assertTrue(context.getBean(PortfolioResults.class).deliveryAccess(privateRef,reader).isEmpty());
+        send(first,"DELETE",path+"/"+portfolio,"",200);
     }
 
     @Test void calculateFromBoundFieldsThenRevokeEveryProjection() throws Exception {
@@ -249,24 +363,36 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         return Map.of("role",role,"literal",Map.of("author","assistant","basis","model assumption","quantity",quantity));
     }
 
+    private String currentValue(Projection view) {
+        var grid=view.datasets().get("sensitivity");
+        var current=grid.currentCell();
+        return grid.rows().stream().filter(row->row.id().equals(current.row()))
+                .findFirst().orElseThrow().cells().get(current.column());
+    }
+
     @Test void versionTwoDispatchPreviewApplyAndEndAreLocalAndReversible() throws Exception {
         var link=deliver(json.writeValueAsString(Map.of("method","dcf","version","2","operands",List.of(
                 assumption("wacc","0.10","ratio"),assumption("growth","0","ratio"),assumption("stable","1","number"),
                 assumption("fcff1","100","money")))),List.of());
         var base=read(first,link);
         assertTrue(base.summaryMarkdown().contains("1000.00 USD"));
+        assertEquals("1000.00",currentValue(base));
         var preview=new Command.Preview(1,base.baseRef(),0,1,Map.of("growth","0.1000"));
         String body=send(first,"POST",route(link)+"/preview",json.writeValueAsString(preview),200);
         assertTrue(body.contains("折现率"));
+        assertNull(json.readValue(body,Projection.Preview.class).projection().datasets().get("sensitivity").currentCell());
         assertEquals(base.baseRef(),read(first,link).baseRef());
         var request=new Command(UUID.randomUUID(),1,base.baseRef(),0,"apply",Map.of("wacc","0.1200"));
         send(first,"POST",route(link)+"/commands",json.writeValueAsString(request),200);
         var next=json.readValue(send(first,"GET",route(link)+"?revision=2","",200),Projection.class);
         assertTrue(next.summaryMarkdown().contains("833.33 USD"));
+        assertEquals("833.33",currentValue(next));
+        assertEquals("1000.00",currentValue(read(first,link)));
         assertEquals("scenario",next.link().status());
         command(first,next,"end");
         var ended=json.readValue(send(first,"GET",route(link)+"?revision=3","",200),Projection.class);
         assertTrue(ended.summaryMarkdown().contains("1000.00 USD"));
+        assertEquals("1000.00",currentValue(ended));
         assertEquals("ended",ended.link().status());
     }
 

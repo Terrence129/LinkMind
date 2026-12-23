@@ -70,13 +70,19 @@ final class LegacyProjection {
         var grid=legacy.path("enterpriseValues");
         if (grid.isArray() && !grid.isEmpty() && grid.size()<=9) {
             var rows=new ArrayList<Row>();
+            var assumptions=legacy.path("forecastAssumptions");
+            var matches=new ArrayList<CurrentCell>();
             for (var cell:grid) {
                 var values=new LinkedHashMap<String,String>();
                 for (var key:DCF) {
                     var amount=number(cell.path(key),!key.equals("wacc") && !key.equals("growth"));
                     if (amount!=null) values.put(key,amount);
                 }
-                if (values.size()==DCF.size()) rows.add(new Row("case"+rows.size(),values,null,null));
+                if (values.size()!=DCF.size()) continue;
+                var row=new Row("case"+rows.size(),values,null,null);
+                rows.add(row);
+                if (sameRate(assumptions,cell,"wacc") && sameRate(assumptions,cell,"growth"))
+                    matches.add(new CurrentCell(row.id(),"value"));
             }
             if (!rows.isEmpty()) {
                 var labels=List.of("折现率","永续增长率","显式期现值","终值现值","企业价值");
@@ -87,15 +93,21 @@ final class LegacyProjection {
                     var kind=fits?"decimal":"text";
                     columns.add(new Column(key,kind,i<2?"小数率":unit,kind,labels.get(i),null));
                 }
-                datasets.put("sensitivity",new Dataset(List.copyOf(columns),List.copyOf(rows)));
+                datasets.put("sensitivity",new Dataset(List.copyOf(columns),List.copyOf(rows),
+                        matches.size()==1?matches.getFirst():null));
                 sources.add("年末现金流假设");
-                summary.append("折现估值仅列有效组合，首行为基准，利率以小数表示。");
+                summary.append("折现估值仅列有效组合，利率以小数表示。");
             }
         }
         if (datasets.isEmpty()) throw new IllegalArgumentException("empty_legacy_result");
         summary.append("金额按输入单位列示，币种、倍率、合并范围和重述口径仍需核对。");
         return new Projection(1,link,base,asOf.atOffset(ZoneOffset.UTC),"第 1 版只读复算",false,List.copyOf(sources),
                 summary.toString(),null,Collections.unmodifiableMap(datasets),List.of(),List.of(),null);
+    }
+
+    private static boolean sameRate(JsonNode assumptions,JsonNode cell,String key) {
+        var value=assumptions.path(key);
+        return number(value,false)!=null && value.decimalValue().compareTo(cell.path(key).decimalValue())==0;
     }
 
     // Text cells preserve v1 decimals beyond the transport's 18-place numeric limit.

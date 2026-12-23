@@ -186,6 +186,12 @@ interface PrivateMapper {
             """)
     String webRevision(String owner, UUID conversationId, UUID messageId);
 
+    @Select("""
+            SELECT EXISTS(SELECT FROM finance_private_binding WHERE message_id=#{messageId})
+                OR EXISTS(SELECT FROM conversation_result_selection WHERE message_id=#{messageId})
+            """)
+    boolean protectedMessage(UUID messageId);
+
     @Insert("""
             INSERT INTO finance_private_binding(owner_id,conversation_id,message_id,message_revision,ordinal,slot,input_id,revision)
             SELECT #{owner},#{conversationId},m.id,encode(sha256(convert_to(m.text,'UTF8')),'hex'),#{ordinal},#{slot},
@@ -225,6 +231,14 @@ interface PrivateMapper {
             """,affectData=true)
     Long hide(String owner, UUID id);
 
+    // Withdrawing one licensed upload must not revoke the underlying provider or any other upload.
+    @Select("""
+            SELECT EXISTS(SELECT FROM finance_rights WHERE owner_id=#{owner} AND id=#{rightsRef}
+                 AND rights_version=#{rightsVersion} AND source_family='owner' AND protocol='LOCAL'
+                 AND policy->>'basis'='input:'||CAST(#{id} AS text))
+            """)
+    boolean ownerGrant(Header header);
+
     @Update("""
             UPDATE finance_private_input SET revoked_at=clock_timestamp(),privacy_epoch=privacy_epoch+1,fingerprint=NULL
              WHERE owner_id=#{owner} AND id=#{id} AND revision=1 AND revoked_at IS NULL
@@ -260,7 +274,12 @@ interface PrivateMapper {
     // E drops snapshots as a unit on revocation. Never retain an orphaned basket or scenario.
     @Delete("""
             DELETE FROM finance_result r WHERE (CAST(#{owner} AS text) IS NULL OR owner_id=#{owner})
-              AND (expires_at<=statement_timestamp() OR (provider='portfolio' AND NOT EXISTS (
+              AND (expires_at<=statement_timestamp() OR (provider='filingReview' AND NOT EXISTS (
+                  SELECT FROM finance_private_input i JOIN finance_current_rights p
+                    ON (p.owner_id,p.id,p.rights_version)=(i.owner_id,i.rights_ref,i.rights_version)
+                  WHERE (i.owner_id,i.id,i.revision)=(r.owner_id,r.result_id,r.revision)
+                    AND i.kind='filing' AND i.revoked_at IS NULL AND i.expires_at>statement_timestamp()))
+                OR (provider='portfolio' AND NOT EXISTS (
                   SELECT FROM finance_snapshot s WHERE s.owner_id=r.owner_id AND s.id=r.snapshot_id)))
             """)
     void purgeResults(String owner);

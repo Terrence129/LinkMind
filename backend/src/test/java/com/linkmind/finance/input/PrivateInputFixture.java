@@ -25,6 +25,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.context.support.AnnotationConfigWebApplicationContext;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
 import org.springframework.web.servlet.DispatcherServlet;
 import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 import tools.jackson.databind.ObjectMapper;
@@ -83,6 +84,8 @@ public abstract class PrivateInputFixture {
         public void bind(HttpServletRequest request,@PathVariable UUID conversation,@PathVariable UUID message,
                          @RequestBody List<UUID> refs) {
             inputs.bind(accounts.requireWorkspace(request),conversation,message,refs);
+            if ("rollback".equals(request.getQueryString()))
+                TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
         }
     }
 
