@@ -157,14 +157,24 @@ interface ResultMapper {
     int display(Binding old, int rev);
 
     record Entry(UUID turnId, String fingerprint, String contextHash, String state, Integer rev) {}
+    String RECEIPT = """
+            CASE WHEN state IN ('running','registered')
+                AND updated_at < clock_timestamp()-interval '5 minutes' THEN 'unknown' ELSE state END AS state,rev
+            FROM conversation_result_command
+            """;
+
     @Select("""
             SELECT turn_id,split_part(fingerprint,':',1) AS request_hash,split_part(fingerprint,':',2) AS context_hash,
-                   CASE WHEN state IN ('running','registered')
-                AND updated_at < clock_timestamp()-interval '5 minutes' THEN 'unknown' ELSE state END,rev
-            FROM conversation_result_command
+            """ + RECEIPT + """
             WHERE owner_id=#{b.owner} AND result_id=#{b.resultId} AND command_id=#{id}
             """)
     Optional<Entry> entry(Binding b, UUID id);
+
+    @Select("SELECT command_id," + RECEIPT + """
+            WHERE owner_id=#{owner} AND result_id=#{result} AND turn_id=#{turn} AND command_id=#{id}
+            FOR SHARE
+            """)
+    Optional<Command.Receipt> poll(String owner, UUID turn, UUID result, UUID id);
 
     @Insert("""
             INSERT INTO conversation_result_command(owner_id,result_id,command_id,turn_id,fingerprint,state)
