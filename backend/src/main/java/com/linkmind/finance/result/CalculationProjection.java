@@ -131,6 +131,20 @@ final class CalculationProjection {
         return items;
     }
 
+    /** A separate summary only. No chart, private source identifiers, raw fields, notes, evidence or controls. */
+    static Projection forAudience(CalcInput input,CalcResult result,ResultLink link,UUID baseRef,Instant asOf,
+                                  List<String> attributions) {
+        var items=visible(result);
+        var primary=items.values().stream().filter(i->i.value()!=null).findFirst().orElseThrow(
+                ()->new IllegalArgumentException("no_shareable_result"));
+        var period=primary.node().period();
+        var date=period==null?"":"首项口径 "+(period.start().equals(period.end())?period.end()
+                :period.start()+" 至 "+period.end())+"。";
+        var stale=result.nodes().stream().anyMatch(n->n.quality().flags().contains(Flag.STALE));
+        return new Projection(1,link,baseRef,asOf.atOffset(ZoneOffset.UTC),stale?"含过期输入，仅供回顾":"基于所选时点的测算",
+                false,attributions,summary(input,items,link)+date,null,Map.of(),List.of(),List.of(),null);
+    }
+
     static Projection project(CalcInput input,CalcResult result,ResultLink link,UUID baseRef,Instant asOf) {
         if ("expired".equals(link.status())) throw new IllegalArgumentException("expired");
         var items=visible(result);

@@ -48,10 +48,12 @@ public final class CalculationResults implements ResultProvider {
     private final PrivateInputs inputs;
     private final OriginMapper origins;
     private final CalculationEvidence documents;
+    private final CalculationSharing sharing;
     private final ObjectMapper json;
 
     public CalculationResults(ResultBindings bindings,PrivateInputs inputs,OriginMapper origins,
-                              CalculationEvidence documents,ObjectMapper json) {
+                              CalculationEvidence documents,ObjectMapper json,CalculationSharing sharing) {
+        this.sharing=sharing;
         this.documents=documents;
         this.json=json;
         this.bindings=bindings;
@@ -203,7 +205,37 @@ public final class CalculationResults implements ResultProvider {
         return new VerifiedFacts.Entry(value,quality);
     }
 
+    private CalculationSharing.Consent audience(ResultRef ref,ReaderContext reader) {
+        var sources=new ArrayList<Snapshot>();
+        for (var current=ref;current!=null;) {
+            var data=revision(current);
+            // Every leaf must be an independently authorized public fact. Never share free-form
+            // assumptions, an uploaded table or any calculation derived from a private parent.
+            if (!data.materials().isEmpty() || !data.input().scenario().isEmpty()
+                    || data.input().operands().stream().anyMatch(o->o.literal()!=null))
+                throw new IllegalArgumentException("private");
+            if (data.evidence()!=null) sources.add(data.evidence());
+            current=data.parent();
+        }
+        return sharing.authorize(ref,reader,sources);
+    }
+
+    private Optional<Access> sharedAccess(ResultRef ref,ReaderContext reader) {
+        try {
+            var data=revision(ref);
+            var consent=audience(ref,reader);
+            evaluate(ref,data,new ReaderContext("display",null,null,false),0);
+            return Optional.of(new Access(data.base(),data.status(),0,consent.epoch(),
+                    data.expires().atOffset(ZoneOffset.UTC),false));
+        } catch (IllegalArgumentException | ResponseStatusException denied) { return Optional.empty(); }
+    }
+
+    @Override public Optional<Access> deliveryAccess(ResultRef ref,ReaderContext reader) {
+        return "share".equals(reader.purpose())?sharedAccess(ref,reader):Optional.empty();
+    }
+
     @Override public Optional<Access> access(ResultRef ref,ReaderContext reader) {
+        if ("sharePreview".equals(reader.purpose())) return sharedAccess(ref,reader);
         try {
             var old=legacy.get(ref);
             if (old!=null) {
@@ -219,6 +251,12 @@ public final class CalculationResults implements ResultProvider {
     }
 
     @Override public Projection project(ResultRef ref,ReaderContext reader,ResultLink link) {
+        if ("sharePreview".equals(reader.purpose())) {
+            var consent=audience(ref,reader);
+            var data=revision(ref);
+            var read=evaluate(ref,data,new ReaderContext("display",null,null,false),0);
+            return CalculationProjection.forAudience(data.input(),read.result(),link,data.base(),data.asOf(),consent.attributions());
+        }
         var old=legacy.get(ref);
         if (old!=null) return LegacyProjection.project(old.value(reader),link,old.base(),old.asOf());
         var read=evaluate(ref,revision(ref),reader,0);
