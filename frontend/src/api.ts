@@ -163,10 +163,12 @@ export type ResultNode = {id: string} & (
     | {kind: 'action'; action: 'apply' | 'end'}
 );
 export type ResultPlan = {version: 1; resultId: string; rev: number; root: string; nodes: ResultNode[]};
+// Stable Row.id and Column.id within this authorized dataset and revision. Never indices.
+export type ResultDataset = {columns: ResultColumn[]; rows: ResultRow[]; currentCell?: {row: string; column: string}};
 export type Projection = {
     schemaVersion: 1; link: ResultLink; baseRef: string; asOf: string; freshness: string; hidden: boolean;
     sourceLabels: string[]; summaryMarkdown: string; copyText?: string;
-    datasets: Record<string, {columns: ResultColumn[]; rows: ResultRow[]}>;
+    datasets: Record<string, ResultDataset>;
     controls: ResultControl[]; evidence: {id: string; label: string}[]; plan?: ResultPlan;
     research?: {researchId: string; expectedHead: number};
 };

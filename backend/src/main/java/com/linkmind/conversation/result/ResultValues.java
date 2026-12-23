@@ -107,6 +107,10 @@ final class ResultValues {
                     if (access.hidden()) require("percent2".equals(column.format()) && "ratio".equals(column.unit()));
                 } else require(Set.of("text","date").contains(column.kind()) && column.kind().equals(column.format()));
             }
+            if (data.currentCell()!=null) {
+                var current = data.currentCell();
+                cell(raw,new ResultLink.Cell(name,current.row(),current.column()));
+            }
             var rows = new HashSet<String>();
             for (var row : data.rows()) {
                 require(ResultPlan.localId(row.id()) && rows.add(row.id()) && columns.containsAll(row.cells().keySet()));
