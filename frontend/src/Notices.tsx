@@ -1,5 +1,6 @@
 import {PreviewImage} from './PreviewImage';
-import {useState} from 'react';
+import {useContext, useState} from 'react';
+import {AssistantStopped} from './AssistantSettings';
 import {errorMessage, post} from './api';
 import {usePolling} from './usePolling';
 
@@ -19,7 +20,7 @@ type Evidence = {matchingOutgoing?: boolean; detail?: string; statusCode?: numbe
 type Composition = Partial<Source> & {generated?: boolean;auto?: boolean; evidence?: Evidence; kind?: string; replyTo?: string; mentions?: string[]; sources?: Source[];
     sourceThread?: string; title?: string; value?: string; fileName?: string; byteLength?: number; sha256?: string};
 type Notice = {
-    mainId: string; sourceTurn: string; label: string; composition: string; kind: string; failureReason?: string;
+    mainId: string; sourceTurn: string; sourceMessage?: string | null; label: string; composition: string; kind: string; failureReason?: string;
     id: string; version: number; title: string; threadId: string; mode: keyof typeof modes;
     material: string; output?: string; state: keyof typeof status; serverId?: string; sendId?: string;
 };
@@ -33,6 +34,7 @@ function noticeSummary(item: Notice) {
 }
 
 function NoticeCard({item, refresh, pending}: {item: Notice; pending?: boolean; refresh: () => void}) {
+    const stopped = useContext(AssistantStopped);
     const [answer, setAnswer] = useState('');
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState('');
@@ -46,6 +48,7 @@ function NoticeCard({item, refresh, pending}: {item: Notice; pending?: boolean; 
     const canSend = item.mode === 'SEND' || item.mode === 'EXACT';
     const body = canSend && !question && !operation ? item.output ?? item.material : item.material;
     async function act(action: 'APPROVE' | 'CANCEL' | 'ANSWER' | 'ACKNOWLEDGE') {
+        if (saving || (stopped && (action === 'APPROVE' || action === 'ANSWER'))) return;
         setSaving(true);
         setError('');
         try {
@@ -76,7 +79,8 @@ function NoticeCard({item, refresh, pending}: {item: Notice; pending?: boolean; 
         {item.output && item.output !== body && !operation && <div className="work-delivery"><div className="message-text">{item.output}</div></div>}
         {(review || question) && <p className="muted">只提供允许目标会话使用的信息。{operation ? '确认后将执行上述操作。' : canSend
             ? '确认后，助手可按上述要求向此会话发送一次。' : '结果仅你可见。'}</p>}
-        {question && <textarea aria-label="本次通知的公开答复" maxLength={2000} value={answer}
+        {(review || question) && stopped && <p role="status">助手当前不可用，不能继续派发。</p>}
+        {question && <textarea disabled={stopped} aria-label="本次通知的公开答复" maxLength={2000} value={answer}
             onChange={e => setAnswer(e.target.value)} placeholder="仅用于这次通知的决定"/>}
         {item.state==='UNKNOWN' && <p className="muted">{evidence?.matchingOutgoing ? evidence.detail :
             '系统会核对原操作，不会重复发送。新消息可独立发送。'}</p>}
@@ -99,7 +103,7 @@ function NoticeCard({item, refresh, pending}: {item: Notice; pending?: boolean; 
         {pending && (item.state === 'FAILED' || item.state === 'UNKNOWN') &&
             <button disabled={saving} onClick={() => act('ACKNOWLEDGE')}>已知晓</button>}
         {(review || automatic || question || item.state === 'READY' || item.state === 'RUNNING') && <div className="work-actions">
-            {(review || question) && <button disabled={saving || (question && !answer.trim())}
+            {(review || question) && <button disabled={stopped || saving || (question && !answer.trim())}
                 onClick={() => act(question ? 'ANSWER' : 'APPROVE')}>{operation ? '确认本次操作' : canSend ? '授权本次发送' : '交给目标会话处理'}</button>}
             <button disabled={saving} onClick={() => act('CANCEL')}>撤回指令</button>
         </div>}
@@ -116,17 +120,24 @@ export function noticeState(state: string | null, kind?: string | null) {
     return state && Object.hasOwn(status,state) ? status[state as keyof typeof status] : '对外操作';
 }
 
-export function NoticeDetail({id, onChanged, pending}: {pending?: boolean; id: string; onChanged: () => void}) {
+export function NoticeDetail({id, onChanged, pending, onChat}: {
+    pending?: boolean; id: string; onChanged: () => void; onChat: (id: string, message?: string | null) => void;
+}) {
     const {data, refresh, error} = usePolling<Notice>('/channel/notices/' + id, true, 3000);
     if (error) return <p role="alert">{error}</p>;
-    return data ? <NoticeCard pending={pending} key={data.version} item={data} refresh={() => {refresh(); onChanged();}}/> : null;
+    return data ? <>
+        {data.sourceMessage && <div className="activity-links"><button type="button"
+            onClick={() => onChat(data.mainId, data.sourceMessage)}>打开原对话</button></div>}
+        <NoticeCard pending={pending} key={data.version} item={data} refresh={() => {refresh(); onChanged();}}/>
+    </> : null;
 }
 
-export function useNotices(main: string, enabled: boolean, open: (id: string) => void) {
-    const {data = [], refresh, error} = usePolling<Notice[]>('/channel/notices?main=' + main, enabled, 2000);
+export function useNotices(conversationId: string, enabled: boolean, open: (id: string) => void) {
+    const {data = [], refresh, error} = usePolling<Notice[]>('/channel/notices?main=' + conversationId, enabled, 2000);
     const pending = [];
     const byTurn = new Map<string, Notice[]>();
     for (const item of data) {
+        if (!enabled || error || item.mainId !== conversationId) continue;
         if (item.state === 'QUESTION' || (item.state === 'REVIEW' && !JSON.parse(item.composition).auto)) {
             pending.push(item);
             continue;

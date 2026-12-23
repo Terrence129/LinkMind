@@ -7,12 +7,12 @@ import {api, ApiError, bindOwner, errorMessage, post} from './api';
 import type {AvailableModel, Choice, Conversation} from './api';
 import {Chat, type ChatModelContext} from './Chat';
 import {HistorySearch} from './HistorySearch';
-import {AssistantAvatar, useAssistantProfile} from './AssistantSettings';
+import {AssistantStopped, useAssistantProfile} from './AssistantSettings';
 import {SettingsDialog, fontSizes, type Appearance, type SettingsSection} from './SettingsDialog';
 import {ActionMenu, Icon} from './WorkspaceControls';
 import {Activity, activityLocation, type ActivityLocation} from './Activity';
 import {ChannelView, channelLocation, lastChannel, type ChannelLocation} from './ChannelView';
-import {PollingEnabled, usePolling} from './usePolling';
+import {PollingEnabled, usePolling, usePollingVisible} from './usePolling';
 import './styles.css';
 import {useReleases} from './Releases';
 import './activity.css';
@@ -31,6 +31,10 @@ function ConnectionStatus() {
 function locationChat() {
     return new URLSearchParams(location.search).get('chat');
 }
+
+const closed = {send: false, fork: false, organize: false, work: false, notices: false};
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const inaccessible = '无法打开这段对话或消息。请从历史中重新选择。';
 
 const overlayWidth = '(max-width: 1000px)';
 const defaultSidebarWidth = 264;
@@ -61,14 +65,14 @@ function relativeTime(iso: string) {
 
 function Workspace({session, onSignOut}: {session: Session; onSignOut: () => void}) {
     const {owner, username = owner} = session;
-    const [main, setMain] = useState<Conversation | null>(null);
     const [conversations, setConversations] = useState<Conversation[]>([]);
     const [conversationError, setConversationError] = useState('');
     const {data: models = [], error: modelError, refresh: reloadModels, setData: setModels} = usePolling<AvailableModel[]>('/models');
-    const assistant = useAssistantProfile();
+    const assistant = useAssistantProfile(owner);
+    const stopped = !assistant.profile || assistant.profile.deleted || assistant.profile.paused;
     const releases = useReleases();
-    const [releasePrompt, setReleasePrompt] = useState<string>();
-    const [selected, setSelected] = useState(locationChat);
+    const [releasePrompt, setReleasePrompt] = useState<{id: string; text: string}>();
+    const [current, setSelected] = useState(locationChat);
     const [activity, setActivity] = useState(activityLocation);
     const [channel, setChannel] = useState(channelLocation);
     const chatting = !activity && !channel;
@@ -120,7 +124,15 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     const resize = useRef<{x: number; width: number} | null>(null);
     const createLock = useRef(false);
     const organizeLock = useRef(new Set<string>());
-    const current = selected ?? main?.id;
+    const visible = usePollingVisible();
+    const focusTarget = useRef<string | null>(null);
+    const generation = useRef<number | undefined>(undefined);
+    const [permission, setPermission] = useState<{id: string; message: string | null; value: typeof closed}>();
+    const [accessError, setAccessError] = useState('');
+    const access = current && current === permission?.id
+        ? !accessError && permission.message === focusMessage ? permission.value : closed
+        : null;
+    const chatProps = {access: access ?? closed};
     const sidebarVisible = isNarrow ? overlayOpen : !dockedHidden;
     const mobileSidebar = isNarrow && overlayOpen;
     const activeModel = chatModel && chatModel.conversationId === current ? chatModel : undefined;
@@ -162,7 +174,9 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
 
     useEffect(() => {
         const pop = () => {
+            setError('');
             setSelected(locationChat());
+            if (locationChat() === null) setRevision(value => value + 1);
             setActivity(activityLocation());
             setChannel(channelLocation());
             setFocusMessage(new URLSearchParams(location.search).get('message'));
@@ -174,35 +188,86 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     }, []);
 
     useEffect(() => {
+        const next = assistant.profile?.generation;
+        if (next === undefined) return;
+        if (generation.current !== undefined && next !== generation.current) setRevision(value => value + 1);
+        generation.current = next;
+    }, [assistant.profile?.generation]);
+
+    useEffect(() => {
         const controller = new AbortController();
         const {signal} = controller;
         setConversationError('');
-        const failed = (failure: unknown) => { if (!signal.aborted) setConversationError(errorMessage(failure)); };
-        if (assistant.profile?.deleted) setMain(null);
-        else if (assistant.profile && !main) post<Conversation>('/conversations/main', undefined, signal)
-            .then(item => { if (!signal.aborted) setMain(item); }).catch(failed);
-        api<Conversation[]>('/conversations', {signal})
-            .then(items => { if (!signal.aborted) setConversations(items.filter(item => item.entry === 'CHAT')); }).catch(failed);
+        api<Conversation[]>('/conversations', {signal}).then(items => {
+            if (signal.aborted) return;
+            setConversations(items);
+            if (locationChat() !== null || activityLocation() || channelLocation() || createLock.current) return;
+            if (new URLSearchParams(location.search).has('message')) {
+                setAccessError(inaccessible);
+                return;
+            }
+            if (items.length) navigate(items[0].id, null, false, true);
+            else void create(true);
+        }).catch(failure => {if (!signal.aborted) setConversationError(errorMessage(failure));});
         return () => controller.abort();
-    }, [revision, assistant.profile?.deleted]);
+    }, [revision]);
 
-    function navigate(id: string, message?: string | null, writing = false) {
+    useEffect(() => {
+        if (!current || !uuid.test(current) || (focusMessage !== null && !uuid.test(focusMessage))) {
+            setPermission(undefined);
+            setAccessError(current !== null || focusMessage !== null ? inaccessible : '');
+            return;
+        }
+        if (!chatting || !visible) return;
+        const controller = new AbortController();
+        let timer: number | undefined;
+        const query = focusMessage ? '?messageId=' + focusMessage : '';
+        async function read(id: string) {
+            try {
+                const value = await api<typeof closed & {running?: boolean}>(`/conversations/${id}/access${query}`,
+                    {signal: controller.signal});
+                if (controller.signal.aborted) return;
+                setPermission({id, message: focusMessage, value});
+                setAccessError('');
+                if (value.running) timer = window.setTimeout(() => void read(id), 2000);
+            } catch (failure) {
+                if (controller.signal.aborted) return;
+                if (failure instanceof ApiError && [403, 404, 410].includes(failure.status)) {
+                    setPermission(undefined);
+                    setAccessError(inaccessible);
+                } else setAccessError(errorMessage(failure));
+            }
+        }
+        void read(current);
+        return () => {controller.abort(); window.clearTimeout(timer);};
+    }, [current, focusMessage, focusRevision, revision, chatting, visible]);
+
+    useLayoutEffect(() => {
+        if (!access || !chatting || !focusTarget.current) return;
+        const target = document.getElementById(focusTarget.current) ?? document.getElementById('chat-title');
+        target?.focus({preventScroll: true});
+        focusTarget.current = null;
+    }, [access, chatting, focusRevision]);
+
+    function navigate(id: string, message?: string | null, writing = false, replace = false) {
+        setError('');
+        setAccessError('');
+        focusTarget.current = message ? null : writing ? 'message' : 'chat-title';
         const url = new URL(location.href);
         for (const key of ['activity', 'channel', 'kind', 'work', 'entry', 'thread', 'app']) url.searchParams.delete(key);
         url.searchParams.set('chat', id);
         if (message) url.searchParams.set('message', message);
         else url.searchParams.delete('message');
-        if (url.href !== location.href) history.pushState(null, '', url);
+        if (url.href !== location.href) {
+            if (replace) history.replaceState(null, '', url);
+            else history.pushState(null, '', url);
+        }
         setSelected(id);
         setActivity(null);
         setChannel(null);
         setFocusMessage(message ?? null);
         setFocusRevision(value => value + 1);
         setOverlayOpen(false);
-        if (!message) requestAnimationFrame(() => {
-            const target = document.getElementById(writing ? 'message' : 'chat-title');
-            target?.focus({preventScroll: true});
-        });
     }
 
     function openActivity(destination: ActivityLocation) {
@@ -248,18 +313,21 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
         }
     }
 
-    async function create() {
+    async function create(replace = false, prompt?: string) {
         if (createLock.current) return;
         createLock.current = true;
         setCreating(true);
         setError('');
+        const from = location.href;
         try {
             const item = await post<Conversation>('/conversations');
-            setConversations(previous => [item, ...previous]);
-            setRevision(value => value + 1);
-            navigate(item.id, null, true);
+            setConversations(previous => [item, ...previous.filter(row => row.id !== item.id)]);
+            if (from !== location.href) return;
+            if (prompt) setReleasePrompt({id: item.id, text: prompt});
+            navigate(item.id, null, true, replace);
         } catch (failure) {
-            setError(errorMessage(failure));
+            if (replace) setConversationError(errorMessage(failure));
+            else setError(errorMessage(failure));
         } finally {
             createLock.current = false;
             setCreating(false);
@@ -268,19 +336,36 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
 
     async function organize(id: string, action: 'archive' | 'unarchive' | 'delete') {
         if (organizeLock.current.has(id)) return;
-        if (action === 'delete' && !window.confirm('删除这段普通聊天？它将从历史和搜索结果中移除。')) return;
+        if (action === 'delete') {
+            if (conversations.some(item => item.id === id && item.entry === 'MAIN')) {
+                openSettings('assistant');
+                return;
+            }
+            if (!window.confirm('删除这段对话？它将从历史和搜索中移除，来自此处的委托将停止。')) return;
+        }
         organizeLock.current.add(id);
         setError('');
         try {
             await post(`/conversations/${id}/organize`, {action});
             setRevision(value => value + 1);
-            if (action === 'delete' && new URLSearchParams(location.search).get('chat') === id && main) navigate(main.id);
-            else setOrganized(previous => ({id, version: (previous?.version ?? 0) + 1}));
+            if (action === 'delete' && locationChat() === id) {
+                const url = new URL(location.href);
+                url.searchParams.delete('chat');
+                url.searchParams.delete('message');
+                history.replaceState(null, '', url);
+                setSelected(null);
+                setFocusMessage(null);
+            } else setOrganized(previous => ({id, version: (previous?.version ?? 0) + 1}));
         } catch (failure) {
             setError(errorMessage(failure));
         } finally {
             organizeLock.current.delete(id);
         }
+    }
+
+    function openSettings(section: SettingsSection) {
+        setOverlayOpen(false);
+        setSettingsSection(section);
     }
 
     function toggleSidebar() {
@@ -361,7 +446,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
         onClick={toggleSidebar}><Icon name={isNarrow ? 'menu' : 'side'}/></button>;
     const pending = attention.data?.pending ?? 0;
 
-    return <div ref={workspace} className={`workspace${dockedHidden ? ' sidebar-collapsed' : ''}${mobileSidebar ? ' sidebar-overlay' : ''}`}
+    return <AssistantStopped value={stopped}><div ref={workspace} className={`workspace${dockedHidden ? ' sidebar-collapsed' : ''}${mobileSidebar ? ' sidebar-overlay' : ''}`}
         style={{'--sidebar-width': `${sidebarWidth}px`} as CSSProperties}>
         <aside id="workspace-sidebar" className="sidebar" aria-label="会话" inert={!sidebarVisible}>
             <div className="sidebar-brand">
@@ -378,8 +463,6 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                 <button ref={quickSearch} type="button" className="nav-action" aria-haspopup="dialog" aria-expanded={showSearch}
                     aria-keyshortcuts={mac ? 'Meta+K' : 'Control+K'} onClick={() => setShowSearch(true)}>
                     <Icon name="search"/>搜索<kbd aria-hidden="true">{modifier}K</kbd></button>
-                {main && <button type="button" className="nav-action" aria-current={chatting && current === main.id ? 'page' : undefined}
-                    onClick={() => navigate(main.id)}><AssistantAvatar profile={assistant.profile}/><span className="assistant-name">{assistant.profile?.displayName || main.title}</span></button>}
                 <button type="button" className="nav-action" aria-current={activity ? 'page' : undefined}
                     onClick={() => openActivity({tab: 'pending'})}>
                     <Icon name="activity"/>活动{pending > 0 && <span className="activity-count" aria-label={`${pending} 条待处理`}>
@@ -392,25 +475,24 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
             </nav>
             <nav className="session-list" aria-label="会话列表">
                 <div className="session-heading">
-                    <h2><button type="button" className="session-fold" aria-expanded={showConversations} aria-controls="ordinary-conversations"
+                    <h2><button type="button" className="session-fold" aria-expanded={showConversations} aria-controls="conversation-history"
                         onClick={() => {
                             remember('conversations-folded', String(showConversations));
                             setShowConversations(!showConversations);
                         }}>对话<Icon name="chevron"/></button></h2>
-                    <button type="button" className="icon-button" aria-label="添加会话" title="新建普通对话"
-                        disabled={creating} onClick={() => void create()}><Icon name="plus"/></button>
                 </div>
-                <div id="ordinary-conversations" hidden={!showConversations}>
-                    {conversations.length === 0 && <p className="session-empty">还没有普通对话</p>}
+                <div id="conversation-history" hidden={!showConversations}>
+                    {conversations.length === 0 && <p className="session-empty">还没有对话</p>}
                     {conversations.map(item => <div className="session-row" key={item.id}>
-                        <button type="button" title={item.title} className="session-link"
+                        <button type="button" title={item.title} data-conversation-id={item.id} className="session-link"
                             aria-current={chatting && current === item.id ? 'page' : undefined} onClick={() => navigate(item.id)}>
                             <span>{item.title}</span>
                             {item.updatedAt && <time dateTime={item.updatedAt} aria-hidden="true">{relativeTime(item.updatedAt)}</time>}
                         </button>
                         <ActionMenu label={`${item.title}的会话操作`} className="session-menu" actions={[
                             {label: '归档', icon: 'archive', run: () => void organize(item.id, 'archive')},
-                            {label: '删除对话', icon: 'trash', danger: true, run: () => void organize(item.id, 'delete')},
+                            ...(item.entry === 'CHAT' ? [{label: '删除对话', icon: 'trash' as const, danger: true,
+                                run: () => void organize(item.id, 'delete')}] : []),
                         ]}/>
                     </div>)}
                 </div>
@@ -419,10 +501,10 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                 {releases.entry}
                 <div className="sidebar-footer-row">
                     <button type="button" className="nav-action settings-entry" aria-haspopup="dialog"
-                        onClick={() => setSettingsSection('general')}><Icon name="gear"/>设置</button>
+                        onClick={() => openSettings('general')}><Icon name="gear"/>设置</button>
                     <div className="account">
                         <button type="button" className="account-name" title={username} aria-label={username + '，账号与安全'}
-                            onClick={() => setSettingsSection('account')}>{username}</button>
+                            onClick={() => openSettings('account')}>{username}</button>
                         <button type="button" onClick={signOut}>退出</button>
                     </div>
                 </div>
@@ -444,44 +526,48 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                     if (modelError) reloadModels();
                 }}>重试</button>
             </div>}
-            {!current && chatting && !conversationError && !modelError && <div className="workspace-loading" role="status">
-                {assistant.profile?.deleted ? <>{sidebarButton}<button className="settings-button" onClick={() => setSettingsSection('assistant')}>重新创建私人助手</button></>
-                    : assistant.error ? <button onClick={assistant.refresh}>助手设置读取失败，重试</button> : '正在打开工作区…'}
+            {chatting && accessError && <div className="workspace-error" role="alert">{accessError}{' '}
+                {accessError === inaccessible
+                    ? <button type="button" onClick={() => setShowSearch(true)}>选择对话</button>
+                    : <button type="button" onClick={() => setFocusRevision(value => value + 1)}>重试</button>}
             </div>}
-            {current && <PollingEnabled value={chatting}><div className="workspace-chat" hidden={!chatting}>
-                <Chat key={current} composerPreferences={composerPreferences} assistant={assistant} releaseIntro={chatting && !mobileSidebar ? releases.intro : null}
-                    releasePrompt={main?.id === current ? releasePrompt : undefined} clearPrompt={() => setReleasePrompt(undefined)} conversationId={current} owner={owner} models={models}
+            {!access && chatting && <div className="workspace-loading" role="status">
+                {sidebarButton}{!conversationError && !accessError && '正在打开对话…'}
+            </div>}
+            {current && access && <PollingEnabled value={chatting}><div className="workspace-chat" hidden={!chatting}>
+                <Chat {...chatProps} key={current} composerPreferences={composerPreferences} assistant={assistant} releaseIntro={chatting && !mobileSidebar ? releases.intro : null}
+                    releasePrompt={releasePrompt?.id === current ? releasePrompt.text : undefined} clearPrompt={() => setReleasePrompt(undefined)} conversationId={current} owner={owner} models={models}
                     onActivity={() => {setRevision(value => value + 1); attention.refresh();}}
                     navigate={navigate} focusMessage={focusMessage} focusRevision={focusRevision}
                     selectedModel={choices[current]} onSelectModel={selectModel} onModelContext={setChatModel}
-                    openSettings={setSettingsSection} organize={action => void organize(current, action)}
+                    openSettings={openSettings} organize={action => void organize(current, action)}
                     organizationVersion={organized?.id === current ? organized.version : 0}
                     openReceipt={entry => openActivity({tab: 'log', entry})}
                     openWorkActivity={work => openActivity({tab: 'watching', work})} sidebarButton={chatting ? sidebarButton : null}/>
             </div></PollingEnabled>}
             {channel && <ChannelView owner={owner} selection={channel} open={openChannel} models={models} sidebarButton={sidebarButton}/>}
-            {activity && <Activity selection={activity} open={openActivity} models={models} mainId={main?.id} sidebarButton={sidebarButton}
-                onChanged={attention.refresh} onSettings={() => setSettingsSection('connections')} onChannel={openChannel}
-                onAssistant={() => {if (main) navigate(main.id);}}/>}
+            {activity && <Activity selection={activity} open={openActivity} models={models} conversations={conversations} current={current} sidebarButton={sidebarButton}
+                onChanged={attention.refresh} onSettings={() => openSettings('connections')} onChannel={openChannel}
+                onChat={navigate} onCreate={() => void create()}/>}
         </main>
         {releases.dialog(destination => {
             setOverlayOpen(false);
             if (destination === 'activity') openActivity({tab: 'pending'});
             else setSettingsSection(destination);
         }, text => {
-            if (main) {
-                setReleasePrompt(text);
-                navigate(main.id, null, true);
-            }
+            if (current && access?.send) {
+                setReleasePrompt({id: current, text});
+                navigate(current, null, true);
+            } else void create(false, text);
         })}
         <HistorySearch shown={showSearch} open={navigate} close={() => setShowSearch(false)} revision={revision}
             actions={[
-                {title: '新建对话', detail: '普通聊天', shortcut: `${modifier}N`, run: () => void create()},
+                {title: '新建对话', detail: '开始新话题', shortcut: `${modifier}N`, run: () => void create()},
                 {title: '活动', detail: '待处理的事项', run: () => openActivity({tab: 'pending'})},
                 {title: 'Channel', detail: '渠道会话', run: () => openChannel(lastChannel(owner))},
-                {title: '打开设置', detail: '通用设置', run: () => setSettingsSection('general')},
+                {title: '打开设置', detail: '通用设置', run: () => openSettings('general')},
             ]}
-            conversations={main ? [{...main, title: assistant.profile?.displayName || main.title}, ...conversations] : conversations}/>
+            conversations={conversations}/>
         <SettingsDialog composerPreferences={composerPreferences} onComposerChange={value => {
             setComposerPreferences(value);
             remember('followUp', value.followUp);
@@ -489,7 +575,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
         }} session={session} assistant={assistant} section={settingsSection} models={models} onModelsChange={setModels} choice={activeModel?.choice ?? choices[current ?? ''] ?? models[0]}
             onSelectModel={activeModel?.locked || !current ? undefined : selectModel} onClose={() => setSettingsSection(null)}
             appearance={appearance} onAppearanceChange={setAppearance}/>
-    </div>;
+    </div></AssistantStopped>;
 }
 
 function clearWorkspace(owner: string) {

@@ -1,4 +1,4 @@
-import {useId, useRef, useState} from 'react';
+import {useContext, useId, useRef, useState} from 'react';
 import type {FormEvent} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
 import {EffortPicker, ReasoningDetails, visibleReasoning} from './Reasoning';
@@ -7,12 +7,18 @@ import {usePolling} from './usePolling';
 import {Icon} from './WorkspaceControls';
 import {PendingQueue} from './PendingQueue';
 import {ScheduleControls} from './WorkSchedules';
+import {AssistantStopped} from './AssistantSettings';
 
-export function workStateLabel(item: WorkItem) {
+export type OwnedWork = WorkItem & {
+    originConversationId?: string; originMessageId?: string | null; observation?: boolean;
+};
+
+export function workStateLabel(item: OwnedWork) {
     if (item.reading && !item.reading.current) return '来源已失效';
     if (item.state === 'COMPLETED') return '已交付';
     if (item.state === 'PAUSED') return '已暂停';
     if (item.state === 'WITHDRAWN') return '已撤回';
+    if (item.observation) return '只读观察中';
     if (item.reading?.awaitingReview) return '等待应用操作确认';
     if (item.state === 'WAITING' && item.wakeAt && !item.question)
         return '将在 ' + new Date(item.wakeAt).toLocaleString('zh-CN', {hour12: false}) + ' 继续';
@@ -31,7 +37,7 @@ export function workStateLabel(item: WorkItem) {
     return '处理未完成';
 }
 
-const deliveryLabel = {QUESTION: '待你决定', RESULT: '交付结果', REPLY: '你的答复', HAND_BACK: '已交回主助手'};
+const deliveryLabel = {QUESTION: '待你决定', RESULT: '交付结果', REPLY: '你的答复', HAND_BACK: '已交回原对话'};
 
 const inputLabel = {APPLIED: '已纳入模型请求', QUEUED: '排队中', NOT_APPLIED: '本轮未采用', RECEIVED: '已收到 · 等待当前事项处理'};
 
@@ -44,8 +50,9 @@ function readCommand(key: string): WorkCommand | null {
 }
 
 export function WorkCard({item, model, update, openActivity}: {
-    item: WorkItem; model?: AvailableModel; update: (item: WorkItem) => void; openActivity?: (workId: string) => void;
+    item: OwnedWork; model?: AvailableModel; update: (item: WorkItem) => void; openActivity?: (workId: string) => void;
 }) {
+    const stopped = useContext(AssistantStopped);
     const storage = `linkmind.work.control.${item.id}`;
     const answerId = useId();
     const [command, setCommand] = useState(() => readCommand(storage));
@@ -57,7 +64,7 @@ export function WorkCard({item, model, update, openActivity}: {
     const paused = item.state === 'PAUSED';
     const canWithdraw = ['WAITING', 'ACTIVE', 'PAUSED'].includes(item.state);
     const canRecover = item.state === 'ACTIVE' && ['FAILED', 'INTERRUPTED', 'COMPLETED'].includes(item.turnState);
-    const disabled = busy || command !== null;
+    const disabled = busy || command !== null || stopped;
     const hasDraft = Boolean(draft.trim());
     const queue = item.queue ?? [];
     const inputs = (item.inputs ?? []).filter(input => !queue.some(row => row.turnId === input.turnId));
@@ -106,7 +113,7 @@ export function WorkCard({item, model, update, openActivity}: {
     }
 
     function control(action?: WorkAction) {
-        if (!action && !command) return;
+        if (stopped || (!action && !command)) return;
         if (running.current) return;
         const input = command ?? {
             operationId: crypto.randomUUID(), version: item.version, action: action!,
@@ -140,6 +147,8 @@ export function WorkCard({item, model, update, openActivity}: {
 
     return <article className="work-item" data-work-id={item.id} data-work-version={item.version}>
         <header><strong>{item.title}</strong><span className="muted" data-work-state={item.state} role="status">{workStateLabel(item)}</span></header>
+        {stopped && canWithdraw && <p className="muted" role="status">助手当前不可用。请在设置中查看助手状态。</p>}
+        {item.observation && <p className="muted">仅你可见 · 只观察已授权的来源，不代为执行操作。</p>}
         {item.schedule && <ScheduleControls item={item} update={update} disabled={disabled}/>}
         {item.reading && <p className="muted" data-reading-progress>
             {new Date(item.reading.from).toLocaleString('zh-CN')} 至 {new Date(item.reading.until).toLocaleString('zh-CN')}
@@ -172,7 +181,7 @@ export function WorkCard({item, model, update, openActivity}: {
             </div>)}
         </details>}
         <PendingQueue work queue={queue} busy={busy} disabled={disabled} target={item.activeTurnId} request={request}/>
-        {item.state !== 'WITHDRAWN' && <form onSubmit={reply}>
+        {!item.observation && item.state !== 'WITHDRAWN' && <form onSubmit={reply}>
             <label htmlFor={answerId}>{item.question && !paused ? '答复事项' : '补充事项要求'}</label>
             <textarea id={answerId} rows={2} value={draft} maxLength={6000}
                 onChange={event => setDraft(event.target.value)} disabled={disabled}/>
@@ -193,14 +202,15 @@ export function WorkCard({item, model, update, openActivity}: {
         {draft && item.state === 'WITHDRAWN' && <details><summary>保留的答复草稿</summary><p>{draft}</p></details>}
         {error && <p role="alert">{error}</p>}
         {command && <div className="work-actions" role="status">
-            {busy ? '正在确认事项操作…' : <button type="button" onClick={() => control()}>重试事项操作</button>}
+            {busy ? '正在确认事项操作…' : <button type="button" disabled={stopped} onClick={() => control()}>重试事项操作</button>}
         </div>}
         {canWithdraw && <div className="work-actions">
             {!paused && <button type="button" disabled={disabled} onClick={() => control('PAUSE')}>暂停事项</button>}
-            {canRecover && <button type="button" disabled={disabled}
+            {paused && item.observation && <button type="button" disabled={disabled} onClick={() => control('RESUME')}>恢复观察</button>}
+            {canRecover && !item.observation && <button type="button" disabled={disabled}
                 onClick={() => void request('resume', {version: item.version}, () => {})}>继续事项</button>}
-            <button type="button" disabled={disabled}
-                onClick={() => void request('withdraw', {version: item.version}, () => {})}>撤回事项</button>
+            <button type="button" disabled={busy || !!command}
+                onClick={() => void request('withdraw', {version: item.version}, () => {})}>{item.observation ? '停止观察' : '撤回事项'}</button>
         </div>}
     </article>;
 }
@@ -215,10 +225,10 @@ export function WorkItems({conversationId, models, openActivity}: {
         setItems(previous => previous?.map(current => current.id === item.id && current.version <= item.version ? item : current));
     }
 
-    if (!items.length && !error) return null;
+    if (error) return <p role="alert">{error}，正在重新读取事项。</p>;
+    if (!items.length) return null;
     return <section className="work-items" aria-label="委托事项">
         <h2>委托事项</h2>
-        {error && <p role="status">{error}，正在重新读取事项。</p>}
         {items.map(item => <WorkCard key={item.id} item={item}
             model={models.find(model => model.provider === item.provider && model.model === item.model)}
             update={update} openActivity={openActivity}/>)}

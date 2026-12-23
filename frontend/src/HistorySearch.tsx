@@ -92,7 +92,7 @@ export function HistorySearch({shown, conversations, open, close, actions: comma
     const rows = term ? (matches?.hits ?? []).map(hit => ({key: hit.conversationId, title: hit.title,
         snippet: hit.snippet, detail: hit.archived ? '已归档' : '', run: () => open(hit.conversationId, hit.messageId)}))
         : conversations.slice(0, 40).map(item => ({key: item.id, title: item.title, snippet: '',
-            detail: item.entry === 'MAIN' ? '私人助手' : '', run: () => open(item.id)}));
+            detail: '', run: () => open(item.id)}));
     const actions = commands.filter(action => (action.title + ' ' + action.detail).toLowerCase().includes(query));
     const more = matches?.next ? {key: 'more', title: '更多结果', run: () => void search(term, matches)} : null;
     const options = more ? [...rows, ...actions, more] : [...rows, ...actions];
