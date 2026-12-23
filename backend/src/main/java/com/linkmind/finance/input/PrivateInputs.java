@@ -393,6 +393,31 @@ public class PrivateInputs {
         });
     }
 
+    /** Without a custody account key a later confirmation in the same conversation invalidates refresh
+     * of the old holdings. An unrelated login must never discover another session's temporary version. */
+    public boolean newerPortfolio(String owner, UUID conversationId, UUID ref, String device) {
+        var base=read(owner,conversationId,ref,device,"calculate");
+        if (base.portfolio()==null) throw unavailable();
+        var current=context(owner,conversationId,false);
+        if (db.newerPortfolio(owner,conversationId,current.grantVersion(),base.confirmedAt())) return true;
+        if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes) device=device(login(owner));
+        var original=memory.get(ref);
+        if (device==null && original!=null) device=device(original.session);
+        if (device==null) return false;
+        for (var candidate:memory.values()) {
+            var h=candidate.header;
+            if (!owner.equals(h.owner()) || !conversationId.equals(h.conversationId()) || h.kind()!=Kind.portfolio
+                    || h.confirmedAt()==null || !h.confirmedAt().isAfter(base.confirmedAt()) || h.revokedAt()!=null) continue;
+            try {
+                require(checked(owner,conversationId,h.id(),device,current),Purpose.CALCULATE);
+                return true;
+            } catch (ResponseStatusException inaccessible) {
+                // Another login, a withdrawal or an expired input cannot affect this view.
+            }
+        }
+        return false;
+    }
+
     /** Never hand a model raw facts, ids or locations. The calculator checks E quality independently. */
     public List<Fact> facts(AgentTool.Scope scope) {
         return bound(scope).stream().filter(m -> "filing".equals(m.kind()))

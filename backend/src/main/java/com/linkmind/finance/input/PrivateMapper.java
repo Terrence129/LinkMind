@@ -49,6 +49,19 @@ interface PrivateMapper {
     @Select(HEADER + " AND (import_id=#{key} OR confirm_id=#{key})")
     Header operation(String owner, UUID conversationId, UUID key);
 
+    @Select("""
+            SELECT EXISTS(
+               SELECT FROM finance_private_input i
+               JOIN finance_current_rights r ON r.owner_id=i.owner_id AND r.id=i.rights_ref AND r.rights_version=i.rights_version
+                WHERE i.owner_id=#{owner} AND i.conversation_id=#{conversationId} AND i.grant_version=#{grantVersion}
+                  AND i.kind='portfolio' AND i.confirmed_at>#{after} AND i.revoked_at IS NULL AND i.expires_at>statement_timestamp()
+                  AND jsonb_exists(r.policy->'fields','portfolio')
+                  AND r.policy#>>'{permissions,DISPLAY,OWNER_WEB}'='ALLOW'
+                  AND r.policy#>>'{permissions,CALCULATE,OWNER_WEB}'='ALLOW'
+                  AND r.policy#>>'{permissions,REPLAY,OWNER_WEB}'='ALLOW')
+            """)
+    boolean newerPortfolio(String owner, UUID conversationId, long grantVersion, Instant after);
+
     @Insert("""
             INSERT INTO finance_private_input(owner_id,id,revision,conversation_id,grant_version,kind,import_id,
                 confirm_id,fingerprint,rights_ref,rights_version,privacy_epoch,allow_export,as_of,base_currency,
