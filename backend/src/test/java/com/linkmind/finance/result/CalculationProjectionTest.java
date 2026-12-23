@@ -1,0 +1,138 @@
+package com.linkmind.finance.result;
+
+import com.linkmind.conversation.result.Projection;
+import com.linkmind.conversation.result.ResultLink;
+import com.linkmind.conversation.result.ResultPlan;
+import com.linkmind.finance.calculation.*;
+import com.linkmind.finance.data.evidence.FactRef;
+import com.linkmind.finance.data.evidence.Quality;
+import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.time.*;
+import java.util.*;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class CalculationProjectionTest {
+    private static final String MARKER="restricted-local-marker";
+    private static final LocalDate DATE=LocalDate.of(2025,12,31);
+    private static final Instant AS_OF=Instant.parse("2025-12-31T20:00:00Z");
+    private static final Operand.Period BASE=new Operand.Period(DATE,DATE,2025,4,"instant");
+    private static final UUID REF=UUID.randomUUID();
+    private static final JsonMapper JSON=JsonMapper.builder().build();
+
+    private static ResultLink link(boolean active,String status) {
+        return new ResultLink(UUID.randomUUID(),"a".repeat(64),UUID.randomUUID(),UUID.randomUUID(),
+                1,1,active?1:2,status,active,1,"epoch",AS_OF.plusSeconds(1200).atOffset(ZoneOffset.UTC),
+                AS_OF.plusSeconds(15).atOffset(ZoneOffset.UTC));
+    }
+
+    private static Operand literal(String key,String value,String unit) {
+        var period=key.equals("fcff1")?new Operand.Period(DATE.plusDays(1),DATE.plusYears(1),2026,4,"forecast"):BASE;
+        var q=new Operand.Quantity(value,unit,unit.equals("money")?"USD":null,1,period,
+                key.equals("fcff1")?"fcff":key,MARKER,"consolidated",MARKER);
+        return new Operand(key,null,null,new Operand.Literal(q,Operand.Author.assistant,"<script>"+MARKER));
+    }
+
+    private static CalcInput sample() {
+        return new CalcInput("dcf","2",List.of(literal("wacc","0.10","ratio"),literal("growth","0","ratio"),
+                literal("stable","1","number"),literal("fcff1","100","money")),List.of());
+    }
+
+    private static Projection view(CalcInput input,ResultLink link) {
+        var result=Calculations.evaluate(input,VerifiedFacts.empty());
+        return CalculationProjection.project(input,result,link,REF,AS_OF);
+    }
+
+    @Test void summaryTableAndDetailReferToTheSameRevisionAndNoRawFields() {
+        var input=sample();
+        var result=Calculations.evaluate(input,VerifiedFacts.empty());
+        var projection=CalculationProjection.project(input,result,link(true,"base"),REF,AS_OF);
+        assertEquals(1,projection.schemaVersion());
+        assertFalse(projection.hidden());
+        assertNull(projection.copyText());
+        assertTrue(projection.summaryMarkdown().contains("1000.00 USD"));
+        assertTrue(projection.summaryMarkdown().contains("90.91%"));
+        assertTrue(projection.summaryMarkdown().contains("10.00%"));
+        var grid=projection.datasets().get("sensitivity");
+        assertEquals(3,grid.rows().size());
+        assertEquals(4,grid.columns().size());
+        var baseline=grid.rows().get(1);
+        assertEquals("1000.00",baseline.cells().get("growth1"));
+        // One explicit year. (100 + 101 / 0.09) / 1.10 at the +100 bp growth cell.
+        assertEquals("1111.11",baseline.cells().get("growth2"));
+        assertNotNull(projection.plan());
+        assertEquals(projection.plan(),ResultPlan.validate(projection.plan().toString(),projection));
+        assertFalse(JSON.writeValueAsString(projection).contains(MARKER));
+        for (var e:projection.evidence()) {
+            var detail=CalculationProjection.detail(result,e.id()).orElseThrow();
+            assertFalse(detail.text().contains(MARKER));
+            assertFalse(detail.text().contains("<script>"));
+        }
+        assertTrue(CalculationProjection.detail(result,"input.fcff1").isEmpty());
+        assertTrue(CalculationProjection.detail(result,"../../raw").isEmpty());
+    }
+
+    @Test void previewsReplaceAssumptionsDoNotCompoundAndRetainOtherInputs() {
+        var original=sample();
+        var first=CalculationProjection.change(original,Map.of("wacc","0.12"));
+        var second=CalculationProjection.change(first,Map.of("growth","0.02"));
+        assertEquals(second,CalculationProjection.change(second,Map.of("growth","0.0200")));
+        assertTrue(original.scenario().isEmpty());
+        assertEquals(2,second.scenario().size());
+        assertTrue(second.scenario().stream().allMatch(o->o.literal().author()==Operand.Author.user));
+        var projection=view(second,link(true,"scenario"));
+        assertTrue(projection.summaryMarkdown().contains("12.00%"));
+        assertTrue(projection.summaryMarkdown().contains("2.00%"));
+        assertEquals(List.of("wacc","growth","apply","end"),projection.controls().stream().map(Projection.Control::id).toList());
+        assertEquals("0.0001",projection.controls().getFirst().step());
+        var prior=view(second,link(false,"ended"));
+        assertTrue(prior.controls().isEmpty());
+        assertTrue(prior.summaryMarkdown().contains("历史模拟已结束"));
+        assertTrue(prior.summaryMarkdown().contains("12.00%"));
+        assertThrows(IllegalArgumentException.class,()->view(second,link(false,"expired")));
+    }
+
+    @Test void invalidCellsCarryReasonsAndExplicitValueRemainsAvailable() {
+        var changed=CalculationProjection.change(sample(),Map.of("growth","0.10"));
+        var projection=view(changed,link(true,"scenario"));
+        var row=projection.datasets().get("sensitivity").rows().get(1);
+        assertFalse(row.cells().containsKey("growth1"));
+        assertTrue(row.missing().get("growth1").contains("折现率"));
+        assertTrue(row.cells().containsKey("growth0"));
+        assertTrue(projection.summaryMarkdown().contains("折现率"));
+        assertEquals("90.91",projection.datasets().get("metrics0").rows().getFirst().cells().get("value"));
+    }
+
+    @Test void rejectSubstitutionOfEvidenceUnknownRolesAndNonDecimalOrOffStepValues() {
+        var input=sample();
+        for (var bad:List.of("NaN","1e-3","0.01234","-0.01","1.01","0","10%"," 0.10","00.10"))
+            assertThrows(IllegalArgumentException.class,()->CalculationProjection.change(input,Map.of("wacc",bad)));
+        for (var key:List.of("costOfEquity","constructor","fcff1","stable","owner"))
+            assertThrows(IllegalArgumentException.class,()->CalculationProjection.change(input,Map.of(key,"0.2")));
+        var ref=new FactRef(UUID.randomUUID(),1,MARKER,"1");
+        var operands=new ArrayList<>(input.operands());
+        var original=operands.set(0,new Operand("wacc",ref,null,null));
+        var sourced=new CalcInput("dcf","2",operands,List.of());
+        var facts=new VerifiedFacts(Map.of(ref,new VerifiedFacts.Entry(original.literal().quantity(),Quality.available())),Map.of());
+        var result=Calculations.evaluate(sourced,facts);
+        var view=CalculationProjection.project(sourced,result,link(true,"base"),REF,AS_OF);
+        assertFalse(JSON.writeValueAsString(view).contains(ref.documentId().toString()));
+        assertFalse(JSON.writeValueAsString(view).contains(MARKER));
+        assertTrue(view.controls().stream().noneMatch(c->c.id().equals("wacc")));
+        assertThrows(IllegalArgumentException.class,()->CalculationProjection.change(sourced,Map.of("wacc","0.09")));
+    }
+
+    @Test void unauditedNotesAndInvalidRoleLabelsNeverReachTheProjection() {
+        var bad=new CalcInput("dcf","2",List.of(literal(MARKER,"1","number")),List.of());
+        var result=Calculations.evaluate(bad,VerifiedFacts.empty());
+        result=new CalcResult(result.nodes(),List.of(MARKER,"<img src=x>"));
+        var view=CalculationProjection.project(bad,result,link(true,"base"),REF,AS_OF);
+        assertFalse(JSON.writeValueAsString(view).contains(MARKER));
+        assertFalse(JSON.writeValueAsString(view).contains("<img"));
+        assertTrue(view.controls().isEmpty());
+        assertEquals(1,view.evidence().size());
+        assertFalse(CalculationProjection.detail(result,view.evidence().getFirst().id()).orElseThrow().text().contains(MARKER));
+    }
+}
