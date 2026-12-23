@@ -1,5 +1,5 @@
 import {PreviewImage} from './PreviewImage';
-import {lazy, Suspense, useEffect, useRef, useState} from 'react';
+import {lazy, Suspense, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {api, errorMessage} from './api';
 import {Icon, useAnchoredPopup} from './WorkspaceControls';
 import {usePollingVisible} from './usePolling';
@@ -23,13 +23,15 @@ function DraftImage({file}: {file:File}) {
     return src ? <PreviewImage src={src} alt={file.name} name={file.name}/> : null;
 }
 
-export function useMedia(conversation:string, revision:string, locked:boolean, report:(value:string)=>void, onRevoked:()=>void) {
+export function useMedia(conversation:string, revision:string, locked:boolean, report:(value:string)=>void,
+                         onRevoked:()=>void, focusComposer:()=>void) {
     const path = '/conversations/'+conversation+'/media';
     const privatePath = '/conversations/' + conversation + '/private-inputs';
     const visible = usePollingVisible();
     const menu = useAnchoredPopup({preferAbove: true});
     const [local, setLocal] = useState<LocalRef[]>([]);
     const [privateOpen, open] = useState(false);
+    const returnToDraft = useRef(false);
     const [dropped, choose] = useState<File[]>([]);
     const [revoking, revoke] = useState(false);
     const [removing, confirmRemoval] = useState<string>();
@@ -44,7 +46,7 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
         return ()=>controller.abort();
     },[path,revision]);
     useEffect(() => {
-        const clear = () => {choose([]); open(false); confirmRemoval(undefined); menu.close();};
+        const clear = () => {returnToDraft.current = false; choose([]); open(false); confirmRemoval(undefined); menu.close();};
         if (!visible) clear();
         window.addEventListener('pagehide', clear);
         window.addEventListener('offline', clear);
@@ -55,6 +57,12 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
             window.removeEventListener('linkmind-session-expired', clear);
         };
     }, [visible]);
+    // Only a user dismissal should restore focus, after the modal releases the composer.
+    useLayoutEffect(() => {
+        if (privateOpen || !returnToDraft.current) return;
+        returnToDraft.current = false;
+        if (visible && !locked) focusComposer();
+    }, [privateOpen, visible, locked, focusComposer]);
     useEffect(() => {
         if (!local.length || !visible) return;
         const expires = Math.min(...local.map(i => i.expires));
@@ -128,7 +136,7 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
             </div>)}</div>}
         {privateOpen && visible && <Suspense fallback={<span role="status">正在打开本机处理…</span>}>
             <PrivateInput path={privatePath} dropped={dropped[0]} remove={remove} attach={item => setLocal(items => [...items, item])}
-                close={() => {choose([]); open(false); menu.anchor.current?.focus();}}/>
+                close={() => {returnToDraft.current = true; choose([]); open(false);}}/>
         </Suspense>}
         {draft.length>0 && <div className="media-files" aria-live="polite">{draft.map(({file,id,error},i)=>
         <div className="media-file" key={i}>

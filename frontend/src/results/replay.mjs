@@ -20,6 +20,34 @@ const artifacts = process.env.LINKMIND_REPLAY_ARTIFACTS;
 const button = (page, name) => page.getByRole('button', {name, exact: true});
 const screenshot = (page, name) => artifacts && page.screenshot({path: join(artifacts, name + '.png')});
 
+// Shared by the ordinary chat replay and isolated browser runs. Stop before file selection.
+export async function checkImportFocus(page) {
+    const editor = page.getByRole('textbox', {name: '消息', exact: true});
+    const dialog = page.getByRole('dialog', {name: '仅在本机处理'});
+    const focused = element => element.evaluate(node => document.activeElement === node);
+    const draft = '继续写草稿';
+    for (const exit of ['Escape', '取消', '关闭']) {
+        await editor.fill(draft);
+        await editor.press('ArrowLeft');
+        await page.keyboard.press('Tab');
+        assert(await focused(button(page, '添加附件')));
+        await page.keyboard.press('Enter');
+        await page.keyboard.press('Tab');
+        assert(await focused(button(page, '仅在本机处理')));
+        await page.keyboard.press('Enter');
+        await dialog.waitFor();
+        assert(await focused(button(dialog, '关闭')));
+        if (exit === 'Escape') await page.keyboard.press(exit);
+        else await button(dialog, exit).click();
+        await dialog.waitFor({state: 'detached'});
+        assert(await focused(editor), exit + ' 应让焦点回到消息框');
+        assert(await editor.evaluate(node => node.matches(':focus-visible')));
+        await page.keyboard.insertText('1');
+        assert.equal(await editor.inputValue(), draft.slice(0, -1) + '1' + draft.slice(-1));
+    }
+    await editor.fill('');
+}
+
 function snapshot(p) {
     const {link} = p;
     const messages = [
