@@ -38,6 +38,20 @@ public interface RightsMapper {
             """)
     List<Grant> filingSources(String owner);
 
+    @Select(CURRENT + " AND policy_version LIKE 'offer/%' ORDER BY valid_from")
+    List<Grant> activeOffers(String owner);
+
+    @Select("SELECT true FROM pg_advisory_xact_lock(hashtextextended(#{owner},128))")
+    boolean lock(String owner);
+
+    @Update("""
+            UPDATE finance_rights SET revoked_at=clock_timestamp()
+            WHERE policy_version LIKE 'offer/%' AND revoked_at IS NULL
+              AND NOT EXISTS(SELECT FROM jsonb_array_elements_text(#{versions}::jsonb) AS t(version)
+                             WHERE version=policy_version)
+            """)
+    int retire(String versions);
+
     @Insert("""
             INSERT INTO finance_rights(owner_id,id,rights_version,source_family,protocol,market,dataset,region,
                 policy_version,connection_id,connection_version,valid_from,expires_at,policy)
