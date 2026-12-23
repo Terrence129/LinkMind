@@ -1,0 +1,212 @@
+package com.linkmind.finance.calculation;
+
+import java.math.BigDecimal;
+import java.time.temporal.ChronoUnit;
+import java.util.*;
+
+import static java.math.BigDecimal.*;
+import static java.math.MathContext.DECIMAL128;
+
+/** A valuation is tied to one economic subject, unit basis and measurement date. */
+record Valuation(Calculations c,Operand.Quantity base) {
+    private static final BigDecimal STEP=new BigDecimal("0.01");
+
+    Valuation(Calculations c,String anchor) {
+        this(c,c.quantity(anchor));
+    }
+
+    static boolean evaluate(String method,Calculations c) {
+        switch (method) {
+            case "dcf","reverseDcf" -> forecast(c,method.equals("reverseDcf"));
+            case "wacc" -> new Valuation(c,"marketEquity").wacc();
+            case "equityBridge" -> ShareBridge.equity(new Valuation(c,"enterpriseValue"));
+            case "shareCount" -> ShareBridge.count(new Valuation(c,"issuedShares"));
+            case "adr" -> ShareBridge.adr(new Valuation(c,"sharePrice"));
+            case "marginOfSafety" -> ShareBridge.margin(new Valuation(c,"perShare"));
+            case "sumOfParts" -> Sector.parts(new Valuation(c,"holdingClaims"));
+            case "bankEquity" -> Sector.bank(new Valuation(c,"openingBook"));
+            case "growthFunding" -> Sector.funding(new Valuation(c,"cash"));
+            case "midCycle" -> Sector.cycle(new Valuation(c,"unitPrice"));
+            case "fundNav" -> Sector.fund(new Valuation(c,"fundAssets"));
+            case "reitCash" -> Sector.reit(new Valuation(c,"grossRent"));
+            default -> { return false; }
+        }
+        return true;
+    }
+
+    static String methods() {
+        return """
+                Valuation roles use matching metrics (drop year suffix), same subject, scope, currency and comparabilityId
+                including nominal/real basis. As-of instant unless forecast. dcf: contiguous full forecast years fcff1..N
+                with wacc OR fcfe1..N with costOfEquity, growth, stable=1 (number: sustainable leverage, tax, margin and
+                reinvestment converged), optional stableNext (next forecast, metric fcff or fcfe), stableRoic+reinvestmentRate.
+                Rates are ratios. reverseDcf: omit one rate, give lower,upper and verified targetEnterpriseValue or
+                targetEquityValue. wacc: marketEquity,marketDebt,riskFree,beta,equityPremium,debtCost,taxShieldRate.
+                """+ShareBridge.METHODS+Sector.METHODS;
+    }
+
+    private static void forecast(Calculations c,boolean reverse) {
+        boolean firm=c.has("fcff1");
+        var kind=firm?"fcff":"fcfe";
+        var rateRole=firm?"wacc":"costOfEquity";
+        require(firm!=c.has("fcfe1") && !c.has(firm?"costOfEquity":"wacc"),"cash_flow_and_rate_mismatch");
+        var v=new Valuation(c,c.has(rateRole)?rateRole:"growth");
+        BigDecimal rate=c.has(rateRole)?v.ratio(rateRole):null;
+        BigDecimal growth=c.has("growth")?v.ratio("growth"):null;
+        require(reverse?(rate==null)!=(growth==null):rate!=null && growth!=null,"missing_or_extra_rate");
+        require(v.number("stable").compareTo(ONE)==0,"steady_state_not_supported");
+        var roles=new LinkedHashSet<String>();
+        if (rate!=null) roles.add(rateRole);
+        if (growth!=null) roles.add("growth");
+        roles.add("stable");
+        var flows=new ArrayList<BigDecimal>();
+        var previous=v.base.period();
+        var first=c.quantity(kind+"1");
+        for (int year=1;year<=20 && c.has(kind+year);year++) {
+            var role=kind+year;
+            previous=v.year(role,previous);
+            var q=c.quantity(role);
+            require(Objects.equals(q.currency(),first.currency()) && q.scale()==first.scale(),"forecast_currency_or_scale");
+            flows.add(v.read(role,kind,"money"));
+            roles.add(role);
+        }
+        BigDecimal next=null;
+        if (c.has("stableNext")) {
+            v.year("stableNext",previous);
+            next=v.read("stableNext",kind,"money");
+            var q=c.quantity("stableNext");
+            require(Objects.equals(q.currency(),first.currency()) && q.scale()==first.scale(),"forecast_currency_or_scale");
+            roles.add("stableNext");
+        }
+        if (c.has("stableRoic") || c.has("reinvestmentRate")) {
+            require(firm && growth!=null,"stable_growth_basis");
+            var incremental=v.ratio("stableRoic");
+            require(incremental.signum()>0,"non_positive_incremental_return");
+            var implied=growth.divide(incremental,DECIMAL128);
+            c.emit("impliedReinvestmentRate",implied,"ratio",null,"growth","stableRoic");
+            var gap=v.ratio("reinvestmentRate").subtract(implied);
+            c.emit("reinvestmentGap",gap,"ratio",null,"reinvestmentRate","impliedReinvestmentRate");
+            if (gap.signum()!=0) c.note("再投资率与永续增长除以新增资本回报率存在差额，需解释稳态资金来源。");
+        } else if (firm) c.note("缺少稳态新增资本回报率和再投资率，无法交叉核对增长所需资金。");
+        c.note(next==null?"等距年末折现，稳态按末年现金流乘以 1 加增长率推算。"
+                :"等距年末折现，直接采用下一年稳态现金流，敏感性分析固定该笔现金。");
+        var currency=first.currency();
+        if (reverse) {
+            var target=firm?"targetEnterpriseValue":"targetEquityValue";
+            v.only(roles,"lower","upper",target,"stableRoic","reinvestmentRate");
+            require(c.verified(target),"unverified_comparable_target");
+            require(currency.equals(c.quantity(target).currency()),"target_currency_mismatch");
+            var root=ValuationDcf.reverse(flows,rate,growth,next,v.money(target),v.ratio("lower"),v.ratio("upper"));
+            c.emit(rate==null?"impliedRate":"impliedGrowth",root.value(),"ratio",null);
+            c.emit("rootLower",root.lower(),"ratio",null);
+            c.emit("rootUpper",root.upper(),"ratio",null);
+            c.emit("residual",root.residual(),"money",currency);
+            c.note("隐含参数只解释给定价格与现金流路径，区间为二分法收敛区间。");
+            return;
+        }
+        var allowed=new HashSet<>(roles);
+        if (firm) allowed.addAll(ShareBridge.BRIDGE);
+        else allowed.add("dilutedShares");
+        v.only(allowed,"stableRoic","reinvestmentRate");
+        var refs=roles.toArray(String[]::new);
+        var valueId=firm?"enterpriseValue":"equityValue";
+        var names=List.of("Minus100","Base","Plus100");
+        for (int r=-1;r<=1;r++) for (int g=-1;g<=1;g++) {
+            var id="sensitivity.r"+names.get(r+1)+".g"+names.get(g+1);
+            var discount=rate.add(STEP.multiply(valueOf(r)));
+            var terminalGrowth=growth.add(STEP.multiply(valueOf(g)));
+            ValuationDcf.Present pv;
+            try {
+                pv=ValuationDcf.discount(flows,discount,terminalGrowth,next);
+            } catch (IllegalArgumentException invalid) {
+                c.gap(id,invalid.getMessage(),refs);
+                if (r==0 && g==0) c.gap(valueId,invalid.getMessage(),refs);
+                continue;
+            }
+            if (r==0 && g==0) {
+                c.emit("pvExplicit",pv.explicit(),"money",currency,refs);
+                c.emit("pvTerminal",pv.terminal(),"money",currency,refs);
+                c.emit(valueId,pv.total(),"money",currency,"pvExplicit","pvTerminal");
+                if (pv.total().signum()>0)
+                    c.emit("terminalShare",pv.terminal().divide(pv.total(),DECIMAL128),"ratio",null,"pvTerminal",valueId);
+                else c.gap("terminalShare","non_positive_value",valueId);
+                if (!Collections.disjoint(c.roles(),ShareBridge.BRIDGE))
+                    ShareBridge.fromDiscount(v,pv.total(),currency,firm);
+                else c.gap("perShare",firm?"missing_equity_bridge":"missing_diluted_shares",valueId);
+            }
+            c.emit(id,pv.total(),"money",currency,refs);
+        }
+        c.note("敏感性按折现率和永续增长率各上下移动 100 个基点。估值依赖稳态假设，区间不代表概率。");
+    }
+
+    private void wacc() {
+        only("marketEquity","marketDebt","riskFree","beta","equityPremium","debtCost","taxShieldRate");
+        var equity=positive(money("marketEquity"));
+        var debt=nonnegative(money("marketDebt"));
+        var ke=ratio("riskFree").add(ratio("beta").multiply(ratio("equityPremium")));
+        var afterTax=ratio("debtCost").multiply(ONE.subtract(fraction("taxShieldRate")));
+        c.emit("costOfEquity",ke,"ratio",null,"riskFree","beta","equityPremium");
+        c.emit("afterTaxDebtCost",afterTax,"ratio",null,"debtCost","taxShieldRate");
+        c.emit("wacc",equity.multiply(ke).add(debt.multiply(afterTax)).divide(equity.add(debt),DECIMAL128),
+                "ratio",null,"marketEquity","marketDebt","costOfEquity","afterTaxDebtCost");
+        c.note("按市场价值权重、同币种无风险利率和边际债务成本估算。未核实的利率或权重仅构成情景。");
+    }
+
+    Operand.Period year(String role,Operand.Period previous) {
+        var p=c.quantity(role).period();
+        long days=ChronoUnit.DAYS.between(p.start(),p.end())+1;
+        require(p.basis().equals("forecast") && ChronoUnit.DAYS.between(previous.end(),p.start())==1
+                && days>=364 && days<=371 && (previous.basis().equals("instant") ||
+                p.fiscalYear()==previous.fiscalYear()+1),"non_contiguous_forecast");
+        return p;
+    }
+
+    BigDecimal read(String role,String metric,String unit) {
+        var q=c.quantity(role);
+        require(q.metric().equals(metric) && q.unit().equals(unit),"wrong_metric_or_unit");
+        require(base.scope().equals(q.scope()) && base.subject().equals(q.subject()) &&
+                base.comparabilityId().equals(q.comparabilityId()) && !Set.of("unknown","N/A").contains(q.comparabilityId()),"incompatible_valuation_basis");
+        if (q.currency()!=null && base.currency()!=null)
+            require(q.currency().equals(base.currency()),"currency_mismatch");
+        return c.value(role);
+    }
+
+    BigDecimal at(String role,String unit) {
+        var value=read(role,role,unit);
+        var period=c.quantity(role).period();
+        require(period.equals(base.period()) && period.basis().equals("instant"),"measurement_date_mismatch");
+        return value;
+    }
+
+    BigDecimal money(String role) { return at(role,"money"); }
+    BigDecimal ratio(String role) { return at(role,"ratio"); }
+    BigDecimal number(String role) { return at(role,"number"); }
+
+    BigDecimal fraction(String role) {
+        var value=nonnegative(ratio(role));
+        require(value.compareTo(ONE)<=0,"fraction_out_of_bounds");
+        return value;
+    }
+
+    void only(String... roles) { only(Set.of(),roles); }
+
+    void only(Set<String> expected,String... extra) {
+        var allowed=new HashSet<>(expected);
+        Collections.addAll(allowed,extra);
+        require(allowed.containsAll(c.roles()),"unexpected_or_non_contiguous_roles");
+    }
+
+    static BigDecimal positive(BigDecimal value) {
+        require(value.signum()>0,"positive_value_required");
+        return value;
+    }
+
+    static BigDecimal nonnegative(BigDecimal value) {
+        require(value.signum()>=0,"negative_amount_or_count");
+        return value;
+    }
+
+    static void require(boolean valid,String reason) {
+        if (!valid) throw new IllegalArgumentException(reason);
+    }
+}
