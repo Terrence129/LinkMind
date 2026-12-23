@@ -24,8 +24,8 @@ record ResultSharing(ResultBindings results, ResultMapper mapper, OriginMapper o
     }
 
     /** Owner-only review may verify an existing pin. It can never create or renew one. */
-    public boolean visible(String owner, UUID turn, UUID operation, UUID target,
-                           String mode, String material, String composition) {
+    @Override public boolean visible(String owner, UUID turn, UUID operation, UUID target,
+                                     String mode, String material, String composition) {
         return verify(owner,turn,operation,target,mode,material,composition,false);
     }
 
