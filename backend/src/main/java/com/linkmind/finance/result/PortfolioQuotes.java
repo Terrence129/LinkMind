@@ -41,16 +41,16 @@ public record PortfolioQuotes(EvidenceStore evidence, Observations db) {
                   AND ((f.metric='price' AND f.listing_id IN (
                               SELECT jsonb_array_elements_text(#{listings}::jsonb)::uuid))
                        OR (f.metric='rate' AND jsonb_exists(#{pairs}::jsonb,
-                           (f.dimensions->>'from') || '/' || (f.dimensions->>'to'))))
+                           (f.dimensions->>'base') || '/' || (f.dimensions->>'quote'))))
                 ), ranked AS (
                   SELECT row_data, dense_rank() OVER (
                     PARTITION BY row_data::jsonb#>>'{subject,listingId}',
-                                 row_data::jsonb#>>'{dimensions,from}',row_data::jsonb#>>'{dimensions,to}'
+                                 row_data::jsonb#>>'{dimensions,base}',row_data::jsonb#>>'{dimensions,quote}'
                     ORDER BY (row_data::jsonb#>>'{period,observedAt}')::timestamptz DESC) AS recency
                   FROM candidates
                 )
                 SELECT row_data FROM ranked WHERE recency=1 ORDER BY row_data::jsonb->>'metric',
-                    row_data::jsonb#>>'{subject,listingId}',row_data::jsonb#>>'{dimensions,from}' LIMIT 4097
+                    row_data::jsonb#>>'{subject,listingId}',row_data::jsonb#>>'{dimensions,base}' LIMIT 4097
                 """)
         List<String> latest(String owner,String listings,String pairs,Instant asOf,String view,String purpose,
                             String destination);
@@ -63,8 +63,17 @@ public record PortfolioQuotes(EvidenceStore evidence, Observations db) {
         List<String> members(String owner,UUID snapshotId,Instant asOf,String view,String purpose,String destination);
     }
 
-    /** The caller separately authorizes persistent portfolio use. This snapshot contains no custody reference. */
+    /** The caller supplies a result-, revision- and command-bound operation ID and authorizes retention. */
     public Optional<Refresh> refresh(String owner,UUID operationId,PortfolioScenario scenario) {
+        return lookup(owner,operationId,scenario,true);
+    }
+
+    /** Recovery cannot select new facts or create a receipt for an operation that never completed. */
+    public Optional<Refresh> confirmed(String owner,UUID operationId,PortfolioScenario scenario) {
+        return lookup(owner,operationId,scenario,false);
+    }
+
+    private Optional<Refresh> lookup(String owner,UUID operationId,PortfolioScenario scenario,boolean create) {
         if (operationId==null || owner==null || scenario==null) return Optional.empty();
         var id=UUID.nameUUIDFromBytes(("portfolio-market/"+operationId).getBytes(StandardCharsets.UTF_8));
         var portfolio=scenario.portfolio();
@@ -87,6 +96,7 @@ public record PortfolioQuotes(EvidenceStore evidence, Observations db) {
                 validateRefresh(scenario,market);
                 return Optional.of(new Refresh(old.get(),market));
             }
+            if (!create) return Optional.empty();
             var now=Instant.now().truncatedTo(ChronoUnit.MICROS);
             var rows=db.latest(owner,evidence.json().writeValueAsString(listings),evidence.json().writeValueAsString(pairs),
                     now,SYSTEM.wire(),Purpose.CALCULATE.name(),OWNER_WEB);
@@ -148,8 +158,8 @@ public record PortfolioQuotes(EvidenceStore evidence, Observations db) {
                     && "instant".equals(period.basis()) && period.tradingDay()!=null && observed!=null
                     && !observed.isAfter(asOf) && (period.effectiveAt()==null || !period.effectiveAt().isAfter(asOf))
                     && Set.of("regular","auction","pre","post").contains(period.session())
-                    && "realtime".equals(dims.get("delayStatus")) && dims.containsKey("realtimeUntil")
-                    && Instant.parse(dims.get("realtimeUntil")).isAfter(asOf));
+                    && "realtime".equals(dims.get("delayStatus")) && !observed.isBefore(asOf.minusSeconds(60))
+                    && (!dims.containsKey("realtimeUntil") || Instant.parse(dims.get("realtimeUntil")).isAfter(asOf)));
             var tick=new Tick(fact.evidence().sourceFamily(),observed,fact.time().receivedAt(),
                     period.zone(),period.session(),Delay.realtime);
             var value=Fact.decimal(fact.value());
@@ -159,9 +169,9 @@ public record PortfolioQuotes(EvidenceStore evidence, Observations db) {
                 quotes.add(new Quote(fact.subject().listingId(),fact.currency(),value,
                         Fact.decimal(dims.get("multiplier")),Instant.parse(dims.get("corporateActionBasis")),tick));
             } else {
-                require("rate".equals(fact.metric()) && "ratio".equals(fact.unit())
-                        && fact.currency().equals(dims.get("to")));
-                rates.add(new Fx(dims.get("from"),dims.get("to"),value,tick));
+                require("rate".equals(fact.metric()) && "fx".equals(fact.unit())
+                        && fact.currency().equals(dims.get("quote")));
+                rates.add(new Fx(dims.get("base"),dims.get("quote"),value,tick));
             }
         }
         return new Market(asOf,quotes,rates,List.of());
