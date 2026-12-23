@@ -55,6 +55,28 @@ public record FilingImport(SourceRights rights) {
         @Override public String toString() { return "Parsed[restricted]"; }
     }
 
+    public record Authorized(UUID rightsRef,Parsed parsed) {
+        @Override public String toString() { return "Authorized[restricted]"; }
+    }
+
+    /** H may use this only for a personally authored structured table, never a publication or PDF. */
+    public Parsed parseOwnedTable(byte[] bytes) { return extract("json",bytes,false); }
+
+    /** H calls outside the conversation transaction after owner/session verification.
+     * With no source selector, identify the exact reviewed file by its allowlisted digest before any parsing.
+     * A licensed file keeps its own source grant in addition to H's session and input authorization. */
+    public Authorized parseAuthorized(String owner,String format,byte[] bytes) {
+        if (bytes==null || bytes.length==0 || bytes.length>LIMIT) throw new IllegalArgumentException("filing_size");
+        if (!Set.of("pdf","ixbrl","json").contains(format)) throw denied();
+        var candidates=rights.db().filingSources(owner);
+        if (candidates.size()>64) throw denied();
+        String digest="sha256:"+Sha256.hex(bytes);
+        var matches=candidates.stream().filter(g->rights.policy(g).fields().contains(digest)).toList();
+        if (matches.size()!=1) throw denied();
+        UUID ref=matches.getFirst().id();
+        return new Authorized(ref,parse(owner,ref,format,bytes));
+    }
+
     /** Requires a reviewed filing source. A self-created, typed table is the only owner-authored format. */
     public Parsed parse(String owner, UUID rightsRef, String format, byte[] bytes) {
         var source=rights.db().current(owner,rightsRef).orElseThrow(FilingImport::denied);

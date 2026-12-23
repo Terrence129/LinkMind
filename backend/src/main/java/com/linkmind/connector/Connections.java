@@ -2,6 +2,7 @@ package com.linkmind.connector;
 
 import com.linkmind.connector.ConnectorMapper.Account;
 import com.linkmind.connector.catalog.AppCatalog;
+import com.linkmind.connector.finance.Longbridge;
 import com.linkmind.connector.oauth.ConnectorOAuth;
 import com.linkmind.connector.oauth.ConnectorVault;
 import com.linkmind.connector.protocol.ConnectorHttp;
@@ -189,6 +190,26 @@ public class Connections {
         return mode(preferences(a.owner()),a.id(),a.credentialId(),appScope(a));
     }
 
+    /** Only the signed quote adapter can open this separate application key. No SDK session is created. */
+    public View connectQuotes(String owner,String account,Longbridge.QuoteKey credentials) {
+        String secret=json.writeValueAsString(credentials);
+        return tx.execute(status->{
+            var key=UUID.randomUUID();
+            db.createKey(owner,key,Longbridge.SERVICE,seal(owner,Longbridge.SERVICE,key,secret));
+            var row=new Account(UUID.randomUUID(),owner,"Longbridge 只读报价",required(account,160),Longbridge.ENDPOINT,
+                    "API_KEY",null,null,"DRAFT",1,"[]","[]","[]",null,true,key,Longbridge.SERVICE);
+            db.create(row);
+            return discover(row).connection();
+        });
+    }
+
+    public Longbridge.QuoteKey quoteKey(Account row) {
+        check(Longbridge.SERVICE.equals(row.serviceId()) && Longbridge.ENDPOINT.equals(row.endpoint())
+                && row.credentialId()!=null && "READY".equals(row.status()) && "API_KEY".equals(row.auth()));
+        String value=db.keyCipher(row.owner(),row.credentialId(),Longbridge.SERVICE).orElseThrow(Connections::missing);
+        return json.readValue(vault.open(keyContext(row.owner(),Longbridge.SERVICE,row.credentialId()),value),Longbridge.QuoteKey.class);
+    }
+
     private String keyContext(String owner,String app,UUID key) {
         return "api-key/"+owner+"/"+app+"/"+key;
     }
@@ -252,6 +273,10 @@ public class Connections {
             String app=db.lockKey(owner,key).orElseThrow(Connections::missing);
             var rows=db.siblings(owner,key);
             check(rows.stream().anyMatch(a->a.id().equals(selected.id()) && a.version()==change.version()));
+            if (rotate && Longbridge.SERVICE.equals(app)) {
+                try { json.readValue(change.token(),Longbridge.QuoteKey.class); }
+                catch (RuntimeException invalid) { throw missing(); }
+            }
             if (rotate) check(db.replaceKey(owner,key,seal(owner,app,key,change.token()))==1);
             var refresh=new ArrayList<Account>();
             for (var row:rows) {
@@ -288,6 +313,7 @@ public class Connections {
         if (app!=null) check(catalog.bundle(app.id())==null && app.endpoint().equals(input.endpoint()));
         String name=app==null?required(input.name(),120):app.name();
         String endpoint=http.endpoint(required(app==null?input.endpoint():app.endpoint(),2048)).toString();
+        check(!FinancialEndpoints.restricted(endpoint));
         String spec=input.spec()==null || input.spec().isBlank()?null:required(input.spec(),524288);
         if (spec!=null) {
             check(app==null);
@@ -412,7 +438,13 @@ public class Connections {
     private Result discover(Account a) {
         List<Tool> found;
         try {
-            found=transport.discover(a.endpoint(),credential(a),a.spec());
+            if (Longbridge.SERVICE.equals(a.serviceId())) {
+                check(Longbridge.ENDPOINT.equals(a.endpoint()) && "API_KEY".equals(a.auth()));
+                found=List.of(new Tool("quote","港美只读报价。须逐市场核验数据用途。",json.createObjectNode().put("type","object"),true));
+            } else {
+                check(!FinancialEndpoints.restricted(a.endpoint()) || "API_KEY".equals(a.auth()) && catalog.bundle(a.serviceId())!=null);
+                found=transport.discover(a.endpoint(),credential(a),a.spec());
+            }
             check(!found.isEmpty() && found.stream().map(Tool::name).distinct().count()==found.size());
         } catch (ConnectorOAuth.AuthorizationLost lost) {
             return invalidate(a,lost.getMessage());

@@ -32,6 +32,17 @@ public interface InstrumentMapper {
             """)
     void relation(String owner, Instruments.Relation r, String time);
 
+    @Select("""
+            SELECT DISTINCT external_id,information_time::text FROM finance_instrument_version v
+            JOIN finance_current_rights p ON (p.owner_id,p.id)=(v.owner_id,v.rights_ref)
+            WHERE v.owner_id=#{owner} AND instrument_id=#{issuer} AND namespace='CIK'
+              AND valid_from<=#{day} AND (valid_to IS NULL OR valid_to>#{day})
+              AND jsonb_exists(p.policy->'fields','identity')
+              AND p.policy#>>'{permissions,SEND_IDENTIFIER,sec}'='ALLOW'
+            """)
+    List<Cik> cik(String owner, UUID issuer, LocalDate day);
+    record Cik(String id, String time) {}
+
     record Row(UUID issuer, UUID security, UUID listing, String symbol, String label, String assetType,
                String market, String venue, String counter, String currency, LocalDate start, LocalDate end,
                UUID underlying, BigDecimal ratio, String sources) {}
