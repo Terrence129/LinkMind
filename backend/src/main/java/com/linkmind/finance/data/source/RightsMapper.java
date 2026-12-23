@@ -28,6 +28,16 @@ public interface RightsMapper {
     @Select(CURRENT + " AND market=#{market} AND dataset=#{dataset} ORDER BY id LIMIT 64")
     List<Grant> sources(String owner, String market, String dataset);
 
+    @Select(CURRENT + """
+             AND dataset='filing' AND protocol='LOCAL' AND source_family<>'owner'
+             AND policy#>>'{permissions,READ,OWNER_WEB}'='ALLOW'
+             AND policy#>>'{permissions,CALCULATE,OWNER_WEB}'='ALLOW'
+             AND policy#>>'{permissions,DISPLAY,OWNER_WEB}'='ALLOW'
+             AND jsonb_exists(policy->'fields','filing')
+             ORDER BY id LIMIT 65
+            """)
+    List<Grant> filingSources(String owner);
+
     @Insert("""
             INSERT INTO finance_rights(owner_id,id,rights_version,source_family,protocol,market,dataset,region,
                 policy_version,connection_id,connection_version,valid_from,expires_at,policy)
