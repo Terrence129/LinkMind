@@ -73,7 +73,8 @@ public final class ResultBindings {
     }
 
     private static Access access(ResultProvider provider, ResultRef ref, ReaderContext reader) {
-        var grant = provider.access(ref, reader).orElseThrow(ResultBindings::missing);
+        var grant = ("share".equals(reader.purpose()) ? provider.deliveryAccess(ref,reader)
+                : provider.access(ref,reader)).orElseThrow(ResultBindings::missing);
         if (grant.expiresAt()==null || !grant.expiresAt().isAfter(now()) || "expired".equals(grant.status()))
             throw new ResponseStatusException(GONE);
         require(grant.baseRef()!=null && Set.of("scenario","base","ended").contains(grant.status())
@@ -195,6 +196,28 @@ public final class ResultBindings {
         recheck(s,view);
         if (!Objects.equals(recipient,audience(s,output))) throw missing();
         return new Projection.Text(text);
+    }
+
+    record Share(String text, String generation) {}
+
+    Share share(Binding b, UUID target, boolean write) {
+        var display = open(b,b.rev(),null,"display",null,false);
+        var audience = open(b,b.rev(),null,"sharePreview",target,false);
+        var grant = open(b,b.rev(),null,"share",target,write);
+        var rights = grant.access();
+        current(b.active() && display.access().privacyEpoch()==rights.privacyEpoch()
+                && display.access().baseRef().equals(rights.baseRef())
+                && audience.access().baseRef().equals(rights.baseRef())
+                && audience.access().privacyEpoch()==rights.privacyEpoch()
+                && audience.access().hidden()==rights.hidden() && audience.access().status().equals(rights.status()));
+        var text = ResultValues.render(project(audience),false);
+        for (var read : List.of(display,audience,grant))
+            current(read.link().validUntil().isAfter(now())
+                    && access(read.provider(),read.ref(),read.reader()).equals(read.access()));
+        current(b.equals(binding(b.owner(),b.turnId(),b.resultId())));
+        var generation = Sha256.hex(json.writeValueAsString(List.of(b.messageId(),b.messageRevision(),b.rev(),
+                display.access(),audience.access(),rights)));
+        return new Share(text,generation);
     }
 
     Projection.Preview preview(Session s, UUID turn, UUID result, Command.Preview request) {

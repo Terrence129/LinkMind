@@ -5,6 +5,8 @@ import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.context.ConversationContext;
+import com.linkmind.conversation.notice.NoticeMapper;
+import com.linkmind.conversation.notice.NoticeSharing;
 import com.linkmind.conversation.session.ConversationHistory;
 import com.linkmind.conversation.session.Session;
 import com.linkmind.conversation.turn.Turn;
@@ -73,7 +75,7 @@ class ResultBindingsDatabaseTest {
         context.registerBean(DreamingJobs.class, () -> new DreamingJobs(null,json,false));
         context.registerBean(TurnJournal.class, () -> new TurnJournal(context.getBean(ConversationMapper.class),json,
                 context.getBean(ChannelMapper.class),null,60,List.of(new TurnJournal.ProtectedTool("private_result"))));
-        context.register(ResultBindings.class,com.linkmind.memory.MemoryService.class,ConversationHistory.class);
+        context.register(ResultBindings.class,ResultSharing.class,com.linkmind.memory.MemoryService.class,ConversationHistory.class);
         context.scan("com.linkmind.persistence");
         context.refresh();
         source = (Source)context.getBean(ResultProvider.class);
@@ -116,6 +118,7 @@ class ResultBindingsDatabaseTest {
         final AtomicInteger reads = new AtomicInteger();
         CountDownLatch dispatched;
         CountDownLatch release;
+        boolean deliverable;
         boolean reject;
         boolean unknown;
         String deniedPurpose;
@@ -128,7 +131,7 @@ class ResultBindingsDatabaseTest {
             reads.set(0);
             dispatched = new CountDownLatch(1);
             release = new CountDownLatch(1);
-            unknown = reject = false;
+            deliverable = unknown = reject = false;
             deniedPurpose = null;
             previewExpiry = expires;
             recipient = null;
@@ -149,6 +152,11 @@ class ResultBindingsDatabaseTest {
                     new Access(rs.getObject(1,UUID.class),rs.getString(2),rs.getInt(3),preview ? "compute" : "v1",preview ? previewExpiry : expires,
                             reader.device()==null || !reader.device().equals(rs.getString(4))),
                     ref.resultId(),ref.rev(),ref.privacyRef()).stream().findFirst();
+        }
+
+        @Override public Optional<Access> deliveryAccess(ResultRef ref, ReaderContext reader) {
+            return deliverable && "share".equals(reader.purpose()) && reader.device()==null
+                    && recipient!=null && recipient.equals(reader.destinationRef()) ? access(ref,reader) : Optional.empty();
         }
 
         public Projection project(ResultRef ref, ReaderContext reader, ResultLink link) {
@@ -211,6 +219,10 @@ class ResultBindingsDatabaseTest {
     private record Draft(Turn work, Turn.Step step, UUID operation, Session.Message user) {}
 
     private Draft draft(boolean web) {
+        return draft(web,"private_result");
+    }
+
+    private Draft draft(boolean web, String name) {
         var id = UUID.randomUUID();
         var work = new Turn(id,conversation,owner,null,null,null);
         db.update("""
@@ -226,7 +238,7 @@ class ResultBindingsDatabaseTest {
                 reply.id(),"[]","[]","[]",null,10,1,null,null));
         mapper.acceptInput(id,1,1);
         UUID op = UUID.randomUUID();
-        var tool = new ConversationMapper.ToolRow(conversation,op,id,1,0,"call","private_result",1,1,
+        var tool = new ConversationMapper.ToolRow(conversation,op,id,1,0,"call",name,1,1,
                 "digest","PROPOSED",null,null);
         mapper.insertTools(List.of(tool));
         var scope = new AgentTool.Scope(work,"CHAT",1,false,true,false);
@@ -549,6 +561,76 @@ class ResultBindingsDatabaseTest {
         denied(404,()->results.selection(owner,conversation,user));
     }
 
+    private void directory(UUID route, UUID target) {
+        db.update("""
+                INSERT INTO channel_connection(id,owner_id,account_id,own_username,enabled,version,cursor,
+                    provider,model,application,label,selected,can_initiate)
+                VALUES(?,?,?,'local',true,1,0,'fixture','test','fixture','fixture',true,true)
+                """,route,owner,route.toString());
+        db.update("INSERT INTO conversation(id,owner_id,entry,title,fixture_tools_allowed) VALUES(?,?,'EXTERNAL','test',false)",
+                target,owner);
+        db.update("""
+                INSERT INTO channel_resource(owner_id,thread_id,conversation_id,title,kind,connection_id,available)
+                VALUES(?,'test',?,'test','direct',?,true)
+                """,owner,target,route);
+    }
+
+    @Test void protectedDeliveryPinsReviewedTextAndRechecksAuthorizationWithoutSending() {
+        var link = deliver(null);
+        var route = UUID.randomUUID();
+        var target = UUID.randomUUID();
+        directory(route,target);
+        source.recipient = target;
+        var text = results.output(session,link.turnId(),result,
+                new Projection.Output(1,1,"sharePreview","text",target)).copyText();
+        var sharing = context.getBean(NoticeSharing.class);
+        var notices = context.getBean(NoticeMapper.class);
+        var proposal = draft(true,"propose_message");
+        var op = proposal.operation();
+        var turn = proposal.work().turnId();
+        var user = proposal.user().id();
+        var options = "{\"kind\":\"TEXT\",\"auto\":false}";
+        tx.executeWithoutResult(status -> {
+            assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options));
+            results.select(owner,conversation,user,new ResultLink.Selection(result,1,null));
+            assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options)); // Preview only.
+            source.deliverable=true;
+            assertFalse(sharing.permits(owner,turn,op,target,"SEND",text,options));
+            assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options.replace("false","true")));
+            assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options.replace("TEXT","FILE")));
+            assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text+"extra",options));
+            assertFalse(sharing.permits(owner,turn,op,UUID.randomUUID(),"EXACT",text,options));
+            assertFalse(sharing.permits("other",turn,op,target,"EXACT",text,options));
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM conversation_result_command WHERE command_id=?",Integer.class,op));
+            assertTrue(sharing.permits(owner,turn,op,target,"EXACT",text,options));
+            assertTrue(sharing.permits(owner,turn,op,target,"EXACT",text,options));
+            assertEquals(1,notices.propose(op,owner,conversation,turn,user,null,null,target,"EXACT",text,options,false));
+            mapper.settleTool(op,"SUCCEEDED",null,null).orElseThrow();
+            completion.finish(proposal.work(),proposal.step(),"STOP");
+        });
+        var record = notices.find(owner,op).orElseThrow();
+        assertEquals("REVIEW",record.state());
+        assertTrue(((ResultSharing)sharing).visible(owner,turn,op,target,"EXACT",text,record.composition()));
+        tx.executeWithoutResult(status -> {
+            assertTrue(sharing.permits(owner,turn,op,target,"EXACT",text,record.composition()));
+            assertEquals(1,notices.approveDispatch(op,record.version()));
+            assertTrue(sharing.permits(owner,turn,op,target,"EXACT",text,options));
+            source.deliverable=false;
+            assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options));
+            source.deliverable=true;
+            db.update("UPDATE fixture_policy SET epoch=epoch+1 WHERE id=?",policy);
+            assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options));
+            db.update("UPDATE channel_connection SET version=version+1 WHERE id=?",route);
+            assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options));
+            assertEquals(1,notices.cancel(op,record.version()+1));
+        });
+        assertFalse(((ResultSharing)sharing).visible(owner,turn,op,target,"EXACT",text,record.composition()));
+        var fingerprint = db.queryForObject("SELECT fingerprint FROM conversation_result_command WHERE command_id=?",
+                String.class,op);
+        assertTrue(fingerprint.matches("[0-9a-f]{64}:[0-9a-f]{64}"));
+        assertNull(db.queryForObject("SELECT dispatch_payload FROM conversation_notice WHERE id=?",String.class,op));
+    }
+
     @Test void sharingRequiresBothCurrentDirectoryAndSpecificSourcePermission() {
         var link = deliver(null);
         var target = UUID.randomUUID();
@@ -557,17 +639,7 @@ class ResultBindingsDatabaseTest {
         Runnable share = () -> results.output(session,link.turnId(),result,output);
         source.recipient = target;
         denied(404,share); // Knowing a UUID cannot manufacture a directory entry.
-        db.update("""
-                INSERT INTO channel_connection(id,owner_id,account_id,own_username,enabled,version,cursor,
-                    provider,model,application,label,selected,can_initiate)
-                VALUES(?,?,'local','local',true,1,0,'fixture','test','fixture','fixture',true,true)
-                """,route,owner);
-        db.update("INSERT INTO conversation(id,owner_id,entry,title,fixture_tools_allowed) VALUES(?,?,'EXTERNAL','test',false)",
-                target,owner);
-        db.update("""
-                INSERT INTO channel_resource(owner_id,thread_id,conversation_id,title,kind,connection_id,available)
-                VALUES(?,'test',?,'test','direct',?,true)
-                """,owner,target,route);
+        directory(route,target);
         source.recipient = null;
         denied(404,share); // The directory alone is insufficient.
         source.recipient = target;

@@ -67,6 +67,32 @@ interface ResultMapper {
             """)
     Optional<Audience> audience(String owner, UUID destination);
 
+    record Proposal(UUID conversationId, boolean proposed, UUID sourceMessage) {}
+
+    @Select("""
+            SELECT c.id, op.state='PROPOSED', n.source_message
+            FROM conversation_tool_call op
+            JOIN conversation_turn t ON t.id=op.turn_id
+            JOIN conversation_available c ON c.id=t.conversation_id AND c.owner_id=#{owner}
+            LEFT JOIN conversation_notice n ON n.id=op.operation_id
+            WHERE t.id=#{turn} AND op.operation_id=#{operation} AND op.tool='propose_message'
+              AND ((op.state='PROPOSED' AND t.state='RUNNING' AND n.id IS NULL)
+                OR (op.state='SUCCEEDED' AND t.state IN ('RUNNING','COMPLETED')
+                    AND n.owner_id=c.owner_id AND n.source_turn=t.id AND n.main_id=c.id AND n.work_id IS NULL
+                    AND n.target=#{target} AND n.mode='EXACT' AND n.material=#{material}
+                    AND n.composition=CAST(#{composition} AS jsonb)
+                    AND n.state IN ('REVIEW','READY','DISPATCHED')))
+            """)
+    Optional<Proposal> proposal(String owner, UUID turn, UUID operation, UUID target, String material, String composition);
+
+    // This records the result authorization, never a send. Delivery and approval stay in conversation_notice.
+    @Insert("""
+            INSERT INTO conversation_result_command(owner_id,result_id,command_id,turn_id,fingerprint,state,rev)
+            VALUES(#{b.owner},#{b.resultId},#{operation},#{turn},#{digest}||':'||#{generation},'succeeded',#{b.rev})
+            ON CONFLICT DO NOTHING
+            """)
+    void pin(Binding b, UUID operation, UUID turn, String digest, String generation);
+
     @Select("SELECT id FROM conversation WHERE id=#{conversation} AND owner_id=#{owner} FOR UPDATE")
     Optional<UUID> lock(String owner, UUID conversation);
 

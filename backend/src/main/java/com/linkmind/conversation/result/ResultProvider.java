@@ -19,6 +19,14 @@ public interface ResultProvider {
                   OffsetDateTime expiresAt, boolean hidden) {}
     Optional<Access> access(ResultRef ref, ReaderContext reader);
 
+    /** Explicit opt-in for retaining the exact audience preview in an owner-reviewed notice and
+     * delivering it unchanged to that audience. Check the independent source SHARE and retention
+     * grants for this route, including group scope. The default excludes all private/local inputs.
+     * A granted preview, display or export is insufficient. No dispatch or authorization minting. */
+    default Optional<Access> deliveryAccess(ResultRef ref, ReaderContext reader) {
+        return Optional.empty();
+    }
+
     /** Construct a fresh allowlisted projection from the immutable business revision. */
     Projection project(ResultRef ref, ReaderContext reader, ResultLink link);
 
