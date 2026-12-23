@@ -33,7 +33,7 @@ def cases():
 def main(args):
     subprocess.run(['git', 'merge-base', '--is-ancestor', BASE, 'HEAD'], cwd=ROOT, check=True)
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    digest = hashlib.sha256(INPUT.read_bytes() + CASES.read_bytes()).hexdigest()
+    digest = hashlib.sha256(INPUT.read_bytes() + CASES.read_bytes() + (HERE/'challenges.json').read_bytes()).hexdigest()
     rows = list(cases())
     groups = {r['caseId'] for r in rows}
     if not args:

@@ -50,6 +50,7 @@ class OracleTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dcf(*values)
         self.assertEqual(['0.00','0.02','-0.02'],[rounded(F(i,200),2) for i in (1,3,-5)])
+        self.assertEqual('1234.3333333333333333333333333333',rounded(F(3703,3),28))
 
     def test_public_provider_system_and_current_revocation(self):
         for view, expected in DATA['views'].items():
