@@ -38,24 +38,33 @@ def filing(half):
     return {'rows': [
         dict(metric='operatingCash', raw=value, unit='money', currency='CNY', scale='10000',
              sign='reported', decimals=0,
-             period=dict(start='2024-01-01', end=end, basis='ytd', fiscalYear=2024, zone='Asia/Shanghai'),
+             period=dict(start='2025-01-01', end=end, basis='ytd', fiscalYear=2025, zone='Asia/Shanghai'),
              taxonomy='local', taxonomyVersion='1', scope='consolidated', attribution='all',
              comparabilityId='baseline', dimensions={}, locator='合成 X 经营现金流 '+end)
-        for end, value in [('2024-03-31', '8'), ('2024-06-30', half)]
+        for end, value in [('2025-03-31', '8'), ('2025-06-30', half)]
     ]}
+
+
+def allocation():
+    data = market('portfolio')
+    for index, (kind, cash) in enumerate([('cash', '300'), ('liability', '200')]):
+        data['positions'].append(dict(positionId=str(uuid.UUID(int=301+index)),
+                                      kind=kind, currency='CNY', cash=cash))
+    return data
 
 
 # File contents match the local importer, without its request envelope.
 SAMPLES = {
     'P7-B0': ('portfolio', market('portfolio')), 'B1-quotes': ('quote', market('quote')),
-    'B1-fx': ('fx', market('fx')), 'X': ('filing', filing('12')), 'X-revised': ('filing', filing('11'))
+    'B1-fx': ('fx', market('fx')), 'X': ('filing', filing('12')), 'X-revised': ('filing', filing('11')),
+    'allocation': ('portfolio', allocation())
 }
 
 
-def assumption(role, value, unit):
-    forecast = unit == 'money'
+def assumption(role, value, unit, scale=1):
+    forecast = role.startswith('fcff')
     year = 2025 + int(role[4:]) if forecast else 2025
-    quantity = dict(value=value, unit=unit, scale=1, currency='USD' if forecast else None,
+    quantity = dict(value=str(value), unit=unit, scale=scale, currency='CNY' if unit == 'money' else None,
                     metric='fcff' if forecast else role, subject='合成 Z', scope='consolidated',
                     comparabilityId='synthetic', period=dict(
                         start=f'{year}-01-01' if forecast else '2025-12-31', end=f'{year}-12-31',
@@ -63,19 +72,27 @@ def assumption(role, value, unit):
     return dict(role=role, literal=dict(author='assistant', basis='synthetic model assumption', quantity=quantity))
 
 
-def dcf(years):
-    inputs = [assumption('wacc', '0.10', 'ratio'), assumption('growth', '0', 'ratio'),
+def dcf(flows, name=None, wacc='0.10', growth='0'):
+    inputs = [assumption('wacc', wacc, 'ratio'), assumption('growth', growth, 'ratio'),
               assumption('stable', '1', 'number')]
-    inputs += [assumption(f'fcff{i}', '100', 'money') for i in range(1, years+1)]
-    return Step(f'合成 Z 的年末企业自由现金流恒为 100 美元，折现率 10%，永续增长率 0%，显式期 {years} 年。请估值。',
-                'financial_analysis', dict(method='dcf', version='2', operands=inputs))
+    inputs += [assumption(f'fcff{i}', value, 'money', 1_000_000 if name else 1)
+               for i, value in enumerate(flows, start=1)]
+    prompt = f'合成 Z 的年末企业自由现金流恒为 100 元，折现率 10%，永续增长率 0%，显式期 {len(flows)} 年。请估值。'
+    if name:
+        bridge = dict(excessCash=100, nonOperatingInvestments=50, interestBearingDebt=200,
+                      minority=20, preferred=0, otherClaims=0)
+        inputs += [assumption(role, value, 'money', 1_000_000) for role, value in bridge.items()]
+        inputs += [assumption('investmentIncluded', 0, 'number'), assumption('minorityIncluded', 1, 'number'),
+                   assumption('dilutedShares', 100, 'shares', 1_000_000)]
+        prompt = f'请按合成 Z 的{name}假设估值，五年现金流为 {flows} 百万元，折现率 {wacc}、永续增长率 {growth}。'
+    return Step(prompt, 'financial_analysis', dict(method='dcf', version='2', operands=inputs))
 
 
 def quarter(name):
     return Step('根据本次附上的合成 X 表格，计算二季度经营现金流。', 'financial_analysis',
                 dict(method='quarter', version='2', operands=[
                     dict(role=role, field=dict(metric='operatingCash', end=end))
-                    for role, end in [('current', '2024-06-30'), ('previous', '2024-03-31')]]), (name,))
+                    for role, end in [('current', '2025-06-30'), ('previous', '2025-03-31')]]), (name,))
 
 
 def draft():
@@ -92,7 +109,10 @@ def draft():
 
 
 CASES = {
-    'dcf': [dcf(2), dcf(5)],
+    'dcf': [dcf([100]*2), dcf([100]*5)],
+    'valuation': [dcf([50, 55, 60, 65, 70], '悲观', '0.11', '0'),
+                  dcf([70, 80, 90, 100, 110], '基准', '0.10', '0.02'),
+                  dcf([90, 105, 120, 135, 150], '乐观', '0.09', '0.03')],
     'research': [draft(), Step('请重新打开合成公司的研究记录。', 'read_research',
                                dict(query='合成公司', display=True))],
     'portfolio': [
@@ -104,6 +124,8 @@ CASES = {
         Step('用本次附上的报价和汇率刷新。', 'portfolio_scenario', dict(kind='refresh'), ('B1-quotes', 'B1-fx'))
     ],
     'filing': [quarter('X'), quarter('X-revised')],
+    'chart': [Step('按组展示合成资产和负债的占比图及表格，隐藏金额。', 'portfolio_scenario',
+                   dict(kind='show'), ('allocation',))],
     'evidence': [Step('打开合成 X 的原表，逐项核对经营现金流。', 'read_financial_evidence', {}, ('X',))]
 }
 
@@ -111,15 +133,16 @@ CASES = {
 def model_script(steps):
     """Consume only foreground decisions. Never inspect the question or a private field to pick a tool."""
     queue = iter(steps)
+    step = next(queue, None)
 
     def text(message):
         return [{'text': message}, {'finish': 'stop'}, {'done': True}]
 
     def decide(body):
+        nonlocal step
         messages = body.get('messages', [])
         if messages and messages[-1].get('role') == 'tool':
             return text('合成模型回放。请在本机核对工具状态和结果。')
-        step = next(queue, None)
         if step is None:
             return text('本机合成回放已结束。')
         advertised = {tool['function']['name'] for tool in body.get('tools', [])}
@@ -129,6 +152,7 @@ def model_script(steps):
         call = dict(index=0, id='call_'+uuid.uuid4().hex, type='function',
                     function=dict(name=step.tool, arguments=json.dumps(step.args, ensure_ascii=False)))
         print('Synthetic tool proposal:', step.tool, flush=True)
+        step = next(queue, None)
         return [{'event': {'choices': [{'delta': {'tool_calls': [call]}}]}},
                 {'event': {'choices': [{'delta': {}, 'finish_reason': 'tool_calls'}]}}, {'done': True}]
     return decide

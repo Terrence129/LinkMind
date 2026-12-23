@@ -114,6 +114,24 @@ def run_step(request, chat, step):
     return projection
 
 
+def exercise_controls(request, view):
+    link = view['link']
+    path = '/api/turns/'+link['turnId']+'/results/'+link['resultId']
+    body = dict(expectedRev=link['rev'], baseRef=view['baseRef'], privacyEpoch=link['privacyEpoch'],
+                inputs={'wacc': '0.1200'})
+    preview = request(path+'/preview', dict(body, requestSeq=1))
+    assert '833.33 CNY' in preview['projection']['summaryMarkdown']
+    assert '1000.00 CNY' in request(path+'?revision=1')['summaryMarkdown']
+    applied = request(path+'/commands', dict(body, commandId=str(uuid.uuid4()), kind='apply'))
+    assert applied['state'] == 'succeeded' and applied['rev'] == 2
+    changed = request(path+'?revision=2')
+    assert '833.33 CNY' in changed['summaryMarkdown']
+    end = dict(commandId=str(uuid.uuid4()), expectedRev=2, baseRef=changed['baseRef'],
+               privacyEpoch=changed['link']['privacyEpoch'], kind='end', inputs={})
+    ended = request(path+'/commands', end)
+    assert ended['state'] == 'succeeded' and '1000.00 CNY' in request(path+'?revision=3')['summaryMarkdown']
+
+
 def smoke(cases, origin, password, alive):
     request = session(origin, alive)
     identity = request('/api/session', dict(username='replay-a', password=password))
@@ -132,6 +150,14 @@ def smoke(cases, origin, password, alive):
                 row = next(r for r in grid['rows'] if r['id'] == cell['row'])
                 assert row['cells'][cell['column']] == '1000.00'
                 assert {'wacc', 'growth', 'apply'} <= {control['id'] for control in view['controls']}
+            exercise_controls(request, views[-1])
+        if name == 'valuation':
+            for view, per_share in zip(views, ('5.26', '11.35', '20.60')):
+                assert per_share+' CNY/股' in view['summaryMarkdown']
+                assert len(view['datasets']['sensitivity']['rows']) == 3
+        if name == 'chart':
+            assert len(views[0]['datasets']['weights']['rows']) == 4
+            assert {'chart', 'compare'} <= {node['kind'] for node in views[0]['plan']['nodes']}
         if name == 'portfolio':
             assert [v['link']['rev'] for v in views] == [1, 2, 3, 4]
             assert len({v['link']['resultId'] for v in views}) == 1
