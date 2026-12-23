@@ -191,6 +191,7 @@ class NoticeAuthorizationDatabaseTest {
             assertFalse(notices.current(notice.id(),notice.version()));
             var response=service.review(OWNER,notice.id(),new NoticeService.Action(1,"APPROVE",null));
             assertEquals("CANCELLED",response.state());
+            assertEquals(response,service.review(OWNER,notice.id(),new NoticeService.Action(1,"APPROVE",null)));
             assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
         });
     }
@@ -209,6 +210,24 @@ class NoticeAuthorizationDatabaseTest {
             channels.disable(connection);
             assertFalse(notices.current(another.id(),another.version()));
             assertFalse(notices.automatic(another.id(),another.version()));
+        });
+    }
+
+    @Test void deletionInvalidatesTheDetailLinkAndAnyQueuedDispatch() {
+        within(inbox -> {
+            var chat=sessions.create(OWNER);
+            var notice=propose(request(chat,true),false);
+            service.activate(OWNER,notice);
+            var ready=notices.find(OWNER,notice.id()).orElseThrow();
+            assertEquals("READY",ready.state());
+            sessions.changeHistory(OWNER,chat.id(),"archive");
+            assertTrue(notices.find(OWNER,notice.id()).isPresent());
+            sessions.changeHistory(OWNER,chat.id(),"delete");
+            assertTrue(notices.list(OWNER,chat.id()).isEmpty());
+            assertTrue(notices.find(OWNER,notice.id()).isEmpty());
+            assertFalse(notices.current(ready.id(),ready.version()));
+            assertFalse(service.claim(connection,ready,"{\"text\":\"限定正文\"}"));
+            assertTrue(notices.pending(OWNER).isEmpty());
         });
     }
 
@@ -232,12 +251,68 @@ class NoticeAuthorizationDatabaseTest {
             assertEquals("SHARE_NOT_AUTHORIZED",result.reason());
             assertTrue(notices.list(OWNER,chat.id()).isEmpty());
 
+            conversations.settleTool(request.operation(),result.state(),result.reason(),null).orElseThrow();
+            db.update("UPDATE conversation_turn SET state='COMPLETED' WHERE id=?",scope.turn().turnId());
+            var derived=request(chat,true);
+            assertFalse(notices.usesResult(OWNER,derived.scope().turn().turnId(),derived.operation()));
+            db.update("UPDATE conversation_model_call SET source_message_ids=jsonb_build_array(?::text) WHERE turn_id=?",
+                    request.message(),derived.scope().turn().turnId());
+            assertTrue(notices.usesResult(OWNER,derived.scope().turn().turnId(),derived.operation()));
+
             var next=request(sessions.create(OWNER),true);
             var notice=propose(next,true);
             assertEquals(1,db.update(binding,OWNER,next.message()));
             var reviewed=service.review(OWNER,notice.id(),new NoticeService.Action(1,"APPROVE",null));
             assertEquals("CANCELLED",reviewed.state());
             assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
+        });
+    }
+
+    @Test void approvalWaitsForCommitAndDispatchRechecksTheResultBinding() {
+        within(inbox -> {
+            var request=request(sessions.create(OWNER),true);
+            var notice=propose(request,true);
+            var turn=notice.sourceTurn();
+            var action=new NoticeService.Action(notice.version(),"APPROVE",null);
+            db.update("UPDATE conversation_turn SET state='RUNNING' WHERE id=?",turn);
+            var denied=assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> service.review(OWNER,notice.id(),action));
+            assertEquals(409,denied.getStatusCode().value());
+            assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
+            db.update("UPDATE conversation_turn SET state='COMPLETED' WHERE id=?",turn);
+            var ready=service.review(OWNER,notice.id(),action);
+            assertEquals("READY",ready.state());
+            assertFalse(notices.usesResult(OWNER,turn,notice.id()));
+
+            var result=UUID.randomUUID();
+            var operation=UUID.randomUUID();
+            conversations.insertTools(List.of(new ConversationMapper.ToolRow(notice.mainId(),operation,turn,1,1,
+                    "result","fixture_result",1,request.scope().grantVersion(),"fixture","PROPOSED",null,null)));
+            conversations.settleTool(operation,"SUCCEEDED",null,"{}").orElseThrow();
+            var assistant=db.queryForObject("""
+                    SELECT assistant_message_id FROM conversation_model_call WHERE turn_id=? AND sequence=1
+                    """,UUID.class,turn);
+            assertEquals(1,db.update("UPDATE conversation_message SET text='受限分析' WHERE id=?",assistant));
+            assertEquals(1,db.update("""
+                    INSERT INTO conversation_result(owner_id,result_id,conversation_id,provider,head_rev,
+                        active_message,expires_at,creation_operation)
+                    VALUES(?,?,?,'fixture',1,?,now()+interval '1 hour',?)
+                    """,OWNER,result,notice.mainId(),assistant,operation));
+            assertEquals(1,db.update("""
+                    INSERT INTO conversation_result_binding(owner_id,result_id,turn_id,message_id,message_revision,
+                        bound_rev,rev,origin_message,origin_revision,operation_id)
+                    SELECT owner_id,?,?,?,?,1,1,message_id,revision,? FROM conversation_web_input WHERE message_id=?
+                    """,result,turn,assistant,Session.digest("受限分析"),operation,request.message()));
+            assertTrue(notices.usesResult(OWNER,turn,notice.id()));
+            assertFalse(service.claim(connection,ready,"{\"text\":\"限定正文\"}"));
+            assertEquals("CANCELLED",notices.find(OWNER,notice.id()).orElseThrow().state());
+            assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
+
+            var next=request(sessions.create(OWNER),true);
+            assertEquals(1,db.update("""
+                    INSERT INTO conversation_result_selection(message_id,owner_id,result_id,rev) VALUES(?,?,?,1)
+                    """,next.message(),OWNER,result));
+            assertTrue(notices.usesResult(OWNER,next.scope().turn().turnId(),next.operation()));
         });
     }
 

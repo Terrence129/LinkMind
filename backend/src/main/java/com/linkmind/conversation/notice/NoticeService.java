@@ -43,6 +43,10 @@ public class NoticeService {
         var n = notices.find(owner,id).orElseThrow(NoticeService::conflict);
         var connection = channel.lockThread(owner,n.target());
         origins.lock(owner);
+        // The invalidation sweep can win while a review is open. Return its terminal
+        // receipt without reapplying the approval or changing any authorization.
+        if ("APPROVE".equals(action.action()) && "CANCELLED".equals(n.state()) && n.version()-1==action.version())
+            return n;
         if (n.version()!=action.version()) throw conflict();
         if ("CANCEL".equals(action.action())) {
             if (notices.cancel(id,n.version())!=1) throw conflict();
@@ -50,6 +54,7 @@ public class NoticeService {
             boolean answer = "QUESTION".equals(n.state()) && "ANSWER".equals(action.action());
             if (!answer && !("REVIEW".equals(n.state()) && "APPROVE".equals(action.action()))) throw conflict();
             if (answer && !Session.validText(action.answer(),2000)) throw conflict();
+            if (!notices.committed(n.sourceTurn())) throw conflict();
             if (!valid(owner,n)) {
                 notices.cancel(id,n.version());
             } else if (n.forDispatch()) {
