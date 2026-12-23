@@ -416,7 +416,12 @@ try {
             await startBackend();
             await login();
             assert.equal(count('memory_fragment'),'0');
-            if (action==='delete') await post('assistant/profile',{...await profile(),introduced:true});
+            if (action==='delete') {
+                const deleted=await profile();
+                const restored=await post('assistant/profile/recreate',{revision:deleted.revision});
+                assert.equal(restored.generation,deleted.generation+1);
+                assert.equal(restored.deleted,false);
+            }
             assert.notEqual((await post('conversations/main')).id,main.id);
             const fresh=await turn(learned);
             await until(()=>status(fresh.id)==='1','new preference');

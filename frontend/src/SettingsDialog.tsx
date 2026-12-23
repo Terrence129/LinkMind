@@ -30,7 +30,7 @@ const pages: SettingsPage[] = [
     {id: 'general', title: '通用', description: '设置消息发送方式和每轮对话的执行限制。'},
     {id: 'appearance', title: '外观', description: '调整主题、文字和间距。更改会立即生效并保存在此浏览器。'},
     {id: 'account', title: '账号与安全', description: '管理登录密码和恢复方式。'},
-    {id: 'assistant', title: '私人助手', description: '自定义你在网页上使用的私人助手。这些设置不影响普通聊天或渠道身份。'},
+    {id: 'assistant', title: '私人助手', description: '管理持续工作和共享记忆。名称和风格仅用于私人助手。'},
     {id: 'voice', title: '声音', description: '调整口述、朗读和语音消息使用的声音。'},
     {id: 'models', title: '模型', description: '新对话和跟随默认的渠道使用全局设置。已有对话沿用上次选择。'},
     {id: 'context', title: '上下文', description: '设置当前模型的输出上限，以及长对话如何压缩较早的历史。'},

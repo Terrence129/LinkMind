@@ -691,7 +691,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                     ...(allowed.organize ? [
                         {label: history?.archived ? '取消归档' : '归档', icon: 'archive' as const,
                             run: () => organize(history?.archived ? 'unarchive' : 'archive')},
-                        {label: '删除对话', icon: 'trash' as const, danger: true, run: () => organize('delete')},
+                        ...(chatEntry ? [{label: '删除对话', icon: 'trash' as const, danger: true, run: () => organize('delete')}] : []),
                     ] : []),
                     ...(choice ? [{label: '执行设置', icon: 'gear' as const, run: () => openSettings('general')}] : []),
                 ]}/>}
