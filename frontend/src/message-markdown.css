@@ -2,10 +2,11 @@
 .message-text.message-markdown { white-space: normal; }
 .message-markdown {
     [data-quote-offset] { white-space: pre-wrap; }
-    :is(h1, h2, h3, h4, h5, h6) { font-size: 14.5px; font-weight: 600; line-height: 1.35; margin: 20px 0 8px; }
-    h1 { font-size: 19px; }
-    h2 { font-size: 17px; }
-    h3 { font-size: 15.5px; }
+    /* Keep the original proportions at the default 14px and scale with the reader's setting. */
+    :is(h1, h2, h3, h4, h5, h6) { font-size: calc(1em * 14.5 / 14); font-weight: 600; line-height: 1.35; margin: 20px 0 8px; }
+    h1 { font-size: calc(1em * 19 / 14); }
+    h2 { font-size: calc(1em * 17 / 14); }
+    h3 { font-size: calc(1em * 15.5 / 14); }
     :is(p, ul, ol, blockquote) { margin: 10px 0; }
     :is(ul, ol) { padding-inline-start: 24px; }
     li { margin: 4px 0; }
@@ -32,13 +33,13 @@
 .code-tools .icon-button { opacity: .7; }
 .message-code:hover .icon-button, .code-tools .icon-button:focus-visible { opacity: 1; }
 .code-tools .icon-button[aria-pressed="true"] { background: var(--press); color: var(--ink); }
-.message-code pre { margin: 0; padding: 4px 14px 12px; font: 12.5px/1.6 var(--mono); }
+.message-code pre { margin: 0; padding: 4px 14px 12px; font: calc(1em * 12.5 / 14)/1.6 var(--mono); }
 .message-code pre code { font: inherit; }
 .message-code pre [data-quote-offset] { white-space: inherit; }
 .message-code.wrap pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-.message-table table { border-collapse: collapse; font-size: 13.5px; overflow-wrap: normal; }
+.message-table table { border-collapse: collapse; font-size: calc(1em * 13.5 / 14); overflow-wrap: normal; }
 .message-table :is(td, th) { padding: 6px 16px 6px 0; border-bottom: var(--line); min-width: 7em; text-align: start; vertical-align: top; }
-.message-table th { font-size: 12.5px; font-weight: 600; color: var(--muted); white-space: nowrap; }
+.message-table th { font-size: calc(1em * 12.5 / 13.5); font-weight: 600; color: var(--muted); white-space: nowrap; }
 .message-markdown > :first-child, .message-markdown blockquote > :first-child { margin-top: 0; }
 .message-markdown > :last-child, .message-markdown blockquote > :last-child { margin-bottom: 0; }
 @media (hover: none), (pointer: coarse) {
