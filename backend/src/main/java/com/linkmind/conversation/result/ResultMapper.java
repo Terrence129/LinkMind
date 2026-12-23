@@ -57,6 +57,16 @@ interface ResultMapper {
             """)
     List<Binding> bindings(String owner, UUID conversation, UUID turn, UUID result, List<UUID> messages);
 
+    record Audience(UUID connectionId, long version, String accountId, String threadId, String kind) {}
+
+    @Select("""
+            SELECT c.id,c.version,c.account_id,h.thread_id,h.kind
+            FROM channel_thread h JOIN channel_route c ON c.id=h.connection_id AND c.owner_id=h.owner_id
+            WHERE h.owner_id=#{owner} AND h.conversation_id=#{destination}
+              AND c.enabled AND c.can_initiate AND h.available
+            """)
+    Optional<Audience> audience(String owner, UUID destination);
+
     @Select("SELECT id FROM conversation WHERE id=#{conversation} AND owner_id=#{owner} FOR UPDATE")
     Optional<UUID> lock(String owner, UUID conversation);
 
@@ -114,9 +124,10 @@ interface ResultMapper {
             """)
     int display(Binding old, int rev);
 
-    record Entry(UUID turnId, String fingerprint, String state, Integer rev) {}
+    record Entry(UUID turnId, String fingerprint, String contextHash, String state, Integer rev) {}
     @Select("""
-            SELECT turn_id,fingerprint,CASE WHEN state IN ('running','registered')
+            SELECT turn_id,split_part(fingerprint,':',1) AS request_hash,split_part(fingerprint,':',2) AS context_hash,
+                   CASE WHEN state IN ('running','registered')
                 AND updated_at < clock_timestamp()-interval '5 minutes' THEN 'unknown' ELSE state END,rev
             FROM conversation_result_command
             WHERE owner_id=#{b.owner} AND result_id=#{b.resultId} AND command_id=#{id}
@@ -125,13 +136,15 @@ interface ResultMapper {
 
     @Insert("""
             INSERT INTO conversation_result_command(owner_id,result_id,command_id,turn_id,fingerprint,state)
-            VALUES(#{b.owner},#{b.resultId},#{id},#{turn},#{fingerprint},'registered')
+            VALUES(#{b.owner},#{b.resultId},#{id},#{turn},#{fingerprint}||':'||#{contextHash},'registered')
             """)
-    void register(Binding b, UUID id, UUID turn, String fingerprint);
+    void register(Binding b, UUID id, UUID turn, String fingerprint, String contextHash);
 
     @Update("""
             UPDATE conversation_result_command SET state=#{state},rev=#{rev},updated_at=clock_timestamp()
-            WHERE owner_id=#{b.owner} AND result_id=#{b.resultId} AND command_id=#{id} AND state=#{expected}
+            WHERE owner_id=#{b.owner} AND result_id=#{b.resultId} AND command_id=#{id}
+              AND (state=#{expected} OR (#{expected}='unknown' AND state='running'
+                   AND updated_at < clock_timestamp()-interval '5 minutes'))
             """)
     int settle(Binding b, UUID id, String expected, String state, Integer rev);
 

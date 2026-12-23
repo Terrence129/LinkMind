@@ -10,7 +10,11 @@ import com.linkmind.conversation.turn.Turn;
 import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
@@ -101,8 +105,11 @@ public final class ResultBindings {
         if (!expires.isAfter(now)) throw new ResponseStatusException(GONE);
         var until = now.plusSeconds(15);
         String status = revision<=b.endedThrough() && grant.status().equals("scenario") ? "ended" : grant.status();
+        // A batch check must never renew a revealed projection after the login's grant has lapsed.
+        var rights = ref.privacyRef()!=null && !grant.hidden()
+                ? Sha256.hex("revealed/" + grant.rightsEpoch()) : grant.rightsEpoch();
         var link = new ResultLink(b.messageId(),b.messageRevision(),b.turnId(),b.resultId(),b.boundRev(),
-                revision,b.headRev(),status,active,grant.privacyEpoch(),grant.rightsEpoch(),expires,
+                revision,b.headRev(),status,active,grant.privacyEpoch(),rights,expires,
                 until.isBefore(expires) ? until : expires);
         return new Read(b,provider,reader,ref,grant,link);
     }
@@ -120,7 +127,13 @@ public final class ResultBindings {
     }
 
     public List<ResultLink> links(String owner, UUID conversation, UUID turn) {
-        return visible(mapper.bindings(owner,conversation,turn,null,null),null);
+        // History and turn reloads need the same device scope as the subsequent projection read.
+        String device = null;
+        if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes request) {
+            var login = request.getRequest().getSession(false);
+            if (login!=null) device = Sha256.hex(login.getId());
+        }
+        return visible(mapper.bindings(owner,conversation,turn,null,null),device);
     }
 
     public List<ResultLink> active(String owner, UUID conversation) {
@@ -166,12 +179,21 @@ public final class ResultBindings {
         return detail;
     }
 
+    private ResultMapper.Audience audience(Session s, Projection.Output output) {
+        if (!"sharePreview".equals(output.purpose())) return null;
+        return mapper.audience(s.owner(),output.destinationRef()).orElseThrow(ResultBindings::missing);
+    }
+
     Projection.Text output(Session s, UUID turn, UUID result, Projection.Output output) {
+        // Resolve the directory independently of the business permission. A route or recipient
+        // change during projection invalidates the entire preview, even for the same thread UUID.
+        var recipient = audience(s,output);
         var view = open(binding(s.owner(),turn,result),output.revision(),s.device(),output.purpose(),
                 output.destinationRef(),false);
         current(view.access().privacyEpoch()==output.privacyEpoch());
         var text = ResultValues.render(project(view),"markdown".equals(output.format()));
         recheck(s,view);
+        if (!Objects.equals(recipient,audience(s,output))) throw missing();
         return new Projection.Text(text);
     }
 
@@ -216,6 +238,11 @@ public final class ResultBindings {
                 command.privacyEpoch(),command.kind(),new TreeMap<>(command.inputs()))));
     }
 
+    private String contextHash(Read read) {
+        return Sha256.hex(json.writeValueAsString(List.of(read.binding().messageId(),read.binding().inputSequence(),
+                read.access().rightsEpoch(),read.access().privacyEpoch(),read.access().baseRef(),read.ref().rev())));
+    }
+
     private Read locked(Session s, UUID turn, UUID result, Command command) {
         s.verify();
         var b = binding(s.owner(),turn,result);
@@ -249,13 +276,21 @@ public final class ResultBindings {
             if (previous.isPresent()) {
                 var entry = previous.get();
                 current(entry.turnId().equals(turn) && entry.fingerprint().equals(hash));
+                if (entry.state().equals("unknown") && command.kind().equals("refresh")
+                        && entry.contextHash().equals(contextHash(view))
+                        && view.provider().confirmedRefresh(view.ref(),command,view.reader())) {
+                    validate(view,command);
+                    var recovered = apply(view,command,b.messageId(),"unknown");
+                    s.verify();
+                    return recovered;
+                }
                 return new Command.Receipt(command.commandId(),entry.state(),entry.rev());
             }
             validate(view,command);
-            mapper.register(b,command.commandId(),turn,hash);
+            mapper.register(b,command.commandId(),turn,hash,contextHash(view));
             if (command.kind().equals("refresh")) {
-                org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
-                        new org.springframework.transaction.support.TransactionSynchronization() {
+                TransactionSynchronizationManager.registerSynchronization(
+                        new TransactionSynchronization() {
                             @Override public void afterCommit() {
                                 refreshes.submit(() -> refresh(s,view,command));
                             }
@@ -280,7 +315,7 @@ public final class ResultBindings {
         var b = view.binding();
         String kind = command.kind();
         boolean scenario = view.access().status().equals("scenario");
-        boolean keep = "keep".equals(command.inputs().get("scenarioPolicy"));
+        boolean keep = kind.equals("refresh") && "keep".equals(command.inputs().get("scenarioPolicy"));
         boolean advance = switch (kind) {
             case "apply" -> true;
             case "end" -> scenario;
@@ -293,9 +328,15 @@ public final class ResultBindings {
             var next = access(view.provider(),b.ref(revision),new ReaderContext("display",null,null,false));
             if (kind.equals("apply") || kind.equals("end")) current(next.baseRef().equals(view.access().baseRef()));
             if (kind.equals("end")) current(!next.status().equals("scenario"));
+            if (kind.equals("refresh") && advance)
+                current("reapply".equals(command.inputs().get("scenarioPolicy")) == next.status().equals("scenario"));
             boolean end = scenario && advance && (!next.status().equals("scenario") || kind.equals("refresh"));
             current(mapper.advance(b,message,revision,next.expiresAt(),end)==1);
             if (message.equals(b.messageId())) current(mapper.display(b,revision)==1);
+        }
+        if (keep) {
+            var after = access(view.provider(),view.ref(),new ReaderContext("display",null,null,false));
+            current(after.baseRef().equals(view.access().baseRef()) && after.status().equals("scenario"));
         }
         if (kind.equals("hide")) {
             var after = access(view.provider(),view.ref(),new ReaderContext("display",null,null,false));
@@ -391,8 +432,8 @@ public final class ResultBindings {
     public void finish(Turn work, Turn.Step step, boolean currentScope) {
         var staged = pending.get(work.turnId());
         if (staged == null) return;
-        org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
-                new org.springframework.transaction.support.TransactionSynchronization() {
+        TransactionSynchronizationManager.registerSynchronization(
+                new TransactionSynchronization() {
                     @Override public void afterCommit() { pending.remove(work.turnId(),staged); }
                 });
         var turn = work.turnId();
@@ -419,7 +460,7 @@ public final class ResultBindings {
             var view = open(b,b.rev(),null,command.kind(),null,true);
             validate(view,command);
             current(mapper.entry(b,command.commandId()).isEmpty());
-            mapper.register(b,command.commandId(),turn,fingerprint(turn,command));
+            mapper.register(b,command.commandId(),turn,fingerprint(turn,command),contextHash(view));
             var receipt = apply(view,command,message,"registered");
             ref = b.ref(receipt.rev());
             summary = switch (command.kind()) {
