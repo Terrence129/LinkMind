@@ -11,6 +11,21 @@ import static java.math.MathContext.DECIMAL128;
 public final class ValuationDcf {
     private ValuationDcf() {}
 
+    /** Both axes use these same shifts from the effective assumptions, including any scenario overrides. */
+    public enum Shift {
+        DOWN(-100,"Minus100"), BASE(0,"Base"), UP(100,"Plus100");
+
+        private final BigDecimal change;
+        private final String key;
+        Shift(int basisPoints,String key) {
+            this.change=BigDecimal.valueOf(basisPoints,4);
+            this.key=key;
+        }
+
+        BigDecimal apply(BigDecimal value) { return value.add(change); }
+        public String cell(Shift growth) { return "sensitivity.r"+key+".g"+growth.key; }
+    }
+
     public record Present(BigDecimal explicit,BigDecimal terminal,BigDecimal total) {}
     record Root(BigDecimal value,BigDecimal lower,BigDecimal upper,BigDecimal residual) {}
 

@@ -54,6 +54,11 @@ class LegacyProjectionTest {
                     .put("pvExplicit",new BigDecimal("173.553719")).put("pvTerminal",new BigDecimal("826.446281"))
                     .put("value",1000).put("source","PRIVATE");
         var dcf=view(source).datasets().get("sensitivity");
+        assertNull(dcf.currentCell());
+        source.putObject("forecastAssumptions").put("wacc",new BigDecimal("0.1100")).put("growth",new BigDecimal("-0.01"));
+        assertEquals(new Projection.CurrentCell("case7","value"),view(source).datasets().get("sensitivity").currentCell());
+        rows.set(0,rows.get(7));
+        assertNull(view(source).datasets().get("sensitivity").currentCell());
         assertEquals(9,dcf.rows().size());
         assertEquals("1000.000000",dcf.rows().getFirst().cells().get("value"));
         assertEquals("173.553719",dcf.rows().getFirst().cells().get("pvExplicit"));

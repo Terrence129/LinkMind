@@ -1,5 +1,6 @@
 package com.linkmind.finance.calculation;
 
+import com.linkmind.finance.calculation.ValuationDcf.Shift;
 import java.math.BigDecimal;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
@@ -9,8 +10,6 @@ import static java.math.MathContext.DECIMAL128;
 
 /** A valuation is tied to one economic subject, unit basis and measurement date. */
 record Valuation(Calculations c,Operand.Quantity base) {
-    private static final BigDecimal STEP=new BigDecimal("0.01");
-
     Valuation(Calculations c,String anchor) {
         this(c,c.quantity(anchor));
     }
@@ -122,20 +121,19 @@ record Valuation(Calculations c,Operand.Quantity base) {
         }
         var refs=roles.toArray(String[]::new);
         var valueId=firm?"enterpriseValue":"equityValue";
-        var names=List.of("Minus100","Base","Plus100");
         var grid=new LinkedHashMap<String,BigDecimal>();
-        for (int r=-1;r<=1;r++) {
-            var discount=rate.add(STEP.multiply(valueOf(r)));
+        for (var r:Shift.values()) {
+            var discount=r.apply(rate);
             var periods=discount.signum()>0?ValuationDcf.periods(flows,discount):null;
-            if (r==0 && periods!=null) {
+            if (r==Shift.BASE && periods!=null) {
                 var explicitInputs=new ArrayList<String>();
                 explicitInputs.add(rateRole);
                 for (int i=1;i<=flows.size();i++) explicitInputs.add(kind+i);
                 c.emit("pvExplicit",periods.explicit(),"money",currency,explicitInputs.toArray(String[]::new));
             }
-            for (int g=-1;g<=1;g++) {
-                var id="sensitivity.r"+names.get(r+1)+".g"+names.get(g+1);
-                var terminalGrowth=growth.add(STEP.multiply(valueOf(g)));
+            for (var g:Shift.values()) {
+                var id=r.cell(g);
+                var terminalGrowth=g.apply(growth);
                 ValuationDcf.Present pv;
                 try {
                     require(periods!=null,"non_positive_rate");
@@ -143,13 +141,13 @@ record Valuation(Calculations c,Operand.Quantity base) {
                     pv=periods.discount(terminalGrowth,next);
                 } catch (IllegalArgumentException invalid) {
                     c.gap(id,invalid.getMessage(),refs);
-                    if (r==0 && g==0) {
+                    if (r==Shift.BASE && g==Shift.BASE) {
                         c.gap("pvTerminal",invalid.getMessage(),refs);
                         c.gap(valueId,invalid.getMessage(),refs);
                     }
                     continue;
                 }
-                if (r==0 && g==0) {
+                if (r==Shift.BASE && g==Shift.BASE) {
                     c.emit("pvTerminal",pv.terminal(),"money",currency,
                             rateRole,"growth","stable",next==null?kind+flows.size():"stableNext");
                     c.emit(valueId,pv.total(),"money",currency,"pvExplicit","pvTerminal");
@@ -164,12 +162,12 @@ record Valuation(Calculations c,Operand.Quantity base) {
                 grid.put(id,pv.total());
             }
         }
-        if (grid.containsKey("sensitivity.rBase.gBase") && grid.size()>1) {
+        if (grid.containsKey(Shift.BASE.cell(Shift.BASE)) && grid.size()>1) {
             var cells=grid.keySet().toArray(String[]::new);
             c.emit("gridLow",Collections.min(grid.values()),"money",currency,cells);
             c.emit("gridHigh",Collections.max(grid.values()),"money",currency,cells);
-            span(c,grid,currency,"rateSpan","sensitivity.rMinus100.gBase","sensitivity.rPlus100.gBase");
-            span(c,grid,currency,"growthSpan","sensitivity.rBase.gMinus100","sensitivity.rBase.gPlus100");
+            span(c,grid,currency,"rateSpan",Shift.DOWN.cell(Shift.BASE),Shift.UP.cell(Shift.BASE));
+            span(c,grid,currency,"growthSpan",Shift.BASE.cell(Shift.DOWN),Shift.BASE.cell(Shift.UP));
         }
         c.note("敏感性按折现率和永续增长率各上下移动 100 个基点。估值依赖稳态假设，区间不代表概率。");
     }

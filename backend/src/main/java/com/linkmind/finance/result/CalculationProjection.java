@@ -8,6 +8,7 @@ import com.linkmind.finance.calculation.CalcInput;
 import com.linkmind.finance.calculation.CalcResult;
 import com.linkmind.finance.calculation.CalcResult.Node;
 import com.linkmind.finance.calculation.Operand;
+import com.linkmind.finance.calculation.ValuationDcf.Shift;
 import com.linkmind.finance.data.evidence.Quality.Flag;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.JsonNodeFactory;
@@ -189,32 +190,39 @@ final class CalculationProjection {
         return new Column(id,"decimal",unit,"ratio".equals(unit)?"percent2":"decimal",label,"calculated");
     }
 
-    private static final List<String> SHIFTS=List.of("Minus100","Base","Plus100");
-    private static final List<String> STEPS=List.of("−100 基点","当前","+100 基点");
+    private static final Map<Shift,String> STEPS=Map.of(Shift.DOWN,"−100 基点",Shift.BASE,"当前",Shift.UP,"+100 基点");
 
     private static Optional<Dataset> sensitivity(Map<String,Item> items) {
         var grid=items.entrySet().stream().filter(e->e.getKey().startsWith("sensitivity.")).map(Map.Entry::getValue).toList();
-        if (grid.size()!=9) return Optional.empty();
+        if (grid.size()!=STEPS.size()*STEPS.size()) return Optional.empty();
         var unit=grid.stream().map(Item::unit).filter(Objects::nonNull).findFirst().orElse(null);
         var columns=new ArrayList<Column>();
         columns.add(text("rate","折现率"));
-        for (int g=0;g<3;g++) columns.add(measure("growth"+g,"增长率 "+STEPS.get(g),unit));
+        var measures=new EnumMap<Shift,Column>(Shift.class);
+        for (var g:Shift.values()) measures.put(g,measure("growth"+measures.size(),"增长率 "+STEPS.get(g),unit));
+        columns.addAll(measures.values());
         var rows=new ArrayList<Row>();
-        for (int r=0;r<3;r++) {
+        CurrentCell current=null;
+        for (var r:Shift.values()) {
+            var rowId="rate"+rows.size();
             var cells=new LinkedHashMap<String,String>();
             var missing=new LinkedHashMap<String,String>();
             var evidence=new LinkedHashMap<String,String>();
             cells.put("rate",STEPS.get(r));
-            for (int g=0;g<3;g++) {
-                var item=items.get("sensitivity.r"+SHIFTS.get(r)+".g"+SHIFTS.get(g));
-                var col="growth"+g;
-                if (item.value()==null) missing.put(col,reason(item.node()));
-                else cells.put(col,item.value());
+            for (var g:Shift.values()) {
+                var item=items.get(r.cell(g));
+                var col=measures.get(g).id();
+                var value=item.value();
+                if (value==null) missing.put(col,reason(item.node()));
+                else {
+                    cells.put(col,value);
+                    if (r==Shift.BASE && g==Shift.BASE) current=new CurrentCell(rowId,col);
+                }
                 evidence.put(col,item.id());
             }
-            rows.add(new Row("rate"+r,cells,missing.isEmpty()?null:missing,evidence));
+            rows.add(new Row(rowId,cells,missing.isEmpty()?null:missing,evidence));
         }
-        return Optional.of(new Dataset(List.copyOf(columns),List.copyOf(rows)));
+        return Optional.of(new Dataset(List.copyOf(columns),List.copyOf(rows),current));
     }
 
     private static JsonNode plan(Projection view) {
@@ -425,8 +433,8 @@ final class CalculationProjection {
 
     private static String name(String id) {
         if (id.startsWith("sensitivity.")) {
-            for (int r=0;r<3;r++) for (int g=0;g<3;g++)
-                if (id.equals("sensitivity.r"+SHIFTS.get(r)+".g"+SHIFTS.get(g)))
+            for (var r:Shift.values()) for (var g:Shift.values())
+                if (id.equals(r.cell(g)))
                     return "折现率 "+STEPS.get(r)+"，增长率 "+STEPS.get(g);
         }
         String base=id.replaceFirst("[0-9]{1,2}$","");

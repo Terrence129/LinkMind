@@ -164,6 +164,7 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
                  "dcf":{"fcff":[100,100],"wacc":0.10,"growth":0}}
                 """,List.of());
         var result=read(first,link);
+        assertEquals(new Projection.CurrentCell("case0","value"),result.datasets().get("sensitivity").currentCell());
         var rows=result.datasets().get("sensitivity").rows();
         assertEquals("1000.000000",rows.getFirst().cells().get("value"));
         assertEquals(9,rows.size());
@@ -249,24 +250,36 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         return Map.of("role",role,"literal",Map.of("author","assistant","basis","model assumption","quantity",quantity));
     }
 
+    private String currentValue(Projection view) {
+        var grid=view.datasets().get("sensitivity");
+        var current=grid.currentCell();
+        return grid.rows().stream().filter(row->row.id().equals(current.row()))
+                .findFirst().orElseThrow().cells().get(current.column());
+    }
+
     @Test void versionTwoDispatchPreviewApplyAndEndAreLocalAndReversible() throws Exception {
         var link=deliver(json.writeValueAsString(Map.of("method","dcf","version","2","operands",List.of(
                 assumption("wacc","0.10","ratio"),assumption("growth","0","ratio"),assumption("stable","1","number"),
                 assumption("fcff1","100","money")))),List.of());
         var base=read(first,link);
         assertTrue(base.summaryMarkdown().contains("1000.00 USD"));
+        assertEquals("1000.00",currentValue(base));
         var preview=new Command.Preview(1,base.baseRef(),0,1,Map.of("growth","0.1000"));
         String body=send(first,"POST",route(link)+"/preview",json.writeValueAsString(preview),200);
         assertTrue(body.contains("折现率"));
+        assertNull(json.readValue(body,Projection.Preview.class).projection().datasets().get("sensitivity").currentCell());
         assertEquals(base.baseRef(),read(first,link).baseRef());
         var request=new Command(UUID.randomUUID(),1,base.baseRef(),0,"apply",Map.of("wacc","0.1200"));
         send(first,"POST",route(link)+"/commands",json.writeValueAsString(request),200);
         var next=json.readValue(send(first,"GET",route(link)+"?revision=2","",200),Projection.class);
         assertTrue(next.summaryMarkdown().contains("833.33 USD"));
+        assertEquals("833.33",currentValue(next));
+        assertEquals("1000.00",currentValue(read(first,link)));
         assertEquals("scenario",next.link().status());
         command(first,next,"end");
         var ended=json.readValue(send(first,"GET",route(link)+"?revision=3","",200),Projection.class);
         assertTrue(ended.summaryMarkdown().contains("1000.00 USD"));
+        assertEquals("1000.00",currentValue(ended));
         assertEquals("ended",ended.link().status());
     }
 
