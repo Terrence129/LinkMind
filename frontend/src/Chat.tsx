@@ -123,6 +123,7 @@ function useHistory(owner: string, conversationId: string) {
     }
 
     useEffect(() => {
+        if (typeof BroadcastChannel !== 'function') return;
         const broadcast = new BroadcastChannel(`linkmind.conversation.${owner}.${conversationId}`);
         broadcast.onmessage = reload;
         channel.current = broadcast;
@@ -228,7 +229,6 @@ function useHistory(owner: string, conversationId: string) {
         const view = await api<TurnView>('/turns/' + id);
         if (expected !== generation.current || n !== turnReads.current.get(id)
             || view.turn.id !== id || view.turn.conversationId !== conversationId) return;
-        turnReads.current.delete(id);
         setHistory(previous => !previous || previous.turns.some(t => t.id === id && t.cursor > view.turn.cursor) ? previous : ({
             ...previous,
             messages: [...previous.messages.filter(message => message.turnId !== view.turn.id || message.role !== 'assistant'),
@@ -374,8 +374,11 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const chatEntry = history?.conversation.entry === 'CHAT';
     const allowed: ChatAccess = access ?? history?.capabilities ?? {send: true, fork: chatEntry, organize: chatEntry, work: mainEntry, notices: mainEntry};
     const media = useMedia(conversationId, messages.length+':'+(history?.tools?.length??0), !allowed.send || !!pending || recording, setFeedback);
-    const selection = results.selection;
-    const hasInput = draft.trim() || media.has;
+    const chosen = results.selection;
+    const selection = chosen && history?.results?.some(link => validLink(link) && link.resultId === chosen.resultId
+        && link.rev === chosen.rev && link.status !== 'expired' && Date.parse(link.expiresAt) > Date.now()) ? chosen : undefined;
+    const localConflict = media.privateRefs && (media.ids || quote || requiredToolResult || selectedRange && draftReader.trim());
+    const hasInput = !localConflict && (draft.trim() || !media.privateRefs && media.has);
     const canChooseDelivery = Boolean(hasInput && choice && !pending && !pendingStop && !sending);
     const {followUp, enter} = composerPreferences;
     const canSteer = !selection && !media.has && running && !externalRunning && steerChoice && running.webSearch === webMode;
@@ -514,7 +517,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
 
     async function send(delivery?: Delivery,note?: Transcript) {
         const model = delivery === 'STEER' ? steerChoice : choice;
-        if (!allowed.send || media.blocked || submitLock.current || pendingStop || (recording && !note) || (!pending && (!(note?.text || hasInput) || !model))) return;
+        if (!allowed.send || media.blocked || (!pending && media.privateRefs && (localConflict || note)) || submitLock.current || pendingStop || (recording && !note) || (!pending && (!(note?.text || hasInput) || !model))) return;
         if ((delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND') && !running) return;
         const targetTurnId = delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND' ? running?.id : undefined;
         const snapshot = rendered.current;
@@ -753,7 +756,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                                     {message.role === 'assistant' && message.revision && message.text.trim() &&
                                         message.text.length <= 8000 && turn.state === 'COMPLETED' &&
                                         <button type="button" className="icon-button" aria-label="纠正这条回复"
-                                            title="告诉助手这次或以后怎么改" disabled={!!pending || !!quote}
+                                            title="告诉助手这次或以后怎么改" disabled={!!pending || !!quote || !!media.privateRefs}
                                             onClick={() => chooseQuote({messageId: message.id, revision: message.revision!,
                                                 start: 0, end: message.text.length, feedback: true})}><Icon name="quote"/></button>}
                                     {!links?.length && message.role==='assistant' && turn.state==='COMPLETED' && message.revision &&
@@ -806,7 +809,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                     {history && allowed.send && <ConnectorRequests conversationId={conversationId} changed={changed}/>}
                 </section>
             </div>
-            {allowed.send && !pending && <QuoteSelection thread={thread} onQuote={chooseQuote}/>}
+            {allowed.send && !pending && !media.privateRefs && <QuoteSelection thread={thread} onQuote={chooseQuote}/>}
             <div className="chat-dock">
                 {showLatest && <button className="return-latest" type="button" onClick={event => {
                     const element = scroller.current;
@@ -854,8 +857,12 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                     onDrop={e=>{if (e.dataTransfer.files.length) {e.preventDefault();media.add(e.dataTransfer.files);}}}
                     onPaste={e=>{if (e.clipboardData.files.length) {e.preventDefault();media.add(e.clipboardData.files);}}}>
                     {media.uploads}
+                    {localConflict && <p className="composer-notice form-error" role="status">
+                        请将本机材料与普通附件、文字引用、回执或对外草稿分开发送。
+                    </p>}
                     <label htmlFor="message" className="sr-only">消息</label>
-                    <textarea id="message" ref={editor} placeholder={quote?.feedback ? '这次怎么改？以后也要这样吗？' : '输入消息…'} value={draft} maxLength={20000} rows={1} enterKeyHint="send"
+                    <textarea id="message" ref={editor} placeholder={quote?.feedback ? '这次怎么改？以后也要这样吗？' :
+                        media.privateRefs ? '想用这份材料核对什么？' : '输入消息…'} value={draft} maxLength={20000} rows={1} enterKeyHint="send"
                         onKeyDown={composerShortcut}
                         onSelect={event => {
                             const {selectionStart: start, selectionEnd: end} = event.currentTarget;
@@ -866,7 +873,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                             setSelectedRange(undefined);
                             setDraftReader('');
                         }} readOnly={pending !== null}/>
-                    {selectedRange && !pending && <details className="draft-selection">
+                    {selectedRange && !pending && (!media.privateRefs || draftReader) && <details className="draft-selection">
                         <summary>用选中文字生成对外草稿</summary>
                         <blockquote>{draft.slice(selectedRange.start, selectedRange.end)}</blockquote>
                         <label>此次草稿的受众<input value={draftReader} maxLength={160}
@@ -885,7 +892,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                             select={onSelectModel} effort={pending?.reasoningEffort ?? effort} focusComposer={focusComposer}
                             changeEffort={value => setEffortChoice(previous => ({...previous, [modelKey]: value}))}/>
                         <VoiceComposer conversation={conversationId} editor={editor} blocked={!!pending || !!pendingStop || sending}
-                            canRecordNote={Boolean(choice && !draft && !active.length && !pending)} enabled={voice.enabled}
+                            canRecordNote={Boolean(choice && !draft && !active.length && !pending && !media.privateRefs)} enabled={voice.enabled}
                             settings={()=>openSettings('voice')} report={setFeedback} busy={setRecording}
                             insert={text=>{setDraft(text);setSelectedRange(undefined);setDraftReader('');}}
                             send={note=>void send('QUEUE',note)}/>

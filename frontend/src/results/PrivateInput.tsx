@@ -7,6 +7,12 @@ import './results.css';
 
 // The private input controller accepts a JSON envelope, never a multipart attachment.
 const kinds = {portfolio: '组合快照', quote: '报价快照', fx: '汇率', action: '公司行动', filing: '财报原件'};
+const fields = {
+    portfolio: 'baseCurrency 为基准币种，positions 逐项提供 positionId、kind 和 currency。现金与负债填 cash。证券填 market、instrument、quantity 和 corporateActionBasis。',
+    quote: 'quotes 逐项提供 instrument、currency、price、multiplier、corporateActionBasis 和 tick。',
+    fx: 'fx 逐项提供 from、to、rate 和 tick。rate 表示每一单位来源币种可兑换的目标币数量。',
+    action: 'actions 逐项提供 instrument、effectiveAt、splitRatio、cashPerShare、currency 和 tick。',
+};
 type Kind = keyof typeof kinds;
 type Input = {
     privateInputRef: string; inputRev: number; kind: Kind; state: 'pending' | 'confirmed' | 'revoked';
@@ -119,14 +125,19 @@ export default function PrivateInput({path, dropped, attach, close}: {
             <p>仅发送给本机 LinkMind 服务，用于本人查看和计算。文件名、原件和内容不会作为聊天附件发给模型。</p>
             <p>待确认材料保留 20 分钟。确认后默认仅当前登录可用，最长 4 小时，重启后失效。</p>
             <label>材料类型<select disabled={working} value={kind} onChange={e => {
-                choose(e.target.value as Kind); setFile(undefined); reset();
+                choose(e.target.value as Kind); reset();
             }}>
                 {Object.entries(kinds).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </select></label>
             <p className="result-meta">{kind === 'filing' ? 'PDF、iXBRL 或 JSON' :
                 'UTF-8 JSON 对象，金额和数量用十进制字符串，asOf 带时区。'} 编码后不超过 16 MB。</p>
+            {kind !== 'filing' && <details>
+                <summary>查看文件字段</summary>
+                <p>{fields[kind]}</p>
+                <p>标识使用 UUID，时间带时区。行情记录 tick 包含 source、observedAt、receivedAt、zone、session 和 delayStatus。</p>
+            </details>}
             <label><input type="checkbox" disabled={working} checked={saved} onChange={e => {persist(e.target.checked); reset();}}/>
-                允许在本机保存 30 天</label>
+                允许在本机保存，最长 30 天</label>
             <label><input type="checkbox" disabled={working} checked={allowExport} onChange={e => {allow(e.target.checked); reset();}}/>
                 允许本人导出获准结果</label>
             <input hidden ref={input} type="file" accept={kind === 'filing' ? '.pdf,.ixbrl,.html,.xhtml,.json' : '.json'}
@@ -136,7 +147,7 @@ export default function PrivateInput({path, dropped, attach, close}: {
         </> : <>
             <strong>{kinds[kind]} · 待确认</strong>
             {pending.checks.map((line, i) => <p key={i}>{line}</p>)}
-            <p>请于 {new Date(pending.expiresAt).toLocaleString()} 前确认。{saved ? '确认后允许保存 30 天。' : '仅当前登录可用。'}</p>
+            <p>请于 {new Date(pending.expiresAt).toLocaleString()} 前确认。{saved ? '确认后最多保存 30 天。' : '仅当前登录可用。'}</p>
         </>}
         {error && <p role="alert" className="result-error">{error}</p>}
         <div className="result-actions">

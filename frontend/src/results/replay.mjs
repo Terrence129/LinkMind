@@ -131,6 +131,7 @@ async function open(browser, width, options = {}) {
         const p = state.p;
         calls.push({path, body, method: req.method(), owner: req.headers()['x-linkmind-owner']});
         if (path === endpoint + '/messages') return send(state.history ?? snapshot(p));
+        if (path === endpoint + '/turns' && state.dropSubmission) return route.abort();
         if (path === root) {
             if (state.delay) await state.delay.promise;
             if (state.rejectRead) return send({}, state.rejectRead);
@@ -176,7 +177,8 @@ async function open(browser, width, options = {}) {
         }
         if (path.startsWith(root + '/commands/')) {
             const commandId = path.split('/').at(-1);
-            statuses.push(commandId);
+            statuses.push({commandId, method: req.method(), body});
+            if (state.ambiguous && req.method() === 'GET') return send({commandId, state: 'unknown'});
             return send({commandId, state: 'succeeded', rev: p.link.rev});
         }
         if (path === root + '/projections') {
@@ -221,6 +223,7 @@ async function widths(browser) {
                 await layout();
                 assert.equal(await button(result, '结束模拟').count(), n === 2 ? 1 : 0);
                 assert((await result.innerText()).includes(n === 4 ? '48.14%' : '47.37%'));
+                if (width === 320) await result.locator('.result-summary').evaluate(el => el.scrollIntoView({block: 'start'}));
                 if ([1440,390].includes(width) || n === 2) await screenshot(page, 'v' + n + '-' + width);
             }
             assert.equal(state.assetNames.some(a => a.includes('/Chart-')), false);
@@ -312,13 +315,20 @@ async function controls(browser) {
         assert.equal(applied.length, 1);
         assert.equal(applied[0].body.inputs.hkPriceShock, '0.15');
         assert.equal(applied[0].body.expectedRev, 2);
-        assert.deepEqual(state.statuses, [applied[0].body.commandId]);
-        state.loseReceipt = false;
+        assert.deepEqual(state.statuses, [{method: 'GET', commandId: applied[0].body.commandId, body: undefined}]);
+        state.ambiguous = true;
         await button(result, '刷新').click();
         assert.equal(requests('/commands').length, 1);
         await button(page, '仅查看新快照，保留原模拟').click();
         await result.getByText('刷新检查已完成').waitFor();
-        assert.deepEqual(requests('/commands').at(-1).body.inputs, {scenarioPolicy:'keep'});
+        const refresh = requests('/commands').at(-1).body;
+        assert.deepEqual(refresh.inputs, {scenarioPolicy:'keep'});
+        assert.deepEqual(state.statuses.slice(-2), [
+            {commandId: refresh.commandId, method:'GET', body:undefined},
+            {commandId: refresh.commandId, method:'POST', body:{}},
+        ]);
+        assert.equal(requests('/commands').length, 2);
+        state.loseReceipt = false;
         await button(result, '结束模拟').click();
         await result.getByText(/已结束模拟，恢复/).waitFor();
         assert(!await button(result, '结束模拟').count());
@@ -409,12 +419,19 @@ async function privateInput(browser) {
         await button(page, '确认并带入').click();
         await page.getByText(/本机 · 组合快照/).waitFor();
         assert(state.calls.some(c => c.path.endsWith('/private-inputs/' + ref) && c.method === 'GET'));
+        assert(await button(page, '发送').isDisabled());
         await button(result, '47.37%').click();
         await button(page, '在对话中引用此项').click();
         await page.locator('#message').fill('核对这里的变化');
+        state.dropSubmission = true;
         const sent = page.waitForRequest('**/api/conversations/*/turns');
         await button(page, '发送').click();
         const submission = (await sent).postDataJSON();
+        await page.getByText(/还没拿到发送回执/).waitFor();
+        state.dropSubmission = false;
+        const retry = page.waitForRequest('**/api/conversations/*/turns');
+        await button(page, '重试发送').click();
+        assert.deepEqual((await retry).postDataJSON(), submission);
         assert.deepEqual(submission.privateInputRefs, [ref]);
         assert.deepEqual(submission.resultSelection, {resultId: fixture.link.resultId, rev: 2,
             cellId: {dataset:'weights', row:'row1', column:'baseWeight'}});
@@ -463,6 +480,41 @@ async function fallback(browser) {
         assert.equal(state.calls.filter(r => r.path === root).length, reads);
         assert.equal(await result.count(), 0);
         console.log('PASS malicious plan, inert Markdown, unavailable Plot, excess private precision, message mismatch');
+    } finally {await page.close();}
+}
+
+async function narrative(browser) {
+    const {page, result, state, loadPage, layout} = await open(browser, 320);
+    try {
+        const p = version(1);
+        p.controls = [];
+        p.hidden = false;
+        p.summaryMarkdown = '合成研究草稿 · 本版增加了反证与下一次复查条件。';
+        const columns = ['类别','论点与依据','核验状态','反证与缺口','版本差异'].map((label, i) =>
+            ({id: 'col' + i, label, kind:'text', format:'text'}));
+        const finding = '应收增长快于收入。若下一期回款没有恢复，需要重新核对客户集中度和账期变化，并对照坏账准备附注。';
+        const rows = Array.from({length: 51}, (_, index) => ({id:'r' + index, cells: {
+            col0:'待核对 ' + (index + 1), col1: finding, col2:'假设', col3:'缺少账龄表', col4:'补充复查条件',
+        }, evidence:{col1:'basis'}}));
+        p.datasets = {claims:{columns,rows}};
+        p.plan = {...p.plan, root:'claims', nodes:[{id:'claims', kind:'table', dataset:'claims', label:'col0',
+            columns:columns.slice(1).map(c => c.id)}]};
+        await loadPage(p);
+        await result.locator('dl').waitFor();
+        assert.equal(await result.locator('dt').count(), 50);
+        await result.locator('.result-summary').evaluate(el => el.scrollIntoView({block:'start'}));
+        await layout();
+        await screenshot(page, 'research-320');
+        await button(result, '下一页').click();
+        await button(result, '待核对 51').waitFor();
+        await button(result, '切换为表格').click();
+        assert.equal(await result.locator('tbody tr').count(), 1);
+        await layout();
+        await button(result, finding).click();
+        await page.getByText('合成年报 · 第 9 页 · 第 2 行', {exact: true}).waitFor();
+        await page.keyboard.press('Escape');
+        assert.deepEqual(state.errors, []);
+        console.log('PASS long-form evidence, accessible list/table, pagination and original row identity');
     } finally {await page.close();}
 }
 
@@ -613,6 +665,7 @@ export async function replayResults(browser) {
     await outputs(browser);
     await privateInput(browser);
     await fallback(browser);
+    await narrative(browser);
     await changes(browser);
     await marks(browser);
     await widths(browser);

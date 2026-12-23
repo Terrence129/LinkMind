@@ -8,6 +8,7 @@ import notices from './NOTICE.txt?url';
 type ChartNode = Extract<ResultNode, {kind: 'chart'}>;
 const colors = ['var(--ink)', 'var(--result-accent)', 'var(--amber)', 'var(--ok)', 'var(--red)', 'var(--result-violet)'];
 const symbols = ['circle', 'square', 'triangle', 'diamond', 'star', 'cross'] as const;
+const legend = ['●', '■', '▲', '◆', '★', '✚'];
 
 function seriesOf(node: ChartNode, {columns, rows}: DataProps['data']) {
     const {x, y, y2, group, boundary} = node;
@@ -33,9 +34,9 @@ function seriesOf(node: ChartNode, {columns, rows}: DataProps['data']) {
             const available = value != null && (!upper || high != null);
             const phase = boundary && row ? phases.indexOf(row.cells[boundary]!) : 0;
             const reading = row && available ?
-                formatCell(row, metric) + (upper ? ' – ' + formatCell(row, upper) : '') : row?.missing?.[y] || '未披露';
+                formatCell(row, metric) + (upper ? ' – ' + formatCell(row, upper) : '') : row?.missing?.[y] || (upper && row?.missing?.[upper.id]) || '未披露';
             return {row, key, x: coordinates[i], phase, reading,
-                y: available ? Number(value) : NaN, high: high == null ? NaN : Number(high)};
+                y: available ? Number(value) : NaN, high: available && high != null ? Number(high) : NaN};
         });
         return {label, points, color: colors[groupIndex], symbol: symbols[groupIndex]};
     });
@@ -72,16 +73,19 @@ function draw(model: ReturnType<typeof seriesOf>, mark: ChartNode['mark'], width
             if (mark === 'bar') {
                 const bar = span * 0.76 / lines.length;
                 const bars = data.map(p => ({...p, a: p.x - span * 0.38 + index * bar, b: p.x - span * 0.38 + (index + 1) * bar}));
-                marks.push(Plot.rect(bars, {x1: 'a', x2: 'b', y1: 0, y2: 'y', insetLeft: 1, insetRight: 1, ...fill}));
+                const inset = Math.min(1, bar * length / keys.length * 0.1);
+                marks.push(Plot.rect(bars, {x1: 'a', x2: 'b', y1: 0, y2: 'y', insetLeft: inset, insetRight: inset,
+                    stroke: phase ? color : 'none', strokeWidth: 1, ...fill}));
             } else if (mark === 'rule') {
                 marks.push(Plot.ruleY(data.map(p => ({...p, a: p.x - span * 0.39, b: p.x + span * 0.39})),
                     {x1: 'a', x2: 'b', y: 'y', ...style}));
             } else {
-                if (mark === 'band') marks.push(Plot.area(data, {x1: 'x', y1: 'y', y2: 'high', fill: color,
-                    fillOpacity: 0.13, curve: 'linear'}), Plot.line(data, {x: 'x', y: 'high', ...style}));
                 if (mark !== 'dot') {
                     const joined = phase === 0 ? data : data.map((point, i) =>
                         point.phase !== phase && points[i + 1]?.phase === phase ? points[i] : point);
+                    if (mark === 'band') marks.push(
+                        Plot.area(joined, {x1: 'x', y1: 'y', y2: 'high', fill: color, fillOpacity: 0.13, curve: 'linear'}),
+                        Plot.line(joined, {x: 'x', y: 'high', ...style}));
                     marks.push(Plot.line(joined, {x: 'x', y: 'y', curve: 'linear', ...style}));
                 }
                 if (mark === 'dot' || points.length < 70) marks.push(Plot.dot(data, {x: 'x', y: 'y', r: 3.5,
@@ -96,7 +100,10 @@ function draw(model: ReturnType<typeof seriesOf>, mark: ChartNode['mark'], width
     const plot = Plot.plot({width, height: width < 480 ? 220 : 258, marginLeft, marginRight, marginBottom: 36, marginTop: 16,
         style: {background: 'transparent', color: 'var(--soft)', fontSize: fontSize + 'px', fontFamily: 'inherit'},
         x: {type: 'linear', label: null, domain: [start, end], ticks: ticks.reverse(), tickSize: 0,
-            tickFormat: (x: number) => keys[coordinates.indexOf(x)]?.slice(0, 12)},
+            tickFormat: (x: number) => {
+                const label = keys[coordinates.indexOf(x)] || '';
+                return label.length > 12 ? label.slice(0, 11) + '…' : label;
+            }},
         y: {type: 'linear', grid: true, zero: true, nice: true, label: null, ticks: 5, tickSize: 0,
             tickFormat: (y: number) => format.format(y)}, marks});
     return {plot, pixel};
@@ -177,7 +184,8 @@ export default function Chart({node, data, name, inspect}: DataProps & {node: Ch
                 return <button type="button" className="result-link" key={i}
                     disabled={!point.row || !Number.isFinite(point.y) || !inspect}
                     onClick={() => point.row && inspect?.({dataset: name, row: point.row.id, column: metric.id})}>
-                    <i aria-hidden="true" style={{backgroundColor: color}}/>{label} {point.reading}
+                    <i aria-hidden="true" style={{color}}>{node.mark === 'bar' ? '■' : node.mark === 'rule' ? '━' : legend[i]}</i>
+                    {label} {point.reading}
                 </button>;
             })}
         </div>
