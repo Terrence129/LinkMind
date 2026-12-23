@@ -1,0 +1,298 @@
+package com.linkmind.finance.data.evidence;
+
+import com.linkmind.conversation.result.*;
+import com.linkmind.finance.data.instrument.Instruments.Match;
+import com.linkmind.finance.data.source.*;
+import com.linkmind.finance.data.source.Access.Purpose;
+import com.linkmind.finance.input.PrivateInputs;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.*;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import static com.linkmind.finance.data.source.Access.OWNER_WEB;
+
+/** Short-lived display results. V holds only the message binding. H remains the authority for any uploaded file. */
+@Component
+public final class SourceResults implements ResultProvider {
+    private final SourceRights rights;
+    private final PrivateInputs inputs;
+    private final FilingImport parser;
+    private final EvidenceStore store;
+    private final Map<ResultRef,Receipt> live=new ConcurrentHashMap<>();
+    private static final Set<String> OUTPUT=Set.of("copy","print","export","speech");
+
+    public SourceResults(SourceRights rights,PrivateInputs inputs,FilingImport parser,EvidenceStore store) {
+        this.rights=rights;
+        this.inputs=inputs;
+        this.parser=parser;
+        this.store=store;
+    }
+
+    @Override public String name() { return "financialSources"; }
+
+    public record Page(int offset,int limit,String metric,String location) {
+        public Page {
+            if (offset<0 || offset>50_000 || limit<1 || limit>60 || metric==null || metric.length()>128
+                    || location==null || location.length()>160) throw new IllegalArgumentException("invalid_page");
+        }
+        boolean includes(Line line) {
+            return (metric.isEmpty() || metric.equals(line.metric)) && (location.isEmpty() || line.locator.startsWith(location));
+        }
+    }
+
+    public record Line(String subject,String metric,String period,String value,String unit,String quality,
+                       String locator,String detail) {
+        public Line {
+            subject=clean(subject,180);
+            metric=clean(metric,256);
+            period=clean(period,120);
+            value=value==null?null:clean(value,180);
+            unit=clean(unit,64);
+            quality=clean(quality,220);
+            locator=clean(locator,1024);
+            detail=clean(detail,4096);
+        }
+        @Override public String toString() { return "[source line]"; }
+    }
+
+    public record Receipt(Instant asOf,KnowledgeView view,Instant expires,String title,String freshness,
+                          Set<UUID> grants,List<Line> rows,List<UUID> materials,List<FactRef> stored,Page page) {
+        public Receipt {
+            grants=Set.copyOf(grants);
+            rows=List.copyOf(rows);
+            materials=List.copyOf(materials);
+            stored=List.copyOf(stored);
+            if ((!materials.isEmpty() || !stored.isEmpty()) && !rows.isEmpty() || rows.size()>4096
+                    || !rows.isEmpty() && grants.isEmpty()) throw new IllegalArgumentException("invalid_result");
+        }
+        @Override public String toString() { return "[source receipt]"; }
+        Receipt page(Page next) {
+            return new Receipt(asOf,view,expires,title,freshness,grants,rows,materials,stored,next);
+        }
+    }
+
+    public Receipt selected(String owner,UUID conversation,UUID message,ResultLink.Selection selected,Page page) {
+        var ref=new ResultRef(owner,conversation,selected.resultId(),selected.rev(),null);
+        var reader=new ReaderContext("evidence",null,null,false);
+        var receipt=admit(ref,reader);
+        for (var id:receipt.materials) inputs.checkOrigin(owner,conversation,id,message);
+        if (!receipt.grants.isEmpty() && !rights.allows(owner,receipt.grants,Purpose.REPLAY,OWNER_WEB)) throw denied();
+        if (selected.cellId()!=null && page.offset()==0 && page.metric().isEmpty() && page.location().isEmpty()) {
+            var row=selected.cellId().row();
+            if (!row.matches("r[0-9]{1,5}")) throw denied();
+            page=new Page(receipt.page.offset+Integer.parseInt(row),1,receipt.page.metric,receipt.page.location);
+        }
+        return receipt.page(page);
+    }
+
+    public Runnable opening(ResultRef ref,Receipt receipt) {
+        return ()->{
+            if (!receipt.grants.isEmpty()) inputs.lockForResult(ref.owner(),ref.conversationId(),receipt.grants);
+            synchronized (live) {
+                if (live.size()>=512 || live.values().stream().mapToLong(SourceResults::weight).sum()+weight(receipt)>16_000_000L)
+                    throw denied();
+                if (live.putIfAbsent(ref,receipt)!=null) throw denied();
+            }
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCompletion(int status) {
+                    if (status!=STATUS_COMMITTED) live.remove(ref,receipt);
+                }
+            });
+        };
+    }
+
+    private static long weight(Receipt r) {
+        return 128L+r.rows.stream().mapToLong(l->512L+l.locator.length()+l.detail.length()).sum();
+    }
+
+    @Scheduled(fixedDelay=30000)
+    void cleanup() {
+        Instant now=Instant.now();
+        live.values().removeIf(r->!r.expires.isAfter(now));
+    }
+
+    private Receipt admit(ResultRef ref,ReaderContext reader) {
+        var receipt=live.get(ref);
+        if (receipt==null || !receipt.expires.isAfter(Instant.now()) || reader.destinationRef()!=null) throw denied();
+        boolean exporting=OUTPUT.contains(reader.purpose());
+        if (!exporting && !Set.of("display","evidence").contains(reader.purpose())) throw denied();
+        if (!receipt.grants.isEmpty() && (!rights.allows(ref.owner(),receipt.grants,Purpose.DISPLAY,OWNER_WEB)
+                || exporting && !rights.allows(ref.owner(),receipt.grants,Purpose.EXPORT,OWNER_WEB))) throw denied();
+        for (var id:receipt.materials) {
+            var m=inputs.read(ref.owner(),ref.conversationId(),id,reader.device(),exporting?"export":"display");
+            if (!"filing".equals(m.kind()) || exporting && !m.exportAllowed() || !receipt.grants.contains(m.rightsRef()))
+                throw denied();
+        }
+        if (!receipt.stored.isEmpty() && stored(ref,receipt,reader).size()!=receipt.stored.size()) throw denied();
+        return receipt;
+    }
+
+    private List<Fact> stored(ResultRef ref,Receipt receipt,ReaderContext reader) {
+        var facts=store.resolveAll(ref.owner(),receipt.stored,receipt.asOf,receipt.view,
+                OUTPUT.contains(reader.purpose())?Purpose.EXPORT:Purpose.DISPLAY,OWNER_WEB);
+        if (facts.stream().anyMatch(f->f.time().privateImport() || !receipt.grants.contains(f.rightsRef()))) throw denied();
+        return EvidenceComparison.reconcile(facts);
+    }
+
+    @Override public Optional<Access> access(ResultRef ref,ReaderContext reader) {
+        try {
+            var receipt=admit(ref,reader);
+            return Optional.of(new Access(ref.resultId(),"base",0,ref.resultId().toString(),
+                    receipt.expires.atOffset(ZoneOffset.UTC),false));
+        } catch (IllegalArgumentException | ResponseStatusException unavailable) {
+            return Optional.empty();
+        }
+    }
+
+    private record Slice(List<Line> rows,boolean more) {}
+    private Slice slice(ResultRef ref,ReaderContext reader,Receipt r) {
+        var lines=new ArrayList<Line>();
+        var page=r.page;
+        int skip=page.offset;
+        if (!r.materials.isEmpty()) {
+            int n=0;
+            for (var id:r.materials) {
+                String label="材料 "+(++n);
+                var m=inputs.read(ref.owner(),ref.conversationId(),id,reader.device(),OUTPUT.contains(reader.purpose())?"export":"display");
+                var parsed=m.saved()?Optional.<FilingImport.Parsed>empty():parser.review(ref.owner(),m.rightsRef());
+                var content=parsed.isPresent()?parsed.get().candidates().stream().map(c->candidate(label,c)):
+                        inputs.facts(ref.owner(),ref.conversationId(),id,reader.device(),OUTPUT.contains(reader.purpose())?"export":"display")
+                                .stream().map(f->fact(label,f));
+                for (var it=content.filter(page::includes).iterator();it.hasNext();) {
+                    var line=it.next();
+                    if (skip>0) { skip--; continue; }
+                    if (lines.size()==page.limit) return new Slice(lines,true);
+                    lines.add(line);
+                }
+            }
+        } else {
+            var content=r.stored.isEmpty()?r.rows.stream():stored(ref,r,reader).stream().map(f->fact(f.evidence().sourceFamily(),f));
+            var pageRows=content.filter(page::includes).skip(skip).limit(page.limit+1L).toList();
+            return new Slice(pageRows.subList(0,Math.min(page.limit,pageRows.size())),pageRows.size()>page.limit);
+        }
+        return new Slice(lines,false);
+    }
+
+    @Override public Projection project(ResultRef ref,ReaderContext reader,ResultLink link) {
+        var r=admit(ref,reader);
+        var part=slice(ref,reader,r);
+        var rows=new ArrayList<Projection.Row>();
+        var evidence=new ArrayList<Projection.Evidence>();
+        for (var line:part.rows) {
+            var local="e"+rows.size();
+            var cells=new LinkedHashMap<>(Map.of("subject",line.subject,"field",line.metric,"period",line.period,
+                    "unit",line.unit,"status",line.quality));
+            if (line.value!=null) cells.put("value",line.value);
+            var missing=line.value==null?Map.of("value",line.quality):Map.<String,String>of();
+            rows.add(new Projection.Row("r"+rows.size(),cells,missing,Map.of("field",local)));
+            evidence.add(new Projection.Evidence(local,line.locator));
+        }
+        var columns=List.of(column("subject","标的或材料"),column("field","字段"),column("period","期间或时点"),
+                column("value","数值或原文"),column("unit","单位与币种"),column("status","核验状态"));
+        String text=r.title;
+        if (rows.isEmpty() && (!r.materials.isEmpty() || !r.rows.isEmpty() || !r.stored.isEmpty()))
+            text+=" 当前范围没有可展示的原行，请核对页码、期间或字段。";
+        if (part.more) text+=" 本页仅列部分结果，可继续从第 "+(r.page.offset+rows.size()+1)+" 行查看。";
+        var labels=r.grants.isEmpty()?List.<String>of():rights.db().currentBatch(ref.owner(),r.grants).stream()
+                .map(g->clean(rights.policy(g).attribution(),256)).distinct().sorted().toList();
+        var datasets=rows.isEmpty()?Map.<String,Projection.Dataset>of():Map.of("sources",new Projection.Dataset(columns,rows));
+        return new Projection(1,link,ref.resultId(),r.asOf.atOffset(ZoneOffset.UTC),r.freshness,false,labels,
+                text,null,datasets,List.of(),evidence,null);
+    }
+
+    @Override public Optional<Projection.Detail> evidence(ResultRef ref,ReaderContext reader,String item) {
+        if (!item.matches("e[0-9]{1,2}")) return Optional.empty();
+        var r=admit(ref,reader);
+        var rows=slice(ref,reader,r).rows;
+        int index=Integer.parseInt(item.substring(1));
+        if (index>=rows.size()) return Optional.empty();
+        var line=rows.get(index);
+        return Optional.of(new Projection.Detail(item,line.locator+"\n"+line.detail+"\n"+line.quality));
+    }
+
+    private static Projection.Column column(String id,String label) {
+        return new Projection.Column(id,"text",null,"text",label,null);
+    }
+    private static String clean(String text,int limit) {
+        if (text==null || text.isBlank()) return "未注明";
+        String s=text.replaceAll("[\\p{Cc}\\p{Cf}]+"," ").replace('<','＜').replace('>','＞').strip();
+        if (s.isEmpty()) return "未注明";
+        return s.length()>limit?s.substring(0,limit-1)+"…":s;
+    }
+
+    private static String period(Fact.Period p) {
+        return p==null?"待核对":(p.start()==null?"":p.start()+" 至 ")+p.end()+" · "+p.basis();
+    }
+
+    private static String measure(String unit,String currency) {
+        return (currency==null || "N/A".equals(currency)?"":currency+" · ")+Objects.toString(unit,"待核");
+    }
+
+    private static String quality(Quality q) {
+        String state=switch(q.presence()) {
+            case AVAILABLE -> q.verified()?"来源列示":"待核对";
+            case MISSING -> "缺失";
+            case UNKNOWN -> "未知";
+            case FAILED -> "读取失败";
+            case DENIED -> "未获授权";
+            case UNSUPPORTED -> "不支持";
+        };
+        if (q.flags().contains(Quality.Flag.STALE)) state+=" · 非实时";
+        if (q.flags().contains(Quality.Flag.PARTIAL)) state+=" · 部分缺失";
+        if (q.flags().contains(Quality.Flag.CONFLICT)) state+=" · 存在冲突";
+        return q.reason()==null?state:state+" · "+q.reason();
+    }
+
+    private static Line candidate(String label,FilingImport.Candidate c) {
+        return new Line(label,c.metric(),period(c.period()),c.raw(),measure(c.unit(),c.currency()),quality(c.quality()),
+                c.locator(),Objects.toString(c.excerpt(),"")+" · 仅供核对。原列示 "+Objects.toString(c.raw(),"缺失")
+                +" · 倍率 "+Objects.toString(c.scale(),"未知")+" · 方向 "+c.sign()+" · 精度 "+Objects.toString(c.decimals(),"未知")
+                +" · 分类 "+Objects.toString(c.taxonomy(),"待核")+" · 维度 "+new TreeMap<>(c.dimensions()));
+    }
+
+    private static Line fact(String label,Fact f) {
+        var e=f.evidence();
+        return new Line(label,f.metric(),period(f.period()),f.value()==null?f.text():f.value(),measure(f.unit(),f.currency()),
+                quality(f.quality()),e.locator(),Objects.toString(e.excerpt(),"")+" · 原列示 "+Objects.toString(f.raw(),"缺失")
+                +" × "+f.scale()+" · "+f.sign()+" · 精度 "+Objects.toString(f.decimals(),"未知")+" · 范围 "+f.scope()
+                +" · "+f.attribution()+" · "+f.taxonomy()+" "+f.taxonomyVersion()+" · "+new TreeMap<>(f.dimensions())
+                +" · 来源版 "+e.sourceVersion()+" · 提取版 "+e.extractorVersion()+" · 收到 "+f.time().receivedAt()
+                +" · 已确认 "+Objects.toString(f.time().confirmedAt(),"未注明"));
+    }
+
+    public static Line identity(Match m) {
+        String kind=m.subject().securityId()==null?"发行人":m.subject().listingId()==null?"证券类别":"上市柜台";
+        return new Line(m.label(),kind,m.validFrom()+" 至 "+Objects.toString(m.validTo(),"有效期未止"),
+                Objects.toString(m.symbol(),kind),m.currency(),Objects.toString(m.assetType(),kind)+" · "+Objects.toString(m.venue(),"")
+                +(m.ratio()==null?"":" · 每凭证对应 "+m.ratio()+" 股"),"身份关系与生效时间",String.join(" · ",m.locators()));
+    }
+
+    public static List<Line> observed(String label,ReadResult.Item item,List<Query.Field> fields) {
+        var f=item.fields();
+        if (item.time()==null) return List.of(new Line(label,"查询结果",null,null,null,quality(item.quality()),"数据缺口",item.quality().reason()));
+        var detail="版本 "+item.sourceVersion()+" · 收到 "+item.time().receivedAt()+" · "+new TreeMap<>(f);
+        String day=f.getOrDefault("observedAt",f.getOrDefault("end",f.getOrDefault("observedOn",f.get("filedOn"))));
+        if (f.containsKey("start")) day=f.get("start")+" 至 "+day;
+        if (f.containsKey("form")) return List.of(new Line(label,f.getOrDefault("metric",f.get("form")),day,
+                f.getOrDefault("value",f.getOrDefault("file",item.sourceVersion())),measure(f.getOrDefault("unit","申报"),f.get("currency")),
+                quality(item.quality()),item.locator(),detail));
+        var result=new ArrayList<Line>();
+        for (var field:fields) {
+            var value=f.get(field.metric());
+            var unit=switch(field.unit()) {
+                case "fx" -> f.get("quote")+"/"+f.get("base");
+                case "money","price" -> measure(field.unit(),f.get("currency"));
+                default -> field.unit();
+            };
+            result.add(new Line(label,field.metric(),day,value,unit,value==null?"该字段缺失":quality(item.quality()),
+                    item.locator(),detail));
+        }
+        return List.copyOf(result);
+    }
+
+    private static IllegalArgumentException denied() { return new IllegalArgumentException("source_result_unavailable"); }
+}

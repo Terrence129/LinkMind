@@ -43,10 +43,10 @@ public record EvidenceStore(EvidenceMapper db, SourceRights rights, ObjectMapper
                     throw new IllegalArgumentException("unbound_evidence");
             }
             if (db.document(owner,first,grant.policyVersion(),times(first.time()))==0) {
-                for (var f : facts) {
-                    if (!resolve(owner,f.ref(),Instant.now(),KnowledgeView.SYSTEM,Purpose.READ,OWNER_WEB)
-                            .filter(f::equals).isPresent()) throw new IllegalArgumentException("revision_conflict");
-                }
+                var prior=resolveAll(owner,facts.stream().map(Fact::ref).toList(),Instant.now(),KnowledgeView.SYSTEM,
+                        Purpose.READ,OWNER_WEB);
+                if (prior.size()!=facts.size() || !new HashSet<>(prior).containsAll(facts))
+                    throw new IllegalArgumentException("revision_conflict");
                 return false;
             }
             for (var f : facts) {
@@ -80,15 +80,21 @@ public record EvidenceStore(EvidenceMapper db, SourceRights rights, ObjectMapper
         return db.resolve(owner,ref,asOf,view.wire(),purpose.name(),destination).map(s -> json.readValue(s,Fact.class));
     }
 
+    public List<Fact> resolveAll(String owner, Collection<FactRef> refs, Instant asOf, KnowledgeView view,
+                                 Purpose purpose, String destination) {
+        if (refs.isEmpty()) return List.of();
+        if (refs.size()>4096) throw new IllegalArgumentException("evidence_size");
+        return db.batch(owner,json.writeValueAsString(refs),asOf,view.wire(),purpose.name(),destination)
+                .stream().map(row->json.readValue(row,Fact.class)).toList();
+    }
+
     /** Reconstruct the historical record. Active projections additionally call resolve to honor later withdrawals. */
     public List<Fact> history(String owner, Subject subject, String metric, LocalDate from, LocalDate end,
                               Instant asOf, KnowledgeView view, Purpose purpose, String destination) {
         var rows = db.history(owner,subject.issuerId(),subject.securityId(),subject.listingId(),metric,from,end,
                 asOf,view.wire(),purpose.name(),destination);
         if (rows.size()>256) throw new IllegalArgumentException("narrow_period");
-        var facts = rows.stream().map(s -> json.readValue(s, Fact.class))
-                .filter(f -> (f.period().observedAt()==null || !f.period().observedAt().isAfter(asOf))
-                        && (f.period().effectiveAt()==null || !f.period().effectiveAt().isAfter(asOf))).toList();
+        var facts = rows.stream().map(s -> json.readValue(s, Fact.class)).toList();
         return EvidenceComparison.reconcile(facts);
     }
 
@@ -121,10 +127,9 @@ public record EvidenceStore(EvidenceMapper db, SourceRights rights, ObjectMapper
                     || !rights.allows(owner,refs,Purpose.REPLAY,OWNER_WEB)
                     || rights.db().currentBatch(owner,refs).stream().anyMatch(r->r.expiresAt().isBefore(snapshot.expiresAt())))
                 throw denied();
-            for (var ref : snapshot.members()) {
-                var fact = resolve(owner,ref,snapshot.asOf(),snapshot.view(),Purpose.REPLAY,OWNER_WEB).orElseThrow(EvidenceStore::denied);
-                if (!refs.contains(fact.rightsRef()) || fact.expiresAt().isBefore(snapshot.expiresAt())) throw denied();
-            }
+            var members=resolveAll(owner,snapshot.members(),snapshot.asOf(),snapshot.view(),Purpose.REPLAY,OWNER_WEB);
+            if (members.size()!=snapshot.members().size() || members.stream().anyMatch(f->!refs.contains(f.rightsRef())
+                    || f.expiresAt().isBefore(snapshot.expiresAt()))) throw denied();
             db.freeze(owner,snapshot,snapshot.view().wire());
             if (!snapshot.members().isEmpty()) db.members(owner,snapshot);
             db.grants(owner,snapshot);
@@ -135,7 +140,7 @@ public record EvidenceStore(EvidenceMapper db, SourceRights rights, ObjectMapper
         return db.load(owner,id).map(s -> json.readValue(s, Snapshot.class))
                 .filter(s -> rights.allows(owner,s.rightsRef(),purpose,destination)
                         && rights.allows(owner,s.rightsRef(),Purpose.REPLAY,OWNER_WEB)
-                        && s.members().stream().allMatch(f -> resolve(owner,f,s.asOf(),s.view(),purpose,destination).isPresent()));
+                        && resolveAll(owner,s.members(),s.asOf(),s.view(),purpose,destination).size()==s.members().size());
     }
 
     public void expire(String owner) {
