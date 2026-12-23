@@ -13,20 +13,24 @@ export function DataTable({name, data, inspect, columns = data.columns.map(c => 
 }) {
     const [first, ...rest] = columns.map(id => data.columns.find(c => c.id === id)!);
     const [list, showList] = useState<boolean>();
-    const [page, setPage] = useState(0);
+    const [page, setPage] = useState<number>();
+    const cell = data.currentCell;
+    const isCurrent = (row: ResultRow, column: string) => cell?.row === row.id && cell.column === column || undefined;
     const length = data.rows.length;
     const size = 50;
-    const start = Math.min(page, Math.max(0, Math.ceil(length / size) - 1)) * size;
+    const currentPage = cell ? Math.floor(data.rows.findIndex(r => r.id === cell.row) / size) : 0;
+    const start = Math.min(page ?? currentPage, Math.max(0, Math.ceil(length / size) - 1)) * size;
     const rows = data.rows.slice(start, start + size);
     const narrative = keyValue || rest.some(c => c.kind === 'text' && data.rows.some(r => (r.cells[c.id]?.length ?? 0) > 42));
     const asList = list ?? narrative;
     const bars = compare && rest.every(c => c.format === 'percent2') &&
         data.rows.every(r => rest.every(c => r.cells[c.id] == null || (Number(r.cells[c.id]) >= 0 && Number(r.cells[c.id]) <= 1)));
     function value(row: ResultRow, id: string, formatted: string) {
-        if (!inspect || row.cells[id] == null && !row.evidence?.[id]) return formatted;
+        const content = isCurrent(row, id) ? <><span className="sr-only">当前基准格 </span>{formatted}</> : formatted;
+        if (!inspect || row.cells[id] == null && !row.evidence?.[id]) return content;
         return <button type="button" className="result-cell"
             title={row.evidence?.[id] ? '查看依据或引用' : '查看或引用'}
-            onClick={() => inspect({dataset: name, row: row.id, column: id})}>{formatted}</button>;
+            onClick={() => inspect({dataset: name, row: row.id, column: id})}>{content}</button>;
     }
     if (!data.rows.length) return <p className="result-meta">此范围没有可用数据。</p>;
     const navigation = (narrative || columns.length > 3 || length > size) &&
@@ -43,8 +47,8 @@ export function DataTable({name, data, inspect, columns = data.columns.map(c => 
     if (asList) return <div>{navigation}
         <dl className="result-list" aria-label={columnLabel(first)}>
             {rows.map(row => <div key={row.id}>
-                <dt>{value(row, first.id, formatCell(row, first))}</dt>
-                {rest.map(c => <dd key={c.id}>
+                <dt aria-current={isCurrent(row, first.id)}>{value(row, first.id, formatCell(row, first))}</dt>
+                {rest.map(c => <dd key={c.id} aria-current={isCurrent(row, c.id)}>
                     <span>{columnLabel(c)}</span>
                     <div className={row.cells[c.id] == null ? 'result-missing' : undefined}>
                         {value(row, c.id, formatCell(row, c))}
@@ -59,8 +63,8 @@ export function DataTable({name, data, inspect, columns = data.columns.map(c => 
                 <thead><tr><th scope="col">{columnLabel(first)}</th>
                     {rest.map(c => <th key={c.id} scope="col">{columnLabel(c)}</th>)}</tr></thead>
                 <tbody>{rows.map(row => <tr key={row.id}>
-                    <th scope="row">{value(row, first.id, formatCell(row, first))}</th>
-                    {rest.map(c => <td key={c.id} className={row.cells[c.id] == null ? 'result-missing' :
+                    <th scope="row" aria-current={isCurrent(row, first.id)}>{value(row, first.id, formatCell(row, first))}</th>
+                    {rest.map(c => <td key={c.id} aria-current={isCurrent(row, c.id)} className={row.cells[c.id] == null ? 'result-missing' :
                         c.kind === 'text' ? 'result-text' : undefined}>
                         <div className="result-measure">
                             {bars && row.cells[c.id] != null && <span className="result-bar" aria-hidden="true">
