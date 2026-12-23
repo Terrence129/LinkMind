@@ -1,6 +1,6 @@
 // Build frontend first. Serve only that bundle and synthetic snapshots to an isolated browser.
 import assert from 'node:assert/strict';
-import {checkImportFocus, replayResults} from '../frontend/src/results/replay.mjs';
+import {checkImportFocus, checkReplyContrast, replayResults} from '../frontend/src/results/replay.mjs';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 
@@ -73,6 +73,7 @@ try {
         assert((await summary.boundingBox()).y < (await reply.boundingBox()).y);
         if (process.env.LINKMIND_REPLAY_ARTIFACTS) await page.screenshot({path: process.env.LINKMIND_REPLAY_ARTIFACTS + '/turn-' + width + '.png'});
         const footer = reply.getByRole('group', {name: '回复操作'});
+        await checkReplyContrast(footer);
         await checkImportFocus(page);
         await footer.getByRole('button', {name: '复制回复'}).click();
         await footer.getByRole('button', {name: '已复制'}).waitFor();
