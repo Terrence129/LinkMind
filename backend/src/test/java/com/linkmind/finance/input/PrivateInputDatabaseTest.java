@@ -213,6 +213,40 @@ class PrivateInputDatabaseTest extends PrivateInputFixture {
         send(first,"DELETE",path+"/"+ref,"",200);
     }
 
+    private void revise(UUID message,String text) {
+        sql.update("UPDATE conversation_message SET text=? WHERE id=?",text,message);
+        sql.update("""
+                UPDATE conversation_web_input w SET revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')
+                  FROM conversation_message m WHERE m.id=w.message_id AND m.id=?
+                """,message);
+    }
+
+    @Test void editedPlainMessagesUseEditingLoginAndRollbackRestoresThePreviousAdmission() throws Exception {
+        var ref=upload(upload(false));
+        confirm(ref);
+        var turn=bind(ref).turn().turnId();
+        var original=sql.queryForObject("SELECT id FROM conversation_message WHERE turn_id=?",UUID.class,turn);
+        var follow=followUp(first,turn);
+        String target="/api/test/"+conversation+"/"+follow;
+        revise(follow,"revision two");
+        assertThrows(ResponseStatusException.class,() -> inputs.checkOrigin(owner,conversation,ref,follow));
+        send(second,"POST",target+"?rollback","[]",200);
+        revise(follow,"synthetic follow-up");
+        inputs.checkOrigin(owner,conversation,ref,follow);
+        revise(follow,"revision three");
+        send(second,"POST",target,"[]",200);
+        assertThrows(ResponseStatusException.class,() -> inputs.checkOrigin(owner,conversation,ref,follow));
+        send(first,"POST",target,"[]",200);
+        assertThrows(ResponseStatusException.class,() -> inputs.checkOrigin(owner,conversation,ref,follow));
+        revise(follow,"revision four");
+        send(first,"POST",target,"[]",200);
+        inputs.checkOrigin(owner,conversation,ref,follow);
+        revise(original,"must not readmit a bound message");
+        send(first,"POST","/api/test/"+conversation+"/"+original,"[]",200);
+        assertThrows(ResponseStatusException.class,() -> inputs.checkOrigin(owner,conversation,ref,original));
+        send(first,"DELETE",path+"/"+ref,"",200);
+    }
+
     private String filing(boolean save,String format,String content) {
         return JSON.writeValueAsString(Map.of("operationId",UUID.randomUUID(),"kind","filing",
                 "retention",save ? "saved":"memory","purposes",List.of("display","calculate"),
@@ -268,6 +302,7 @@ class PrivateInputDatabaseTest extends PrivateInputFixture {
             assertThrows(ResponseStatusException.class,() -> inputs.facts(owner,conversation,ref,null,"calculate"));
             var scope=bind(ref);
             var material=inputs.bound(scope).getFirst();
+            assertTrue(inputs.review(owner,conversation,ref,null,"display").isEmpty());
             var facts=inputs.facts(scope);
             assertEquals(1,facts.size());
             var fact=facts.getFirst();

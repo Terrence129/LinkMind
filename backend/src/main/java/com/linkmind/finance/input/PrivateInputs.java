@@ -5,6 +5,7 @@ import com.linkmind.account.AccountAccess;
 import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.finance.data.evidence.Fact;
+import com.linkmind.finance.data.evidence.FilingImport;
 import com.linkmind.finance.data.source.Access;
 import com.linkmind.finance.data.source.Access.Purpose;
 import com.linkmind.finance.data.source.SourceRights;
@@ -75,7 +76,7 @@ public class PrivateInputs {
     }
 
     private static Instant now() { return Instant.now().truncatedTo(ChronoUnit.MICROS); }
-    private static ResponseStatusException unavailable() {
+    static ResponseStatusException unavailable() {
         return new ResponseStatusException(HttpStatus.NOT_FOUND,"私密材料不可用");
     }
     private static ResponseStatusException conflict() {
@@ -224,9 +225,8 @@ public class PrivateInputs {
             var source=pending.document.source();
             grant=source.id();
             version=source.version();
-            for (var purpose:purposes)
-                if (!rights.permits(owner,grant,version,"filing",purpose,Access.OWNER_WEB)) throw unavailable();
-            if (source.expiresAt().isBefore(expires)) expires=source.expiresAt();
+            if (db.lockRights(owner,List.of(grant)).isEmpty()) throw unavailable();
+            expires=filings.expiry(owner,source,h.receivedAt(),expires,pending.save,h.allowExport());
         }
         var active=new Header(owner,id,conversation,h.grantVersion(),h.kind(),h.importId(),request.operationId(),
                 h.fingerprint(),grant,version,1,h.allowExport(),h.asOf(),h.baseCurrency(),h.receivedAt(),confirmed,expires,null);
@@ -303,6 +303,10 @@ public class PrivateInputs {
         if (pending!=null && pending.document()!=null)
             checks.add(pending.ownGrant() ? "仅确认自己制作的表格，所填数字将标记为未经核实。"
                     : "已提取原件候选，缺少已核定的主体或报表口径，不能参与计算。");
+        if (pending!=null && !pending.ownGrant()) {
+            if (pending.save) checks.add("仅在许可期限内保存提取候选和核对摘录，不保存原文件或整页文本。");
+            if (h.allowExport()) checks.add("允许本人导出获准的候选结果。");
+        }
         if (pending!=null && pending.document()!=null && pending.document().observe()) {
             checks.add(pending.document().seriesRef()==null ? "作为新的一组本人表格保存。"
                     : "请确认这份表格与所选旧表属于同一主体。");
@@ -336,7 +340,25 @@ public class PrivateInputs {
         return h;
     }
 
-    /** SessionService calls this only after its submission fingerprint check and the new user-message insert. */
+    // SessionService has already written the Web message or the edited plain text in this transaction.
+    private void admit(String owner, UUID conversation, UUID message, boolean plain, Instant expiry) {
+        var previous=admissions.get(message);
+        if (previous==null && admissions.size()>=4096) return;
+        String revision=db.webRevision(owner,conversation,message);
+        if (revision==null || previous!=null && (!plain || previous.revision.equals(revision))) return;
+        if (plain && db.protectedMessage(message)) return;
+        var next=new Admission(device(login(owner)),revision,expiry);
+        boolean changed=previous==null ? admissions.putIfAbsent(message,next)==null : admissions.replace(message,previous,next);
+        if (!changed) return;
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCompletion(int status) {
+                if (status==STATUS_COMMITTED) return;
+                if (previous==null) admissions.remove(message,next);
+                else admissions.replace(message,next,previous);
+            }
+        });
+    }
+
     @Transactional(propagation=Propagation.MANDATORY)
     public void bind(String owner, UUID conversationId, UUID messageId, List<UUID> refs) {
         if (!memory.isEmpty()) {
@@ -346,18 +368,7 @@ public class PrivateInputs {
                     .filter(h -> h.confirmedAt()!=null && h.revokedAt()==null
                             && owner.equals(h.owner()) && conversationId.equals(h.conversationId()))
                     .map(Header::expiresAt).max(Instant::compareTo);
-            if (expiry.isPresent() && admissions.size()<4096) {
-                var revision=db.webRevision(owner,conversationId,messageId);
-                if (revision!=null) {
-                    var admission=new Admission(device(login(owner)),revision,expiry.get());
-                    if (admissions.putIfAbsent(messageId,admission)==null)
-                        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                            @Override public void afterCompletion(int status) {
-                                if (status!=STATUS_COMMITTED) admissions.remove(messageId,admission);
-                            }
-                        });
-                }
-            }
+            expiry.ifPresent(until -> admit(owner,conversationId,messageId,refs==null || refs.isEmpty(),until));
         }
         if (refs==null || refs.isEmpty()) return;
         if (refs.size()>12 || refs.stream().anyMatch(Objects::isNull) || new HashSet<>(refs).size()!=refs.size())
@@ -455,6 +466,20 @@ public class PrivateInputs {
         return false;
     }
 
+    /** For E's owner-only review projection. Never return candidates as accounting facts. */
+    public Optional<FilingImport.Parsed> review(String owner, UUID conversationId, UUID ref, String device, String purpose) {
+        var material=read(owner,conversationId,ref,device,purpose);
+        if (!"filing".equals(material.kind())) throw unavailable();
+        var temp=memory.get(ref);
+        if (material.saved()) {
+            var header=db.header(owner,conversationId,ref);
+            if (header==null) throw unavailable();
+            return filings.review(header,null,"export".equals(purpose));
+        }
+        if (temp==null || temp.document==null || temp.header.revokedAt()!=null) throw unavailable();
+        return filings.review(temp.header,temp.document,"export".equals(purpose));
+    }
+
     /** Never hand a model raw facts, ids or locations. The calculator checks E quality independently. */
     public List<Fact> facts(AgentTool.Scope scope) {
         return bound(scope).stream().filter(m -> "filing".equals(m.kind()))
@@ -474,7 +499,10 @@ public class PrivateInputs {
     private Material material(Header h, Purpose purpose) {
         if (h.confirmedAt()==null) throw unavailable();
         require(h,Purpose.CALCULATE);
-        if (purpose==Purpose.EXPORT) require(h,Purpose.EXPORT);
+        if (purpose==Purpose.EXPORT) {
+            if (!h.allowExport()) throw unavailable();
+            require(h,Purpose.EXPORT);
+        }
         var temporary=memory.get(h.id());
         var data=temporary==null ? restore(h) : temporary.data;
         return new Material(h.id(),h.kind().name(),data.portfolio(),data.market(),h.confirmedAt(),h.expiresAt(),
@@ -525,7 +553,7 @@ public class PrivateInputs {
 
     private void forget(Header h) {
         if (db.revoke(h.owner(),h.id())==0) return;
-        rights.revoke(h.owner(),h.rightsRef(),h.rightsVersion());
+        if (db.ownerGrant(h)) rights.revoke(h.owner(),h.rightsRef(),h.rightsVersion());
         db.forgetPositions(h.owner(),h.id());
         db.forgetSupplement(h.owner(),h.id());
         db.forgetMarket(h.owner(),h.id());
