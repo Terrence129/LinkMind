@@ -89,10 +89,14 @@ class WorkEntryDatabaseTest {
     }
 
     private JsonNode request(String path,Object body,int status) throws Exception {
+        return request(http,path,body,status);
+    }
+
+    private JsonNode request(HttpClient browser,String path,Object body,int status) throws Exception {
         var request=HttpRequest.newBuilder(URI.create(base+path)).header("Origin",ORIGIN);
         if (body!=null) request.header("Content-Type","application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body)));
-        var response=http.send(request.build(),HttpResponse.BodyHandlers.ofString());
+        var response=browser.send(request.build(),HttpResponse.BodyHandlers.ofString());
         assertEquals(status,response.statusCode(),path);
         return response.body().isEmpty() ? JSON.nullNode() : JSON.readTree(response.body());
     }
@@ -409,6 +413,29 @@ class WorkEntryDatabaseTest {
             var inputs=app.getBean(PrivateInputs.class);
             inputs.checkOrigin(OWNER,chat.id(),ref,UUID.fromString(next.path("messageId").asString()));
             assertThrows(ResponseStatusException.class,()->inputs.checkOrigin(OWNER,chat.id(),ref,busy.message()));
+
+            var plain=new HashMap<>(input("排队核对"));
+            plain.put("delivery","QUEUE");
+            var original=request(path+"/turns",plain,202);
+            var item=mapper.listQueue(List.of(chat.id())).getLast();
+            var id=item.messageId();
+            assertEquals(id.toString(),original.path("messageId").asString());
+            var revise=path+"/queue/"+id;
+            request(revise,Map.of("action","EDIT","version",item.version(),"text","按原口径复核"),204);
+            inputs.checkOrigin(OWNER,chat.id(),ref,id);
+            assertEquals(original,request(path+"/turns",plain,202));
+            try (var otherLogin=HttpClient.newBuilder().cookieHandler(new CookieManager()).build()) {
+                request(otherLogin,"/session",Map.of("username",OWNER,"password","alpha"),200);
+                request(otherLogin,revise,Map.of("action","EDIT","version",item.version(),"text","不同口径"),409);
+                inputs.checkOrigin(OWNER,chat.id(),ref,id);
+                request(otherLogin,revise,Map.of("action","EDIT","version",item.version()+1,"text","重新核对"),204);
+                assertThrows(ResponseStatusException.class,()->inputs.checkOrigin(OWNER,chat.id(),ref,id));
+            }
+            request(revise,Map.of("action","EDIT","version",item.version()+2,"text","重新核对"),204);
+            assertThrows(ResponseStatusException.class,()->inputs.checkOrigin(OWNER,chat.id(),ref,id));
+            request(revise,Map.of("action","EDIT","version",item.version()+3,"text","仅核对刚才的材料"),204);
+            inputs.checkOrigin(OWNER,chat.id(),ref,id);
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM finance_private_binding WHERE message_id=?",Integer.class,id));
             request(edit,Map.of("action","REMOVE","version",queued.version()),204);
             assertThrows(ResponseStatusException.class,()->inputs.checkOrigin(OWNER,chat.id(),ref,message));
         } finally {

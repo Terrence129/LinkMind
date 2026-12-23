@@ -159,7 +159,7 @@ interface ChatHistoryMapper extends SessionAccess {
             UPDATE conversation_web_input web SET revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')
             FROM conversation_message m WHERE m.id=#{message} AND web.message_id=m.id
             """)
-    void edited(UUID message);
+    int edited(UUID message);
 
     @Select("SELECT archived FROM conversation WHERE id = #{id}")
     boolean archived(UUID id);
