@@ -153,6 +153,7 @@ public class ModelClient {
         private final int output;
         private final boolean preview;
         private byte[] body;
+        private ModelDisclosure.Check disclosure;
 
         public Prompt(Choice choice, Settings settings, List<Input> inputs, List<Definition> tools, int output, boolean preview) {
             this.choice = choice;
@@ -163,10 +164,15 @@ public class ModelClient {
             this.preview = preview;
         }
 
+        public void verifyBeforeSend(ModelDisclosure.Check check) { disclosure = check; }
         public int output() { return output; }
         public List<Definition> tools() { return tools; }
         public boolean hasNativeItems() { return inputs.stream().anyMatch(i -> !i.nativeItems().isEmpty()); }
-        public Prompt withoutTools() { return new Prompt(choice, settings, inputs, List.of(), output, preview); }
+        public Prompt withoutTools() {
+            Prompt next = new Prompt(choice, settings, inputs, List.of(), output, preview);
+            next.disclosure = disclosure;
+            return next;
+        }
 
         private byte[] encode(List<Input> messages) {
             return json.writeValueAsBytes(protocol(settings).request(choice.model(), settings, messages, tools, output, preview));
@@ -231,7 +237,11 @@ public class ModelClient {
         HttpRequest outgoing = builder.build();
 
         Request request = new Request(cutoff);
-        URI socketEndpoint = nativeSteering && steering != null ? catalog.steeringEndpoint(choice, settings) : null;
+        // A protected request never joins a provider-owned conversation or native steering session.
+        boolean protectedInput = prompt.disclosure != null;
+        if (!protectedInput && prompt.inputs.stream().flatMap(i -> i.disclosures().stream()).anyMatch(d -> d.protectedInput()))
+            return Result.failure("MATERIAL_UNAVAILABLE", null);
+        URI socketEndpoint = !protectedInput && nativeSteering && steering != null ? catalog.steeringEndpoint(choice, settings) : null;
         if (socketEndpoint != null) request.listener = new ResponsesSocket();
         synchronized (execution) {
             if (execution.cancelled) return Result.failure("CANCELLED_BY_USER", null);
@@ -268,7 +278,12 @@ public class ModelClient {
                 }
             }
             if (!inputCurrent.getAsBoolean()) return Result.failure("CONTEXT_CHANGED", null);
-            boolean cutAfterText = trace.request(body);
+            if (protectedInput) {
+                var manifest = ModelDisclosure.inspect(json, body, settings.protocol(), choice.model(), prompt.inputs);
+                if (!prompt.disclosure.allow(outgoing.uri(), manifest) || !inputCurrent.getAsBoolean())
+                    return Result.failure("CONTEXT_CHANGED", null);
+            }
+            boolean cutAfterText = !protectedInput && trace.request(body);
             request.headers = http.sendAsync(outgoing, HttpResponse.BodyHandlers.ofInputStream());
             if (request.reason.get() != null) request.headers.cancel(true);
             HttpResponse<InputStream> response = request.headers.get();
@@ -526,13 +541,17 @@ public class ModelClient {
         disconnects.shutdownNow();
     }
 
-    public record Input(String role, String content, List<JsonNode> nativeItems, List<String> images) {
+    public record Input(String role, String content, List<JsonNode> nativeItems, List<String> images,
+                        @com.fasterxml.jackson.annotation.JsonIgnore List<ModelDisclosure> disclosures) {
+        public Input(String role, String content, List<JsonNode> nativeItems, List<String> images) {
+            this(role, content, nativeItems, images, List.of());
+        }
         public Input(String role, String content, List<JsonNode> nativeItems) {
             this(role, content, nativeItems, List.of());
         }
 
         public Input withImages(List<String> media) {
-            return new Input(role,content,nativeItems,List.copyOf(media));
+            return new Input(role,content,nativeItems,List.copyOf(media),disclosures);
         }
 
         public void appendTo(List<JsonNode> target, ObjectMapper json, boolean responses) {

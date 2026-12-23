@@ -100,10 +100,25 @@ record ModelStep(InputGuard guard, StepContext contexts, ModelRequests requestsL
                     .orElseThrow(() -> new ModelFailure(changed));
             Result result;
             boolean emitted = false;
+            var boundary = call.audience().protection();
+            if (boundary != null) {
+                Step selected = call;
+                plan.prompt().verifyBeforeSend((uri, sent) -> boundary.allow(selected, uri, sent));
+            }
             if (summarizing) {
                 summary.setLength(0);
                 result = generate(turn, call, plan.prompt(), budget,
                         chunk -> summary.append(chunk).length() <= 100_000, null);
+            } else if (boundary != null) {
+                // Never persist provider bytes, previews or a native continuation of a local result.
+                result = generate(turn, call, plan.prompt(), budget, ignored -> true, null);
+                if ("STOP".equals(result.reason())) {
+                    if (!requestsLog.localSummary(turn, call, boundary.summary(call)))
+                        result = Result.failure("CONTEXT_CHANGED", result.usage());
+                    else emitted = true;
+                }
+                result = new Result(result.reason(), result.usage(), result.calls(),
+                        result.calls().isEmpty() ? List.of() : result.nativeOutput(), result.fault());
             } else {
                 // Provider previews can echo inputs. Keep private material and tool receipts out of previews.
                 boolean preview = !call.hasPrivateContext() && plan.summaryId() == null && call.facts().isEmpty()

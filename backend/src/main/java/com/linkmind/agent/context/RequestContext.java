@@ -13,6 +13,7 @@ import com.linkmind.media.MediaMapper;
 import com.linkmind.media.MediaReader;
 import com.linkmind.model.ModelClient.Input;
 import com.linkmind.model.ModelClient;
+import com.linkmind.model.ModelDisclosure;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -113,10 +114,25 @@ public record RequestContext(ConversationHistory history, StepContext contexts, 
     }
 
     public Exchange continuation(Turn turn, Step step, ModelClient.Result result, List<ToolProgress> results) {
-        var envelopes = results.stream().map(receipt -> evidence(receipt, false)).toList();
-        ToolProgress.referenceDuplicates(json, results, envelopes);
+        var projections = new ArrayList<ToolProgress>();
+        var versions = new ArrayList<Integer>();
+        var providers = context.protections();
+        for (var item : results) {
+            int version = step.declared(item.tool()).map(t -> t.definition().version()).orElse(0);
+            var handler = providers.stream().filter(p -> p.protects(item.tool(), version)).findFirst();
+            projections.add(handler.map(p -> p.project(step, item)).orElse(item));
+            versions.add(handler.isPresent() ? Math.max(1, version) : 0);
+        }
+        var envelopes = projections.stream().map(receipt -> evidence(receipt, false)).toList();
+        ToolProgress.referenceDuplicates(json, projections, envelopes);
         var input = model.continuation(turn.settings(), result, envelopes)
-                .withImages(results.stream().flatMap(t -> t.images().stream()).toList());
+                .withImages(projections.stream().flatMap(t -> t.images().stream()).toList());
+        var permits = new ArrayList<ModelDisclosure>();
+        for (int i = 0; i < results.size(); i++) {
+            permits.add(new ModelDisclosure(results.get(i).operationId(), versions.get(i),
+                    result.calls().get(i).id(), json.writeValueAsString(envelopes.get(i))));
+        }
+        input = new Input(input.role(), input.content(), input.nativeItems(), input.images(), List.copyOf(permits));
         return new Exchange(input, step.accessVersion(), results.stream().map(ToolProgress::operationId).toList());
     }
 
