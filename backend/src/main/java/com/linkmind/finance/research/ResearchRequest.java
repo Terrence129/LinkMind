@@ -26,14 +26,15 @@ final class ResearchRequest {
 
     static Definition read(ObjectMapper json) {
         return new Definition("read_research", """
-                Find original research in this conversation by subject query. Returns only reference ids.
+                Find original research in this conversation by subject query. Returns references and only separately permitted numeric fields.
                 Use researchId to open a version (rev or asOf ISO UTC), or display the unique match.
+                Use reviewFrom to compare the opened revision with an earlier original, including counterexamples.
                 Explicit owner-selected saved ids may be read across topics. display=false only looks up ids.
                 """ + LAYOUT, json.readTree("""
                 {"type":"object","additionalProperties":false,"properties":{
                   "query":{"type":"string","maxLength":160},"offset":{"type":"integer","minimum":0,"maximum":1000},
                   "researchId":{"type":"string"},"rev":{"type":"integer","minimum":1},
-                  "asOf":{"type":"string"},"display":{"type":"boolean"},"plan":{"type":"string"}}}
+                  "asOf":{"type":"string"},"reviewFrom":{"type":"integer","minimum":1},"display":{"type":"boolean"},"plan":{"type":"string"}}}
                 """),1,false);
     }
 
@@ -46,6 +47,8 @@ final class ResearchRequest {
                 Facts/statements need one support fact. Derived needs method, nodeId, and input facts with operand
                 roles. Never give generated text for these three. Inference needs support. Hypotheses and
                 inferences need alternatives, invalidation, and a challenge or concrete gap. Unknowns need a gap.
+                A hypothesis may freeze a test. Its metric and optional price are fact claim ids in evidence.
+                Record the threshold as an assumption. Keep those ids when appending later observations.
                 quoteOwner requires the exact whole current owner message as a hypothesis. Never invent a ref.
                 """ + LAYOUT, json.readTree("""
                 {"type":"object","additionalProperties":false,"required":["expectedHead","subject","asOf","view","method","change","claims"],
@@ -59,6 +62,10 @@ final class ResearchRequest {
                     "state":{"type":"string","enum":["untested","supported","challenged","refuted","pending","insufficient","superseded"]},
                     "alternatives":{"type":"array","items":{"type":"string"}},"nextCheck":{"type":"string"},"invalidation":{"type":"string"},
                     "method":{"type":"string"},"nodeId":{"type":"string"},
+                    "test":{"type":"object","additionalProperties":false,"required":["metric","invalidIf","threshold","end"],
+                     "properties":{"metric":{"type":"string"},"price":{"type":"string"},"end":{"type":"string"},
+                      "invalidIf":{"type":"string","enum":["below","atMost","above","atLeast"]},"threshold":{"type":"string"},
+                      "scenario":{"type":"string","enum":["hold","wait","noAction"]}}},
                     "evidence":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,
                      "required":["role"],"properties":{"role":{"type":"string","enum":["support","challenge","gap","input"]},
                       "claim":{"type":"string"},"gap":{"type":"string"},"operand":{"type":"string"},
@@ -70,10 +77,10 @@ final class ResearchRequest {
                 """),1,false);
     }
 
-    record Lookup(UUID id, Integer rev, Instant capturedBy, String query, int offset, boolean display) {}
+    record Lookup(UUID id, Integer rev, Instant capturedBy, String query, int offset, boolean display, Integer reviewFrom) {}
 
     static Lookup lookup(JsonNode args) {
-        only(args,"researchId","rev","asOf","query","offset","display","plan");
+        only(args,"researchId","rev","asOf","query","offset","display","plan","reviewFrom");
         UUID id = uuid(args,"researchId");
         Integer rev = args.has("rev") ? integer(args,"rev") : null;
         Instant at = args.has("asOf") ? Instant.parse(string(args,"asOf")) : null;
@@ -85,7 +92,9 @@ final class ResearchRequest {
         check(at == null || !at.isAfter(Instant.now()));
         boolean display = flag(args,"display",true);
         check(display || !args.has("plan"));
-        return new Lookup(id,rev,at,query,offset,display);
+        Integer from = args.has("reviewFrom") ? integer(args,"reviewFrom") : null;
+        check(from == null || display && from > 0 && (rev == null || from < rev));
+        return new Lookup(id,rev,at,query,offset,display,from);
     }
 
     static ResearchArchive.Edit edit(JsonNode args, Origin origin, List<Claim> prior, Supplier<List<Fact>> filings) {
@@ -110,7 +119,7 @@ final class ResearchRequest {
 
     private static Claim claim(JsonNode item, Origin origin, List<Fact> facts) {
         only(item,"id","kind","text","quoteOwner","horizon","state","alternatives","nextCheck","invalidation",
-                "method","nodeId","evidence");
+                "method","nodeId","evidence","test");
         var kind = Kind.valueOf(string(item,"kind"));
         boolean sourced = kind == Kind.fact || kind == Kind.derived || kind == Kind.statement;
         var author = flag(item,"quoteOwner",false) ? Author.user : sourced ? Author.system : Author.assistant;
@@ -149,7 +158,14 @@ final class ResearchRequest {
         return new Claim(item.has("id") ? uuid(item,"id") : UUID.randomUUID(),kind,optional(item,"text"),author,
                 optional(item,"horizon"),state,evidence,alternatives,
                 item.has("nextCheck") ? LocalDate.parse(string(item,"nextCheck")) : null,optional(item,"invalidation"),
-                formula,quotation);
+                formula,quotation,item.has("test") ? test(item.get("test")) : null);
+    }
+
+    private static ResearchReview.Test test(JsonNode item) {
+        only(item,"metric","invalidIf","threshold","end","price","scenario");
+        return new ResearchReview.Test(uuid(item,"metric"),ResearchReview.Relation.valueOf(string(item,"invalidIf")),
+                string(item,"threshold"),LocalDate.parse(string(item,"end")),uuid(item,"price"),
+                item.has("scenario") ? ResearchReview.Decision.valueOf(string(item,"scenario")) : null);
     }
 
     private static FactRef fact(JsonNode f) {

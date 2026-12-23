@@ -24,9 +24,9 @@ record ResearchResults(ResearchArchive archive, ResearchMapper db, FinanceResult
         implements ResultProvider {
     private static final String VERSION = "research/1";
     private static final Set<String> OUTPUT = Set.of("copy","print","export","speech");
-    record Target(Rev rev, Integer conflictAfter) {}
-    private record Binding(UUID conversation, Research.Result result, Integer conflictAfter, JsonNode plan) {}
-    private record Read(Binding binding, Page page, Access grant, Purpose purpose) {}
+    record Target(Rev rev, Integer conflictAfter, Integer reviewFrom) {}
+    private record Binding(UUID conversation, Research.Result result, Integer conflictAfter, Integer reviewFrom, JsonNode plan) {}
+    private record Read(Binding binding, Page page, Page prior, Access grant, Purpose purpose) {}
 
     public String name() { return Research.Result.PROVIDER; }
 
@@ -40,16 +40,18 @@ record ResearchResults(ResearchArchive archive, ResearchMapper db, FinanceResult
     void append(Origin origin, UUID resultId, Target target, String proposal) {
         var rev = target.rev();
         var page = archive.open(origin,rev.researchId(),rev.rev(),null).orElseThrow(ResearchResults::missing);
+        var prior = target.reviewFrom() == null ? null : archive.open(origin,rev.researchId(),
+                target.reviewFrom(),null).orElseThrow(ResearchResults::missing);
         var result = new Research.Result(rev,page.claims().stream().map(Claim::id).toList());
         var expires = OffsetDateTime.now(ZoneOffset.UTC).plusYears(1);
         JsonNode plan = null;
         if (proposal != null) {
             // Only coordinates and allowed schema fields matter to the binder. The final link comes from V.
             var link = new ResultLink(null,null,origin.turnId(),resultId,1,1,1,"base",true,0,null,expires,expires);
-            var shape = ResearchPresentation.project(page,link,false,target.conflictAfter(),Set.of(),null);
+            var shape = ResearchPresentation.project(page,prior,link,false,target.conflictAfter(),Set.of(),null);
             plan = ResultPlan.bind(proposal,shape);
         }
-        var payload = new Binding(origin.conversationId(),result,target.conflictAfter(),plan);
+        var payload = new Binding(origin.conversationId(),result,target.conflictAfter(),target.reviewFrom(),plan);
         stored.append(new FinanceResult.Revision(origin.owner(),resultId,1,name(),null,VERSION,
                 json.writeValueAsString(payload),expires));
     }
@@ -65,14 +67,18 @@ record ResearchResults(ResearchArchive archive, ResearchMapper db, FinanceResult
         if (!binding.conversation().equals(ref.conversationId())) return Optional.empty();
         var revision = binding.result().revision();
         if (reader.write()) db.lockGrants(ref.owner(),revision);
+        var prior = binding.reviewFrom() == null ? null : archive.page(ref.owner(),revision.researchId(),
+                binding.reviewFrom(),null,purpose).orElseThrow(ResearchResults::missing);
+        if (prior != null && purpose == Purpose.EXPORT && !prior.checked().unavailable().isEmpty()) return Optional.empty();
         return archive.page(ref.owner(),revision.researchId(),revision.rev(),null,purpose)
                 .filter(p -> binding.result().claimIds().equals(p.claims().stream().map(Claim::id).toList()))
                 .filter(p -> p.head().conversation().equals(ref.conversationId()) || p.head().saved() && !p.visible().isEmpty())
                 .filter(p -> purpose != Purpose.EXPORT || p.checked().unavailable().isEmpty()).map(page -> {
                     // Only first-party archive coordinates go into this generation, never source values or raw hashes.
-                    var epoch = Sha256.hex(revision + "/" + page.head().headRev() + "/" + page.head().saved() + "/" + page.ids());
+                    var epoch = Sha256.hex(revision + "/" + page.head().headRev() + "/" + page.head().saved() + "/" + page.ids()
+                            + "/" + (prior == null ? "" : prior.ids()));
                     var grant = new Access(ref.resultId(),"base",0,epoch,data.get().expiresAt(),false);
-                    return new Read(binding,page,grant,purpose);
+                    return new Read(binding,page,prior,grant,purpose);
                 });
     }
 
@@ -89,7 +95,7 @@ record ResearchResults(ResearchArchive archive, ResearchMapper db, FinanceResult
                 : Set.of(json.readValue(page.edition().changed(),UUID[].class));
         var editable = page.current() && page.head().conversation().equals(ref.conversationId())
                 && link.active() && view.purpose() == Purpose.DISPLAY;
-        return ResearchPresentation.project(page,link,editable,conflict,changed,view.binding().plan());
+        return ResearchPresentation.project(page,view.prior(),link,editable,conflict,changed,view.binding().plan());
     }
 
     public Optional<Projection.Detail> evidence(ResultRef ref, ReaderContext reader, String item) {

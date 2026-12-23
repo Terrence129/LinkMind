@@ -11,7 +11,6 @@ import tools.jackson.databind.JsonNode;
 import java.time.ZoneOffset;
 import java.util.*;
 
-import static java.util.stream.Collectors.joining;
 
 /** Projection-local row coordinates remain stable when a source disappears. No supplier text enters Markdown. */
 final class ResearchPresentation {
@@ -23,7 +22,7 @@ final class ResearchPresentation {
             column("state","核验状态"),column("author","来源"),column("support","支持与输入"),
             column("challenge","反证与缺口"),column("watch","替代解释与复查"),column("change","版本差异"));
 
-    static Projection project(Page page, ResultLink link, boolean editable, Integer conflict, Set<UUID> changed, JsonNode plan) {
+    static Projection project(Page page, Page prior, ResultLink link, boolean editable, Integer conflict, Set<UUID> changed, JsonNode plan) {
         var edition = page.edition();
         boolean complete = page.checked().unavailable().isEmpty();
         var controls = new ArrayList<Control>();
@@ -63,6 +62,7 @@ final class ResearchPresentation {
             if (claim.horizon() != null) watch.add(claim.horizon());
             if (!claim.alternatives().isEmpty()) watch.add("也可能是" + String.join("、",claim.alternatives()));
             if (claim.invalidation() != null) watch.add("失效条件为" + claim.invalidation());
+            if (claim.test() != null) watch.add("假设检验 · " + claim.test().rule());
             if (claim.nextCheck() != null) watch.add(claim.nextCheck() + " 复查");
             if (watch.length() > 0) cells.put("watch",clean(watch.toString(),480));
             cells.put("change",edition.rev() == 1 ? "初版" : changed.contains(claim.id()) ? "论点或依据有变" : "沿用");
@@ -85,6 +85,12 @@ final class ResearchPresentation {
             var meta = List.of(column("subject","对象"),column("change","本版说明"),column("recorded","记录时间"));
             datasets.put("edition",new Dataset(meta,List.of(new Row("current",Map.of("subject",page.head().subject(),
                     "change",edition.change(),"recorded",edition.capturedAt().toString()),null,null))));
+        }
+        if (prior != null) {
+            var review = ResearchReview.compare(prior,page);
+            summary += "\n\n原始观察取第 " + prior.edition().rev() + " 版。按原定条件复核，价格与经营结果分列。";
+            if (!prior.checked().unavailable().isEmpty()) summary += "部分原始资料已不可用。";
+            if (!review.rows().isEmpty()) datasets.put("review",review);
         }
         if (!rows.isEmpty()) datasets.put("claims",new Dataset(COLUMNS,List.copyOf(rows)));
         return new Projection(1,link,link.resultId(),edition.asOf().atOffset(ZoneOffset.UTC),freshness,false,
@@ -147,12 +153,22 @@ final class ResearchPresentation {
         return Optional.empty();
     }
 
-    private static String clean(String text, int max) {
-        var cleaned = text.codePoints().filter(c -> c == '\n' || !Character.isISOControl(c) && Character.getType(c) != Character.FORMAT)
-                .limit(max+1).mapToObj(Character::toString).collect(joining()).strip();
-        if (cleaned.isEmpty()) return "内容不可展示";
-        return cleaned.length() <= max ? cleaned : cleaned.substring(0,cleaned.offsetByCodePoints(0,
-                Math.min(max-1,cleaned.codePointCount(0,cleaned.length()))))+"…";
+    static String clean(String text, int max) {
+        var out = new StringBuilder();
+        int bytes = 0;
+        for (int i=0; i<text.length();) {
+            int c = text.codePointAt(i);
+            i += Character.charCount(c);
+            if (c != '\n' && Character.isISOControl(c) || Character.getType(c) == Character.FORMAT) continue;
+            bytes += c < 128 ? 1 : c < 2048 ? 2 : c < 65536 ? 3 : 4;
+            if (bytes > max) {
+                out.append("…");
+                break;
+            }
+            out.appendCodePoint(c);
+        }
+        var cleaned = out.toString().strip();
+        return cleaned.isEmpty() ? "内容不可展示" : cleaned;
     }
 
     private static String unit(String currency, String unit) {
@@ -178,7 +194,7 @@ final class ResearchPresentation {
         };
     }
 
-    private static String state(State state) {
+    static String state(State state) {
         return switch (state) {
             case untested -> "未检验";
             case supported -> "有依据";

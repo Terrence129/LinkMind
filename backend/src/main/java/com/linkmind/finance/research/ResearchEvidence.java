@@ -22,7 +22,7 @@ import static com.linkmind.finance.research.Claim.check;
 @Component
 record ResearchEvidence(ResearchMapper db, SourceRights rights, ObjectMapper json) {
     record Checked(Map<FactRef, Fact> facts, Map<UUID, CalcResult.Node> nodes,
-                   Set<UUID> unavailable, List<ResearchMapper.Leaf> dependencies) {
+                   Set<UUID> unavailable, List<ResearchMapper.Leaf> dependencies, Set<UUID> calculable) {
         @Override public String toString() { return "Checked[restricted]"; }
     }
 
@@ -47,7 +47,7 @@ record ResearchEvidence(ResearchMapper db, SourceRights rights, ObjectMapper jso
             }
         }
         var computable = new HashSet<UUID>();
-        if (!grants.isEmpty() && claims.stream().anyMatch(c -> c.formula() != null)) {
+        if (!grants.isEmpty()) {
             for (var grant : rights.db().currentBatch(owner, grants))
                 if (rights.policy(grant).permits(Purpose.CALCULATE, Access.OWNER_WEB)) computable.add(grant.id());
         }
@@ -95,6 +95,6 @@ record ResearchEvidence(ResearchMapper db, SourceRights rights, ObjectMapper jso
                 denied.add(claim.id());
             }
         }
-        return new Checked(Map.copyOf(facts), Map.copyOf(nodes), Set.copyOf(Claim.affected(claims, denied)), List.copyOf(indexed));
+        return new Checked(Map.copyOf(facts), Map.copyOf(nodes), Set.copyOf(Claim.affected(claims, denied)), List.copyOf(indexed),Set.copyOf(computable));
     }
 }
