@@ -1,0 +1,176 @@
+{
+  "schemaVersion": 1,
+  "link": {
+    "messageId": "10000000-0000-4000-a000-000000000004",
+    "messageRevision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "turnId": "10000000-0000-4000-a000-000000000003",
+    "resultId": "10000000-0000-4000-a000-000000000001",
+    "boundRev": 2,
+    "rev": 2,
+    "headRev": 2,
+    "status": "scenario",
+    "active": true,
+    "privacyEpoch": 3,
+    "rightsEpoch": "rights1",
+    "expiresAt": "2026-06-10T04:00:00Z",
+    "validUntil": "2026-06-10T02:00:15Z"
+  },
+  "baseRef": "10000000-0000-4000-a000-000000000002",
+  "asOf": "2026-06-10T02:00:00Z",
+  "freshness": "合成快照",
+  "hidden": true,
+  "sourceLabels": [
+    "fixture-cn",
+    "fixture-hk",
+    "fixture-fx"
+  ],
+  "summaryMarkdown": "模拟，港股价格 +10%，汇率不变，组合约 +4.74%。金额已隐藏。",
+  "datasets": {
+    "weights": {
+      "columns": [
+        {
+          "id": "market",
+          "kind": "text",
+          "format": "text",
+          "label": "市场"
+        },
+        {
+          "id": "baseWeight",
+          "kind": "decimal",
+          "format": "percent2",
+          "unit": "ratio",
+          "label": "基准",
+          "basis": "net"
+        },
+        {
+          "id": "scenarioWeight",
+          "kind": "decimal",
+          "format": "percent2",
+          "unit": "ratio",
+          "label": "模拟",
+          "basis": "net"
+        }
+      ],
+      "rows": [
+        {
+          "id": "row1",
+          "cells": {
+            "market": "港股",
+            "baseWeight": "0.4737",
+            "scenarioWeight": "0.4975"
+          },
+          "evidence": {
+            "baseWeight": "basis"
+          }
+        },
+        {
+          "id": "row2",
+          "cells": {
+            "market": "其他",
+            "baseWeight": "0.5263",
+            "scenarioWeight": "0.5025"
+          }
+        }
+      ],
+      "currentCell": {
+        "row": "row1",
+        "column": "scenarioWeight"
+      }
+    }
+  },
+  "controls": [
+    {
+      "id": "hkPriceShock",
+      "kind": "number",
+      "label": "港股价格变化",
+      "unit": "ratio",
+      "value": "0.10",
+      "min": "-0.50",
+      "max": "0.50",
+      "step": "0.01",
+      "enabled": true
+    },
+    {
+      "id": "apply",
+      "kind": "action",
+      "enabled": true
+    },
+    {
+      "id": "end",
+      "kind": "action",
+      "enabled": true
+    },
+    {
+      "id": "refresh",
+      "kind": "action",
+      "enabled": true
+    },
+    {
+      "id": "hide",
+      "kind": "action",
+      "enabled": true
+    },
+    {
+      "id": "reveal",
+      "kind": "action",
+      "enabled": true
+    }
+  ],
+  "evidence": [
+    {
+      "id": "basis",
+      "label": "合成数据口径"
+    }
+  ],
+  "plan": {
+    "version": 1,
+    "resultId": "10000000-0000-4000-a000-000000000001",
+    "rev": 2,
+    "root": "body",
+    "nodes": [
+      {
+        "id": "body",
+        "kind": "stack",
+        "children": [
+          "summary",
+          "allocation",
+          "move",
+          "end",
+          "source"
+        ]
+      },
+      {
+        "id": "summary",
+        "kind": "summary",
+        "bind": "impact"
+      },
+      {
+        "id": "allocation",
+        "kind": "compare",
+        "dataset": "weights",
+        "label": "market",
+        "columns": [
+          "baseWeight",
+          "scenarioWeight"
+        ]
+      },
+      {
+        "id": "move",
+        "kind": "number",
+        "param": "hkPriceShock",
+        "onInput": "preview",
+        "onCommit": "apply"
+      },
+      {
+        "id": "end",
+        "kind": "action",
+        "action": "end"
+      },
+      {
+        "id": "source",
+        "kind": "evidence",
+        "bind": "basis"
+      }
+    ]
+  }
+}

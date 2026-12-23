@@ -25,7 +25,14 @@ public record Projection(int schemaVersion, ResultLink link, UUID baseRef, Offse
 
     /** An active research view can act only on its own currently authorized archive revision. */
     public record Research(UUID researchId, int expectedHead) {}
-    public record Dataset(List<Column> columns, List<Row> rows) {}
+    /** Local IDs in this dataset and revision only, never indices or display labels. */
+    public record CurrentCell(String row, String column) {}
+    @JsonInclude(NON_NULL)
+    public record Dataset(List<Column> columns, List<Row> rows, CurrentCell currentCell) {
+        public Dataset(List<Column> columns, List<Row> rows) {
+            this(columns,rows,null);
+        }
+    }
     @JsonInclude(NON_NULL)
     public record Column(String id, String kind, String unit, String format, String label, String basis) {}
     @JsonInclude(NON_NULL)

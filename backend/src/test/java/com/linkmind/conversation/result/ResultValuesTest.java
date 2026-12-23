@@ -52,6 +52,26 @@ class ResultValuesTest {
         }
     }
 
+    @Test void currentCellBindsOnlyStableVisibleIdsInTheExactRevision() {
+        var marked = json.readValue(getClass().getResourceAsStream("current-cell.json"),Projection.class);
+        var invalid = json.readValue(getClass().getResourceAsStream("invalid-current-cell.json"),Projection.class);
+        var data = ResultValues.validate(marked,link,grant,json).datasets().get("weights");
+        assertEquals(new Projection.CurrentCell("row1","scenarioWeight"),data.currentCell());
+        assertThrows(ResponseStatusException.class,()->ResultValues.validate(invalid,link,grant,json));
+        assertFalse(json.valueToTree(example).at("/datasets/weights").has("currentCell"));
+        for (String row : List.of("0","row3","constructor","港股")) {
+            var stale = new Projection.Dataset(data.columns(),data.rows(),new Projection.CurrentCell(row,"scenarioWeight"));
+            assertThrows(ResponseStatusException.class,()->check(null,List.of(),Map.of("weights",stale)));
+        }
+        var missing = new Projection.Row("row1",Map.of("market","港股","baseWeight","0.5"),
+                Map.of("scenarioWeight","暂缺"),null);
+        var withheld = new Projection.Dataset(data.columns(),List.of(missing),data.currentCell());
+        assertThrows(ResponseStatusException.class,()->check(null,List.of(),Map.of("weights",withheld)));
+        var older = new ResultLink(link.messageId(),link.messageRevision(),link.turnId(),link.resultId(),
+                1,1,link.headRev(),"base",false,link.privacyEpoch(),link.rightsEpoch(),link.expiresAt(),link.validUntil());
+        assertThrows(ResponseStatusException.class,()->ResultValues.validate(marked,older,grant,json));
+    }
+
     @Test void researchCommandsAreBoundToTheProjectedArchiveAndHead() {
         var research = new Projection.Research(java.util.UUID.randomUUID(),3);
         var actions = List.of(Projection.Control.action("save"),Projection.Control.action("deleteResearch"));
