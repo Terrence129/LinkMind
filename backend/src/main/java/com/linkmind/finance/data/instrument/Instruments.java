@@ -87,7 +87,7 @@ public record Instruments(InstrumentMapper db, SourceRights rights, ObjectMapper
             boolean security = level != Level.ISSUER;
             var subject = new Subject(r.issuer(),security?r.security():null,listing?r.listing():null,listing?r.counter():null,day);
             var ratio = security && r.ratio()!=null ? r.ratio().stripTrailingZeros().toPlainString() : null;
-            var match = new Match(subject,listing?r.symbol():null,listing?r.label():null,security?r.assetType():null,
+            var match = new Match(subject,listing?r.symbol():null,listing?r.label():security?r.securityName():r.issuerName(),security?r.assetType():null,
                     listing?r.market():null,listing?r.venue():null,listing?r.currency():null,r.start(),r.end(),
                     security?r.underlying():null,ratio,List.copyOf(locators),Set.copyOf(refs));
             matches.putIfAbsent(Arrays.asList(subject,match.underlying(),ratio,match.symbol(),match.currency()),match);

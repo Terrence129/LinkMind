@@ -11,6 +11,7 @@ import tools.jackson.databind.*;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
@@ -19,7 +20,32 @@ import static com.linkmind.finance.data.source.Access.OWNER_WEB;
 
 /** H owns upload, session, expiry and explicit confirmation. Never accept a user assertion as a vendor license. */
 @Component
-public record FilingImport(SourceRights rights) {
+public final class FilingImport {
+    private final SourceRights rights;
+
+    public FilingImport(SourceRights rights) { this.rights=rights; }
+
+    // A licensed LOCAL grant addresses exactly one byte sequence. H alone owns the lifetime of its parsed
+    // object. The weak index never keeps an upload alive, and is consulted only after H admits that input.
+    private final Map<UUID,List<WeakReference<Parsed>>> documents=new HashMap<>();
+
+    private synchronized void index(UUID grant,Parsed parsed) {
+        documents.values().removeIf(refs->{ refs.removeIf(ref->ref.get()==null); return refs.isEmpty(); });
+        documents.computeIfAbsent(grant,ignored->new ArrayList<>()).add(new WeakReference<>(parsed));
+    }
+
+    Optional<Parsed> review(String owner,UUID id) {
+        var grant=rights.db().current(owner,id).orElseThrow(FilingImport::denied);
+        if ("owner".equals(grant.family())) return Optional.empty();
+        var p=rights.policy(grant);
+        if (!"LOCAL".equals(grant.protocol()) || !"filing".equals(grant.dataset())
+                || !p.permits(Purpose.DISPLAY,OWNER_WEB) || !p.permits(Purpose.CALCULATE,OWNER_WEB)
+                || !p.permits(Purpose.READ,OWNER_WEB)) throw denied();
+        synchronized (this) {
+            return documents.getOrDefault(id,List.of()).stream().map(WeakReference::get).filter(Objects::nonNull).findFirst();
+        }
+    }
+
     public static final int LIMIT = 12*1024*1024;
     static final int ROWS = 4096;
     private static final ObjectMapper JSON = JsonMapper.builder(JsonFactory.builder().streamReadConstraints(
@@ -74,7 +100,11 @@ public record FilingImport(SourceRights rights) {
         var matches=candidates.stream().filter(g->rights.policy(g).fields().contains(digest)).toList();
         if (matches.size()!=1) throw denied();
         UUID ref=matches.getFirst().id();
-        return new Authorized(ref,parse(owner,ref,format,bytes));
+        if (rights.policy(matches.getFirst()).fields().stream().filter(f->f.startsWith("sha256:")).count()!=1)
+            throw denied();
+        var parsed=parse(owner,ref,format,bytes);
+        index(ref,parsed);
+        return new Authorized(ref,parsed);
     }
 
     /** Requires a reviewed filing source. A self-created, typed table is the only owner-authored format. */
@@ -89,6 +119,18 @@ public record FilingImport(SourceRights rights) {
             throw denied();
         var parsed=extract(format,bytes,p.permits(Purpose.RETAIN_DIGEST,OWNER_WEB));
         if (rights.db().current(owner,rightsRef).isEmpty()) throw denied();
+        return parsed;
+    }
+
+    /** Only the EDGAR reader calls this with bytes from an allowlisted accession. No URL fetching here. */
+    public Parsed sec(Access access,byte[] bytes) {
+        var fields=Set.of("filing","original");
+        var grant=rights.current(access,fields).orElseThrow(FilingImport::denied);
+        var policy=rights.policy(grant);
+        if (!"sec".equals(grant.family()) || !"filing".equals(grant.dataset()) || !"REST".equals(grant.protocol())
+                || !policy.permits(Purpose.CALCULATE,OWNER_WEB) || !policy.permits(Purpose.DISPLAY,OWNER_WEB)) throw denied();
+        var parsed=extract("ixbrl",bytes,false);
+        if (rights.current(access,fields).isEmpty()) throw denied();
         return parsed;
     }
 

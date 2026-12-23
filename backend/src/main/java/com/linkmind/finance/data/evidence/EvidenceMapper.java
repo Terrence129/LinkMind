@@ -53,6 +53,8 @@ public interface EvidenceMapper {
               AND jsonb_exists(p.policy->'fields',f.metric)
             """;
     String VISIBLE = """
+              AND coalesce((f.qualifiers#>>'{period,observedAt}')::timestamptz,'-infinity') <= #{asOf}
+              AND coalesce((f.qualifiers#>>'{period,effectiveAt}')::timestamptz,'-infinity') <= #{asOf}
               AND CASE #{view} WHEN 'public' THEN d.public_at WHEN 'provider' THEN d.provider_at
                       WHEN 'system' THEN d.system_at END <= #{asOf}
               AND NOT EXISTS (
@@ -69,6 +71,13 @@ public interface EvidenceMapper {
                     AND (w.fact_key IS NULL OR w.fact_key=f.fact_key)
                     AND w.event_kind='WITHDRAW' AND w.system_at <= statement_timestamp())
             """;
+
+    @Select(READ + """
+            AND (f.document_id,f.revision,f.fact_key,f.mapping_version) IN (
+                SELECT "documentId",rev,"factKey","mappingVersion" FROM jsonb_to_recordset(#{refs}::jsonb)
+                  AS ref("documentId" uuid,rev int,"factKey" text,"mappingVersion" text))
+            """ + VISIBLE + NOT_WITHDRAWN)
+    List<String> batch(String owner, String refs, Instant asOf, String view, String purpose, String destination);
 
     @Select(READ + " AND " + KEY + VISIBLE + NOT_WITHDRAWN)
     Optional<String> resolve(String owner, FactRef ref, Instant asOf, String view, String purpose, String destination);

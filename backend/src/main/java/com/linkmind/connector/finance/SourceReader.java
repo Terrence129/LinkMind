@@ -2,7 +2,7 @@ package com.linkmind.connector.finance;
 
 import com.linkmind.connector.*;
 import com.linkmind.connector.protocol.*;
-import com.linkmind.finance.data.evidence.Quality;
+import com.linkmind.finance.data.evidence.*;
 import com.linkmind.finance.data.instrument.*;
 import com.linkmind.finance.data.source.*;
 import com.linkmind.finance.data.source.Access.Purpose;
@@ -39,9 +39,10 @@ public final class SourceReader {
     private final DispatchMapper db;
     private final TransactionTemplate tx;
     private final String client;
+    private final FilingImport parser;
 
     public SourceReader(SourceRights rights, Instruments instruments, ConnectorMapper connections, Connections credentials,
-                        ConnectorHttp http, ConnectorTransport mcp, DispatchMapper db, TransactionTemplate tx,
+                        ConnectorHttp http, ConnectorTransport mcp, DispatchMapper db, TransactionTemplate tx, FilingImport parser,
                         @Value("${linkmind.finance.sec-user-agent:}") String client) {
         this.rights=rights;
         this.instruments=instruments;
@@ -52,6 +53,7 @@ public final class SourceReader {
         this.db=db;
         this.tx=tx;
         this.client=client;
+        this.parser=parser;
     }
 
     private record Key(String owner,String family,String dataset,String market,String region,String policyVersion,
@@ -142,7 +144,7 @@ public final class SourceReader {
             var allowed=switch(family) {
                 case "fuyao" -> MarketRows.FIELDS.getOrDefault(access.dataset(),Map.of()).keySet();
                 case "longbridge" -> Set.of("price","previousClose","volume","turnover");
-                case "sec" -> Set.of("filing");
+                case "sec" -> Set.of("filing","original","attachments");
                 case "hkma" -> Set.of("rate");
                 default -> Set.<String>of();
             };
@@ -152,7 +154,7 @@ public final class SourceReader {
                 case "volume" -> "shares";
                 case "changeRate" -> "ratio";
                 case "rate" -> "fx";
-                case "filing" -> "document";
+                case "filing","original","attachments" -> "document";
                 default -> "money";
             };
             if (!unit.equals(field.unit())) throw new Rejected("unit_mismatch");
@@ -178,12 +180,23 @@ public final class SourceReader {
 
     private List<Item> filings(Query q,Access a,SourceDispatch gate) {
         if (!"US".equals(a.market()) || !"filing".equals(a.dataset())) throw new Rejected("unsupported_source");
+        if ("original".equals(q.fields().getFirst().metric())) {
+            var grant=rights.current(a,Set.of("filing","original")).orElseThrow(()->new Rejected("permission_denied"));
+            if (!rights.policy(grant).permits(Purpose.CALCULATE,Access.OWNER_WEB)) throw new Rejected("permission_denied");
+        }
         var sec=new SecFilings(http,client,gate);
         var rows=new ArrayList<Item>();
         for (var s:q.subjects()) {
             var catalog=sec.catalog(cik(a,s,q),q.period().from(),q.period().end());
             int before=rows.size();
+            var metric=q.fields().getFirst().metric();
+            var target=q.fields().getFirst().session().split(":",-1);
+            if (q.fields().size()!=1 || !"filing".equals(metric) && (target.length>2
+                    || !target[0].matches("[0-9]{10}-[0-9]{2}-[0-9]{6}")
+                    || target.length==2 && (!"original".equals(metric) || !SecFilings.safe(target[1]))))
+                throw new Rejected("invalid_accession");
             for (var filing:catalog) {
+                if (!"filing".equals(metric) && !filing.accession().equals(target[0])) continue;
                 Instant received=Instant.now();
                 var time=filing.information(received);
                 if (!time.visible(q.freshness()==Query.Freshness.HISTORICAL?q.asOf():received,q.view())) continue;
@@ -191,8 +204,45 @@ public final class SourceReader {
                 fields.put("form",filing.form());
                 fields.put("filedOn",filing.filed().toString());
                 if (filing.reportDate()!=null) fields.put("reportDate",filing.reportDate().toString());
-                rows.add(new Item(s,filing.accession(),filing.url(),time,fields,
-                        Quality.available().with(Flag.UNVERIFIED,"catalog_date_only")));
+                if ("filing".equals(metric)) {
+                    rows.add(new Item(s,filing.accession(),filing.url(),time,fields,
+                            Quality.available().with(Flag.UNVERIFIED,"catalog_date_only")));
+                } else if ("attachments".equals(metric)) {
+                    for (String file:sec.attachments(filing)) {
+                        var info=new LinkedHashMap<>(fields);
+                        info.put("file",file);
+                        rows.add(new Item(s,filing.accession(),filing.base()+file,filing.information(Instant.now()),info,
+                                Quality.available().with(Flag.UNVERIFIED,"attachment_index")));
+                    }
+                } else {
+                    String file=target.length==2?target[1]:filing.primary();
+                    var bytes=sec.document(filing,file);
+                    var parsed=parser.sec(a,bytes);
+                    var extracted=filing.information(Instant.now());
+                    if (q.freshness()==Query.Freshness.HISTORICAL && !extracted.visible(q.asOf(),q.view())) continue;
+                    for (var c:parsed.candidates()) {
+                        var info=new LinkedHashMap<>(fields);
+                        info.put("file",file);
+                        info.put("metric",c.metric());
+                        if (c.raw()!=null) info.put("raw",c.raw());
+                        if (c.value()!=null) info.put("value",c.value());
+                        if (c.period()!=null) info.put("end",c.period().end().toString());
+                        if (c.period()!=null && c.period().start()!=null) info.put("start",c.period().start().toString());
+                        if (c.unit()!=null) info.put("unit",c.unit());
+                        if (c.currency()!=null) info.put("currency",c.currency());
+                        if (c.taxonomy()!=null) info.put("taxonomy",c.taxonomy());
+                        if (c.scale()!=null) info.put("scale",c.scale());
+                        if (c.sign()!=null) info.put("sign",c.sign());
+                        if (c.decimals()!=null) info.put("decimals",c.decimals().toString());
+                        info.put("dimensions",new TreeMap<>(c.dimensions()).toString());
+                        var quality=c.quality();
+                        if (quality.presence()!=Presence.AVAILABLE) {
+                            rows.add(MarketRows.gap(s,quality.presence(),quality.reason()));
+                            continue;
+                        }
+                        rows.add(new Item(s,filing.accession(),filing.base()+file+" · "+c.locator(),extracted,info,quality));
+                    }
+                }
             }
             if (rows.size()==before) rows.add(MarketRows.gap(s,Presence.MISSING,"no_visible_filing"));
         }
@@ -238,9 +288,12 @@ public final class SourceReader {
                 boolean bmp=bridge && "HK".equals(a.market()) && !policy.fields().contains("lv1");
                 for (var item:MarketRows.decode(a.dataset(),batch,q,requireData(response),Instant.now(),policy.delaySeconds(),bridge,bmp))
                     grouped.computeIfAbsent(item.subject(),k->new ArrayList<>()).add(item);
-            } catch (Rejected failure) {
+            } catch (RuntimeException failure) {
+                String reason=failure instanceof Rejected ? failure.getMessage():
+                        failure instanceof ConnectorHttp.InterruptedRequest?"network_unavailable":
+                        failure instanceof ConnectorTransport.AuthRequired?"permission_denied":"invalid_provider_response";
                 for (var s:symbols.subList(i,symbols.size()))
-                    missing.put(s.subject(),MarketRows.gap(s.subject(),presence(failure.getMessage()),failure.getMessage()));
+                    missing.put(s.subject(),MarketRows.gap(s.subject(),presence(reason),reason));
                 break;
             }
         }

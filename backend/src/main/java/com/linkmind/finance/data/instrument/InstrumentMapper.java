@@ -45,7 +45,7 @@ public interface InstrumentMapper {
 
     record Row(UUID issuer, UUID security, UUID listing, String symbol, String label, String assetType,
                String market, String venue, String counter, String currency, LocalDate start, LocalDate end,
-               UUID underlying, BigDecimal ratio, String sources) {}
+               UUID underlying, BigDecimal ratio, String sources, String issuerName, String securityName) {}
 
     // Match any level, but reconstruct the lineage from dated relationships, never from matching symbols.
     @Select("""
@@ -71,7 +71,7 @@ public interface InstrumentMapper {
                   jsonb_build_array(s.information_time,s.locator,s.rights_ref,s.source_version),
                   jsonb_build_array(b.information_time,b.locator,b.rights_ref,b.source_version),
                   jsonb_build_array(l.information_time,l.locator,l.rights_ref,l.source_version),
-                  jsonb_build_array(d.information_time,d.locator,d.rights_ref,d.source_version))::text
+                  jsonb_build_array(d.information_time,d.locator,d.rights_ref,d.source_version))::text,i.label,s.label
             FROM v l JOIN r b ON b.from_id=l.instrument_id AND b.kind='LISTS'
               JOIN v s ON s.instrument_id=b.to_id JOIN r a ON a.from_id=s.instrument_id AND a.kind='CLASS_OF'
               JOIN v i ON i.instrument_id=a.to_id

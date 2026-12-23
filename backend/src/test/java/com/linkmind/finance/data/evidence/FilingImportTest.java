@@ -14,7 +14,7 @@ import static com.linkmind.finance.data.source.KnowledgeView.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class FilingImportTest {
-    private static final String SOURCE="""
+    static final String SOURCE="""
             <html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" xmlns:xbrli="http://www.xbrl.org/2003/instance"
               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:iso4217="http://www.xbrl.org/2003/iso4217"
               xmlns:ixt="http://www.xbrl.org/inlineXBRL/transformation/2020-02-12"
