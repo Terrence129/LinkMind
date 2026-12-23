@@ -1,0 +1,124 @@
+package com.linkmind.finance.research;
+
+import com.linkmind.agent.tool.AgentTool;
+import com.linkmind.agent.tool.AgentTool.*;
+import com.linkmind.conversation.assistant.Origin;
+import com.linkmind.conversation.result.ResultBindings;
+import com.linkmind.conversation.tool.ToolExecution;
+import com.linkmind.conversation.turn.Turn;
+import com.linkmind.finance.research.Research.Rev;
+import com.linkmind.finance.input.PrivateInputs;
+import com.linkmind.model.ModelClient.Definition;
+import org.springframework.stereotype.Component;
+import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+import java.time.DateTimeException;
+import java.util.*;
+
+@Component
+record ResearchTools(ToolExecution execution, ResearchArchive archive, ResearchMapper db,
+                     ResearchResults results, ResultBindings bindings, PrivateInputs inputs, ObjectMapper json) implements AgentTool.Provider {
+    public List<AgentTool> tools(Scope scope) {
+        if (!scope.allowed() || !scope.webOwner()) return List.of();
+        var read = ResearchRequest.read(json);
+        var write = ResearchRequest.write(json);
+        return List.of(new AgentTool(read, Policy.READ, c -> run(c,read,false)),
+                new AgentTool(write, Policy.DIRECT, c -> run(c,write,true)));
+    }
+
+    private Turn.ToolProgress run(Call call, Definition definition, boolean write) {
+        var args = call.arguments();
+        var dispatch = execution.authorizeTool(call.turn(),call.step(),call.id(),definition,write,
+                args != null && args.isObject(),call.budget().stopped());
+        if (!dispatch.acquired()) return dispatch.progress();
+        Outcome status;
+        JsonNode identifiers = null;
+        try {
+            var operation = dispatch.progress().operationId();
+            var origin = archive.origin(call.turn(),operation);
+            if (write) propose(call.step().audience().scope(),origin,args);
+            else identifiers = find(origin,args);
+            status = new Outcome("SUCCEEDED",null,null);
+        } catch (IllegalArgumentException | DateTimeException | ResponseStatusException invalid) {
+            var reason = invalid.getMessage();
+            status = new Outcome("SKIPPED",reason != null && ResearchContext.REASONS.contains(reason)
+                    ? reason : "RESEARCH_INVALID",null);
+        }
+        var settled = execution.settleTool(call.turn(),call.id(),status);
+        if (identifiers == null || !"SUCCEEDED".equals(settled.state())) return settled;
+        // The journal has only the status. A continuation may refer to the authorized edition by id.
+        return new Turn.ToolProgress(settled.operationId(),settled.turnId(),settled.step(),settled.tool(),
+                settled.state(),settled.reason(),identifiers);
+    }
+
+    private Optional<Rev> selected(Origin origin) {
+        return bindings.selection(origin.owner(),origin.conversationId(),origin.messageId())
+                .map(selection -> results.resolve(origin,selection).orElseThrow(ResearchTools::unavailable));
+    }
+
+    private static IllegalArgumentException unavailable() {
+        return new IllegalArgumentException("RESEARCH_UNAVAILABLE");
+    }
+
+    void propose(Scope scope, Origin origin, JsonNode args) {
+        var turn = scope.turn();
+        var id = ResearchRequest.uuid(args,"researchId");
+        var selected = selected(origin);
+        if (selected.isPresent() && (!selected.get().researchId().equals(id)
+                || selected.get().rev() != ResearchRequest.integer(args,"expectedHead"))) throw unavailable();
+        var prior = id == null ? List.<Claim>of() : archive.open(origin,id,ResearchRequest.integer(args,"expectedHead"),null)
+                .filter(page -> page.head().conversation().equals(origin.conversationId()))
+                .orElseThrow(ResearchTools::unavailable).visible();
+        var edit = ResearchRequest.edit(args,origin,prior,() -> inputs.facts(scope));
+        archive.preview(turn,origin.operationId(),edit);
+        var plan = ResearchRequest.optional(args,"plan");
+        stage(origin, plan, () -> {
+            var change = archive.append(turn,origin.operationId(),edit);
+            var revision = new Rev(change.researchId(),change.rev());
+            return new ResearchResults.Target(revision,"conflict".equals(change.state()) ? edit.expectedHead() : null);
+        });
+    }
+
+    JsonNode find(Origin origin, JsonNode args) {
+        var request = ResearchRequest.lookup(args);
+        var selected = selected(origin);
+        var id = request.id();
+        Integer rev = request.rev();
+        if (selected.isPresent()) {
+            if (id != null && !id.equals(selected.get().researchId()) || !request.query().isEmpty()) throw unavailable();
+            id = selected.get().researchId();
+            if (rev == null && request.capturedBy() == null) rev = selected.get().rev();
+        }
+        var envelope = json.createObjectNode();
+        var refs = envelope.putArray("revisions");
+        var matches = new ArrayList<ResearchArchive.Page>();
+        if (id != null) {
+            matches.add(archive.open(origin,id,rev,request.capturedBy()).orElseThrow(ResearchTools::unavailable));
+        } else {
+            var heads = db.candidates(origin.owner(),origin.conversationId(),request.query(),request.offset());
+            if (heads.size() > 10 && request.offset() < 1000) envelope.put("nextOffset",request.offset()+10);
+            for (var head : heads.subList(0,Math.min(10,heads.size())))
+                archive.open(origin,head.id(),head.headRev(),null).ifPresent(matches::add);
+        }
+        if (matches.isEmpty()) throw unavailable();
+        for (var page : matches) {
+            if (page.visible().isEmpty()) continue;
+            var row = refs.addObject().put("researchId",page.head().id().toString()).put("rev",page.edition().rev());
+            row.set("claimIds",json.valueToTree(page.ids()));
+        }
+        if (request.display()) {
+            if (matches.size() != 1 || envelope.has("nextOffset")) throw new IllegalArgumentException("RESEARCH_AMBIGUOUS");
+            var target = new ResearchResults.Target(matches.getFirst().revision(),null);
+            stage(origin,ResearchRequest.optional(args,"plan"),() -> target);
+        }
+        return envelope;
+    }
+
+    private void stage(Origin origin, String plan, java.util.function.Supplier<ResearchResults.Target> commit) {
+        var result = UUID.randomUUID();
+        bindings.stage(origin.owner(),origin.conversationId(),origin.turnId(),origin.operationId(),results.name(),result,
+                null,null,() -> results.append(origin,result,commit.get(),plan));
+    }
+}

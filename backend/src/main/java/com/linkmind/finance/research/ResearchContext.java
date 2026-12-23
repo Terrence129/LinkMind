@@ -18,7 +18,7 @@ import java.util.*;
 
 @Component
 record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json) implements ConversationContext.Protection {
-    static final Set<String> REASONS = Set.of("RESEARCH_UNAVAILABLE", "RESEARCH_CONFLICT", "RESEARCH_INVALID",
+    static final Set<String> REASONS = Set.of("RESEARCH_UNAVAILABLE", "RESEARCH_CONFLICT", "RESEARCH_INVALID", "RESEARCH_AMBIGUOUS",
             "SOURCE_UNAVAILABLE", "TOOL_ARGUMENTS", "TOOL_ACCESS_CHANGED", "REQUIRES_SOLE_CALL", "NEW_INPUT");
 
     @Bean TurnJournal.ProtectedTool researchRead() {
@@ -108,6 +108,7 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json) impleme
     public String summary(Step call) {
         // The final binding, if any, replaces this neutral fallback under the same conversation lock.
         return switch (ledger.lastReason(call.audience().scope().turn().turnId()).orElse("")) {
+            case "RESEARCH_AMBIGUOUS" -> "找到多份研究，请用主题或选中的原结果指定一份。";
             case "RESEARCH_CONFLICT" -> "档案已有新版本，请核对变更后再提交。";
             case "RESEARCH_INVALID", "TOOL_ARGUMENTS" -> "这次没有保存。请核对论点、依据及复查条件。";
             case "RESEARCH_UNAVAILABLE", "SOURCE_UNAVAILABLE", "TOOL_ACCESS_CHANGED" -> "所选版本或来源当前不可用，无法核实。";

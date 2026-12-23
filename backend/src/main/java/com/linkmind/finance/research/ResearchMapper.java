@@ -130,6 +130,13 @@ interface ResearchMapper {
             AND p.policy->'permissions'->'RETAIN'->>'OWNER_WEB'='ALLOW'
             AND p.policy->'permissions'->'RETAIN_IDENTIFIER'->>'OWNER_WEB'='ALLOW'
             AND p.policy->'permissions'->'RETAIN_DERIVED'->>'OWNER_WEB'='ALLOW'
+            AND (NOT (d.information_time->>'privateImport')::boolean OR EXISTS (
+                SELECT FROM finance_private_input i JOIN conversation_available c
+                  ON c.id=i.conversation_id AND c.owner_id=i.owner_id AND c.fixture_tools_allowed
+                  AND c.fixture_tools_version=i.grant_version
+                WHERE i.owner_id=#{owner} AND i.rights_ref=p.id AND i.rights_version=p.rights_version
+                  AND i.kind='filing' AND i.revoked_at IS NULL AND i.expires_at>statement_timestamp()
+                  AND (#{purpose}<>'EXPORT' OR i.allow_export)))
             AND (#{message}::uuid IS NULL OR NOT (d.information_time->>'privateImport')::boolean
                 OR EXISTS (SELECT FROM finance_private_binding b JOIN finance_private_input i
                     ON (i.owner_id,i.id,i.revision)=(b.owner_id,b.input_id,b.revision)
@@ -153,6 +160,15 @@ interface ResearchMapper {
               AND e.rights_ref IS NOT NULL AND r.id IS NULL
             """)
     Set<UUID> withdrawn(String owner, Research.Rev version);
+
+    @Select("""
+            SELECT r.id FROM finance_rights r
+            WHERE r.owner_id=#{owner} AND EXISTS (
+               SELECT FROM finance_evidence e WHERE e.owner_id=r.owner_id AND e.rights_ref=r.id
+                 AND e.research_id=#{r.researchId} AND e.revision=#{r.rev})
+            ORDER BY r.id FOR SHARE
+            """)
+    List<UUID> lockGrants(String owner, Research.Rev r);
 
     @Update("""
             UPDATE finance_research SET saved_rev=head_rev,draft_until=NULL,updated_at=clock_timestamp()

@@ -1,0 +1,111 @@
+package com.linkmind.finance.research;
+
+import com.linkmind.Sha256;
+import com.linkmind.conversation.assistant.Origin;
+import com.linkmind.conversation.result.*;
+import com.linkmind.finance.data.source.Access.Purpose;
+import com.linkmind.finance.research.Research.Rev;
+import com.linkmind.finance.research.ResearchArchive.Page;
+import com.linkmind.finance.result.FinanceResult;
+import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.*;
+
+import static org.springframework.http.HttpStatus.*;
+
+/** The result contains only references and a validated arrangement. Rebuild values on each authorized read. */
+@Service
+record ResearchResults(ResearchArchive archive, ResearchMapper db, FinanceResult stored, ObjectMapper json)
+        implements ResultProvider {
+    private static final String VERSION = "research/1";
+    private static final Set<String> OUTPUT = Set.of("copy","print","export","speech");
+    record Target(Rev rev, Integer conflictAfter) {}
+    private record Binding(UUID conversation, Research.Result result, Integer conflictAfter, JsonNode plan) {}
+    private record Read(Binding binding, Page page, Access grant, Purpose purpose) {}
+
+    public String name() { return Research.Result.PROVIDER; }
+
+    private static ResponseStatusException missing() { return new ResponseStatusException(NOT_FOUND); }
+
+    Optional<Rev> resolve(Origin origin, ResultLink.Selection selection) {
+        var ref = new ResultRef(origin.owner(),origin.conversationId(),selection.resultId(),selection.rev(),null);
+        return read(ref,new ReaderContext("display",null,null,false)).map(r -> r.page().revision());
+    }
+
+    void append(Origin origin, UUID resultId, Target target, String proposal) {
+        var rev = target.rev();
+        var page = archive.open(origin,rev.researchId(),rev.rev(),null).orElseThrow(ResearchResults::missing);
+        var result = new Research.Result(rev,page.claims().stream().map(Claim::id).toList());
+        var expires = OffsetDateTime.now(ZoneOffset.UTC).plusYears(1);
+        JsonNode plan = null;
+        if (proposal != null) {
+            // Only coordinates and allowed schema fields matter to the binder. The final link comes from V.
+            var link = new ResultLink(null,null,origin.turnId(),resultId,1,1,1,"base",true,0,null,expires,expires);
+            var shape = ResearchPresentation.project(page,link,false,target.conflictAfter(),Set.of(),null);
+            plan = ResultPlan.bind(proposal,shape);
+        }
+        var payload = new Binding(origin.conversationId(),result,target.conflictAfter(),plan);
+        stored.append(new FinanceResult.Revision(origin.owner(),resultId,1,name(),null,VERSION,
+                json.writeValueAsString(payload),expires));
+    }
+
+    private Optional<Read> read(ResultRef ref, ReaderContext reader) {
+        if (ref.privacyRef() != null || reader.destinationRef() != null) return Optional.empty();
+        var purpose = OUTPUT.contains(reader.purpose()) ? Purpose.EXPORT : Purpose.DISPLAY;
+        if (purpose == Purpose.DISPLAY && !Set.of("display","evidence","save","deleteResearch").contains(reader.purpose()))
+            return Optional.empty();
+        var data = stored.read(ref.owner(),ref.resultId(),ref.rev(),name()).filter(r -> VERSION.equals(r.calcVersion()));
+        if (data.isEmpty()) return Optional.empty();
+        var binding = json.readValue(data.get().payload(),Binding.class);
+        if (!binding.conversation().equals(ref.conversationId())) return Optional.empty();
+        var revision = binding.result().revision();
+        if (reader.write()) db.lockGrants(ref.owner(),revision);
+        return archive.page(ref.owner(),revision.researchId(),revision.rev(),null,purpose)
+                .filter(p -> binding.result().claimIds().equals(p.claims().stream().map(Claim::id).toList()))
+                .filter(p -> p.head().conversation().equals(ref.conversationId()) || p.head().saved() && !p.visible().isEmpty())
+                .filter(p -> purpose != Purpose.EXPORT || p.checked().unavailable().isEmpty()).map(page -> {
+                    // Only first-party archive coordinates go into this generation, never source values or raw hashes.
+                    var epoch = Sha256.hex(revision + "/" + page.head().headRev() + "/" + page.head().saved() + "/" + page.ids());
+                    var grant = new Access(ref.resultId(),"base",0,epoch,data.get().expiresAt(),false);
+                    return new Read(binding,page,grant,purpose);
+                });
+    }
+
+    public Optional<Access> access(ResultRef ref, ReaderContext reader) {
+        return read(ref,reader).map(Read::grant);
+    }
+
+    public Projection project(ResultRef ref, ReaderContext reader, ResultLink link) {
+        var view = read(ref,reader).orElseThrow(ResearchResults::missing);
+        var page = view.page();
+        var conflict = view.binding().conflictAfter();
+        Set<UUID> changed = conflict != null
+                ? Set.copyOf(db.differences(ref.owner(),page.head().id(),conflict))
+                : Set.of(json.readValue(page.edition().changed(),UUID[].class));
+        var editable = page.current() && page.head().conversation().equals(ref.conversationId())
+                && link.active() && view.purpose() == Purpose.DISPLAY;
+        return ResearchPresentation.project(page,link,editable,conflict,changed,view.binding().plan());
+    }
+
+    public Optional<Projection.Detail> evidence(ResultRef ref, ReaderContext reader, String item) {
+        return read(ref,reader).flatMap(r -> ResearchPresentation.detail(r.page(),item));
+    }
+
+    public void execute(ResultRef ref, Command command, ReaderContext reader) {
+        if (!reader.write() || !reader.purpose().equals(command.kind())
+                || !Set.of("save","deleteResearch").contains(command.kind())
+                || !command.inputs().keySet().equals(Set.of("researchId","expectedHead"))) throw missing();
+        var page = read(ref,reader).orElseThrow(ResearchResults::missing).page();
+        var revision = page.revision();
+        if (!ref.resultId().equals(command.baseRef()) || ref.rev() != command.expectedRev()
+                || !revision.researchId().toString().equals(command.inputs().get("researchId"))
+                || !Integer.toString(revision.rev()).equals(command.inputs().get("expectedHead"))
+                || !archive.command(ref.owner(),ref.conversationId(),revision,command.kind()))
+            throw new ResponseStatusException(CONFLICT);
+    }
+}
