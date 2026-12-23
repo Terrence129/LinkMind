@@ -168,12 +168,21 @@ public final class ResultBindings {
         return detail;
     }
 
+    private ResultMapper.Audience audience(Session s, Projection.Output output) {
+        if (!"sharePreview".equals(output.purpose())) return null;
+        return mapper.audience(s.owner(),output.destinationRef()).orElseThrow(ResultBindings::missing);
+    }
+
     Projection.Text output(Session s, UUID turn, UUID result, Projection.Output output) {
+        // Resolve the directory independently of the business permission. A route or recipient
+        // change during projection invalidates the entire preview, even for the same thread UUID.
+        var recipient = audience(s,output);
         var view = open(binding(s.owner(),turn,result),output.revision(),s.device(),output.purpose(),
                 output.destinationRef(),false);
         current(view.access().privacyEpoch()==output.privacyEpoch());
         var text = ResultValues.render(project(view),"markdown".equals(output.format()));
         recheck(s,view);
+        if (!Objects.equals(recipient,audience(s,output))) throw missing();
         return new Projection.Text(text);
     }
 

@@ -118,6 +118,8 @@ class ResultBindingsDatabaseTest {
         CountDownLatch release;
         boolean reject;
         boolean unknown;
+        UUID recipient;
+        Runnable duringPreview;
 
         void reset() {
             example = json.readValue(getClass().getResourceAsStream("projection.json"),Projection.class);
@@ -125,12 +127,15 @@ class ResultBindingsDatabaseTest {
             dispatched = new CountDownLatch(1);
             release = new CountDownLatch(1);
             unknown = reject = false;
+            recipient = null;
+            duringPreview = null;
         }
 
         public String name() { return "fixture"; }
 
         public Optional<Access> access(ResultRef ref, ReaderContext reader) {
-            if ("sharePreview".equals(reader.purpose())) return Optional.empty();
+            if ("sharePreview".equals(reader.purpose())
+                    && (recipient==null || !recipient.equals(reader.destinationRef()))) return Optional.empty();
             return db.query("""
                     SELECT r.base,r.status,p.epoch,p.device FROM fixture_revision r CROSS JOIN fixture_policy p
                     WHERE r.id=? AND r.rev=? AND p.id=? AND NOT p.revoked
@@ -142,6 +147,7 @@ class ResultBindingsDatabaseTest {
 
         public Projection project(ResultRef ref, ReaderContext reader, ResultLink link) {
             var grant = access(ref,reader).orElseThrow();
+            if (duringPreview!=null && "sharePreview".equals(reader.purpose())) duringPreview.run();
             boolean comparison = db.queryForObject("SELECT EXISTS(SELECT FROM fixture_comparison WHERE result=? AND rev=?)",
                     Boolean.class,ref.resultId(),ref.rev());
             return new Projection(1,link,grant.baseRef(),example.asOf(),example.freshness(),grant.hidden(),
@@ -482,6 +488,39 @@ class ResultBindingsDatabaseTest {
         denied(404,()->results.read(session,turn,result,77));
         denied(404,()->results.command(session,turn,result,change));
         denied(404,()->results.selection(owner,conversation,user));
+    }
+
+    @Test void sharingRequiresBothCurrentDirectoryAndSpecificSourcePermission() {
+        var link = deliver(null);
+        var target = UUID.randomUUID();
+        var route = UUID.randomUUID();
+        var output = new Projection.Output(1,1,"sharePreview","text",target);
+        Runnable share = () -> results.output(session,link.turnId(),result,output);
+        source.recipient = target;
+        denied(404,share); // Knowing a UUID cannot manufacture a directory entry.
+        db.update("""
+                INSERT INTO channel_connection(id,owner_id,account_id,own_username,enabled,version,cursor,
+                    provider,model,application,label,selected,can_initiate)
+                VALUES(?,?,'local','local',true,1,0,'fixture','test','fixture','fixture',true,true)
+                """,route,owner);
+        db.update("INSERT INTO conversation(id,owner_id,entry,title,fixture_tools_allowed) VALUES(?,?,'EXTERNAL','test',false)",
+                target,owner);
+        db.update("""
+                INSERT INTO channel_resource(owner_id,thread_id,conversation_id,title,kind,connection_id,available)
+                VALUES(?,'test',?,'test','direct',?,true)
+                """,owner,target,route);
+        source.recipient = null;
+        denied(404,share); // The directory alone is insufficient.
+        source.recipient = target;
+        var text = results.output(session,link.turnId(),result,output).copyText();
+        assertTrue(text.contains("金额已隐藏"));
+        assertFalse(text.contains(target.toString()));
+        source.duringPreview = () -> db.update("UPDATE channel_connection SET version=version+1 WHERE id=?",route);
+        denied(404,share);
+        source.duringPreview = null;
+        db.update("UPDATE channel_resource SET available=false WHERE conversation_id=?",target);
+        denied(404,share);
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM conversation_notice WHERE target=?",Integer.class,target));
     }
 
     @Test void deviceGrantIsShortLivedAndOldHideWins() {

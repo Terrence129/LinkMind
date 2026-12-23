@@ -57,6 +57,16 @@ interface ResultMapper {
             """)
     List<Binding> bindings(String owner, UUID conversation, UUID turn, UUID result, List<UUID> messages);
 
+    record Audience(UUID connectionId, long version, String accountId, String threadId, String kind) {}
+
+    @Select("""
+            SELECT c.id,c.version,c.account_id,h.thread_id,h.kind
+            FROM channel_thread h JOIN channel_route c ON c.id=h.connection_id AND c.owner_id=h.owner_id
+            WHERE h.owner_id=#{owner} AND h.conversation_id=#{destination}
+              AND c.enabled AND c.can_initiate AND h.available
+            """)
+    Optional<Audience> audience(String owner, UUID destination);
+
     @Select("SELECT id FROM conversation WHERE id=#{conversation} AND owner_id=#{owner} FOR UPDATE")
     Optional<UUID> lock(String owner, UUID conversation);
 
