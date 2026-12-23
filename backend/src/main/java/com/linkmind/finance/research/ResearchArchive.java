@@ -23,8 +23,14 @@ import static com.linkmind.finance.research.Claim.check;
 @Service
 final class ResearchArchive implements ResearchAccess {
     record Edit(UUID researchId, int expectedHead, String subject, Instant asOf, KnowledgeView view,
-                ResearchMethod method, String change, List<Claim> claims) {
+                ResearchMethod method, String change, List<Claim> claims, Set<UUID> selectedDocuments) {
+        Edit(UUID researchId, int expectedHead, String subject, Instant asOf, KnowledgeView view,
+             ResearchMethod method, String change, List<Claim> claims) {
+            this(researchId,expectedHead,subject,asOf,view,method,change,claims,Set.of());
+        }
+
         Edit {
+            selectedDocuments = Set.copyOf(selectedDocuments);
             check((researchId == null) == (expectedHead == 0) && expectedHead >= 0);
             check(Claim.valid(subject, 160) && Claim.valid(change, 512));
             check(asOf != null && !asOf.isAfter(Instant.now()) && view != null && method != null);
@@ -78,7 +84,7 @@ final class ResearchArchive implements ResearchAccess {
                 .filter(row -> row.rev() <= head.headRev()).map(row -> {
                     var claims = claims(row);
                     var checked = evidence.inspect(owner, claims, row.asOf(),
-                            KnowledgeView.valueOf(row.view().toUpperCase(Locale.ROOT)), purpose, null, new Rev(id, row.rev()));
+                            KnowledgeView.valueOf(row.view().toUpperCase(Locale.ROOT)), purpose, null, Set.of(), new Rev(id, row.rev()));
                     return new Page(head, row, claims, checked);
                 }));
     }
@@ -149,7 +155,7 @@ final class ResearchArchive implements ResearchAccess {
         var changes = Claim.changes(prior, edit.claims());
         check(!changes.isEmpty());
         var verified = evidence.inspect(owner, edit.claims(), edit.asOf(), edit.view(), Purpose.DISPLAY,
-                origin.messageId(), old == null ? null : new Rev(id, old.headRev()));
+                origin.messageId(), edit.selectedDocuments(), old == null ? null : new Rev(id, old.headRev()));
         if (!verified.unavailable().isEmpty()) throw unavailable();
         String body = json.writeValueAsString(edit.claims());
         check(body.length() <= 64_000);

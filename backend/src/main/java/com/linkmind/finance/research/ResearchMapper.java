@@ -134,15 +134,16 @@ interface ResearchMapper {
                 SELECT FROM finance_private_input i JOIN conversation_available c
                   ON c.id=i.conversation_id AND c.owner_id=i.owner_id AND c.fixture_tools_allowed
                   AND c.fixture_tools_version=i.grant_version
-                WHERE i.owner_id=#{owner} AND i.rights_ref=p.id AND i.rights_version=p.rights_version
+                WHERE i.owner_id=#{owner} AND i.id=d.id AND i.rights_ref=p.id AND i.rights_version=p.rights_version
                   AND i.kind='filing' AND i.revoked_at IS NULL AND i.expires_at>statement_timestamp()
                   AND (#{purpose}<>'EXPORT' OR i.allow_export)))
             AND (#{message}::uuid IS NULL OR NOT (d.information_time->>'privateImport')::boolean
+                OR jsonb_exists(#{selected}::jsonb,d.id::text)
                 OR EXISTS (SELECT FROM finance_private_binding b JOIN finance_private_input i
                     ON (i.owner_id,i.id,i.revision)=(b.owner_id,b.input_id,b.revision)
                     JOIN conversation_web_input web ON web.message_id=b.message_id AND web.owner_id=b.owner_id
                     WHERE b.owner_id=#{owner} AND b.message_id=#{message} AND b.message_revision=web.revision
-                      AND i.rights_ref=p.id AND i.rights_version=p.rights_version
+                      AND i.id=d.id AND i.rights_ref=p.id AND i.rights_version=p.rights_version
                       AND i.revoked_at IS NULL AND i.expires_at>statement_timestamp())
                 OR EXISTS (SELECT FROM finance_evidence e WHERE e.owner_id=#{owner}
                     AND e.research_id=#{previous} AND e.revision=#{previousRev}
@@ -150,7 +151,7 @@ interface ResearchMapper {
                         (f.document_id,f.revision,f.fact_key,f.mapping_version)))
             """)
     List<String> facts(String owner, String refs, Instant asOf, String view, String purpose, String destination,
-                       UUID message, UUID previous, int previousRev);
+                       UUID message, String selected, UUID previous, int previousRev);
 
     @Select("""
             SELECT DISTINCT e.claim_id FROM finance_evidence e

@@ -27,7 +27,7 @@ record ResearchEvidence(ResearchMapper db, SourceRights rights, ObjectMapper jso
     }
 
     Checked inspect(String owner, List<Claim> claims, Instant asOf, KnowledgeView view,
-                    Purpose purpose, UUID originMessage, Research.Rev previous) {
+                    Purpose purpose, UUID originMessage, Set<UUID> selectedDocuments, Research.Rev previous) {
         var refs = new LinkedHashSet<FactRef>();
         for (var claim : claims) for (var item : claim.evidence()) if (item.fact() != null) refs.add(item.fact());
         check(refs.size() <= 128);
@@ -35,10 +35,10 @@ record ResearchEvidence(ResearchMapper db, SourceRights rights, ObjectMapper jso
         var grants = new LinkedHashSet<UUID>();
         if (!refs.isEmpty()) {
             for (var row : db.facts(owner, json.writeValueAsString(refs), asOf, view.wire(), purpose.name(),
-                    Access.OWNER_WEB, originMessage, previous == null ? null : previous.researchId(),
+                    Access.OWNER_WEB, originMessage, json.writeValueAsString(selectedDocuments), previous == null ? null : previous.researchId(),
                     previous == null ? 0 : previous.rev())) {
                 Fact f = json.readValue(row, Fact.class);
-                if (!f.quality().verified() || f.quality().flags().contains(Quality.Flag.PARTIAL)
+                if (!f.quality().verified() && !ownerStatement(f) || f.quality().flags().contains(Quality.Flag.PARTIAL)
                         || !f.conflicts().isEmpty() || !f.time().visible(asOf, view)
                         || f.period().observedAt() != null && f.period().observedAt().isAfter(asOf)
                         || f.period().effectiveAt() != null && f.period().effectiveAt().isAfter(asOf)) continue;
@@ -61,6 +61,13 @@ record ResearchEvidence(ResearchMapper db, SourceRights rights, ObjectMapper jso
         return verify(claims, facts, computable, unavailable);
     }
 
+    private static boolean ownerStatement(Fact fact) {
+        return fact.time().privateImport() && "owner".equals(fact.evidence().sourceFamily())
+                && fact.quality().presence() == Quality.Presence.AVAILABLE
+                && fact.quality().flags().equals(Set.of(Quality.Flag.UNVERIFIED))
+                && "supplied_table".equals(fact.quality().reason());
+    }
+
     static Checked verify(List<Claim> claims, Map<FactRef, Fact> facts, Set<UUID> computable, Set<UUID> withdrawn) {
         var nodes = new LinkedHashMap<UUID, CalcResult.Node>();
         var indexed = new ArrayList<ResearchMapper.Leaf>();
@@ -75,7 +82,11 @@ record ResearchEvidence(ResearchMapper db, SourceRights rights, ObjectMapper jso
                     continue;
                 }
                 if (fact != null) {
-                    if (claim.kind() == Kind.statement && fact.text() == null) denied.add(claim.id());
+                    if (claim.kind() == Kind.statement) {
+                        boolean supplied = ownerStatement(fact);
+                        if (supplied != (claim.state() == Research.State.insufficient) || !supplied && fact.text() == null)
+                            denied.add(claim.id());
+                    } else if (!fact.quality().verified()) denied.add(claim.id());
                     if (claim.formula() != null && !computable.contains(fact.rightsRef())) denied.add(claim.id());
                     inputs.put(fact.ref(), fact);
                 }

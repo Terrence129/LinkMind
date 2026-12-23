@@ -43,7 +43,8 @@ final class ResearchRequest {
                 Only when asked to draft or maintain research. Alone. Creates a deletable draft or appends
                 an explicit change to an existing researchId at expectedHead. Pass only new or changed claims,
                 reuse id to correct. No subscriptions or memory. asOf is the knowledge cutoff in ISO UTC.
-                Use field (metric, actual end date) in an admitted filing or a verified fact reference.
+                Use field (metric, actual end date) in an admitted filing or selected financial result, or a verified
+                fact reference. User tables can only be quoted as unverified statements, never audited facts.
                 Facts/statements need one support fact. Derived needs method, nodeId, and input facts with operand
                 roles. Never give generated text for these three. Inference needs support. Hypotheses and
                 inferences need alternatives, invalidation, and a challenge or concrete gap. Unknowns need a gap.
@@ -140,7 +141,9 @@ final class ResearchRequest {
                 var end = LocalDate.parse(string(field,"end"));
                 var matching = facts.stream().filter(f -> f.metric().equals(metric) && f.period().end().equals(end)).toList();
                 if (matching.size() != 1) throw new IllegalArgumentException("SOURCE_UNAVAILABLE");
-                fact = matching.getFirst().ref();
+                var matched = matching.getFirst();
+                if (kind == Kind.statement && !matched.quality().verified() && !item.has("state")) state = State.insufficient;
+                fact = matched.ref();
             }
             check((role == Role.input) == e.has("operand"));
             if (role == Role.input) inputs.add(new Operand(string(e,"operand"),fact,null,null));

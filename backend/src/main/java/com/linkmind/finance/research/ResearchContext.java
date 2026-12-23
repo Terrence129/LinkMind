@@ -40,7 +40,8 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json, Researc
     public boolean available(String tool) {
         // These operations consume only local references. Web search, generic connectors, command
         // execution, delegation and memory writes cannot become a second destination for a receipt.
-        return Set.of("read_research","save_research","research_method","financial_analysis","portfolio_scenario")
+        return Set.of("read_research","save_research","research_method","financial_analysis","portfolio_scenario",
+                "read_financial_evidence","resolve_instrument")
                 .contains(tool);
     }
 

@@ -31,7 +31,7 @@ class ResearchRequestTest {
     }
 
     @Test void definitionsOnPersonalWebOnly() {
-        var tools = new ResearchTools(null,null,null,null,null,null,json);
+        var tools = new ResearchTools(null,null,null,null,null,null,null,null,json);
         assertEquals(List.of("read_research","save_research"),tools.tools(new AgentTool.Scope(null,"MAIN",1,false,true,false))
                 .stream().map(t -> t.definition().name()).toList());
         assertTrue(tools.tools(new AgentTool.Scope(null,"CHAT",1,true,true,false)).isEmpty());

@@ -181,7 +181,7 @@ class ResearchDatabaseTest {
                 """).deepCopy();
         if (plan != null) ((tools.jackson.databind.node.ObjectNode)args).put("plan",plan);
         var op = proposal("save_research");
-        new ResearchTools(null,archive,research,results,bindings,null,json).propose(scope,archive.origin(turn,op),args);
+        new ResearchTools(null,archive,research,results,bindings,null,null,null,json).propose(scope,archive.origin(turn,op),args);
         journal.settle(mapper.findTool(turn.turnId(),"call1").orElseThrow(),
                 new AgentTool.Outcome("SUCCEEDED",null,json.createObjectNode().put("probe","must-not-land")));
         assertNull(mapper.findTool(turn.turnId(),"call1").orElseThrow().receipt());
@@ -384,7 +384,7 @@ class ResearchDatabaseTest {
                 List.of(),null,null,null,null)).toList();
         var draft = archive.append(turn,proposal("save_research"),edit(null,0,claims));
         var op = proposal("read_research");
-        var refs = new ResearchTools(null,archive,research,results,bindings,null,json)
+        var refs = new ResearchTools(null,archive,research,results,bindings,null,null,null,json)
                 .find(archive.origin(turn,op),json.createObjectNode().put("display",false));
         assertFalse(refs.toString().contains("86123"));
         var boundary = context.getBean(ResearchContext.class);
@@ -443,7 +443,7 @@ class ResearchDatabaseTest {
                 turn = new Turn(turn.turnId(),turn.conversationId(),turn.owner(),turn.choice(),settings,null);
                 scope = new AgentTool.Scope(turn,"CHAT",1,false,true,false);
                 var change = archive.append(turn,proposal("save_research"),edit(null,0,List.of(missing("private-unshared-text"))));
-                var tool = new ResearchTools(null,archive,research,results,bindings,null,json);
+                var tool = new ResearchTools(null,archive,research,results,bindings,null,null,null,json);
                 var operation = proposal("read_research");
                 var receipt = tool.find(archive.origin(turn,operation),json.createObjectNode().put("display",false));
                 var raw = new Turn.ToolProgress(operation,turn.turnId(),1,"read_research","SUCCEEDED",null,receipt);

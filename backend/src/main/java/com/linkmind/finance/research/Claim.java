@@ -53,7 +53,8 @@ record Claim(UUID id, Kind kind, String text, Author author, String horizon, Sta
         boolean sourced = kind == Kind.fact || kind == Kind.statement || kind == Kind.derived;
         check(sourced == (author == Author.system));
         if (sourced) {
-            check(text == null && state == State.supported && alternatives.isEmpty() && horizon == null
+            check(text == null && (state == State.supported || kind == Kind.statement && state == State.insufficient)
+                    && alternatives.isEmpty() && horizon == null
                     && invalidation == null && nextCheck == null);
             if (kind == Kind.derived) {
                 check(evidence.size() == formula.input().operands().size());
@@ -109,6 +110,8 @@ record Claim(UUID id, Kind kind, String text, Author author, String horizon, Sta
             if (e.claim() == null) continue;
             var other = claims.get(e.claim());
             check(other != null && other.kind != Kind.unknown && other.state != State.superseded);
+            if (other.state == State.insufficient)
+                check(c.kind == Kind.hypothesis && (c.state == State.pending || c.state == State.untested));
             visit(other, claims, visited, path);
         }
         path.remove(c.id);
