@@ -28,7 +28,8 @@ public final class EvidenceComparison {
             var identity = e.fingerprint()==null ? List.of(e.sourceFamily(),e.externalDocId(),e.sourceVersion())
                     : List.of(e.fingerprint());
             if (seen.add(Arrays.asList(identity,e.locator(),f.subject(),f.metric(),f.period(),f.dimensions(),
-                    f.ref().mappingVersion(),f.value(),f.text(),f.unit(),f.currency(),f.scope(),f.attribution()))) rows.add(f);
+                    f.ref().mappingVersion(),f.value(),f.text(),f.unit(),f.currency(),f.scope(),f.attribution(),
+                    f.taxonomy(),f.taxonomyVersion(),f.comparabilityId(),f.sign(),f.decimals()))) rows.add(f);
         }
         return rows.stream().map(f -> {
             var conflicts = new ArrayList<FactRef>();
@@ -38,9 +39,7 @@ public final class EvidenceComparison {
                         || !comparable(f,other)) continue;
                 BigDecimal delta = Fact.decimal(f.value()).subtract(Fact.decimal(other.value())).abs();
                 if (delta.compareTo(tolerance(f).add(tolerance(other)))>0) conflicts.add(other.ref());
-                else if (!f.evidence().sourceFamily().equals(other.evidence().sourceFamily())
-                        && (f.evidence().fingerprint()==null || !f.evidence().fingerprint().equals(other.evidence().fingerprint())))
-                    checks.add(other.ref());
+                else if (independent(f.evidence(),other.evidence())) checks.add(other.ref());
             }
             if (conflicts.isEmpty() && checks.isEmpty()) return f;
             return new Fact(f.ref(),f.subject(),f.market(),f.metric(),f.taxonomy(),f.taxonomyVersion(),
@@ -49,6 +48,12 @@ public final class EvidenceComparison {
                     conflicts.isEmpty()?f.quality():f.quality().with(Quality.Flag.CONFLICT,"conflicting_releases"),
                     f.rightsRef(),f.rightsVersion(),f.expiresAt(),f.costMicros(),conflicts,checks);
         }).toList();
+    }
+
+    private static boolean independent(Fact.Provenance a,Fact.Provenance b) {
+        if (a.sourceFamily().equals(b.sourceFamily())) return false;
+        if (a.fingerprint()!=null && a.fingerprint().equals(b.fingerprint())) return false;
+        return !a.externalDocId().equals(b.externalDocId()) || !a.sourceVersion().equals(b.sourceVersion());
     }
 
     private static BigDecimal tolerance(Fact f) {

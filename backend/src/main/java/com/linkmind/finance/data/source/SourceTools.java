@@ -183,10 +183,14 @@ record SourceTools(ToolExecution tools,InputGuard guard,OriginMapper origins,Res
             rows.addAll(next);
             partial|=!item.quality().flags().isEmpty() || item.quality().presence()!=Quality.Presence.AVAILABLE;
         }
+        var received=response.items().stream().map(ReadResult.Item::time).filter(Objects::nonNull)
+                .map(InformationTime::receivedAt).min(Instant::compareTo).orElseThrow(SourceTools::denied);
+        var until=expires(owner,grants,received);
+        if (!until.isAfter(Instant.now())) return gap(r,"本次读取已超过来源允许的查看时间，未保留数据。");
         if (!partial && "quote".equals(r.dataset()) && response.items().size()==labels.size()) capture.accept(response);
         String summary=(partial?"部分数据缺失、延迟或待核对，请查看各行状态。":"已按请求取得数据。")
                 +"本次派发 "+response.requests()+" 次，未发生付费。";
-        return new Receipt(r.freshness()==Query.Freshness.HISTORICAL?r.asOf():Instant.now(),r.view(),expires(owner,grants),
+        return new Receipt(r.freshness()==Query.Freshness.HISTORICAL?r.asOf():Instant.now(),r.view(),until,
                 summary,context(r),grants,rows,List.of(),List.of(),r.page());
     }
 
@@ -223,7 +227,10 @@ record SourceTools(ToolExecution tools,InputGuard guard,OriginMapper origins,Res
     }
 
     private Instant expires(String owner,Set<UUID> grants) {
-        var now=Instant.now();
+        return expires(owner,grants,Instant.now());
+    }
+
+    private Instant expires(String owner,Set<UUID> grants,Instant now) {
         var expiry=now.plusSeconds(900);
         var current=rights.db().currentBatch(owner,grants);
         if (current.size()!=grants.size()) throw denied();
@@ -237,8 +244,21 @@ record SourceTools(ToolExecution tools,InputGuard guard,OriginMapper origins,Res
     }
 
     private static String context(SourceRequest r) {
-        return switch(r.view()) {case SYSTEM->"系统所知"; case PUBLIC->"公开时点"; case PROVIDER->"供应商所知";}
-                +" · "+r.period().from()+" 至 "+r.period().end()+" · "+r.freshness().name().toLowerCase(Locale.ROOT);
+        String view=switch(r.view()) {case SYSTEM->"系统所知"; case PUBLIC->"公开时点"; case PROVIDER->"供应商所知";};
+        String range=r.period().from().equals(r.period().end())?r.period().end().toString():r.period().from()+" 至 "+r.period().end();
+        String intent=switch(r.freshness()) {
+            case LATEST -> "查最近一期";
+            case REALTIME -> "请求实时数据";
+            case REFRESH -> "重新查询";
+            case HISTORICAL -> "历史截点 "+r.asOf();
+        };
+        String adjustment="daily".equals(r.dataset())?switch(r.adjustment().method()) {
+            case NONE -> " · 未复权";
+            case FORWARD -> " · 请求前复权，锚点 "+r.adjustment().anchor();
+            case BACKWARD -> " · 请求后复权，锚点 "+r.adjustment().anchor();
+            case TOTAL_RETURN -> " · 请求含分红总回报";
+        }:"";
+        return view+" · "+range+" · "+intent+adjustment;
     }
 
     private static String failure(String reason) {

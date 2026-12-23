@@ -38,15 +38,20 @@ public final class SourceResults implements ResultProvider {
                     || location==null || location.length()>160) throw new IllegalArgumentException("invalid_page");
         }
         boolean includes(Line line) {
-            return (metric.isEmpty() || metric.equals(line.metric)) && (location.isEmpty() || line.locator.startsWith(location));
+            return (metric.isEmpty() || metric.equals(line.metric) || metric.equals(line.caption)) && (location.isEmpty() || line.locator.startsWith(location));
         }
     }
 
     public record Line(String subject,String metric,String period,String value,String unit,String quality,
-                       String locator,String detail) {
+                       String locator,String detail,String caption) {
+        public Line(String subject,String metric,String period,String value,String unit,String quality,
+                    String locator,String detail) {
+            this(subject,metric,period,value,unit,quality,locator,detail,metric);
+        }
         public Line {
             subject=clean(subject,180);
             metric=clean(metric,256);
+            caption=clean(caption,256);
             period=clean(period,120);
             value=value==null?null:clean(value,180);
             unit=clean(unit,64);
@@ -89,6 +94,7 @@ public final class SourceResults implements ResultProvider {
 
     public Runnable opening(ResultRef ref,Receipt receipt) {
         return ()->{
+            if (!receipt.expires.isAfter(Instant.now())) throw denied();
             if (!receipt.grants.isEmpty()) inputs.lockForResult(ref.owner(),ref.conversationId(),receipt.grants);
             synchronized (live) {
                 if (live.size()>=512 || live.values().stream().mapToLong(SourceResults::weight).sum()+weight(receipt)>16_000_000L)
@@ -182,11 +188,12 @@ public final class SourceResults implements ResultProvider {
         var evidence=new ArrayList<Projection.Evidence>();
         for (var line:part.rows) {
             var local="e"+rows.size();
-            var cells=new LinkedHashMap<>(Map.of("subject",line.subject,"field",line.metric,"period",line.period,
+            var cells=new LinkedHashMap<>(Map.of("subject",line.subject,"field",line.caption,"period",line.period,
                     "unit",line.unit,"status",line.quality));
             if (line.value!=null) cells.put("value",line.value);
             var missing=line.value==null?Map.of("value",line.quality):Map.<String,String>of();
-            rows.add(new Projection.Row("r"+rows.size(),cells,missing,Map.of("field",local)));
+            var refs=line.value==null?Map.of("field",local):Map.of("field",local,"value",local);
+            rows.add(new Projection.Row("r"+rows.size(),cells,missing,refs));
             evidence.add(new Projection.Evidence(local,line.locator));
         }
         var columns=List.of(column("subject","标的或材料"),column("field","字段"),column("period","期间或时点"),
@@ -242,7 +249,28 @@ public final class SourceResults implements ResultProvider {
         if (q.flags().contains(Quality.Flag.STALE)) state+=" · 非实时";
         if (q.flags().contains(Quality.Flag.PARTIAL)) state+=" · 部分缺失";
         if (q.flags().contains(Quality.Flag.CONFLICT)) state+=" · 存在冲突";
-        return q.reason()==null?state:state+" · "+q.reason();
+        if (q.reason()==null) return state;
+        String why=switch(q.reason()) {
+            case "missing_item_time" -> "缺少该证券的成交时间";
+            case "missing_group" -> "来源未返回该证券";
+            case "missing_session" -> "未返回该交易时段";
+            case "empty_group" -> "期间内无记录";
+            case "duplicate_group","duplicate_date" -> "来源返回重复记录";
+            case "trading_state_not_confirmed" -> "交易状态未确认";
+            case "unknown_delay" -> "延迟未知";
+            case "delayed_feed","bmp_delayed" -> "延迟行情";
+            case "old_or_unconfirmed_tick" -> "成交时间过早或未确认";
+            case "daily_reference_not_intraday" -> "日参考汇率";
+            case "adjustment_anchor_not_confirmed" -> "复权锚点未经证实";
+            case "verify_original_and_fiscal_basis" -> "需核对原报和财年口径";
+            case "catalog_date_only" -> "仅有公开日期";
+            case "attachment_index" -> "附件目录";
+            case "supplied_table" -> "本人提供";
+            case "not_reported" -> "原表未列示";
+            case "conflicting_releases" -> "原件数值不一致";
+            default -> q.reason();
+        };
+        return state+" · "+why;
     }
 
     private static Line candidate(String label,FilingImport.Candidate c) {
@@ -274,6 +302,17 @@ public final class SourceResults implements ResultProvider {
         if (item.time()==null) return List.of(new Line(label,"查询结果",null,null,null,quality(item.quality()),"数据缺口",item.quality().reason()));
         var detail="版本 "+item.sourceVersion()+" · 收到 "+item.time().receivedAt()+" · "+new TreeMap<>(f);
         String day=f.getOrDefault("observedAt",f.getOrDefault("end",f.getOrDefault("observedOn",f.get("filedOn"))));
+        if (f.containsKey("observedAt")) {
+            String session=switch(f.getOrDefault("session","")) {
+                case "regular" -> "常规时段";
+                case "pre" -> "盘前";
+                case "post" -> "盘后";
+                case "overnight" -> "夜盘";
+                default -> "时段未知";
+            };
+            String zone=f.getOrDefault("zone","UTC");
+            day=Instant.parse(day).atZone(ZoneId.of(zone)).toOffsetDateTime()+" · "+session;
+        }
         if (f.containsKey("start")) day=f.get("start")+" 至 "+day;
         if (f.containsKey("form")) return List.of(new Line(label,f.getOrDefault("metric",f.get("form")),day,
                 f.getOrDefault("value",f.getOrDefault("file",item.sourceVersion())),measure(f.getOrDefault("unit","申报"),f.get("currency")),
@@ -283,11 +322,35 @@ public final class SourceResults implements ResultProvider {
             var value=f.get(field.metric());
             var unit=switch(field.unit()) {
                 case "fx" -> f.get("quote")+"/"+f.get("base");
-                case "money","price" -> measure(field.unit(),f.get("currency"));
+                case "money","price" -> f.get("currency");
+                case "shares" -> "股";
+                case "ratio" -> "小数率";
                 default -> field.unit();
             };
+            var caption=switch(field.metric()) {
+                case "price" -> "daily".equals(f.get("session"))?"收盘价":"最新成交价";
+                case "previousClose" -> "前收盘价";
+                case "open" -> "开盘价";
+                case "high" -> "最高价";
+                case "low" -> "最低价";
+                case "change" -> "涨跌额";
+                case "changeRate" -> "涨跌幅（小数）";
+                case "volume" -> "成交量";
+                case "turnover" -> "成交额";
+                case "revenue" -> "营业收入";
+                case "netIncome" -> "合并净利润";
+                case "parentNetIncome" -> "归母净利润";
+                case "liabilities" -> "负债合计";
+                case "assets" -> "资产总计";
+                case "equity" -> "所有者权益合计";
+                case "operatingCash" -> "经营活动现金流量净额";
+                case "capitalPayments" -> "购建固定资产等支付的现金";
+                case "distributionsAndInterest" -> "分配股利、利润或偿付利息支付的现金";
+                case "rate" -> "日参考汇率";
+                default -> field.metric();
+            };
             result.add(new Line(label,field.metric(),day,value,unit,value==null?"该字段缺失":quality(item.quality()),
-                    item.locator(),detail));
+                    item.locator(),detail,caption));
         }
         return List.copyOf(result);
     }

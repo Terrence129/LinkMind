@@ -75,6 +75,7 @@ class EvidenceProjectionDatabaseTest extends PrivateInputFixture {
         assertEquals(1,projection.datasets().get("sources").rows().size());
         var row=projection.datasets().get("sources").rows().getFirst();
         assertEquals("1,234",row.cells().get("value"));
+        assertEquals("e0",row.evidence().get("value"));
         assertTrue(row.cells().get("status").contains("待核对"));
         var detail=views.evidence(ref,new ReaderContext("evidence",null,null,false),"e0").orElseThrow();
         assertTrue(detail.text().contains("fact/0/context/c/unit/u"));
