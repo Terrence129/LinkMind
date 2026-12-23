@@ -3,12 +3,13 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
 from database import TARGET, clean_env
-from audit import hidden_pair, unique
+from audit import hidden_pair, safe_text, unique
 from fixtures import probes
 from matrix import ROOT, HERE
 
@@ -23,7 +24,8 @@ SLICES = {
                 *('finance/calculation/'+c for c in ('Accounting','CalcInput','CalcResult','Calculations','Operand',
                                                      'Sector','ShareBridge','Valuation','ValuationDcf','VerifiedFacts'))),
     'daac8ec': ('conversation/result/ResultLink','conversation/result/Projection','conversation/result/ResultPlan',
-                'conversation/result/Command','conversation/result/ResultRequest'),
+                'conversation/result/Command','conversation/result/ResultRequest',
+                'conversation/result/ResultValues','conversation/result/ResultProvider'),
     '48e0300': ('conversation/work/WorkSchedule','conversation/work/ObservationCondition','conversation/work/ObservationSpec')
 }
 JAVA = 'backend/src/main/java/com/linkmind/'
@@ -37,9 +39,11 @@ def read(path, commit):
 
 
 def run(snapshots):
-    report = TARGET/'surefire-reports/TEST-com.linkmind.finance.FinancialAnalysisTest.xml'
-    if not report.is_file():
-        raise SystemExit('Missing local build. Run the reviewed Maven tests first (database.py --regression).')
+    reports = [TARGET/f'surefire-reports/TEST-com.linkmind.finance.{name}.xml'
+               for name in ('FinancialAnalysisTest','FinanceReplayTest','FinancialAnalysisDatabaseTest')]
+    report = max((p for p in reports if p.is_file()),key=lambda p:p.stat().st_mtime_ns,default=None)
+    if report is None:
+        raise SystemExit('Missing local build. Run the reviewed Maven tests first (database.py).')
     classpath = ElementTree.parse(report).find('.//property[@name="java.class.path"]').get('value')
     if str(TARGET/'classes') not in classpath.split(os.pathsep):
         raise SystemExit('Report is from a different worktree')
@@ -65,8 +69,17 @@ def run(snapshots):
         actual = subprocess.check_output(['java','-cp',str(tmp)+os.pathsep+classpath,
                                           'com.linkmind.finance.input.ContractProbe'],
                                          input=payload,cwd=tmp,env=clean_env())
-        hidden_pair(json.loads(actual,object_pairs_hook=unique))
-        print('P7/P8 hidden DTO check passed (component test only).')
+        wire=json.loads(actual,object_pairs_hook=unique)
+        hidden_pair(wire['views'])
+        if len(wire['outputs'])!=4:
+            raise SystemExit('Missing export')
+        for view,output in zip(wire['views']['P7'],wire['outputs'],strict=True):
+            safe_text(output['plain'])
+            if re.sub(r'\\([^\w\s]|_)',r'\1',output['markdown'])!=output['plain']:
+                raise SystemExit('Export diverges from the text view')
+            if view['summaryMarkdown'] not in output['plain']:
+                raise SystemExit('Export omits the summary')
+        print('P7/P8 hidden DTO and text/Markdown exports passed (component tests only).')
 
 
 if __name__ == '__main__':

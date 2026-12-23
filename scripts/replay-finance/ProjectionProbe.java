@@ -1,6 +1,7 @@
 package com.linkmind.finance.result;
 
 import com.linkmind.conversation.result.Projection;
+import com.linkmind.conversation.result.ProtocolProbe;
 import com.linkmind.conversation.result.ResultLink;
 import com.linkmind.conversation.result.ResultPlan;
 import com.linkmind.finance.portfolio.PortfolioScenario;
@@ -67,18 +68,24 @@ public final class ProjectionProbe {
 
     public static void run(JsonNode data,List<PortfolioScenario> a,List<PortfolioScenario> b) {
         var samples=JSON.createObjectNode();
-        var original=samples.putArray("P7");
-        var scaled=samples.putArray("P8");
+        var views=samples.putObject("views");
+        var original=views.putArray("P7");
+        var scaled=views.putArray("P8");
+        var outputs=samples.putArray("outputs");
         for (int i=0;i<4;i++) {
-            var projection=project(a,i,true,false);
+            var projection=ProtocolProbe.validateHidden(project(a,i,true,false));
+            if (i==1) ProtocolProbe.mutations(projection);
             original.add(JSON.valueToTree(projection));
-            scaled.add(JSON.valueToTree(project(b,i,true,false)));
+            scaled.add(JSON.valueToTree(ProtocolProbe.validateHidden(project(b,i,true,false))));
             assertEquals(JSON.valueToTree(projection),JSON.valueToTree(project(b,i,true,false)));
             verify(projection,data.get("rounds"),i);
             assertNotNull(projection.plan());
             assertNotNull(ResultPlan.validate(projection.plan().toString(),projection));
             assertEquals(i==1,projection.controls().stream().anyMatch(c->"end".equals(c.id()) && c.enabled()));
             var export=project(a,i,false,true);
+            var output=ProtocolProbe.output(export);
+            assertEquals(output,ProtocolProbe.output(project(b,i,false,true)));
+            outputs.add(output);
             assertEquals(JSON.valueToTree(export),JSON.valueToTree(project(b,i,false,true)));
             verify(export,data.get("rounds"),i);
             assertEquals(projection.summaryMarkdown(),export.summaryMarkdown());

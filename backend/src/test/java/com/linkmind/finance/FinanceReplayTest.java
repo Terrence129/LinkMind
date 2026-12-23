@@ -7,6 +7,8 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -16,8 +18,10 @@ import tools.jackson.databind.ObjectMapper;
 
 import javax.sql.DataSource;
 import java.math.BigDecimal;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -76,6 +80,11 @@ class FinanceReplayTest {
         assertEquals(0,Flyway.configure().dataSource(data).schemas(schema).load().migrate().migrationsExecuted);
         assertEquals("legacy",db.queryForObject("SELECT text FROM conversation_message WHERE turn_id=?",String.class,turn.turnId()));
         assertTrue(hasRights,"I1 finance migration absent");
+        assertEquals(List.of("127","128","129","130","131","132","133"),db.queryForList("""
+                SELECT version FROM flyway_schema_history
+                WHERE success AND version IN ('127','128','129','130','131','132','133')
+                ORDER BY installed_rank
+                """,String.class),"I1 missing or out-of-order migration");
     }
 
     private void withReceipt(String body, boolean grant, Runnable check) {
@@ -200,6 +209,171 @@ class FinanceReplayTest {
             db.update("UPDATE finance_rights SET revoked_at=now() WHERE connection_id=?",connection);
             denied("/rows/0/x");
         });
+    }
+
+    @Test void separateAudienceAndModelRightsAreRequired() {
+        withReceipt(ONE,true,()->{
+            accepted("/rows/0/x");
+            for (var audience:List.of(new Scope(turn,"WORKER",1,false,true,false),
+                    new Scope(turn,"MAIN",1,true,true,false),new Scope(turn,"CHAT",1,true,true,false),
+                    new Scope(turn,"CHAT",1,false,false,false))) {
+                assertFalse(tool.available(audience));
+                assertTrue(tool.read(audience,request("/rows/0/x")).isEmpty(),"A5 dispatch bypass");
+            }
+            assertTrue(hasRights,"D7 no model gate");
+            db.update("UPDATE conversation_turn SET model='another' WHERE id=?",turn.turnId());
+            denied("/rows/0/x");
+        });
+        for (String permission:List.of("DISPLAY","MODEL","CALCULATE")) withReceipt(ONE,true,()->{
+            accepted("/rows/0/x");
+            db.update("UPDATE finance_rights SET policy=policy #- ARRAY['permissions',?] WHERE connection_id=?",
+                    permission,connection);
+            denied("/rows/0/x");
+        });
+    }
+
+    @Test void expiryAndFutureGrantsDoNotAuthorizeReads() {
+        assertTrue(hasRights,"D7 no source expiry gate");
+        for (boolean future:List.of(true,false)) withReceipt(ONE,true,()->{
+            accepted("/rows/0/x");
+            db.update(future ? "UPDATE finance_rights SET valid_from=now()+interval '1 min' WHERE connection_id=?"
+                    : "UPDATE finance_rights SET expires_at=now() WHERE connection_id=?",connection);
+            denied("/rows/0/x");
+        });
+    }
+
+    @Test void sourceAndRequestMustMatchTheStoredProposal() {
+        for (var key:List.of("source","tool","requestId")) withReceipt(ONE,true,()->{
+            accepted("/rows/0/x");
+            db.update("UPDATE conversation_tool_call SET receipt=jsonb_set(receipt,ARRAY[?],'\"foreign\"') WHERE operation_id=?",
+                    key,operation);
+            denied("/rows/0/x");
+        });
+    }
+
+    @Test void errorTruncationAndNestedFailureCannotSupplyNumbers() {
+        for (String error:List.of("\"code\":1","\"success\":false","\"error\":\"limited\"",
+                "\"isError\":true","\"truncated\":true")) {
+            String bad="{"+error+","+ONE.substring(1);
+            withReceipt(bad,true,()->denied("/rows/0/x"));
+            withReceipt("{\"code\":0,\"data\":"+bad+"}",true,()->denied("/data/rows/0/x"));
+        }
+    }
+
+    private void workState(UUID work,UUID workerTurn,boolean visible,boolean authorized,boolean live) {
+        assertEquals(visible,db.queryForObject("SELECT EXISTS(SELECT FROM work_visible WHERE id=?)",Boolean.class,work));
+        assertEquals(authorized,db.queryForObject("SELECT EXISTS(SELECT FROM work_authorized WHERE id=?)",Boolean.class,work));
+        assertEquals(live,db.queryForObject("SELECT EXISTS(SELECT FROM channel_active_turn WHERE id=?)",Boolean.class,workerTurn));
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM channel_work_target WHERE work_id=?",Integer.class,work));
+    }
+
+    @Test void scopedWorkPreservesHistoryButCannotOutliveAnyGrantOrGeneration() {
+        assertTrue(db.queryForObject("SELECT to_regclass('work_authorized') IS NOT NULL",Boolean.class),"W7 no origin check");
+        var main=UUID.randomUUID();
+        var worker=UUID.randomUUID();
+        var workerTurn=UUID.randomUUID();
+        var grant=UUID.randomUUID();
+        var work=UUID.randomUUID();
+        transaction.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            db.update("""
+                    INSERT INTO assistant_preferences(owner_id,revision,display_name,avatar,style,instructions,introduced,generation)
+                    VALUES(?,1,'','','','',true,11)
+                    """,turn.owner());
+            db.update("""
+                    INSERT INTO conversation(id,owner_id,entry,title,fixture_tools_version)
+                    VALUES(?,?,'MAIN','qa',8),(?,?,'WORKER','qa',8)
+                    """,main,turn.owner(),worker,turn.owner());
+            db.update("UPDATE conversation SET fixture_tools_version=3 WHERE id=?",turn.conversationId());
+            db.update("""
+                    INSERT INTO conversation_turn(id,conversation_id,entry,first_sequence,provider,model,configuration,state)
+                    VALUES(?,?,'WORKER',1,'fixture','qa','{}','COMPLETED')
+                    """,workerTurn,worker);
+            assertEquals(11,db.queryForObject("SELECT assistant_generation FROM conversation_turn WHERE id=?",Integer.class,workerTurn));
+            db.update("""
+                    INSERT INTO work_scope_grant(owner_id,id,rev,conversation_id,origin_action,fingerprint,scope,expires_at)
+                    VALUES(?,?,4,?,gen_random_uuid(),'synthetic','{"source":"local"}',now()+interval '1 day')
+                    """,turn.owner(),grant,turn.conversationId());
+            db.update("""
+                    INSERT INTO delegated_work(id,main_id,worker_id,title,goal,grant_version,state,last_turn_id,owner_id,
+                        origin_conversation_id,origin_grant_version,assistant_generation,destination_kind,scope_grant_id,scope_grant_rev)
+                    VALUES(?,?,?,'q','test',8,'ACTIVE',?,?,?,3,11,'OWNER_WEB',?,4)
+                    """,work,main,worker,workerTurn,turn.owner(),turn.conversationId(),grant);
+            workState(work,workerTurn,true,true,true);
+            db.execute("SAVEPOINT populated");
+            for (String change:List.of("origin_revision=repeat('a',64)","scope_grant_rev=NULL",
+                    "scope_grant_id=NULL,scope_grant_rev=NULL","destination_kind='CHANNEL'")) {
+                assertThrows(DataIntegrityViolationException.class,()->db.update("UPDATE delegated_work SET "+change+" WHERE id=?",work));
+                db.execute("ROLLBACK TO SAVEPOINT populated");
+            }
+            for (var source:List.of(main,worker,turn.conversationId())) {
+                db.update("UPDATE conversation SET fixture_tools_version=fixture_tools_version+1 WHERE id=?",source);
+                workState(work,workerTurn,false,false,true);
+                db.execute("ROLLBACK TO SAVEPOINT populated");
+            }
+            for (String edit:List.of("revoked_at=now()","created_at=now()-interval '1 day',expires_at=now()")) {
+                db.update("UPDATE work_scope_grant SET "+edit+" WHERE id=?",grant);
+                workState(work,workerTurn,true,false,true);
+                db.execute("ROLLBACK TO SAVEPOINT populated");
+            }
+            db.update("UPDATE work_scope_grant SET conversation_id=? WHERE id=?",main,grant);
+            workState(work,workerTurn,true,false,true);
+            db.execute("ROLLBACK TO SAVEPOINT populated");
+            db.update("UPDATE assistant_preferences SET paused=true WHERE owner_id=?",turn.owner());
+            workState(work,workerTurn,true,false,false);
+            db.update("UPDATE assistant_preferences SET paused=false,generation=12 WHERE owner_id=?",turn.owner());
+            workState(work,workerTurn,true,false,false);
+            db.execute("ROLLBACK TO SAVEPOINT populated");
+            db.update("UPDATE assistant_preferences SET deleted=true WHERE owner_id=?",turn.owner());
+            workState(work,workerTurn,true,false,false);
+            db.execute("ROLLBACK TO SAVEPOINT populated");
+            db.update("UPDATE conversation SET deleted_at=now() WHERE id=?",turn.conversationId());
+            workState(work,workerTurn,false,false,true);
+        });
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM delegated_work WHERE id=?",Integer.class,work));
+    }
+
+    @Test void mutationGuardDetectsEvenRolledBackAndZeroRowWrites() throws Exception {
+        assertTrue(hasRights,"P6 requires the private-input schema");
+        String guard=Files.readString(Path.of("..","scripts","replay-finance","position_guard.sql"));
+        var ref=UUID.randomUUID();
+        transaction.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            db.update("""
+                    INSERT INTO finance_rights(owner_id,id,rights_version,source_family,protocol,market,dataset,region,
+                        policy_version,valid_from,expires_at,policy)
+                    VALUES(?,?,1,'q','LOCAL','CN','synthetic','local','1',now(),now()+interval '1 hour','{}')
+                    """,turn.owner(),ref);
+            db.update("""
+                    INSERT INTO finance_private_input(owner_id,id,revision,conversation_id,grant_version,kind,import_id,
+                        confirm_id,fingerprint,rights_ref,rights_version,allow_export,as_of,base_currency,received_at,confirmed_at,expires_at)
+                    VALUES(?,?,1,?,1,'portfolio',gen_random_uuid(),gen_random_uuid(),'fixture',?,1,false,
+                        now(),'CNY',now(),now(),now()+interval '1 hour')
+                    """,turn.owner(),ref,turn.conversationId(),ref);
+            db.update("""
+                    INSERT INTO finance_portfolio_position(owner_id,portfolio_version,revision,ordinal,position_id,kind,cash,currency)
+                    VALUES(?,?,1,1,gen_random_uuid(),'cash',1,'CNY')
+                    """,turn.owner(),ref);
+            db.execute(guard);
+            var prior=db.queryForMap("SELECT * FROM qa_position_state");
+            assertEquals(1L,prior.get("lots"));
+            assertEquals(0L,prior.get("attempts"));
+            assertNotNull(prior.get("digest"));
+            db.execute("SAVEPOINT counted");
+            long attempts=0;
+            for (String mutation:List.of("UPDATE finance_portfolio_position SET cash=2",
+                    "DELETE FROM finance_portfolio_position WHERE false","TRUNCATE finance_portfolio_position",
+                    "INSERT INTO finance_portfolio_position SELECT * FROM finance_portfolio_position WHERE false")) {
+                var thrown=assertThrows(DataAccessException.class,()->db.execute(mutation));
+                assertTrue(thrown.getMostSpecificCause().getMessage().contains("Synthetic portfolio is read only"));
+                db.execute("ROLLBACK TO SAVEPOINT counted");
+                var after=db.queryForMap("SELECT * FROM qa_position_state");
+                assertEquals(prior.get("digest"),after.get("digest"));
+                assertEquals(prior.get("lots"),after.get("lots"));
+                assertEquals(++attempts,after.get("attempts"));
+            }
+        });
+        assertNull(db.queryForObject("SELECT to_regclass('qa_position_state')::text",String.class));
     }
 
     @Test void currentLossIsNotANegativeBaseYear() {

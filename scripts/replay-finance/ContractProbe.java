@@ -50,6 +50,7 @@ public final class ContractProbe {
 
     public static void main(String[] args) throws Exception {
         data=JSON.readTree(System.in);
+        checkCase("P0 quote and FX imports preserve custody",ContractProbe::replacement);
         checkCase("P1 P5 scaled",ContractProbe::scaled);
         checkCase("P1 H/V hidden projections",()->ProjectionProbe.run(data,visit(0),visit(2)));
         checkCase("P2 refresh policies",ContractProbe::policies);
@@ -73,9 +74,24 @@ public final class ContractProbe {
         if (failed!=0) System.exit(1);
     }
 
-    private static PortfolioScenario parse(JsonNode node) {
+    private static PrivateImport.Parsed material(JsonNode node) {
         var upload=PrivateImport.request(new ByteArrayInputStream(JSON.writeValueAsBytes(node)),PrivateInput.Upload.class);
-        var parsed=PrivateImport.positions(upload,upload.operationId(),NOW);
+        return PrivateImport.positions(upload,upload.operationId(),NOW);
+    }
+
+    private static void replacement() {
+        var quote=material(data.at("/replacement/0"));
+        var fx=material(data.at("/replacement/1"));
+        assertNull(quote.portfolio());
+        assertNull(fx.portfolio());
+        assertEquals(quote.market().asOf(),fx.market().asOf());
+        assertTrue(quote.market().fx().isEmpty());
+        assertTrue(fx.market().quotes().isEmpty());
+        assertEquals(base(1).base(),new Market(quote.market().asOf(),quote.market().quotes(),fx.market().fx(),List.of()));
+    }
+
+    private static PortfolioScenario parse(JsonNode node) {
+        var parsed=material(node);
         return new PortfolioScenario(parsed.portfolio(),parsed.market(),List.of());
     }
 
