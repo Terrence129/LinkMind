@@ -29,19 +29,23 @@ import static org.junit.jupiter.api.Assertions.*;
 class FinancialAnalysisDatabaseTest {
     private void database(BiConsumer<AnnotationConfigApplicationContext,JdbcTemplate> test) {
         var env=System.getenv();
-        var schema=env.get("LINKMIND_MEMORY_TEST_SCHEMA");
+        var schema="memory_test_"+UUID.randomUUID().toString().replace("-","");
         var data=new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:"+env.get("LINKMIND_DB_PORT")
                 +"/linkmind_demo?currentSchema="+schema,env.getOrDefault("LINKMIND_DB_USER",System.getProperty("user.name")),
                 env.getOrDefault("LINKMIND_DB_PASSWORD",""));
-        Flyway.configure().dataSource(data).schemas(schema).load().migrate();
+        var sql=new JdbcTemplate(data);
+        sql.execute("CREATE SCHEMA "+schema);
         try (var context=new AnnotationConfigApplicationContext()) {
+            Flyway.configure().dataSource(data).schemas(schema).load().migrate();
             context.registerBean(DataSource.class,()->data);
             context.scan("com.linkmind.persistence");
             context.refresh();
             new TransactionTemplate(new DataSourceTransactionManager(data)).executeWithoutResult(tx->{
                 tx.setRollbackOnly();
-                test.accept(context,new JdbcTemplate(data));
+                test.accept(context,sql);
             });
+        } finally {
+            sql.execute("DROP SCHEMA "+schema+" CASCADE");
         }
     }
 
