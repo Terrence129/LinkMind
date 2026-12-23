@@ -1,0 +1,241 @@
+package com.linkmind.conversation.work;
+
+import com.linkmind.account.AccountAccess;
+import com.linkmind.conversation.ConversationMapper;
+import com.linkmind.conversation.ConversationSchema;
+import com.linkmind.conversation.assistant.OriginMapper;
+import com.linkmind.conversation.turn.TurnJournal;
+import com.linkmind.conversation.work.WorkScopeController.Confirmation;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.databind.ObjectMapper;
+
+import javax.sql.DataSource;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+@EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_DATABASE_TESTS",matches="1")
+@EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_TEST_SCHEMA",matches="memory_test_[a-f0-9]{32}")
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class WorkObservationDatabaseTest {
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String REF = "a".repeat(64);
+    private final AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
+    private JdbcTemplate jdbc;
+    private TransactionTemplate tx;
+    private WorkMapper works;
+    private ObservationMapper db;
+    private String owner;
+    private UUID chat;
+    private UUID main;
+    private WorkObservations observations;
+    private LocalFeed feed;
+
+    @BeforeAll void migrate() {
+        var env = System.getenv();
+        var schema = env.get("LINKMIND_MEMORY_TEST_SCHEMA");
+        var data = new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:" + env.get("LINKMIND_DB_PORT")
+                + "/linkmind_demo?currentSchema=" + schema,
+                env.getOrDefault("LINKMIND_DB_USER", System.getProperty("user.name")), env.getOrDefault("LINKMIND_DB_PASSWORD",""));
+        Flyway.configure().dataSource(data).schemas(schema).load().migrate();
+        context.registerBean(DataSource.class, () -> data);
+        context.register(AccountAccess.class, ConversationSchema.class);
+        context.scan("com.linkmind.persistence");
+        context.refresh();
+        jdbc = new JdbcTemplate(data);
+        tx = new TransactionTemplate(new DataSourceTransactionManager(data));
+        works = context.getBean(WorkMapper.class);
+        db = context.getBean(ObservationMapper.class);
+    }
+
+    @AfterAll void close() { context.close(); }
+
+    @BeforeEach void fixture() {
+        owner = UUID.randomUUID().toString();
+        String name = owner.substring(0, 12);
+        jdbc.update("INSERT INTO user_account(id,username,password_hash) VALUES(?::uuid,?,'fixture')", owner, name);
+        var mapper = context.getBean(ConversationMapper.class);
+        main=UUID.randomUUID();
+        mapper.insertMainIfMissing(owner,main);
+        chat=mapper.insertChat(owner,UUID.randomUUID()).id();
+        jdbc.update("UPDATE conversation SET fixture_tools_version=8 WHERE id=?", chat);
+        feed = new LocalFeed();
+        observations = service();
+    }
+
+    private WorkObservations service() {
+        return new WorkObservations(context.getBean(AccountAccess.class), context.getBean(OriginMapper.class),
+                new TurnJournal(context.getBean(ConversationMapper.class), JSON, null, null, 60),
+                works, db, Optional.of(feed), Optional.empty(), JSON);
+    }
+
+    // Deterministic source pages. The account, generation, grants, Work checks, transactions and receipts are real.
+    private class LocalFeed implements ObservationSource {
+        private final AtomicInteger reads = new AtomicInteger();
+        private List<Change> changes = List.of();
+        private boolean complete = true;
+
+        @Override public List<Authorized> catalog(String principal, UUID origin, String provider) {
+            if (!owner.equals(principal) || !chat.equals(origin) || provider != null) return List.of();
+            return List.of(new Authorized(new Target(REF, "合成字段", "CNY", "合成材料", null),
+                    new UUID(1,2), 1, true));
+        }
+
+        @Override public Page changes(String principal, UUID origin, Authorized selected, Instant after, Instant through) {
+            assertEquals(owner,principal);
+            assertEquals(chat,origin);
+            assertEquals(REF,selected.target().targetRef());
+            reads.incrementAndGet();
+            return new Page(changes, complete);
+        }
+    }
+
+    private Confirmation action() {
+        var spec = new ObservationSpec(REF, ObservationSpec.Operator.CHANGE,null,1,ObservationSpec.Cadence.DAILY,
+                "10:00","UTC",OffsetDateTime.now(ZoneOffset.UTC).plusDays(3),null,null);
+        return new Confirmation(UUID.randomUUID(),"OBSERVE_PRIVATELY",null,null,JSON.valueToTree(spec));
+    }
+
+    private WorkObservations.Active confirm(Confirmation command) {
+        return tx.execute(status -> observations.confirm(owner,chat,command));
+    }
+
+    private void due() {
+        jdbc.update("""
+                UPDATE finance_followup SET next_due=date_trunc('minute',now()),started_at='2025-12-01T00:00:00Z'
+                WHERE owner_id=? AND ended_at IS NULL
+                """,owner);
+    }
+
+    private void wake() { tx.executeWithoutResult(status -> observations.poll(owner)); }
+
+    private int count(String table) {
+        return jdbc.queryForObject("SELECT count(*) FROM " + table + " WHERE owner_id=?",Integer.class,owner);
+    }
+
+    @Test void scopeActionDoesNotInventMessagesAndEditingRevokesTheOldVersion() {
+        assertEquals(1, observations.list(owner,chat).targets().size());
+        assertEquals(0, count("work_scope_grant"));
+        assertTrue(observations.targets(owner,chat,"test-model").isEmpty());
+        var command = action();
+        var first = confirm(command);
+        assertEquals(first.workId(), confirm(command).workId());
+        assertEquals(1,count("work_scope_grant"));
+        assertEquals(0,jdbc.queryForObject("""
+                SELECT count(*) FROM delegated_work WHERE owner_id=?
+                AND (accepted_operation IS NOT NULL OR origin_message_id IS NOT NULL)
+                """,Integer.class,owner));
+        var work = works.find(first.workId()).orElseThrow();
+        assertEquals(chat,work.originConversationId());
+        assertEquals(8,work.originGrantVersion());
+        assertEquals(1,work.grantVersion());
+        assertTrue(work.observation());
+        assertTrue(works.liveTurns(work.workerId()).isEmpty());
+        assertTrue(db.active(owner,main).isEmpty());
+        assertThrows(ResponseStatusException.class, () -> observations.list(UUID.randomUUID().toString(),chat));
+        var changed = command.spec().deepCopy().asObject().put("time","12:30");
+        assertThrows(WorkView.WorkRejection.class, () -> confirm(new Confirmation(command.operationId(),
+                command.confirmation(),null,null,changed)));
+        var edit = new Confirmation(UUID.randomUUID(),command.confirmation(),first.workId(),first.version(),changed);
+        var second = confirm(edit);
+        assertEquals(first.scopeGrantId(),second.scopeGrantId());
+        assertEquals(2L,second.scopeGrantRev());
+        assertTrue(works.find(first.workId()).orElseThrow().closed());
+        assertFalse(works.authorized(first.workId(),first.version()));
+        assertThrows(ResponseStatusException.class, () -> confirm(command));
+        assertEquals(1,db.active(owner,chat).size());
+        assertEquals(second.workId(),confirm(edit).workId());
+    }
+
+    @Test void pausedDeletedExpiredAndSwitchedGrantsNeverReadSourcePages() {
+        var work = confirm(action());
+        due();
+        jdbc.update("""
+                INSERT INTO assistant_preferences(owner_id,revision,display_name,avatar,style,instructions,introduced,paused)
+                VALUES(?,1,'','','','',true,true)
+                """,owner);
+        wake();
+        assertTrue(db.due(owner).isEmpty());
+        jdbc.update("UPDATE assistant_preferences SET paused=false,deleted=true WHERE owner_id=?",owner);
+        wake();
+        jdbc.update("UPDATE assistant_preferences SET deleted=false,generation=2 WHERE owner_id=?",owner);
+        wake();
+        jdbc.update("UPDATE assistant_preferences SET generation=1 WHERE owner_id=?",owner);
+        jdbc.update("UPDATE conversation SET fixture_tools_version=9 WHERE id=?",chat);
+        wake();
+        jdbc.update("UPDATE conversation SET fixture_tools_version=8 WHERE id=?",chat);
+        jdbc.update("UPDATE conversation SET fixture_tools_version=7 WHERE id=?",main);
+        wake();
+        jdbc.update("UPDATE conversation SET fixture_tools_version=1 WHERE id=?",main);
+        jdbc.update("UPDATE finance_followup SET expires_at=now()-interval '1 day' WHERE owner_id=?",owner);
+        wake();
+        assertTrue(works.find(work.workId()).orElseThrow().closed());
+        assertEquals(0,feed.reads.get());
+    }
+
+    @Test void simultaneousPollsRestartAndCorrectionsShareOnePrivateReceiptAcrossTwoWorks() throws Exception {
+        confirm(action());
+        confirm(action());
+        due();
+        var filing = new ObservationSource.Change("filing","1",false,ObservationSpecTest.fact(1,"3.20"));
+        feed.changes = List.of(filing,filing,filing);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(this::wake);
+            var second = pool.submit(this::wake);
+            first.get();
+            second.get();
+        }
+        assertEquals(1,feed.reads.get());
+        assertEquals(2,count("finance_event"));
+        assertEquals(1,count("finance_delivery"));
+        assertEquals(2, jdbc.queryForObject("""
+                SELECT count(*) FROM delegated_work_input i JOIN delegated_work w ON w.id=i.work_id
+                WHERE w.owner_id=? AND i.turn_id IS NOT NULL AND i.source='observation'
+                """,Integer.class,owner));
+        observations=service();
+        due();
+        wake();
+        assertEquals(1,count("finance_delivery"));
+        jdbc.update("UPDATE finance_followup SET watermark=NULL WHERE owner_id=?",owner);
+        feed.changes = List.of(filing,new ObservationSource.Change("filing","2",true,ObservationSpecTest.fact(1,"2.50")));
+        due();
+        wake();
+        assertEquals(2,count("finance_delivery"));
+        assertEquals(4,count("finance_event"));
+        assertTrue(observations.list(owner,chat).active().stream().allMatch(w -> w.latest().contains("订正")));
+        assertEquals(0,jdbc.queryForObject("""
+                SELECT count(*) FROM delegated_work_message d JOIN delegated_work w ON w.id=d.work_id
+                WHERE w.owner_id=? AND (d.text LIKE '%3.20%' OR d.text LIKE '%2.50%')
+                """,Integer.class,owner));
+    }
+
+    @Test void incompletePagesHaveNoWatermarkAndStopCannotResurrectThem() {
+        var work = confirm(action());
+        feed.complete = false;
+        due();
+        wake();
+        var watch = db.watch(owner,work.workId()).orElseThrow();
+        assertNull(watch.watermark());
+        assertTrue(watch.gap());
+        assertEquals(1,count("finance_delivery"));
+        due();
+        wake();
+        assertEquals(1,count("finance_delivery"));
+        tx.executeWithoutResult(status -> works.retire(owner,chat));
+        due();
+        wake();
+        assertEquals(2,feed.reads.get());
+        assertTrue(db.watch(owner,work.workId()).isEmpty());
+    }
+}
