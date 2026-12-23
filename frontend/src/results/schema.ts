@@ -1,4 +1,4 @@
-import type {Projection, ResultColumn, ResultControl, ResultLink, ResultNode, ResultPlan} from '../api';
+import type {Projection, ResultColumn, ResultControl, ResultDataset, ResultLink, ResultNode, ResultPlan} from '../api';
 import {decimal, numberDomain} from './values';
 
 export const uuid = (value: unknown): value is string =>
@@ -51,6 +51,13 @@ function validControl(c: ResultControl) {
         new Set(c.choices).size === c.choices.length && (c.value == null || c.choices.includes(c.value));
 }
 
+function validCurrentCell({currentCell: cell, rows, columns}: ResultDataset) {
+    if (cell === undefined) return true;
+    return only(cell, ['row', 'column']) && id(cell.row) && id(cell.column)
+        && columns.some(c => c.id === cell.column)
+        && rows.some(r => r.id === cell.row && r.cells[cell.column] != null);
+}
+
 // Data is validated independently. A bad presentation proposal must not take away
 // the trusted summary, tables, or the host's way to end a scenario.
 export function validProjection(p: Projection, link: ResultLink) {
@@ -64,7 +71,7 @@ export function validProjection(p: Projection, link: ResultLink) {
         (c.unit !== 'ratio' || [c.min, c.max, c.step, c.value].some(v => v != null &&
             (!decimal(v) || (v.split('.')[1]?.length ?? 0) > 4))))) return false;
     const evidence = new Set(p.evidence.map(e => e.id));
-    return Object.entries(p.datasets).every(([key, d]) => id(key) && only(d, ['columns', 'rows'])
+    return Object.entries(p.datasets).every(([key, d]) => id(key) && only(d, ['columns', 'rows', 'currentCell'])
         && Array.isArray(d.columns) && d.columns.length > 0 && unique(d.columns.map(c => c.id)) && d.columns.every(validColumn)
         && d.columns.every(c => c.kind !== 'decimal' || (!!c.unit && (!p.hidden || c.format === 'percent2' && c.unit === 'ratio')))
         && Array.isArray(d.rows) && unique(d.rows.map(r => r.id)) && d.rows.every(r => {
@@ -80,7 +87,7 @@ export function validProjection(p: Projection, link: ResultLink) {
                     && new Date(v).toISOString().slice(0, 10) === v;
                 return c.kind !== 'decimal' || (decimal(v) && (!p.hidden || (v.split('.')[1]?.length ?? 0) <= 4));
             });
-        }));
+        }) && validCurrentCell(d));
 }
 
 export function controlsOf(p: Projection) {

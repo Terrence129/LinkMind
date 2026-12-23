@@ -532,6 +532,69 @@ async function narrative(browser) {
     } finally {await page.close();}
 }
 
+async function currentCells(browser) {
+    for (const width of [1440, 390]) {
+        const {page, result, state, loadPage, layout} = await open(browser, width, {dark: width === 390});
+        try {
+            const p = load('current-cell.json');
+            p.link = fresh(p);
+            await loadPage(p);
+            const current = result.locator('td[aria-current=true]');
+            await current.waitFor();
+            assert.equal(await current.count(), 1);
+            assert.equal(await current.evaluate(el => getComputedStyle(el).outlineWidth), '2px');
+            await button(current, '当前基准格 49.75%').waitFor();
+            await layout();
+            await screenshot(page, 'current-cell-' + width);
+            const grid = version(1);
+            grid.hidden = false;
+            grid.summaryMarkdown = '合成估值区间 · 其余假设保持不变。';
+            grid.freshness = '未核实的情景假设';
+            grid.controls = [];
+            grid.datasets = {grid: {
+                columns: [{id:'rate', kind:'text', format:'text', label:'折现率'},
+                    ...['较低','中性','较高'].map((label, i) => ({id:'g' + i, kind:'decimal', format:'decimal',
+                        unit:'元', label:'增长率' + label}))],
+                rows: [['低','84.21','91.22','99.06'], ['中','71.94','78.08','—'], ['高','65.12','71.26','76.48']]
+                    .map(([rate,g0,g1,g2], i) => ({id:'rate' + i, cells:{rate,g0,g1,g2:g2 === '—' ? null : g2},
+                        ...(g2 === '—' ? {missing:{g2:'口径不符'}} : {}), evidence:{g1:'basis'}})),
+                currentCell:{row:'rate1', column:'g1'},
+            }};
+            grid.plan = {...grid.plan, root:'table', nodes:[{id:'table', kind:'table', dataset:'grid',
+                label:'rate', columns:['g0','g1','g2']}]};
+            await loadPage(grid);
+            await button(current, '当前基准格 78.08').waitFor();
+            await layout();
+            const tree = await result.ariaSnapshot();
+            assert(tree.includes('当前基准格 78.08') && !tree.includes('rate1'));
+            if (artifacts) writeFileSync(join(artifacts, 'grid-' + width + '.aria.txt'), tree);
+            await screenshot(page, 'grid-' + width);
+            await button(result, '逐项阅读').click();
+            await button(result.locator('dd[aria-current=true]'), '当前基准格 78.08').waitFor();
+            await layout();
+            grid.datasets.grid.rows.reverse();
+            grid.datasets.grid.currentCell = {row:'rate0',column:'g0'};
+            await loadPage(grid);
+            await button(current, '当前基准格 84.21').waitFor();
+            if (width === 390) {
+                const invalid = load('invalid-current-cell.json');
+                invalid.link = fresh(invalid);
+                await loadPage(invalid);
+                await result.getByText(/数据格式已变化/).waitFor();
+                for (const cell of [{row:'rate1',column:'g2'}, {row:'中',column:'g1'},
+                    {row:'constructor',column:'g0'}, {row:'rate1',column:'g0',value:'42'}, {row:1,column:0}]) {
+                    grid.datasets.grid.currentCell = cell;
+                    await loadPage(grid);
+                    await result.getByText(/数据格式已变化/).waitFor();
+                    assert(!await result.locator('table, [aria-current=true]').count());
+                }
+            }
+            assert.deepEqual(state.errors, []);
+        } finally {await page.close();}
+    }
+    console.log('PASS V current-cell fixtures, reordered sensitivity grid, stable IDs and withdrawn cells');
+}
+
 async function changes(browser) {
     const {page, result, state, loadPage, layout} = await open(browser, 390);
     try {
@@ -626,11 +689,17 @@ async function contexts(browser) {
         const preview = a.page.waitForRequest('**/preview');
         await a.result.getByRole('spinbutton').fill('13');
         await preview;
-        await button(b.result, '结束模拟').click();
-        await b.result.getByText(/已结束模拟，恢复/).waitFor();
+        await button(b.result, '在所有设备隐藏金额').click();
+        await b.result.getByText('已更新所有设备的隐藏设置').waitFor();
+        const hide = b.state.calls.find(c => c.body?.kind === 'hide');
+        assert(hide && hide.body.expectedRev === 2 && hide.body.privacyEpoch === fixture.link.privacyEpoch);
+        assert.deepEqual(hide.body.inputs, {});
+        await b.result.getByText('已隐藏。', {exact:true}).waitFor();
         // This is a wire replay, with two independent browser contexts and no shared account or session.
         a.state.p = structuredClone(b.state.p);
-        await a.result.getByText(/已结束模拟，恢复/).waitFor();
+        await a.result.getByText('已隐藏。', {exact:true}).waitFor();
+        await screenshot(a.page, 'hide-all-1440');
+        await screenshot(b.page, 'hide-all-390');
         a.state.hold.resolve();
         await a.page.waitForFunction(() => document.querySelector('.message-result table'));
         assert(!(await a.result.innerText()).includes('已按新参数试算'));
@@ -727,6 +796,7 @@ export async function replayResults(browser) {
     await privateInput(browser);
     await fallback(browser);
     await narrative(browser);
+    await currentCells(browser);
     await changes(browser);
     await contexts(browser);
     await marks(browser);

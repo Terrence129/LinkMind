@@ -230,8 +230,11 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
                     onClick={() => inspect(e.id)}>{e.label}</button>)}
             </details>}
             <div className="result-actions">
-                {allows('hide') && !view.hidden && <button type="button" className="result-link"
-                    disabled={busy} onClick={() => commit('hide')}><Icon name="eyeOff"/>隐藏金额</button>}
+                {allows('hide') && <button type="button" className="result-link"
+                    title="其他设备将在下次核对权限时清除临时显示的金额"
+                    disabled={busy} onClick={() => commit('hide')}><Icon name="eyeOff"/>
+                    {view.hidden ? '在所有设备隐藏金额' : '隐藏金额'}
+                </button>}
                 {!dirty && !busy && <>
                     {allows('reveal') && view.hidden && <button type="button" className="result-link"
                         onClick={() => commit('reveal')}><Icon name="eye"/>临时显示</button>}

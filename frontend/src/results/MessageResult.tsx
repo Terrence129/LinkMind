@@ -125,7 +125,7 @@ export default function MessageResult({link, session, canSelect, onSelect}: Prop
         else if (receipt.state === 'succeeded') {
             setHideBase(undefined);
             setMinimum(receipt.rev ?? 0);
-            setNotice(({apply: '已应用', end: '已结束模拟', hide: '金额已隐藏', reveal: '已在本设备临时显示',
+            setNotice(({apply: '已应用', end: '已结束模拟', hide: '已更新所有设备的隐藏设置', reveal: '已在本设备临时显示',
                 refresh: '刷新检查已完成', save: '已保存研究', deleteResearch: '已删除研究'})[item.kind]);
         } else {
             setNotice('无法确认回执。');
