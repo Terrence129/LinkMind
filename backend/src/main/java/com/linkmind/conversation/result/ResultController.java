@@ -60,6 +60,15 @@ record ResultController(AccountAccess accounts, ResultBindings bindings) {
         return response(200, bindings.status(session(request), uuid(turn), uuid(result), uuid(commandId)));
     }
 
+    @PostMapping(RESULT + "/commands/{commandId}")
+    ResponseEntity<Command.Receipt> reconcile(HttpServletRequest request, @PathVariable String turn,
+                                               @PathVariable String result, @PathVariable String commandId) throws IOException {
+        var session = session(request);
+        var payload = body(request);
+        if (!payload.isObject() || !payload.isEmpty()) throw new IllegalArgumentException();
+        return response(200,bindings.reconcile(session,uuid(turn),uuid(result),uuid(commandId)));
+    }
+
     @PostMapping("/conversations/{id}/results/check")
     ResponseEntity<List<ResultLink>> check(HttpServletRequest request, @PathVariable String id) throws IOException {
         return response(200, bindings.check(session(request), uuid(id), ResultRequest.checks(body(request))));

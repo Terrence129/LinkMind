@@ -67,6 +67,7 @@ final class ResultValues {
                 require(inputs.keySet().equals(Set.of("researchId", "expectedHead")));
                 var archive = projection.research();
                 require(archive!=null && archive.researchId().equals(ResultRequest.uuid(inputs.get("researchId"))));
+                require(inputs.get("expectedHead").matches("0|[1-9][0-9]{0,9}"));
                 current(Integer.toString(archive.expectedHead()).equals(inputs.get("expectedHead")));
             }
             case "end", "hide", "reveal" -> require(inputs.isEmpty());

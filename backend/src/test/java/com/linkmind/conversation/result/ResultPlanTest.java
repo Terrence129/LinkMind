@@ -154,7 +154,9 @@ class ResultPlanTest {
         ((ObjectNode) weights.at("/rows/1/cells")).put("scenarioWeight", "0.5263");
         assertNotNull(ResultPlan.bind(band, JSON.treeToValue(data, Projection.class)));
         var upper = (ObjectNode) weights.at("/columns/2");
-        upper.put("unit", "USD");
+        upper.put("format", "decimal");
+        assertNull(ResultPlan.bind(band, JSON.treeToValue(data, Projection.class)));
+        upper.put("format", "percent2").put("unit", "USD");
         assertNull(ResultPlan.bind(band, JSON.treeToValue(data, Projection.class)));
         upper.put("unit", "ratio").put("basis", "gross");
         assertNull(ResultPlan.bind(band, JSON.treeToValue(data, Projection.class)));
@@ -183,7 +185,9 @@ class ResultPlanTest {
     @Test void missingValuesLeaveGapsAndEmptyDataCannotRequestAnAction() {
         var data = JSON.valueToTree(DISPLAY);
         var weights = (ObjectNode) data.at("/datasets/weights");
-        ((ObjectNode) weights.at("/rows/0/cells")).putNull("baseWeight");
+        ((ObjectNode) weights.at("/rows/0/cells")).putNull("market");
+        assertNull(ResultPlan.bind(CHART, JSON.treeToValue(data, Projection.class)));
+        ((ObjectNode) weights.at("/rows/0/cells")).put("market","市场").putNull("baseWeight");
         assertNotNull(ResultPlan.bind(CHART, JSON.treeToValue(data, Projection.class)));
         ((ObjectNode) weights.at("/rows/1/cells")).putNull("baseWeight");
         assertNull(ResultPlan.bind(CHART, JSON.treeToValue(data, Projection.class)));

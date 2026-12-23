@@ -40,8 +40,8 @@ public interface ResultProvider {
 
     /** Local evidence only. A recovered POST may finish a refresh only after a durable receipt
      * proves dispatch succeeded for this exact command. Never retry the network request here. */
-    default boolean confirmedRefresh(ResultRef ref, Command command, ReaderContext reader) {
-        return false;
+    default Optional<Command> confirmedRefresh(ResultRef ref, UUID commandId, ReaderContext reader) {
+        return Optional.empty();
     }
 
     /** Called once outside the transaction after registration and final preflight. Record the actual

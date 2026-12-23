@@ -195,8 +195,15 @@ export const resultApi = {
         post<{projection: Projection; requestSeq: number}>(resultPath(link) + '/preview', change, signal),
     command: (link: ResultLink, command: Command, signal?: AbortSignal) =>
         post<CommandReceipt>(resultPath(link) + '/commands', command, signal),
-    status: (link: ResultLink, commandId: string, signal?: AbortSignal) =>
-        api<CommandReceipt>(resultPath(link) + '/commands/' + encodeURIComponent(commandId), {signal}),
+    status: async (link: ResultLink, commandId: string, signal?: AbortSignal) => {
+        const owner = currentOwner;
+        const path = resultPath(link) + '/commands/' + encodeURIComponent(commandId);
+        const receipt = await api<CommandReceipt>(path, {signal});
+        if (owner !== currentOwner) throw new DOMException('账号已切换', 'AbortError');
+        // This endpoint only reconciles an existing local receipt. Never replay the original dispatch.
+        return receipt.commandId === commandId && receipt.state === 'unknown' && !signal?.aborted
+            ? post<CommandReceipt>(path, {}, signal) : receipt;
+    },
     check: (conversationId: string, links: ResultCheck[], signal?: AbortSignal) =>
         post<ResultLink[]>('/conversations/' + encodeURIComponent(conversationId) + '/results/check',
             links.map(({resultId, rev, messageId, messageRevision, privacyEpoch, rightsEpoch}) =>
