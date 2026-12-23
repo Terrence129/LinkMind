@@ -20,7 +20,8 @@
 | Agent | [执行与恢复](agent/README.md) · [Dots 能力与技术调研](agent/dots.md) | 模型如何选工具，持续事项怎样唤醒、暂停与交付 |
 | 记忆 | [记忆设计](memory/README.md) · [表结构](memory/schema.md) · [验收与缺口](memory/acceptance.md) | 谁说了什么，谁可以看到，如何更新和撤回 |
 | 本机与账号 | [本机骨架记录](local/README.md) · [账号与迁移](local/account-system.md) | 注册、密码恢复、身份边界与旧数据归属 |
-| 前端 | [Web 设计与验收](frontend/README.md) | 工作区、设置、记忆提示和活动体验 |
+| 前端 | [Web 设计与验收](frontend/README.md) · [对话中的生成式界面](frontend/generative-ui.md) | 工作区、设置、记忆提示和活动体验 |
+| 投资研究 | [产品与研究方法](finance/README.md) · [基线与复用审计](finance/evidence.md) · [来源与许可](finance/data.md) · [工程设计](finance/architecture.md) · [验收与分工](finance/acceptance.md#独立工作包) | 区分[已有财务计算](connector/financial-analysis.md)与待验收的长期研究设计 |
 | 后端 | [架构](backend-architecture.md) · [源码走读](backend-walkthrough/README.md) | 模块职责、事务、数据库与模型协议 |
 | 应用与服务 | [外部交互](connector/external-interactions.md) · [通用连接器](connector/README.md) · [升级计划](connector/upgrade.md) | 应用发现、授权、持续关注、执行与回查 |
 | 多模态 | [对话与交付](agent/multimodal.md#当前实现) · [运行与验证](agent/multimodal.md#运行与验证) | Web 和微信材料、隔离计算、文档与图片制作 |

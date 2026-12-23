@@ -1,10 +1,10 @@
 # 财报复算与企业估值
 
-2026-12-17 · [连接器](README.md) · [前期调研](financial-analysis-evaluation.md) · [计算实现](../../backend/src/main/java/com/linkmind/finance/FinancialAnalysis.java) · [回归测试](../../backend/src/test/java/com/linkmind/finance/FinancialAnalysisTest.java)
+2026-12-17 · [连接器](README.md) · [前期调研](financial-analysis-evaluation.md) · [计算实现](../../backend/src/main/java/com/linkmind/finance/FinancialAnalysis.java) · [回归测试](../../backend/src/test/java/com/linkmind/finance/FinancialAnalysisTest.java) · [长期投资研究设计与边界](../finance/README.md)
 
 ## 如何使用
 
-在本人 Web 私人会话中直接提问。可以使用已授权的数据源，也可以直接提供金额与假设。助手按需选择 `financial_analysis`。无需额外配置金融账号或计算服务。实际取数仍要求数据源具备相应授权。
+在本人 Web 私人会话中直接提问。可以使用已授权的数据源，也可以提供允许发送给所选模型的公开金额与假设。普通聊天含模型传输，不要粘贴账户、密钥或私人仓位。助手按需选择 `financial_analysis`。无需额外配置金融账号或计算服务。实际取数仍要求数据源具备相应授权。
 
 - 「对比这家公司最近两期合并年报的利润与经营现金流，用报表回执复算现金转化率。能否确定是回款变慢？把依据和仍缺的材料分开列。」
 - 「上半年累计经营现金流 12 万元，一季度 8 万元。二季度单季是多少？」
@@ -16,9 +16,9 @@
 
 本地工具沿用统一轮次和派发检查，仅向有相应权限的本人 Web 会话开放。工具本身不联网、不交易、不发消息。工作助手、对外会话和渠道代答不直接获得这项能力。
 
-引用形如 `<本轮回执编号>#/data/rows/0/净利润`，路径从工具回执的 `data` 开始，按实际返回结构填写。[来源查询](../../backend/src/main/java/com/linkmind/connector/ConnectorMapper.java)同时核对本人、当前轮、工具成功状态、已交付回执、当前可见性、连接版本和启用状态。最多使用 12 份回执，找不到的引用拒绝计算。返回值标明来源、操作、接收时间和字段路径。接收时间不能替代报告期或公告时间。相同值若直接传入也标记为未经核对的字面量。模型仍可能选择字面量或其他工具，应核实回答的证据链。
+引用从 `tc.receipt.data` **内部**解析。若整份回执为 `{"data":{"rows":[{"净利润":12}]}}`，用 `<本轮回执编号>#/rows/0/净利润`。只有内部还包了一层 `data` 时才用工具说明示例的 `#/data/rows/0/净利润`。[来源查询](../../backend/src/main/java/com/linkmind/connector/ConnectorMapper.java)同时核对本人、当前轮、工具成功状态、已交付回执、当前可见性、连接版本和启用状态。最多使用 12 份回执，找不到的引用拒绝计算。返回值标明来源、操作、接收时间和字段路径。接收时间不能替代报告期或公告时间。相同值若直接传入也标记为未经核对的字面量。模型仍可能选择字面量或其他工具，应核实回答的证据链。
 
-计算结果仅用于当轮模型交互。工具账本留执行状态，不持久化第二份计算回执。原始连接器回执与用户最终看到的回答仍按原机制管理。旧轮次的编号无法重新打开数据。此处的来源是连接器交付的字段，尚未自动定位交易所 PDF 的页码、表格或更正版本。
+计算结果仅用于当轮模型交互。工具账本留执行状态，不持久化第二份计算回执。原始连接器回执与用户最终看到的回答仍按原机制管理。`financial_analysis` v1 拒绝旧轮编号和不满足 `connector_current_operation` 的引用。通用连接器的同会话 `describe` 和中断恢复另有读取规则，不能从这一限制推断其他入口也不会重放。`RETURNED` 不证明业务成功、只读或可送模型，扩展要求见[出口约束](../finance/architecture.md#哪些约束不随模型变化)。此处的来源是连接器交付的字段，尚未自动定位交易所 PDF 的页码、表格或更正版本。
 
 ## 计算与核验
 
