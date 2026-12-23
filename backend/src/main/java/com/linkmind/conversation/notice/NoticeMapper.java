@@ -76,13 +76,19 @@ public interface NoticeMapper {
     boolean currentSpeech(String owner, UUID event);
 
     @Select("""
-            WITH inputs AS (
+            WITH assignment AS (
+                SELECT w.origin_message_id,w.accepted_operation FROM delegated_work w
+                JOIN conversation_turn t ON t.conversation_id=w.worker_id AND t.id=#{turn}
+                WHERE w.owner_id=#{owner}
+            ), inputs AS (
                 SELECT m.id FROM conversation_message m WHERE m.turn_id=#{turn}
+                UNION SELECT origin_message_id FROM assignment
                 UNION
                 SELECT src.id::uuid FROM conversation_tool_call op
                 JOIN conversation_model_call step ON step.turn_id=op.turn_id AND step.sequence=op.step
                 CROSS JOIN LATERAL jsonb_array_elements_text(step.message_ids || step.source_message_ids) src(id)
-                WHERE op.turn_id=#{turn} AND op.operation_id=#{operation}
+                WHERE (op.turn_id=#{turn} AND op.operation_id=#{operation})
+                    OR op.operation_id IN (SELECT accepted_operation FROM assignment)
             ), sources AS (
                 SELECT id FROM inputs
                 UNION SELECT q.source_id FROM conversation_quote q JOIN inputs i ON i.id=q.message_id

@@ -246,6 +246,14 @@ class NoticeAuthorizationDatabaseTest {
             assertFalse(notices.automatic(notice.id(),notice.version()));
             assertTrue(notices.list(OWNER,main.id()).isEmpty());
             assertEquals(List.of(notice),notices.list(OWNER,chat.id()));
+            assertFalse(notices.usesResult(OWNER,notice.sourceTurn(),notice.id()));
+            assertEquals(1,db.update("""
+                    INSERT INTO finance_private_binding(owner_id,conversation_id,message_id,message_revision,ordinal,slot)
+                    SELECT owner_id,conversation_id,message_id,revision,0,gen_random_uuid() FROM conversation_web_input
+                    WHERE owner_id=? AND message_id=?
+                    """,OWNER,submission.messageId()));
+            assertTrue(notices.usesResult(OWNER,notice.sourceTurn(),notice.id()));
+            assertFalse(context.getBean(NoticeAuthority.class).permits(OWNER,notice));
             db.update("UPDATE conversation SET fixture_tools_version=5 WHERE id=?",main.id());
             assertFalse(notices.current(notice.id(),notice.version()));
             assertFalse(proposal.available(request.scope()));
@@ -460,6 +468,9 @@ class NoticeAuthorizationDatabaseTest {
             var turn=new Turn(read.turnId(),main.id(),OWNER,MODEL,context.getBean(ModelCatalog.class).settings(MODEL),null);
             var scope=conversations.turnAccess(turn).scope(turn);
             assertTrue(scope.ownerIngress());
+            var contextMessages=conversations.listModelContext(main.id(),read.turnId(),conversations.lastMessageSequence(main.id()));
+            assertTrue(contextMessages.stream().noneMatch(m -> m.id().equals(web.messageId())));
+            assertTrue(contextMessages.stream().anyMatch(m -> m.id().equals(read.messageId())));
             var page=context.getBean(WorkSearch.class).read(scope,JSON.createObjectNode().put("query","").put("offset",0)).orElseThrow();
             assertEquals(1,page.path("items").size());
             assertEquals(visible.toString(),page.path("items").get(0).path("workId").asString());

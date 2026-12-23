@@ -180,6 +180,10 @@ class WorkEntryDatabaseTest {
             assertEquals("复核到期",service.changeSchedule(OTHER,id,action).deliveries().getFirst().text());
             assertEquals(1,service.changeSchedule(OTHER,id,action).deliveries().size());
             assertEquals(0,db.queryForObject("SELECT count(*) FROM channel_work_notice WHERE owner_id=?",Integer.class,OTHER));
+            var current=proposal(OTHER,source,true,WorkTools.READ);
+            var records=mapper.searchActivity(OTHER,source.id(),current.turn().turnId(),
+                    mapper.lastMessageSequence(source.id()),8,"",0,5);
+            assertEquals(id.toString(),JSON.readTree(records.getFirst()).at("/tools/0/workId").asString());
             db.update("UPDATE conversation SET fixture_tools_version=9 WHERE id=?",source.id());
             assertTrue(service.workItems(OTHER,source.id(),false,false).isEmpty());
             assertTrue(works.due(OTHER).isEmpty());
