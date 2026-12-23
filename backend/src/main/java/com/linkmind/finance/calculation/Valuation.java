@@ -42,7 +42,8 @@ record Valuation(Calculations c,Operand.Quantity base) {
                 with wacc OR fcfe1..N with costOfEquity, growth, stable=1 (number: sustainable leverage, tax, margin and
                 reinvestment converged), optional stableNext (next forecast, metric fcff or fcfe), stableRoic+reinvestmentRate.
                 Rates are ratios. reverseDcf: omit one rate, give lower,upper and verified targetEnterpriseValue or
-                targetEquityValue. wacc: marketEquity,marketDebt,riskFree,beta,equityPremium,debtCost,taxShieldRate.
+                targetEquityValue, or verified marketPrice+dilutedShares (also supply the full equity bridge for FCFF).
+                wacc: marketEquity,marketDebt,riskFree,beta,equityPremium,debtCost,taxShieldRate.
                 """+ShareBridge.METHODS+Sector.METHODS;
     }
 
@@ -81,9 +82,11 @@ record Valuation(Calculations c,Operand.Quantity base) {
         }
         var target=firm?"targetEnterpriseValue":"targetEquityValue";
         var allowed=new HashSet<>(roles);
-        if (reverse) Collections.addAll(allowed,"lower","upper",target);
-        else if (firm) allowed.addAll(ShareBridge.BRIDGE);
-        else allowed.add("dilutedShares");
+        if (reverse) Collections.addAll(allowed,"lower","upper",c.has("marketPrice")?"marketPrice":target);
+        if (!reverse || c.has("marketPrice")) {
+            if (firm) allowed.addAll(ShareBridge.BRIDGE);
+            else allowed.add("dilutedShares");
+        }
         v.only(allowed,"stableRoic","reinvestmentRate");
         if (c.has("stableRoic") || c.has("reinvestmentRate")) {
             require(firm && growth!=null,"stable_growth_basis");
@@ -100,13 +103,20 @@ record Valuation(Calculations c,Operand.Quantity base) {
         var currency=first.currency();
         if (reverse) {
             require(stable,"steady_state_not_supported");
-            require(c.verified(target),"unverified_comparable_target");
-            require(currency.equals(c.quantity(target).currency()),"target_currency_mismatch");
-            var root=ValuationDcf.reverse(flows,rate,growth,next,v.money(target),v.ratio("lower"),v.ratio("upper"));
-            c.emit(rate==null?"impliedRate":"impliedGrowth",root.value(),"ratio",null);
-            c.emit("rootLower",root.lower(),"ratio",null);
-            c.emit("rootUpper",root.upper(),"ratio",null);
-            c.emit("residual",root.residual(),"money",currency);
+            BigDecimal amount;
+            if (c.has("marketPrice")) amount=ShareBridge.target(v,currency,firm);
+            else {
+                require(c.verified(target),"unverified_comparable_target");
+                require(currency.equals(c.quantity(target).currency()),"target_currency_mismatch");
+                amount=v.money(target);
+            }
+            var root=ValuationDcf.reverse(flows,rate,growth,next,amount,v.ratio("lower"),v.ratio("upper"));
+            Collections.addAll(roles,target,"lower","upper");
+            var refs=roles.toArray(String[]::new);
+            c.emit(rate==null?"impliedRate":"impliedGrowth",root.value(),"ratio",null,refs);
+            c.emit("rootLower",root.lower(),"ratio",null,refs);
+            c.emit("rootUpper",root.upper(),"ratio",null,refs);
+            c.emit("residual",root.residual(),"money",currency,refs);
             c.note("隐含参数只解释给定价格与现金流路径，区间为二分法收敛区间。");
             return;
         }

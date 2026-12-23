@@ -170,6 +170,24 @@ class ValuationTest {
         assertEquals("unverified_comparable_target",node(result("reverseDcf"),"unavailable").reason());
     }
 
+    @Test void reverseFromVerifiedQuoteInvertsTheSameBridgeBeforeSolving() {
+        forecast("fcff",100,100);
+        bridge();
+        inputs.remove("growth");
+        set("lower","-0.02","ratio");
+        set("upper","0.06","ratio");
+        set("marketPrice","9.30","price");
+        verify("marketPrice",Quality.available());
+        assertEquals("unverified_comparable_target",node(result("reverseDcf"),"unavailable").reason());
+        verify("dilutedShares",Quality.available());
+        var r=result("reverseDcf");
+        check(r,"targetEnterpriseValue","1000.00");
+        check(r,"impliedGrowth","0.000000");
+        assertTrue(node(r,"impliedGrowth").inputs().contains("targetEnterpriseValue"));
+        set("investmentIncluded","1","number");
+        assertEquals("investment_already_in_cash_flow",node(result("reverseDcf"),"unavailable").reason());
+    }
+
     @Test void marketWeightedCostOfCapitalAndSteadyReinvestment() {
         amounts("marketEquity=80 marketDebt=20");
         set("riskFree","0.03","ratio");

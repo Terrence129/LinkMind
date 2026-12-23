@@ -247,6 +247,7 @@ final class CalculationProjection {
         var focus=switch (input.method()) {
             case "dcf" -> List.of(input.operands().stream().anyMatch(o->o.role().equals("fcff1"))?"enterpriseValue":"equityValue",
                     "terminalShare","perShare");
+            case "reverseDcf" -> List.of("impliedRate","impliedGrowth","unavailable");
             case "transition" -> List.of("fcff1","roic1");
             case "bankEquity" -> List.of("equityValue","maxDividend1","capitalHeadroom1");
             case "growthFunding" -> List.of("runwayMonths","successPerShare","failurePerShare");
@@ -366,7 +367,9 @@ final class CalculationProjection {
                 case "impliedReinvestmentRate","reinvestmentGap" -> "稳态增长率除以新增资本回报率，再核对与假设的差额。";
                 default -> "逐年现金流折至期初，终值按稳定期首年现金流除以折现率与增长率之差后再折现。";
             };
-            case "reverseDcf" -> "验证单调性后在给定区间二分求解，残差为同口径估值与目标值之差。";
+            case "reverseDcf" -> n.nodeId().startsWith("target")
+                    ?"同期已核价格乘稀释股数得到普通股价值，反向调整超额资产和其他权利得到企业价值。"
+                    :"验证单调性后在给定区间二分求解，残差为同口径估值与目标值之差。";
             case "marginOfSafety" -> "一减去同权益已核价格除以每股内在价值。";
             case "shareCount" -> "已发行股数减库存股，再计入其他类别、已授予权利与转股产生的净稀释。";
             case "adr" -> "普通股每股价值乘生效的每份股数，按指定方向换汇，费用另列。";
@@ -467,6 +470,8 @@ final class CalculationProjection {
             case "reinvestmentGap" -> "再投资率差额";
             case "impliedRate" -> "隐含折现率";
             case "impliedGrowth" -> "隐含增长率";
+            case "targetEnterpriseValue" -> "报价对应企业价值";
+            case "targetEquityValue" -> "报价对应股权价值";
             case "rootLower" -> "收敛下界";
             case "rootUpper" -> "收敛上界";
             case "residual" -> "反解残差";

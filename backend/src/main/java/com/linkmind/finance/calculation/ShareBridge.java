@@ -38,30 +38,7 @@ final class ShareBridge {
             for (var role:c.roles()) if (BRIDGE.contains(role) && !role.equals("dilutedShares")) deps.add(role);
             var refs=deps.toArray(String[]::new);
             try {
-                for (var role:deps) {
-                    if (role.equals("enterpriseValue")) continue;
-                    var q=c.quantity(role);
-                    if (q.currency()!=null) require(currency.equals(q.currency()),"bridge_currency_mismatch");
-                }
-                var investments=nonnegative(v.money("nonOperatingInvestments"));
-                var minority=nonnegative(v.money("minority"));
-                if (investments.signum()>0)
-                    require(v.number("investmentIncluded").signum()==0,"investment_already_in_cash_flow");
-                if (minority.signum()>0)
-                    require(v.number("minorityIncluded").compareTo(ONE)==0,"minority_not_in_enterprise_value");
-                var debt=nonnegative(v.money("interestBearingDebt"));
-                if (c.has("conversionShares") || c.has("convertibleInDebt") || c.has("conversionCashAdjusted")) {
-                    conversion(v);
-                    require(v.money("convertibleInDebt").compareTo(debt)<=0,"convertible_exceeds_debt");
-                }
-                value=value.add(nonnegative(v.money("excessCash"))).add(investments).subtract(debt)
-                        .subtract(nonnegative(v.money("preferred"))).subtract(minority)
-                        .subtract(nonnegative(v.money("otherClaims")));
-                if (c.has("replacementBuyback")) {
-                    var cost=nonnegative(v.money("replacementBuyback"));
-                    if (cost.signum()>0) require(v.number("sbcExpensed").signum()==0,"incentives_counted_twice");
-                    value=value.subtract(cost);
-                }
+                value=value.add(adjustment(v,currency));
                 c.emit("equityValue",value,"money",currency,refs);
                 c.note("桥表仅适用于可上划的税后超额现金和未计价的资产。账面少数权益替代经济价值会改变结论。");
             } catch (IllegalArgumentException invalid) {
@@ -76,6 +53,48 @@ final class ShareBridge {
         } catch (IllegalArgumentException invalid) {
             c.gap("perShare","require_diluted_shares_at_valuation_date","equityValue","dilutedShares");
         }
+    }
+
+    /** Quote and diluted shares must be current, comparable, verified observations. */
+    static BigDecimal target(Valuation v,String currency,boolean firm) {
+        var c=v.c();
+        require(c.pristine("marketPrice") && c.verified("dilutedShares"),"unverified_comparable_target");
+        var price=positive(v.at("marketPrice","price"));
+        require(currency.equals(c.quantity("marketPrice").currency()),"target_currency_mismatch");
+        var equity=price.multiply(positive(v.at("dilutedShares","shares")));
+        var amount=firm?equity.subtract(adjustment(v,currency)):equity;
+        var roles=c.roles().stream().filter(k->k.equals("marketPrice") || BRIDGE.contains(k)).toArray(String[]::new);
+        c.emit(firm?"targetEnterpriseValue":"targetEquityValue",amount,"money",currency,roles);
+        return amount;
+    }
+
+    private static BigDecimal adjustment(Valuation v,String currency) {
+        var c=v.c();
+        for (var role:c.roles()) {
+            if (!BRIDGE.contains(role) || role.equals("dilutedShares")) continue;
+            var q=c.quantity(role);
+            if (q.currency()!=null) require(currency.equals(q.currency()),"bridge_currency_mismatch");
+        }
+        var investments=nonnegative(v.money("nonOperatingInvestments"));
+        var minority=nonnegative(v.money("minority"));
+        if (investments.signum()>0)
+            require(v.number("investmentIncluded").signum()==0,"investment_already_in_cash_flow");
+        if (minority.signum()>0)
+            require(v.number("minorityIncluded").compareTo(ONE)==0,"minority_not_in_enterprise_value");
+        var debt=nonnegative(v.money("interestBearingDebt"));
+        if (c.has("conversionShares") || c.has("convertibleInDebt") || c.has("conversionCashAdjusted")) {
+            conversion(v);
+            require(v.money("convertibleInDebt").compareTo(debt)<=0,"convertible_exceeds_debt");
+        }
+        var value=nonnegative(v.money("excessCash")).add(investments).subtract(debt)
+                .subtract(nonnegative(v.money("preferred"))).subtract(minority)
+                .subtract(nonnegative(v.money("otherClaims")));
+        if (c.has("replacementBuyback")) {
+            var cost=nonnegative(v.money("replacementBuyback"));
+            if (cost.signum()>0) require(v.number("sbcExpensed").signum()==0,"incentives_counted_twice");
+            value=value.subtract(cost);
+        }
+        return value;
     }
 
     static void count(Valuation v) {
