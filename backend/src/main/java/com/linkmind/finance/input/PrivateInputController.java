@@ -16,6 +16,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.UUID;
 
 @RestController
@@ -31,6 +32,11 @@ record PrivateInputController(AccountAccess accounts, PrivateInputs inputs) {
         String owner=owner(request);
         inputs.preflight(owner,id);
         return inputs.upload(owner,id,PrivateImport.request(request.getInputStream(),PrivateInput.Upload.class));
+    }
+
+    @GetMapping
+    List<PrivateInput.Series> observed(HttpServletRequest request,@PathVariable UUID id) {
+        return inputs.observed(owner(request),id);
     }
 
     @GetMapping("/{ref}")
@@ -61,8 +67,9 @@ record PrivateInputController(AccountAccess accounts, PrivateInputs inputs) {
     static final class BodyGuard extends OncePerRequestFilter {
         @Override protected void doFilterInternal(HttpServletRequest request,HttpServletResponse response,FilterChain chain)
                 throws ServletException,IOException {
-            if (request.getServletPath().contains("/private-inputs") && request.getContentType()!=null) {
-                response.setHeader("Cache-Control","no-store");
+            boolean restricted=request.getServletPath().contains("/private-inputs");
+            if (restricted) response.setHeader("Cache-Control","no-store");
+            if (restricted && request.getContentType()!=null) {
                 try {
                     var type=MediaType.parseMediaType(request.getContentType());
                     if (!MediaType.APPLICATION_JSON.equalsTypeAndSubtype(type) || request.getHeader("Content-Encoding")!=null

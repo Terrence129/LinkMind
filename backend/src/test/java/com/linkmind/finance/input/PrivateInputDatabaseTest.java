@@ -4,9 +4,11 @@ import com.linkmind.Sha256;
 import com.linkmind.account.AccountAccess;
 import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.conversation.ConversationSchema;
+import com.linkmind.finance.data.evidence.Fact;
 import com.linkmind.finance.data.source.Access;
 import com.linkmind.finance.data.source.RightsMapper;
 import com.linkmind.finance.data.source.SourceRights;
+import org.apache.ibatis.session.SqlSessionFactory;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -251,13 +253,15 @@ class PrivateInputDatabaseTest extends PrivateInputFixture {
         assertTrue(rights.db().current(owner,grant).isPresent());
     }
 
+    private static final String TABLE="""
+            {"rows":[{"metric":"operatingCash","raw":"11.5","unit":"money","currency":"CNY","scale":"1000",
+              "sign":"reported","decimals":1,"period":{"start":"2026-01-01","end":"2026-03-31","basis":"ytd",
+              "fiscalYear":2026,"zone":"Asia/Shanghai"},"taxonomy":"local","taxonomyVersion":"1","scope":"consolidated",
+              "attribution":"all","comparabilityId":"baseline","dimensions":{},"locator":"probe-secret"}]}
+            """;
+
     @Test void ownerTablesKeepTheirOriginAndDoNotTurnIntoAuditedFacts() throws Exception {
-        String table="""
-                {"rows":[{"metric":"operatingCash","raw":"11.5","unit":"money","currency":"CNY","scale":"1000",
-                  "sign":"reported","decimals":1,"period":{"start":"2026-01-01","end":"2026-03-31","basis":"ytd",
-                  "fiscalYear":2026,"zone":"Asia/Shanghai"},"taxonomy":"local","taxonomyVersion":"1","scope":"consolidated",
-                  "attribution":"all","comparabilityId":"baseline","dimensions":{},"locator":"probe-secret"}]}
-                """;
+        String table=TABLE;
         for (var save:List.of(false,true)) {
             var ref=upload(filing(save,"json",table));
             confirm(ref);
@@ -288,5 +292,127 @@ class PrivateInputDatabaseTest extends PrivateInputFixture {
         send(first,"POST",path,filing(false,"pdf","%PDF-probe-secret"),422);
         send(first,"POST",path,filing(false,"ixbrl","<probe-secret/>"),422);
         send(first,"POST",path,filing(false,"json",table.replace("rows","audited")),422);
+    }
+
+    private String observe(UUID parent) {
+        String upload=filing(true,"json",TABLE).replace("\"display\"","\"display\",\"observe\"");
+        return parent==null ? upload : upload.replace("\"format\":","\"seriesRef\":\""+parent+"\",\"format\":");
+    }
+
+    private List<PrivateInput.Series> sources() throws Exception {
+        var request=HttpRequest.newBuilder(URI.create(host+path)).GET().build();
+        var response=first.send(request,HttpResponse.BodyHandlers.ofString());
+        assertEquals(200,response.statusCode());
+        assertEquals("no-store",response.headers().firstValue("Cache-Control").orElseThrow());
+        assertFalse(response.body().contains("probe-secret"));
+        assertFalse(response.body().contains("operatingCash"));
+        assertFalse(response.body().contains("\"11.5\""));
+        return Arrays.asList(JSON.readValue(response.body(),PrivateInput.Series[].class));
+    }
+
+    @Test void observeIsSeparateFromSavingAndLimitedToPersonalTables() throws Exception {
+        send(first,"POST",path,observe(null).replace("\"saved\"","\"memory\""),422);
+        send(first,"POST",path,observe(null).replace("\"observe\"","\"3\""),422);
+        send(first,"POST",path,observe(null).replace("\"observe\"","\" observe\""),422);
+        send(first,"POST",path,observe(null).replace("\"json\"","\"pdf\""),422);
+        send(first,"POST",path,observe(null).replace("\"json\"","\"ixbrl\""),422);
+        send(first,"POST",path,upload(true).replace("\"display\"","\"display\",\"observe\""),422);
+        send(first,"POST",path,observe(UUID.randomUUID()).replace(",\"observe\"",""),422);
+        var unapproved=upload(filing(true,"json",TABLE));
+        confirm(unapproved);
+        assertTrue(sources().isEmpty());
+        send(first,"POST",path,observe(unapproved),404);
+        var request=observe(null);
+        var pending=upload(request);
+        assertTrue(send(first,"GET",path+"/"+pending,"",200).contains("观察任务需另行确认"));
+        assertTrue(sources().isEmpty());
+        send(first,"POST",path,request.replace(",\"observe\"",""),409);
+        confirm(pending);
+        var row=sources().getFirst();
+        assertEquals(pending,row.privateInputRef());
+        assertEquals(pending,row.groupRef());
+        assertTrue(row.expiresAt().isAfter(row.confirmedAt()));
+        send(first,"DELETE",path+"/"+pending,"",200);
+        send(first,"DELETE",path+"/"+unapproved,"",200);
+    }
+
+    @Test void observationCannotCrossAccountsConversationsOrRevocationDuringConfirmation() throws Exception {
+        var ref=upload(observe(null));
+        confirm(ref);
+        var other=JSON.readTree(send(stranger,"GET","/api/session","",200)).get("owner").asString();
+        for (var candidate:List.of(owner,other)) {
+            UUID chat=UUID.randomUUID();
+            sql.update("INSERT INTO conversation(id,owner_id,entry,title) VALUES(?,?,'CHAT','fixture')",chat,candidate);
+            String otherPath=path.replace(conversation.toString(),chat.toString());
+            var client=candidate.equals(owner) ? first : stranger;
+            assertEquals("[]",send(client,"GET",otherPath,"",200));
+            send(client,"POST",otherPath,observe(ref),404);
+        }
+        send(stranger,"GET",path,"",404);
+        send(stranger,"DELETE",path+"/"+ref,"",404);
+        var next=upload(observe(ref));
+        send(first,"DELETE",path+"/"+ref,"",200);
+        send(first,"POST",path+"/"+next+"/confirm",JSON.writeValueAsString(new PrivateInput.Confirm(UUID.randomUUID(),1)),404);
+        assertEquals(0,count(next,"finance_private_input","id"));
+        assertTrue(sources().isEmpty());
+        send(first,"DELETE",path+"/"+next,"",200);
+    }
+
+    // Run W's exact mapped queries. The work package keeps its mapper and candidate classes package-private.
+    private static final String OBSERVATIONS="com.linkmind.conversation.work.ObservationEvidenceMapper.";
+
+    private List<String> catalog(String account, String model) {
+        var args=new HashMap<String,Object>();
+        args.put("owner",account);
+        args.put("origin",conversation);
+        args.put("model",model);
+        args.put("asOf",Instant.now());
+        try (var session=context.getBean(SqlSessionFactory.class).openSession()) {
+            return session.selectList(OBSERVATIONS+"catalog",args).stream()
+                    .map(row -> JSON.valueToTree(row).path("ref").asString()).toList();
+        }
+    }
+
+    private List<Fact> changes(String series) {
+        try (var session=context.getBean(SqlSessionFactory.class).openSession()) {
+            return session.<String>selectList(OBSERVATIONS+"changes",Map.of("owner",owner,"origin",conversation,
+                    "series",series,"after",Instant.EPOCH,"asOf",Instant.now(),"view","system",
+                    "purpose",Access.Purpose.OBSERVE.name(),"destination",Access.OWNER_WEB,"offset",0)).stream()
+                    .map(row -> JSON.readValue(row,Fact.class)).toList();
+        }
+    }
+
+    @Test void backgroundCatalogSeesOnlyExplicitlyLinkedLocalVersionsAndNoModelGrants() throws Exception {
+        var ordinary=upload(filing(true,"json",TABLE));
+        confirm(ordinary);
+        var portfolio=upload(upload(true));
+        confirm(portfolio);
+        assertTrue(catalog(owner,null).isEmpty());
+        var a=upload(observe(null));
+        confirm(a);
+        var key=catalog(owner,null).getFirst();
+        assertEquals(1,changes(key).size());
+        var b=upload(observe(a));
+        confirm(b);
+        assertEquals(List.of(key,key),catalog(owner,null));
+        var rows=changes(key);
+        assertEquals(2,rows.size());
+        assertTrue(rows.stream().allMatch(f -> a.equals(f.subject().issuerId()) && f.subject().listingId()==null
+                && f.subject().securityId()==null && !f.quality().verified()));
+        assertNotEquals(rows.getFirst().rightsRef(),rows.getLast().rightsRef());
+        assertTrue(catalog(owner,"fixture/model").isEmpty());
+        var other=JSON.readTree(send(stranger,"GET","/api/session","",200)).get("owner").asString();
+        assertTrue(catalog(other,null).isEmpty());
+        var c=upload(observe(null));
+        confirm(c);
+        assertEquals(2,catalog(owner,null).stream().distinct().count());
+        assertEquals(2,sources().stream().filter(s -> a.equals(s.groupRef())).count());
+        send(first,"DELETE",path+"/"+a,"",200);
+        assertEquals(b,changes(key).getFirst().ref().documentId());
+        send(first,"POST",path,observe(a),404);
+        send(first,"DELETE",path+"/"+b,"",200);
+        assertTrue(changes(key).isEmpty());
+        for (var id:List.of(ordinary,portfolio,c)) send(first,"DELETE",path+"/"+id,"",200);
+        assertTrue(catalog(owner,null).isEmpty());
     }
 }

@@ -53,8 +53,17 @@ final class PrivateImport {
                 require(purposes.isArray() && purposes.size() <= Purpose.values().length
                         && purposes.values().stream().allMatch(JsonNode::isString));
                 var upload = JSON.treeToValue(root, Upload.class);
+                // Consent names must be literal. Never coerce an ordinal or a padded string into a permission.
+                require(upload.kind().name().equals(root.get("kind").asString())
+                        && upload.retention().name().equals(root.get("retention").asString()));
+                for (int i=0; i<purposes.size(); i++)
+                    require(upload.purposes().get(i).name().equals(purposes.get(i).asString()));
                 require(upload.purposes().containsAll(List.of(Purpose.display, Purpose.calculate))
                         && new HashSet<>(upload.purposes()).size() == upload.purposes().size());
+                boolean observe = upload.purposes().contains(Purpose.observe);
+                require(!observe || upload.kind()==PrivateInput.Kind.filing && upload.retention()==Retention.saved
+                        && upload.data().path("format").isString() && "json".equals(upload.data().get("format").asString()));
+                if (upload.data().has("seriesRef")) require(observe && uuid(upload.data().get("seriesRef")));
                 return type.cast(upload);
             }
             require(type == Confirm.class && root.path("expectedRev").isIntegralNumber());
