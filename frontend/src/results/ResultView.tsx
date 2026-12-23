@@ -98,7 +98,8 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
     const [dialog, show] = useState<Command['kind']>();
     const preview = usePreview(loaded);
     const view = preview.preview ?? base;
-    const plan = useMemo(() => checkedPlan(view), [view]);
+    const plan = useMemo(() => view !== base && base.plan ?
+        checkedPlan({...view, plan: base.plan}) ?? checkedPlan(view) : checkedPlan(view), [base, view]);
     const controls = useMemo(() => controlsOf(base), [base]);
     const actions = controls.filter(c => c.kind === 'action' && c.enabled && (c.id === 'hide' || link.active));
     const allows = (id: Command['kind']) => actions.some(c => c.id === id);
@@ -142,7 +143,7 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
         if (event.key === 'Escape') {
             event.preventDefault();
             discard();
-        } else if (event.key === 'Enter' && event.target instanceof HTMLInputElement && inputs) {
+        } else if (event.key === 'Enter' && event.target instanceof HTMLInputElement && inputs && !preview.failure) {
             event.preventDefault();
             if (!event.repeat) commit('apply', inputs);
         }
@@ -163,7 +164,7 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
                 const children = n.children.map(id => render(nodes.get(id)!)).filter(Boolean);
                 if (!children.length) return null;
                 if (n.kind === 'disclosure') return <details key={n.id}>
-                    <summary>查看详细比较</summary><div className="result-stack">{children}</div>
+                    <summary>{n.children.every(id => nodes.get(id) && 'param' in nodes.get(id)!) ? '调整其他假设' : '查看详细比较'}</summary><div className="result-stack">{children}</div>
                 </details>;
                 return <div key={n.id} className={'result-' + n.kind}>{children}</div>;
             }

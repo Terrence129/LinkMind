@@ -1,5 +1,6 @@
 // Build frontend first. Serve only that bundle and synthetic snapshots to an isolated browser.
 import assert from 'node:assert/strict';
+import {replayResults} from '../frontend/src/results/replay.mjs';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 
@@ -8,8 +9,8 @@ const {chromium} = require(process.env.LINKMIND_PLAYWRIGHT || 'playwright-core')
 const browser = await chromium.launch({ignoreDefaultArgs: ['--hide-scrollbars'],
     ...(process.env.LINKMIND_CHROMIUM ? {executablePath: process.env.LINKMIND_CHROMIUM} : {channel: 'chrome'})});
 const model = {provider: 'fixture', model: 'preview'};
-const main = {entry: 'MAIN', id: 'main', title: '私人助手'};
-const chat = {entry: 'CHAT', id: 'chat', title: '普通聊天'};
+const main = {entry: 'MAIN', id: '30000000-0000-4000-a000-000000000001', title: '私人助手'};
+const chat = {entry: 'CHAT', id: '30000000-0000-4000-a000-000000000002', title: '普通聊天'};
 const call = (tool, state = 'SUCCEEDED', reason = null, receipt = null) => ({tool, state, reason, receipt});
 const archive = Array.from({length: 9}, () => call('get_engineering_notes'));
 const hidden = 'MATERIAL_UNAVAILABLE';
@@ -50,7 +51,9 @@ try {
             if (!pathname.startsWith('/api/')) return route.abort();
             const json = {'/api/session': {owner: 'preview'}, '/api/health': {status: 'up'}, '/api/models': [model],
                 '/api/conversations/main': main, '/api/conversations': [chat, main], '/api/activity/attention': {pending: 0},
-                '/api/releases': {versions: [], readings: []}, '/api/conversations/main/work': work,
+                '/api/releases': {versions: [], readings: []}, [`/api/conversations/${conversation.id}/work`]: work,
+                [`/api/conversations/${conversation.id}/access`]: {send:true, fork:conversation === chat, organize:conversation === chat,
+                    work:conversation === main, notices:conversation === main},
                 [`/api/voice/web/${conversation.id}`]: {messages: [], choice: {enabled: false, mode: 'TEXT'}},
                 [`/api/conversations/${conversation.id}/messages`]: history};
             return route.fulfill({json: json[pathname] ?? []});
@@ -245,4 +248,5 @@ try {
         await page.close();
         console.log('PASS', conversation.entry, width);
     }
+    await replayResults(browser);
 } finally { await browser.close(); }

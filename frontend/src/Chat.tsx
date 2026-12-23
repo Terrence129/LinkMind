@@ -372,7 +372,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const externalRunning = running && history?.externalRunningTurn === running.id;
     const mainEntry = history?.conversation.entry === 'MAIN';
     const chatEntry = history?.conversation.entry === 'CHAT';
-    const allowed: ChatAccess = history?.capabilities ?? access ?? {send: true, fork: chatEntry, organize: chatEntry, work: mainEntry, notices: mainEntry};
+    const allowed: ChatAccess = access ?? history?.capabilities ?? {send: true, fork: chatEntry, organize: chatEntry, work: mainEntry, notices: mainEntry};
     const media = useMedia(conversationId, messages.length+':'+(history?.tools?.length??0), !allowed.send || !!pending || recording, setFeedback);
     const selection = results.selection;
     const hasInput = draft.trim() || media.has;
