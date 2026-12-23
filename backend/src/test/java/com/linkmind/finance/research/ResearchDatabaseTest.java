@@ -1,7 +1,16 @@
 package com.linkmind.finance.research;
 
 import com.linkmind.agent.tool.AgentTool;
+import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper;
+import com.linkmind.conversation.context.ConversationContext;
+import com.linkmind.conversation.result.*;
+import com.linkmind.conversation.result.ResultProvider.ReaderContext;
+import com.linkmind.conversation.result.ResultProvider.ResultRef;
+import com.linkmind.conversation.turn.TurnJournal;
+import com.linkmind.conversation.turn.TurnCompletion;
+import com.linkmind.finance.result.FinanceResult;
+import com.linkmind.memory.PersonalContext;
 import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.session.Session;
 import com.linkmind.conversation.turn.Turn;
@@ -50,7 +59,11 @@ class ResearchDatabaseTest {
     private EvidenceStore filings;
     private ResearchArchive archive;
     private TransactionTemplate tx;
-    private Session.Message user;
+    private Session.Message user, reply;
+    private ResearchResults results;
+    private ResultBindings bindings;
+    private AgentTool.Scope scope;
+    private TurnJournal journal;
     private Turn turn;
     private int proposals;
 
@@ -60,17 +73,24 @@ class ResearchDatabaseTest {
         var ds = new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:" + env.get("LINKMIND_DB_PORT")
                 + "/linkmind_demo?currentSchema=" + schema, env.getOrDefault("LINKMIND_DB_USER", System.getProperty("user.name")), "");
         Flyway.configure().dataSource(ds).schemas(schema).load().migrate();
+        tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
         context.registerBean(DataSource.class, () -> ds);
+        context.registerBean(ObjectMapper.class,() -> json);
+        context.registerBean(TransactionTemplate.class,() -> tx);
+        context.registerBean(SourceRights.class,() -> new SourceRights(context.getBean(RightsMapper.class),json));
+        context.register(ResearchContext.class,ResearchEvidence.class,ResearchArchive.class,ResearchResults.class,ResultBindings.class);
         context.scan("com.linkmind.persistence");
         context.refresh();
         db = new JdbcTemplate(ds);
         mapper = context.getBean(ConversationMapper.class);
         research = context.getBean(ResearchMapper.class);
-        tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
-        rights = new SourceRights(context.getBean(RightsMapper.class), json);
+        rights = context.getBean(SourceRights.class);
         filings = new EvidenceStore(context.getBean(EvidenceMapper.class), rights, json, tx);
-        archive = new ResearchArchive(research, context.getBean(OriginMapper.class),
-                new ResearchEvidence(research, rights, json), json, tx);
+        archive = context.getBean(ResearchArchive.class);
+        results = context.getBean(ResearchResults.class);
+        bindings = context.getBean(ResultBindings.class);
+        journal = new TurnJournal(mapper,json,context.getBean(ChannelMapper.class),null,60,
+                context.getBeanProvider(TurnJournal.ProtectedTool.class).stream().toList());
     }
 
     @AfterAll void close() { context.close(); }
@@ -90,7 +110,8 @@ class ResearchDatabaseTest {
         user = mapper.insertMessage(UUID.randomUUID(),turn.conversationId(),turn.turnId(),1,"user",UUID.randomUUID(),"我认为仍需核实预付。");
         db.update("INSERT INTO conversation_web_input(owner_id,conversation_id,message_id,revision,assistant_generation) VALUES(?,?,?,?,1)",
                 turn.owner(),turn.conversationId(),user.id(),user.revision());
-        var reply = mapper.insertMessage(UUID.randomUUID(),turn.conversationId(),turn.turnId(),2,"assistant",null,"");
+        scope = new AgentTool.Scope(turn,"CHAT",1,false,true,false);
+        reply = mapper.insertMessage(UUID.randomUUID(),turn.conversationId(),turn.turnId(),2,"assistant",null,"");
         db.update("UPDATE conversation SET last_sequence=2 WHERE id=?",turn.conversationId());
         mapper.insertModelCall(new ConversationMapper.ModelCall(turn.turnId(),"INITIAL",1,json.writeValueAsString(List.of(user.id())),
                 reply.id(),"[]","[]","[]",null,10,1,null,null));
@@ -116,6 +137,84 @@ class ResearchDatabaseTest {
 
     private ResearchArchive.Page read(Change change) {
         return archive.page(turn.owner(),change.researchId(),change.rev(),null,Purpose.DISPLAY).orElseThrow();
+    }
+
+    private Turn.Step step() {
+        var audience = new ConversationContext.Snapshot(scope,List.of(),PersonalContext.EMPTY,null);
+        return new Turn.Step(1,1,user.sequence(),List.of(user),reply,Turn.Inputs.EMPTY,List.of(),List.of(),
+                Map.of(),Map.of(),List.of(),audience);
+    }
+
+    private void complete(String reason) {
+        var completion = new TurnCompletion(new DreamingJobs(null,json,false),mapper,null,null,journal.channel(),
+                journal,null,tx,bindings);
+        completion.finish(turn,step(),reason);
+    }
+
+    private UUID propose(String plan) {
+        var args = json.readTree("""
+                {"expectedHead":0,"subject":"合成公司","asOf":"2024-03-10T00:00:00Z","view":"system",
+                 "method":"cash","change":"核对回款","claims":[{"kind":"unknown","text":"缺少账龄明细",
+                 "evidence":[{"role":"gap","gap":"待调阅原件"}]}]}
+                """).deepCopy();
+        if (plan != null) ((tools.jackson.databind.node.ObjectNode)args).put("plan",plan);
+        var op = proposal("save_research");
+        new ResearchTools(null,archive,research,results,bindings,null,json).propose(scope,archive.origin(turn,op),args);
+        journal.settle(mapper.findTool(turn.turnId(),"call1").orElseThrow(),
+                new AgentTool.Outcome("SUCCEEDED",null,json.createObjectNode().put("probe","must-not-land")));
+        assertNull(mapper.findTool(turn.turnId(),"call1").orElseThrow().receipt());
+        assertTrue(research.written(turn.owner(),op).isEmpty());
+        return op;
+    }
+
+    @Test void onlyOnTerminalStopAndTrustedProjectionPlan() {
+        var op = propose("""
+                {"root":"one","nodes":[{"id":"one","kind":"table","dataset":"claims","label":"kind",
+                  "columns":["finding","state"]}]}
+                """);
+        complete("STOP");
+        var link = bindings.active(turn.owner(),turn.conversationId()).getFirst();
+        var ref = new ResultRef(turn.owner(),turn.conversationId(),link.resultId(),1,null);
+        var display = new ReaderContext("display",null,null,false);
+        var view = results.project(ref,display,link);
+        assertEquals(research.written(turn.owner(),op).orElseThrow().researchId(),view.research().researchId());
+        assertEquals(1,view.research().expectedHead());
+        assertNotNull(ResultPlan.validate(json.writeValueAsString(view.plan()),view));
+        assertEquals(List.of("save","deleteResearch"),view.controls().stream().map(Projection.Control::id).toList());
+        assertEquals("缺少账龄明细",view.datasets().get("claims").rows().getFirst().cells().get("finding"));
+        assertTrue(results.evidence(ref,display,"basis1").orElseThrow().text().contains("待调阅原件"));
+        assertTrue(results.access(ref,new ReaderContext("sharePreview",UUID.randomUUID(),null,false)).isEmpty());
+        assertTrue(results.access(new ResultRef(turn.owner(),UUID.randomUUID(),link.resultId(),1,null),display).isEmpty());
+        var stored = context.getBean(FinanceResult.class).read(turn.owner(),link.resultId(),1,results.name()).orElseThrow();
+        assertFalse(stored.payload().contains("账龄"));
+        var command = Map.of("researchId",view.research().researchId().toString(),"expectedHead","1");
+        var before = link.rightsEpoch();
+        tx.executeWithoutResult(s -> results.execute(ref,new Command(UUID.randomUUID(),1,link.resultId(),0,"save",command),
+                new ReaderContext("save",null,null,true)));
+        var fresh = bindings.active(turn.owner(),turn.conversationId()).getFirst();
+        assertNotEquals(before,fresh.rightsEpoch());
+        assertEquals(List.of("deleteResearch"),results.project(ref,display,fresh).controls().stream().map(Projection.Control::id).toList());
+        tx.executeWithoutResult(s -> results.execute(ref,new Command(UUID.randomUUID(),1,link.resultId(),0,"deleteResearch",command),
+                new ReaderContext("deleteResearch",null,null,true)));
+        assertTrue(bindings.active(turn.owner(),turn.conversationId()).isEmpty());
+        assertTrue(results.access(ref,display).isEmpty());
+    }
+
+    @Test void rejectedPlanNeverStoredAndLostResultCannotRevealClaimText() {
+        propose("{\"root\":\"one\",\"nodes\":[{\"id\":\"one\",\"kind\":\"html\",\"data\":\"INJECTED\"}]}");
+        complete("STOP");
+        var link = bindings.active(turn.owner(),turn.conversationId()).getFirst();
+        var stored = context.getBean(FinanceResult.class).read(turn.owner(),link.resultId(),1,results.name()).orElseThrow();
+        assertFalse(stored.payload().contains("INJECTED"));
+        db.update("UPDATE finance_research SET draft_until=now()-interval '1 second' WHERE owner_id=?",turn.owner());
+        assertTrue(bindings.active(turn.owner(),turn.conversationId()).isEmpty());
+    }
+
+    @Test void failedGenerationDiscardsProposal() {
+        var op = propose(null);
+        complete("MODEL_SERVICE_UNAVAILABLE");
+        assertTrue(research.written(turn.owner(),op).isEmpty());
+        assertTrue(bindings.active(turn.owner(),turn.conversationId()).isEmpty());
     }
 
     @Test void onlyOriginalWebInputsAndExactAuthorship() {
