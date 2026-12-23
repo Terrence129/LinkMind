@@ -11,7 +11,9 @@ public final class FinancialEndpoints {
 
     public static boolean restricted(String endpoint) {
         if (endpoint == null) return true;
-        String host = URI.create(endpoint).getHost();
+        String host;
+        try { host = URI.create(endpoint).getHost(); }
+        catch (IllegalArgumentException malformed) { return true; }
         if (host == null) return true;
         var normalized = host.toLowerCase(Locale.ROOT).replaceFirst("[.]+$","");
         return RESTRICTED.stream().anyMatch(name -> normalized.equals(name) || normalized.endsWith("." + name));

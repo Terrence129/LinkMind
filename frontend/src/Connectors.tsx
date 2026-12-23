@@ -303,6 +303,89 @@ function AccountRow({app, active, toggle, ref, children}: {
     </>;
 }
 
+type SourceOffer = {
+    version: string; rightsRef?: string; family: string; protocol: string; market: string; dataset: string;
+    region: string; connectionId?: string; expiresAt: string; fields: string[]; uses: string[];
+    basis: string; attribution: string; unitCostMicros?: number; daily: number; delaySeconds: number;
+    cacheSeconds: number; available: boolean;
+};
+
+const scopeLabels: Record<string,string> = {
+    READ:'读取', DISPLAY:'展示', CALCULATE:'计算', RETAIN:'留存', RETAIN_RAW:'原文留存', RETAIN_DERIVED:'派生留存',
+    RETAIN_IDENTIFIER:'保留标识', RETAIN_DIGEST:'保留摘要', REPLAY:'回放', OBSERVE:'观察', MODEL:'模型输入',
+    EXPORT:'导出', SHARE:'分享', SEND_IDENTIFIER:'发送查询标识',
+};
+const datasets: Record<string,string> = {
+    identity:'证券关系', filing:'披露原件', quote:'报价', daily:'日线', cash:'现金流量表',
+    income:'利润表', balance:'资产负债表', fx:'汇率',
+};
+
+function FinancialSources({connections, submit}: {
+    connections: Connection[]; submit: (route: string, fields: object, done: () => void) => Promise<void>;
+}) {
+    const [open,setOpen] = useState(false);
+    const [notice,setNotice] = useState('');
+    const {data,error,refresh} = usePolling<SourceOffer[]>(path + '/financial-sources', open, 30000);
+    return <details className="settings-card settings-disclosure" onToggle={e => {
+        if (e.target === e.currentTarget) setOpen(e.currentTarget.open);
+    }}>
+        <summary>金融数据与用途授权</summary>
+        {open && <div className="cx-stack">
+            <small>连接账号后，还需确认数据用途。授权不会开启自动关注。撤回后，依赖该授权的结果也会失效。</small>
+            {notice && <p role="status">{notice}</p>}
+            {error && <p role="alert">{error} <button type="button" className="settings-button" onClick={refresh}>重试</button></p>}
+            {!data && !error && <p role="status">正在核对数据来源…</p>}
+            {data?.length === 0 && <small>暂无已核许可。仍可在原对话中导入本人编写的表格。</small>}
+            {data?.map(o => <details key={o.version} className="settings-disclosure">
+                <summary>{o.attribution} · {o.market} · {datasets[o.dataset] ?? o.dataset}
+                    {o.rightsRef ? ' · 已授权' : o.available ? ' · 待确认' : ' · 已失效'}</summary>
+                <div className="cx-stack">
+                    <small>{o.family} · {o.protocol} · {o.region}
+                        {o.connectionId && ' · ' + (connections.find(c => c.id === o.connectionId)?.account ?? '连接不可用')}</small>
+                    <small>{o.basis} · 有效至 {dateTime(o.expiresAt)}</small>
+                    <span>{o.fields.join('、')}</span>
+                    <ul>{o.uses.map(use => {
+                        const [action,target] = use.split(' · ');
+                        return <li key={use}>{scopeLabels[action] ?? action} · {target === 'OWNER_WEB' ? '本人网页' : target}</li>;
+                    })}</ul>
+                    <small>缓存上限 {o.cacheSeconds} 秒。{o.protocol !== 'LOCAL' && <>
+                        每日额度 {o.daily || '未核实'} 次。{o.delaySeconds >= 0 ? '延迟 ' + o.delaySeconds + ' 秒。' : '延迟未知。'}
+                        {o.unitCostMicros === 0 ? '仅限免费请求。' : '未核实免费额度，查询停用。'}
+                    </>}</small>
+                    <button type="button" className={'settings-button ' + (o.rightsRef ? 'danger' : 'ink')}
+                        disabled={!o.available && !o.rightsRef} onClick={() => {
+                            setNotice('');
+                            void submit('/financial-sources/' + (o.rightsRef ? 'revoke' : 'approve'),
+                                {version:o.version, rightsRef:o.rightsRef}, () => {
+                                    refresh(); setNotice(o.rightsRef ? '已撤回授权。' : '已按所列范围授权。');
+                                });
+                        }}>{o.rightsRef ? '撤回授权' : '允许所列用途'}</button>
+                </div>
+            </details>)}
+            <details className="settings-disclosure">
+                <summary>连接 Longbridge 只读报价</summary>
+                <form autoComplete="off" className="cx-stack" onSubmit={event => {
+                    event.preventDefault();
+                    const form = new FormData(event.currentTarget);
+                    event.currentTarget.reset();
+                    setNotice('');
+                    void submit('/financial-sources/quote-key', {account:form.get('account'), credentials:{
+                        key:form.get('key'),secret:form.get('secret'),token:form.get('token'),
+                    }}, () => { refresh(); setNotice('已保存报价凭据。数据授权和可用性仍需核对。'); });
+                }}>
+                    <small>只使用专用行情凭据。若凭据也能交易或查仓，请勿连接。保存时不会请求报价。</small>
+                    <label className="settings-row">账号备注<input name="account" maxLength={160} required/></label>
+                    {['key','secret','token'].map((name,i) => <label className="settings-row" key={name}>
+                        {['App Key','App Secret','Access Token'][i]}
+                        <input name={name} type="password" autoComplete="new-password" maxLength={4096} required/>
+                    </label>)}
+                    <button className="settings-button" type="submit">保存专用凭据</button>
+                </form>
+            </details>
+        </div>}
+    </details>;
+}
+
 export function Connectors({children, initialRequest, finish}: {
     children?: ReactNode; initialRequest?: string; finish?: () => void;
 }) {
@@ -496,6 +579,7 @@ export function Connectors({children, initialRequest, finish}: {
                     </div>}
                     {view.page === 'review' && request && !inline && <Review key={request.id} request={request} data={data} act={act} open={open}/>}
                     {view.page === 'detail' && !detail && <p role="status">此连接已断开或不可用。</p>}
+                    {home && <FinancialSources connections={data.connections} submit={submit}/>}
                     {home && data.delivery && <details className="settings-card settings-disclosure">
                         <summary>默认收件邮箱{data.delivery.email && ' · 已设置'}</summary>
                         <form key={data.delivery.revision} className="cx-stack" onSubmit={event => {

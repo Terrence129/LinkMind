@@ -78,12 +78,13 @@ public record FilingImport(SourceRights rights) {
     }
 
     /** Requires a reviewed filing source. A self-created, typed table is the only owner-authored format. */
-    public Parsed parse(String owner, UUID rightsRef, String format, byte[] bytes) {
+    private Parsed parse(String owner, UUID rightsRef, String format, byte[] bytes) {
         var source=rights.db().current(owner,rightsRef).orElseThrow(FilingImport::denied);
         var p=rights.policy(source);
-        if (!"filing".equals(source.dataset()) || !p.permits(Purpose.READ,OWNER_WEB)
+        if (!"LOCAL".equals(source.protocol()) || !"filing".equals(source.dataset()) || !p.permits(Purpose.READ,OWNER_WEB)
                 || !p.permits(Purpose.CALCULATE,OWNER_WEB) || !p.permits(Purpose.DISPLAY,OWNER_WEB)
-                || !p.fields().contains("filing") || "owner".equals(source.family()) && !"json".equals(format)
+                || !p.fields().contains("filing") || "owner".equals(source.family())
+                || !p.fields().contains("sha256:"+Sha256.hex(bytes))
                 || Set.of("hkexnews","hkexnews.hk","hkex-download").contains(source.family().toLowerCase(Locale.ROOT)))
             throw denied();
         var parsed=extract(format,bytes,p.permits(Purpose.RETAIN_DIGEST,OWNER_WEB));
@@ -206,7 +207,9 @@ public record FilingImport(SourceRights rights) {
     public List<Fact> facts(String owner, UUID rightsRef, UUID document, int revision, String externalDocId,
                             String sourceVersion, Subject subject, InformationTime time, Parsed parsed, Instant expiresAt) {
         var grant=rights.db().current(owner,rightsRef).orElseThrow(FilingImport::denied);
-        if (!time.privateImport() || time.confirmedAt()==null || !"filing".equals(grant.dataset())) throw denied();
+        if (!time.privateImport() || time.confirmedAt()==null || !"filing".equals(grant.dataset())
+                || !"LOCAL".equals(grant.protocol()) || !"owner".equals(grant.family()) || !"json".equals(parsed.format())
+                || !rights.permits(owner,rightsRef,grant.version(),"filing",Purpose.CALCULATE,OWNER_WEB)) throw denied();
         var rows=new ArrayList<Fact>();
         for (var c:parsed.candidates) {
             if (c.period==null || c.scope==null || c.unit==null || c.attribution==null || c.taxonomyVersion==null
