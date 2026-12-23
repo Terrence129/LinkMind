@@ -131,7 +131,10 @@ interface ChatHistoryMapper extends SessionAccess {
                     AND NOT EXISTS (SELECT 1 FROM conversation_turn withdrawn
                         WHERE withdrawn.id = m.turn_id AND withdrawn.reason = 'QUEUE_WITHDRAWN')
                 LEFT JOIN conversation_turn t ON t.id = m.turn_id
-                WHERE c.owner_id = #{owner} AND c.entry = 'CHAT'
+                WHERE c.owner_id = #{owner} AND c.entry IN ('CHAT','MAIN')
+                    AND (c.entry='CHAT' OR EXISTS(SELECT FROM conversation_message msg
+                        JOIN conversation_turn visible ON visible.id=msg.turn_id
+                        WHERE msg.conversation_id=c.id AND visible.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN'))
                     AND NOT EXISTS (SELECT 1 FROM channel_thread w WHERE w.owner_conversation_id=c.id)
                     AND (m.id IS NOT NULL OR position(lower(#{query}) in lower(c.title)) &gt; 0)
                 ORDER BY c.id, t.created_at DESC NULLS LAST, m.sequence DESC NULLS LAST
@@ -142,6 +145,27 @@ interface ChatHistoryMapper extends SessionAccess {
             </script>
             """)
     List<Session.Hit> search(String owner, String query, OffsetDateTime before, UUID beforeId, int limit);
+
+    @Select("""
+            SELECT EXISTS(SELECT FROM conversation_message m JOIN conversation_turn t ON t.id=m.turn_id
+                WHERE m.conversation_id=#{id} AND t.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN')
+            """)
+    boolean hasHistory(UUID id);
+
+    @Insert("""
+            INSERT INTO conversation_web_input(owner_id,conversation_id,message_id,revision,assistant_generation)
+            SELECT c.owner_id,c.id,m.id,encode(sha256(convert_to(m.text,'UTF8')),'hex'),t.assistant_generation
+              FROM conversation_message m JOIN conversation_turn t ON t.id=m.turn_id
+              JOIN conversation c ON c.id=m.conversation_id
+             WHERE m.id=#{message} AND m.role='user' AND c.owner_id=#{owner} AND c.entry IN ('CHAT','MAIN')
+            """)
+    int submitted(String owner, UUID message);
+
+    @Update("""
+            UPDATE conversation_web_input web SET revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')
+            FROM conversation_message m WHERE m.id=#{message} AND web.message_id=m.id
+            """)
+    void edited(UUID message);
 
     @Select("SELECT archived FROM conversation WHERE id = #{id}")
     boolean archived(UUID id);

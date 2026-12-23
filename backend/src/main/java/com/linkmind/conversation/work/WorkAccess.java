@@ -12,12 +12,18 @@ public interface WorkAccess {
     Optional<UUID> origin(UUID turn, int step);
     List<UUID> liveTurns(UUID id);
 
+    boolean authorized(UUID id, long version);
+    boolean currentTurn(String owner, UUID turn);
+    void suspend(String owner);
+    void renew(String owner, long generation);
+    void retire(String owner, UUID conversation);
+
     record Item(UUID id, UUID mainId, UUID workerId, String title, String goal, long grantVersion, long version,
                 String state, String question, String eventKey, UUID lastTurnId, String pausedFrom, String provider, String model,
                 String turnState, String reason, UUID activeTurnId, String reasoningEffort, OffsetDateTime wakeAt,
                 Long scheduleRevision, Integer dayMask, String localTime, String zone, OffsetDateTime nextAt,
                 UUID originConversationId, long originGrantVersion, String originRevision, long assistantGeneration,
-                String destinationKind, UUID scopeGrantId, Long scopeGrantRevision) {
+                String destinationKind, UUID scopeGrantId, Long scopeGrantRevision, UUID originMessageId, boolean observation) {
         public boolean ownerWeb() { return "OWNER_WEB".equals(destinationKind); }
         boolean recurring() { return scheduleRevision != null; }
         Optional<WorkSchedule.Saved> schedule() {
