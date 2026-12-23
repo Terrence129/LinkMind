@@ -36,6 +36,23 @@ public interface OriginMapper {
     @Select("SELECT EXISTS(SELECT FROM channel_active_turn WHERE id=#{turnId} AND owner_id=#{owner})")
     boolean current(String owner, UUID turnId);
 
+    // An ordinary CHAT can continue while the assistant is off. Its inputs still belong to
+    // the generation in which they were accepted. A Web action must not redirect a channel turn.
+    @Select("""
+        SELECT EXISTS(
+            SELECT FROM conversation_turn t JOIN conversation_available c ON c.id=t.conversation_id
+            LEFT JOIN assistant_preferences p ON p.owner_id=c.owner_id
+            WHERE t.id=#{turnId} AND c.owner_id=#{owner} AND t.assistant_generation=coalesce(p.generation,1)
+              AND (c.entry='CHAT' OR NOT coalesce(p.paused OR p.deleted,false))
+              AND NOT EXISTS(SELECT FROM channel_owner_entry e WHERE e.turn_id=t.id)
+              AND NOT EXISTS(SELECT FROM finance_guarded_turn g WHERE g.turn_id=t.id)
+              AND NOT EXISTS(
+                  SELECT FROM conversation_message m JOIN conversation_web_input w ON w.message_id=m.id
+                  WHERE m.turn_id=t.id AND (w.assistant_generation<>t.assistant_generation
+                    OR w.revision<>encode(sha256(convert_to(m.text,'UTF8')),'hex'))))
+        """)
+    boolean canContinue(String owner, UUID turnId);
+
     @Select("SELECT coalesce((SELECT generation FROM assistant_preferences WHERE owner_id=#{owner}),1)")
     long generation(String owner);
 

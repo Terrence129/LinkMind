@@ -161,13 +161,6 @@ interface ChatHistoryMapper extends SessionAccess {
             """)
     void edited(UUID message);
 
-    @Select("""
-            SELECT EXISTS(SELECT FROM conversation_message m WHERE m.turn_id=#{turn}
-                AND (EXISTS(SELECT FROM finance_private_binding b WHERE b.message_id=m.id)
-                    OR EXISTS(SELECT FROM conversation_result_selection s WHERE s.message_id=m.id)))
-            """)
-    boolean bound(UUID turn);
-
     @Select("SELECT archived FROM conversation WHERE id = #{id}")
     boolean archived(UUID id);
 

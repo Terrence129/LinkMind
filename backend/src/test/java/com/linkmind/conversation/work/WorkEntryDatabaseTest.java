@@ -263,6 +263,51 @@ class WorkEntryDatabaseTest {
         });
     }
 
+    private Session.Receipt submit(Session chat,String delivery,UUID target) {
+        var data=new HashMap<>(input("核对文字"));
+        data.put("delivery",delivery);
+        if (target!=null) data.put("targetTurnId",target);
+        return sessions.submit(OTHER,chat.id(),JSON.convertValue(data,Session.Submission.class));
+    }
+
+    private void pause() {
+        db.update("""
+                INSERT INTO assistant_preferences(owner_id,revision,display_name,avatar,style,instructions,
+                    introduced,paused,generation) VALUES(?,1,'','','','',true,true,2)
+                """,OTHER);
+    }
+
+    @Test void steeringChecksBothTurnsAndStillWorksForCurrentChatDuringPause() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            var chat=sessions.create(OTHER);
+            var original=proposal(OTHER,chat,true,WorkTools.ACCEPT).turn().turnId();
+            var pending=submit(chat,"QUEUE",null);
+            var first=mapper.listQueue(List.of(chat.id())).getFirst();
+            pause();
+            assertEquals(409,assertThrows(ResponseStatusException.class,
+                    () -> submit(chat,"STEER",original)).getStatusCode().value());
+            var edit=new Session.QueueChange(Session.QueueAction.EDIT,first.version(),"修改",null,null);
+            assertThrows(ResponseStatusException.class,
+                    () -> sessions.changeQueue(OTHER,chat.id(),pending.messageId(),edit));
+            var fresh=submit(chat,"QUEUE",null);
+            var second=mapper.listQueue(List.of(chat.id())).getLast();
+            var toPrevious=new Session.QueueChange(Session.QueueAction.STEER,second.version(),null,null,original);
+            assertThrows(ResponseStatusException.class,
+                    () -> sessions.changeQueue(OTHER,chat.id(),fresh.messageId(),toPrevious));
+            app.getBean(TurnJournal.class).endTurn(original,"COMPLETED","STOP");
+            var current=submit(chat,null,null).turnId();
+            db.update("UPDATE conversation_turn SET state='RUNNING' WHERE id=?",current);
+            var toCurrent=new Session.QueueChange(Session.QueueAction.STEER,first.version(),null,null,current);
+            assertThrows(ResponseStatusException.class,
+                    () -> sessions.changeQueue(OTHER,chat.id(),pending.messageId(),toCurrent));
+            assertEquals(current,submit(chat,"STEER",current).turnId());
+            assertEquals(current,sessions.changeQueue(OTHER,chat.id(),fresh.messageId(),
+                    new Session.QueueChange(Session.QueueAction.STEER,second.version(),null,null,current)));
+            assertEquals(List.of(first),mapper.listQueue(List.of(chat.id())));
+        });
+    }
+
     @Test void privateSubmissionQueuesAloneAndLaterEmptyRefsStillBindTheLogin() throws Exception {
         var chat=sessions.create(OWNER);
         var path="/conversations/"+chat.id();

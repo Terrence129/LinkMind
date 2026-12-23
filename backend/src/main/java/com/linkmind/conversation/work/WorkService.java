@@ -98,7 +98,7 @@ public class WorkService {
     public WorkView changeWorkQueue(String owner, UUID workId, UUID messageId, QueueChange change) {
         var item = inbox.ownWork(owner, workId);
         if (item.closed() || item.observation()) throw workConflict();
-        Message moved = sessions.changeQueueLocked(item.workerId(), messageId, change);
+        Message moved = sessions.changeQueueLocked(owner, item.workerId(), messageId, change);
         if (moved != null) works.retargetInput(workId, moved.id(), moved.turnId(), moved.text());
         works.touch(workId);
         return inbox.workView(works.find(workId).orElseThrow());

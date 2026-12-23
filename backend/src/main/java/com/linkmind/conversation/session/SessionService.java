@@ -4,7 +4,6 @@ import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.result.ResultBindings;
 import com.linkmind.finance.input.PrivateInputs;
-import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper.ExistingMessage;
 import com.linkmind.conversation.ConversationMapper.QueueItem;
 import com.linkmind.conversation.ConversationMapper.ToolRow;
@@ -64,14 +63,13 @@ public class SessionService {
     private final ChatHistoryMapper chats;
     private final ConversationMemoryMapper dependencies;
     private final AudienceDraft drafts;
-    private final ChannelMapper channel;
     private final TurnJournal journal;
     private final com.linkmind.voice.VoiceService voices;
     private final List<AgentTool.History> reusable;
 
     SessionService(com.linkmind.media.MediaMapper media, ConversationMapper mapper, ObjectMapper json, ModelCatalog models,
                    RuntimeSettings runtime, WorkAccess works, OriginMapper origins, ChatHistoryMapper chats,
-                   ConversationMemoryMapper dependencies, AudienceDraft drafts, ChannelMapper channel,
+                   ConversationMemoryMapper dependencies, AudienceDraft drafts,
                    TurnJournal journal, List<AgentTool.History> reusable, com.linkmind.voice.VoiceService voices,
                    PrivateInputs privateInputs, ResultBindings results, com.linkmind.connector.ConnectorMapper connectors) {
         this.connectors=connectors;
@@ -88,7 +86,6 @@ public class SessionService {
         this.chats = chats;
         this.dependencies = dependencies;
         this.drafts = drafts;
-        this.channel = channel;
         this.journal = journal;
         this.reusable = reusable;
     }
@@ -118,6 +115,7 @@ public class SessionService {
      */
     @Transactional
     public Receipt submit(String owner, UUID id, Submission input) {
+        if (input.delivery() == Delivery.STEER) origins.lock(owner);
         // Verify ownership and hold the conversation lock through deduplication and turn selection.
         Session conversation = journal.ownedConversation(owner, id, true);
         validateMessage(input.text());
@@ -170,7 +168,7 @@ public class SessionService {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "当轮改向请使用正在运行的模型");
         }
 
-        if (steer) requireWebTarget(target.id());
+        if (mode == Delivery.STEER) requireWebTarget(owner, target.id());
         if (steer && input.reasoningEffort() != null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "当轮改向沿用运行中的思考强度");
         }
@@ -248,20 +246,18 @@ public class SessionService {
 
     @Transactional
     public UUID changeQueue(String owner, UUID conversationId, UUID messageId, QueueChange change) {
+        if (change.action() == QueueAction.STEER || change.action() == QueueAction.EDIT) origins.lock(owner);
         if ("MAIN".equals(journal.ownedConversation(owner, conversationId, true).entry())) requireEnabled(owner);
-        Message moved = changeQueueLocked(conversationId, messageId, change);
+        Message moved = changeQueueLocked(owner, conversationId, messageId, change);
         return moved == null ? null : moved.turnId();
     }
 
-    private void requireWebTarget(UUID turn) {
-        if (chats.bound(turn))
-            throw new ResponseStatusException(HttpStatus.CONFLICT,"这轮已绑定本机材料或所选结果，请单独排队发送");
-        if (channel.ownerIngress(turn)) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "可从网页停止外部会话。网页发出的新消息会在网页回复");
-        }
+    private void requireWebTarget(String owner, UUID turn) {
+        if (!origins.canContinue(owner, turn))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "当前轮次的来源或授权不支持此操作，请单独排队发送");
     }
 
-    public Message changeQueueLocked(UUID conversationId, UUID messageId, QueueChange change) {
+    public Message changeQueueLocked(String owner, UUID conversationId, UUID messageId, QueueChange change) {
         if (change.action() == null || change.version() == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少队列操作或版本");
         }
@@ -269,8 +265,8 @@ public class SessionService {
         QueueItem item = queue.stream().filter(entry -> entry.messageId().equals(messageId)
                 && entry.version() == change.version()).findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT, "队列已更新，请刷新后再操作"));
-        if ((change.action()==QueueAction.EDIT || change.action()==QueueAction.STEER) && chats.bound(item.turnId()))
-            throw new ResponseStatusException(HttpStatus.CONFLICT,"本机材料和所选结果已绑定原消息，请撤回后重新提交");
+        if (change.action()==QueueAction.EDIT || change.action()==QueueAction.STEER)
+            requireWebTarget(owner, item.turnId());
         switch (change.action()) {
             case EDIT -> {
                 validateMessage(change.text());
@@ -285,7 +281,7 @@ public class SessionService {
                 Snapshot running = mapper.findRunning(conversationId)
                         .filter(turn -> turn.id().equals(change.targetTurnId()))
                         .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT, "运行轮次已更新，请刷新后再操作"));
-                requireWebTarget(running.id());
+                requireWebTarget(owner, running.id());
                 var queued = mapper.findScopedTurn(conversationId, item.turnId()).orElseThrow();
                 if (queued.webSearch() != running.webSearch()) {
                     throw new ResponseStatusException(HttpStatus.CONFLICT, "联网设置不同，请保留排队发送");
