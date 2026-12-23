@@ -11,6 +11,7 @@ import sys
 import time
 import uuid
 from contextlib import ExitStack
+from decimal import Decimal, localcontext
 from http.cookiejar import CookieJar
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -107,13 +108,49 @@ def run_step(request, chat, step):
         time.sleep(.2)
     tools = [(tool['tool'], tool['state'], tool.get('reason')) for tool in view.get('tools', [])]
     print('Turn', state, view['turn'].get('reason'), tools, flush=True)
-    assert state == 'COMPLETED' and tools == [(step.tool, 'SUCCEEDED', None)]
+    assert state == 'COMPLETED'
+    if step.reply:
+        assert not tools and not view.get('results')
+        return None
+    assert tools == [(step.tool, 'SUCCEEDED', None)]
     [link] = view['results']
     result = path+'/results/'+link['resultId']
     projection = request(result+'?revision='+str(link['rev']))
     assert projection['link']['resultId'] == link['resultId']
     print('Result', link['rev'], list(projection['datasets']), flush=True)
     return projection
+
+
+def check_breakdown(request, view, flows, rate, growth):
+    """Independently check each selected cell against the actual revision, including shifted parameters."""
+    link = view['link']
+    path = '/api/turns/'+link['turnId']+'/results/'+link['resultId']+'/evidence/'
+    grid = view['datasets']['sensitivity']
+    with localcontext() as ctx:
+        ctx.prec = 56
+        for index, row in enumerate(grid['rows']):
+            r = (Decimal(rate)+index-1)/100
+            for j, column in enumerate(grid['columns'][1:]):
+                g = (Decimal(growth)+j-1)/100
+                item = row['evidence'][column['id']]
+                detail = request(path+item+'?revision='+str(link['rev']))
+                assert detail['id'] == item
+                entries = detail['breakdown']['rows']
+                assert len(entries) == len(flows)+5
+                assert f'折现率 {r:.2%}' in entries[0]['text'] and f'永续增长率 {g:.2%}' in entries[0]['text']
+                for t, cash in enumerate(flows, 1):
+                    entry = entries[t]
+                    assert f'{2025+t}-12-31 · 助手假设' in entry['label']
+                    assert f'现金流 {cash:.2f}\n' in entry['text']
+                    assert entry['text'].endswith(f'现值 {cash/(1+r)**t:.2f}')
+                terminal = flows[-1]*(1+g)/(r-g)
+                assert entries[-2]['text'] == f'{terminal:.2f} · 折至估值日 {terminal/(1+r)**len(flows):.2f}'
+                total = terminal
+                for cash in reversed(flows):
+                    total = (total+cash)/(1+r)
+                assert entries[-1]['text'].startswith(f'{total:.2f} · ')
+                assert row['cells'][column['id']] == f'{total:.2f}'
+    print('PASS 9 breakdowns', len(flows), 'years at', rate, growth, 'revision', link['rev'], flush=True)
 
 
 def exercise_controls(request, view):
@@ -128,10 +165,13 @@ def exercise_controls(request, view):
     assert applied['state'] == 'succeeded' and applied['rev'] == 2
     changed = request(path+'?revision=2')
     assert '833.33 CNY' in changed['summaryMarkdown']
+    check_breakdown(request, changed, [100]*5, 12, 0)
     end = dict(commandId=str(uuid.uuid4()), expectedRev=2, baseRef=changed['baseRef'],
                privacyEpoch=changed['link']['privacyEpoch'], kind='end', inputs={})
     ended = request(path+'/commands', end)
-    assert ended['state'] == 'succeeded' and '1000.00 CNY' in request(path+'?revision=3')['summaryMarkdown']
+    restored = request(path+'?revision=3')
+    assert ended['state'] == 'succeeded' and '1000.00 CNY' in restored['summaryMarkdown']
+    check_breakdown(request, restored, [100]*5, 10, 0)
 
 
 def smoke(cases, origin, password, alive):
@@ -144,7 +184,16 @@ def smoke(cases, origin, password, alive):
         chat = '/api/conversations/'+request('/api/conversations', {})['id']
         views = [run_step(request, chat, step) for step in CASES[name]]
         history = request(chat+'/messages')
-        assert len(history['results']) == len(views)
+        assert len(history['results']) == sum(v is not None for v in views)
+        if name == 'markdown':
+            for step in CASES[name]:
+                assert any(m.get('text') == ''.join(step.reply) for m in history['messages'])
+        if name == 'annual':
+            for view, gap in zip(views, ('600000', '630000')):
+                rows = view['datasets']['gaps']['rows']
+                assert [r['cells'].get('gap') for r in rows] == ['-40000', '200000', None, gap, '-80000']
+                assert rows[2]['missing']['gap'] and '未核实的输入' in view['sourceLabels']
+                assert view['plan']['nodes'][0]['mark'] == 'bar' and 'statements' in view['datasets']
         if name == 'dcf':
             for view in views:
                 grid = view['datasets']['sensitivity']
@@ -152,11 +201,14 @@ def smoke(cases, origin, password, alive):
                 row = next(r for r in grid['rows'] if r['id'] == cell['row'])
                 assert row['cells'][cell['column']] == '1000.00'
                 assert {'wacc', 'growth', 'apply'} <= {control['id'] for control in view['controls']}
+            check_breakdown(request, views[0], [100]*2, 10, 0)
+            check_breakdown(request, views[-1], [100]*5, 10, 0)
             exercise_controls(request, views[-1])
         if name == 'valuation':
             for view, per_share in zip(views, ('5.26', '11.35', '20.60')):
                 assert per_share+' CNY/股' in view['summaryMarkdown']
                 assert len(view['datasets']['sensitivity']['rows']) == 3
+            check_breakdown(request, views[1], [n*1_000_000 for n in (70, 80, 90, 100, 110)], 10, 2)
         if name == 'chart':
             assert len(views[0]['datasets']['weights']['rows']) == 4
             assert {'chart', 'compare'} <= {node['kind'] for node in views[0]['plan']['nodes']}
@@ -187,11 +239,11 @@ def main():
     parser.add_argument('--case', choices=CASES, nargs='+')
     options = parser.parse_args()
     if options.ui_smoke and options.case:
-        parser.error('--ui-smoke runs only no-file DCF and research steps')
+        parser.error('--ui-smoke uses a fixed set of no-file browser steps')
     cases = options.case or (list(CASES) if options.smoke else ['dcf'])
     steps = [step for name in cases for step in CASES[name]]
     if options.ui_smoke:
-        steps = [CASES['dcf'][0], *CASES['research']]
+        steps = [CASES['dcf'][1], *CASES['research'], CASES['valuation'][1], *CASES['annual'], *CASES['markdown']]
     if not JAR.is_file() or not (WEB/'dist/index.html').is_file() or any(WEB.glob('.env*')):
         raise SystemExit('Build both projects in a clean checkout without Vite environment files.')
     if not __debug__:

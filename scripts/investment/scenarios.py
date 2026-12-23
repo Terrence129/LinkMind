@@ -1,15 +1,16 @@
 """Fixed synthetic inputs for a loopback chat model. Never supply a result or a product identifier."""
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
 class Step:
     prompt: str
-    tool: str
-    args: dict
+    tool: str = ''
+    args: dict = field(default_factory=dict)
     files: tuple = ()
+    reply: tuple = ()
 
 
 def market(kind):
@@ -108,7 +109,30 @@ def draft():
                 claims=[claim], plan=json.dumps(table)))
 
 
+def annual(revised):
+    periods = []
+    for year, (income, cash) in enumerate(zip([40, 50, 60, 55, 50],
+                                              [44, 30, None, -8 if revised else -5, 58]), 2021):
+        values = dict(end=f'{year}-12-31', basis='annual', netIncome=income*10000)
+        if cash is not None:
+            values['operatingCash'] = cash*10000
+        periods.append(values)
+    prompt = ('将 2024 年经营现金流订正为负 8 万元，保留原报，再对照差额。' if revised else
+              '合成 Y 的 2021 至 2025 年合并净利润分别为 40、50、60、55、50 万元，经营现金流为 '
+              '44、30、未披露、负 5、58 万元。请画出净利润减经营现金流的图，哪年差距最大？')
+    return Step(prompt, 'financial_analysis', dict(entity='合成 Y', unit='CNY', scope='consolidated', periods=periods))
+
+
 CASES = {
+    'markdown': [
+        Step('用两句话解释潮汐。', reply=('月球和太阳对地球各处的引力差使海水发生周期性涨落。',
+                                      '地球自转、海岸形状和海底地形会影响各地潮汐的时间和高度。')),
+        Step('用小标题、粗体、两条列表、行内代码、代码块和小表格总结。', reply=(
+            '## 潮汐怎样变化\n\n**潮差**是相邻高、低潮水位的差值。\n\n',
+            '- 新月和满月前后，日月引潮作用叠加。\n- 上弦和下弦附近，作用部分抵消。\n\n',
+            '用 `range_m` 记录以米为单位的潮差。\n\n```python\nrange_m = high_m - low_m\n```\n\n',
+            '| 月相 | 常见现象 |\n| --- | --- |\n| 新月、满月 | 大潮 |\n| 上弦、下弦 | 小潮 |'))],
+    'annual': [annual(False), annual(True)],
     'dcf': [dcf([100]*2), dcf([100]*5)],
     'valuation': [dcf([50, 55, 60, 65, 70], '悲观', '0.11', '0'),
                   dcf([70, 80, 90, 100, 110], '基准', '0.10', '0.02'),
@@ -145,6 +169,12 @@ def model_script(steps):
             return text('合成模型回放。请在本机核对工具状态和结果。')
         if step is None:
             return text('本机合成回放已结束。')
+        if step.reply:
+            actions = []
+            for part in step.reply:
+                actions.extend([{'text': part}, {'delay': 0.2}])
+            step = next(queue, None)
+            return actions + [{'finish': 'stop'}, {'done': True}]
         advertised = {tool['function']['name'] for tool in body.get('tools', [])}
         if step.tool not in advertised:
             print('Tool not available:', step.tool, flush=True)
