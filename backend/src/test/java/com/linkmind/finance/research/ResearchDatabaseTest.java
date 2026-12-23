@@ -1,6 +1,17 @@
 package com.linkmind.finance.research;
 
 import com.linkmind.agent.tool.AgentTool;
+import com.linkmind.agent.context.RequestContext;
+import com.linkmind.agent.context.GuardedWindow;
+import com.linkmind.agent.tool.ToolRegistry;
+import com.linkmind.conversation.RuntimeSettings;
+import com.linkmind.model.ModelClient;
+import com.linkmind.model.ModelFailure;
+import com.sun.net.httpserver.HttpServer;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.core.env.StandardEnvironment;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.context.ConversationContext;
@@ -390,6 +401,72 @@ class ResearchDatabaseTest {
         assertFalse(boundary.project(step(),raw).receipt().toString().contains("86123"));
         assertTrue(archive.command(turn.owner(),turn.conversationId(),new Rev(draft.researchId(),1),"deleteResearch"));
         assertFalse(boundary.current(scope,safe));
+    }
+
+    @Test void realCompactedRequestsCannotReuseTheFormerAuthorizationOnRetry() throws Exception {
+        for (var protocol : List.of(ModelCatalog.Protocol.DEEPSEEK_CHAT,ModelCatalog.Protocol.OPENAI_RESPONSES)) {
+            if (protocol == ModelCatalog.Protocol.OPENAI_RESPONSES) start();
+            var sent = new CopyOnWriteArrayList<String>();
+            var server = HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+            server.createContext("/model",request -> {
+                sent.add(new String(request.getRequestBody().readAllBytes(),StandardCharsets.UTF_8));
+                request.sendResponseHeaders(503,-1);
+                request.close();
+            });
+            server.start();
+            try (var clients = new AnnotationConfigApplicationContext()) {
+                var endpoint = "http://127.0.0.1:"+server.getAddress().getPort()+"/model";
+                var env = new StandardEnvironment();
+                env.setActiveProfiles("replay");
+                env.getPropertySources().addFirst(new MapPropertySource("fixture",Map.of(
+                        "linkmind.model.primary.url",endpoint,"linkmind.model.primary.provider","fixture",
+                        "linkmind.model.primary.protocol",protocol.name(),"linkmind.model.primary.id","snapshot",
+                        "linkmind.model.primary.thinking","false","linkmind.model.primary.key","",
+                        "linkmind.model.secondary.url","","linkmind.model.secondary.provider","","linkmind.model.secondary.id","")));
+                var catalog = new ModelCatalog(env,null,"","",10,4,30);
+                clients.registerBean(ModelClient.class,()->new ModelClient(json,catalog,null,true));
+                clients.refresh();
+                var client = clients.getBean(ModelClient.class);
+                var settings = new ModelCatalog.Settings(endpoint,10,protocol,false,5,60,2,java.math.BigDecimal.ZERO,
+                        new RuntimeSettings.Context(true,75,30,512,500,1024,0,1),
+                        new RuntimeSettings.Capacity(8192,1024,null,null,null,null,null),null,List.of(),null);
+                turn = new Turn(turn.turnId(),turn.conversationId(),turn.owner(),turn.choice(),settings,null);
+                scope = new AgentTool.Scope(turn,"CHAT",1,false,true,false);
+                var change = archive.append(turn,proposal("save_research"),edit(null,0,List.of(missing("private-unshared-text"))));
+                var tool = new ResearchTools(null,archive,research,results,bindings,null,json);
+                var operation = proposal("read_research");
+                var receipt = tool.find(archive.origin(turn,operation),json.createObjectNode().put("display",false));
+                var raw = new Turn.ToolProgress(operation,turn.turnId(),1,"read_research","SUCCEEDED",null,receipt);
+                var boundary = context.getBean(ResearchContext.class);
+                var registry = new ToolRegistry(List.of(tool)).snapshot(scope);
+                var audience = new ConversationContext.Snapshot(scope,List.of(),PersonalContext.EMPTY,registry,boundary);
+                var call = new Turn.Step(1,1,user.sequence(),List.of(user),reply,Turn.Inputs.EMPTY,registry.definitions(),
+                        List.of(),Map.of(),Map.of(),List.of(operation),audience);
+                var request = new RequestContext(null,null,json,new ConversationContext(List.of(boundary),null,null,json),null,client);
+                var response = new ModelClient.Result("TOOL_CALLS",null,
+                        List.of(new ModelClient.Call("call2","read_research","{}")),List.of());
+                var exchange = request.continuation(turn,call,response,List.of(raw));
+                var prompt = GuardedWindow.compact(client,json,turn,call,exchange.input());
+                prompt.verifyBeforeSend((uri,manifest) -> boundary.allow(call,uri,manifest));
+                client.begin(turn.turnId());
+                try {
+                    var failure = client.generate(turn.turnId(),1,prompt,5000,()->true,t->true,null,null,()->true);
+                    assertEquals("MODEL_SERVICE_UNAVAILABLE",failure.reason());
+                    assertEquals(1,sent.size());
+                    assertFalse(sent.getFirst().contains("old-private-marker"));
+                    assertFalse(sent.getFirst().contains("private-unshared-text"));
+                    assertTrue(sent.getFirst().contains(change.researchId().toString()));
+                    var fields = db.queryForObject("SELECT fields::text FROM finance_model_dispatch WHERE turn_id=?",String.class,turn.turnId());
+                    assertTrue(fields.contains("revisions[].claimIds[]"));
+                    assertFalse(fields.contains(change.researchId().toString()));
+                    assertTrue(archive.command(turn.owner(),turn.conversationId(),new Rev(change.researchId(),1),"deleteResearch"));
+                    var revoked = assertThrows(ModelFailure.class,()->client.generate(turn.turnId(),1,prompt.withoutTools(),
+                            5000,()->true,t->true,null,null,()->true));
+                    assertEquals("MATERIAL_UNAVAILABLE",revoked.getMessage());
+                    assertEquals(1,sent.size());
+                } finally { client.end(turn.turnId()); }
+            } finally { server.stop(0); }
+        }
     }
 
     @Test void isolationFromHistoryAndAutomaticMemory() {
