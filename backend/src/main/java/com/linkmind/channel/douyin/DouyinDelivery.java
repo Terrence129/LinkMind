@@ -100,9 +100,14 @@ record DouyinDelivery(DouyinAccounts accounts, OwnerContact contact, ChannelMapp
             text=n.text(format(verification));
             var payload=json.writeValueAsString(Map.of("thread",n.threadId(),"text",text));
             if (!instructions.claim(c,n,payload)) return;
+            // Verify before handing text to the bridge, and again at its submit callback.
+            if (!instructions.currentDispatch(c,n)) {
+                instructions.receipt(n.id(),new DeliveryReceipt("FAILED",null,null,null));
+                return;
+            }
         }
         var r=text==null ? lookup(c,n.id(),n.threadId(),n.createdAt().toInstant().toEpochMilli())
-                : submit(c,n.id(),n.threadId(),text,null,()->mapper.automatic(c.id(),n.id()) && notices.current(n.id(),n.version()+1),null);
+                : submit(c,n.id(),n.threadId(),text,null,()->instructions.currentDispatch(c,n),null);
         instructions.receipt(n.id(),r);
     }
 

@@ -58,7 +58,7 @@ record TelegramDelivery(ChannelMapper channels,ChannelInbox inbox,OwnerContact c
             var text=n.text(ChannelText.PLAIN_TEXT);
             var body=payload(n.threadId(),text,null,null);
             if (instructions.claim(c,n,json.writeValueAsString(body)))
-                instructions.receipt(n.id(),send(c,n.threadId(),body,()->channels.automatic(c.id(),n.id()) && notices.current(n.id(),n.version()+1)));
+                instructions.receipt(n.id(),send(c,n.threadId(),body,()->instructions.currentDispatch(c,n)));
         }
         for (var n:channels.workNotices(c)) {
             if (channels.checkWorkNotice(n.id(),n.state())!=1) continue;

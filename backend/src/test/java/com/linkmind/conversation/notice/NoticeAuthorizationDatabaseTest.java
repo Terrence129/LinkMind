@@ -12,10 +12,15 @@ import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.channel.ChannelTurns;
 import com.linkmind.conversation.context.ConversationContext;
+import com.linkmind.conversation.result.Projection;
+import com.linkmind.conversation.result.ResultBindings;
+import com.linkmind.conversation.result.ResultLink;
+import com.linkmind.conversation.result.ResultProvider;
 import com.linkmind.conversation.session.Session;
 import com.linkmind.conversation.session.SessionService;
 import com.linkmind.conversation.tool.LocalTool;
 import com.linkmind.conversation.turn.Turn;
+import com.linkmind.conversation.turn.TurnCompletion;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.conversation.work.WorkService;
@@ -35,6 +40,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -50,6 +56,36 @@ class NoticeAuthorizationDatabaseTest {
     static class Transport {
         @Bean ChannelTools.Features noticeFixture() {
             return new ChannelTools.Features("notice-fixture",Set.of("TEXT"),Set.of(),ChannelText.PLAIN_TEXT);
+        }
+
+        @Bean ResultProvider noticeFixtureResults(JdbcTemplate db) {
+            return new ResultProvider() {
+                public String name() { return "noticeFixture"; }
+                public Optional<Access> access(ResultRef ref, ReaderContext reader) {
+                    if (ref.rev()!=1 || !Set.of("display","sharePreview").contains(reader.purpose())) return Optional.empty();
+                    return grant(ref,reader);
+                }
+                public Optional<Access> deliveryAccess(ResultRef ref, ReaderContext reader) {
+                    if (!"share".equals(reader.purpose()) || reader.destinationRef()==null || reader.device()!=null)
+                        return Optional.empty();
+                    return grant(ref,reader);
+                }
+                private Optional<Access> grant(ResultRef ref, ReaderContext reader) {
+                    return db.query("""
+                            SELECT expires FROM notice_fixture_grant WHERE owner_id=? AND result_id=?
+                              AND (?='display' OR (target=? AND (?='sharePreview' OR can_deliver)))
+                            """ + (reader.write() ? " FOR UPDATE" : ""),
+                            (rs,i) -> new Access(ref.resultId(),"base",1,"v1",rs.getObject(1,OffsetDateTime.class),false),
+                            ref.owner(),ref.resultId(),reader.purpose(),reader.destinationRef(),reader.purpose())
+                            .stream().findFirst();
+                }
+                public Projection project(ResultRef ref, ReaderContext reader, ResultLink link) {
+                    access(ref,reader).orElseThrow();
+                    return new Projection(1,link,ref.resultId(),OffsetDateTime.parse("2026-06-10T00:00Z"),"合成资料",
+                            false,List.of(),reader.destinationRef()==null ? "仅本人可见" : "指定受众摘要",
+                            null,Map.of(),List.of(),List.of(),null);
+                }
+            };
         }
     }
 
@@ -451,6 +487,67 @@ class NoticeAuthorizationDatabaseTest {
             assertEquals(reviewed,service.find(OWNER,notice.id()).orElseThrow());
             assertEquals(List.of(reviewed),service.list(OWNER,notice.mainId()));
             assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
+        });
+    }
+
+    @Test void exactResultPreviewNeedsSeparateDeliveryPermissionUntilTransportSubmission() {
+        within(inbox -> {
+            db.execute("""
+                    CREATE TEMP TABLE notice_fixture_grant(owner_id text, result_id uuid, target uuid,
+                        expires timestamptz, can_deliver boolean) ON COMMIT DROP
+                    """);
+            var chat=sessions.create(OWNER);
+            var input=sessions.submit(OWNER,chat.id(),JSON.convertValue(Map.of("clientMessageId",UUID.randomUUID(),
+                    "text","合成结果","provider","fixture","model","fixture"),Session.Submission.class));
+            var turn=new Turn(input.turnId(),chat.id(),OWNER,MODEL,null,null);
+            var reply=begin(turn,input.messageId());
+            var scope=conversations.turnAccess(turn).scope(turn);
+            var op=UUID.randomUUID();
+            var result=UUID.randomUUID();
+            conversations.insertTools(List.of(new ConversationMapper.ToolRow(chat.id(),op,turn.turnId(),1,0,
+                    "source","fixture_result",1,scope.grantVersion(),"fixture","PROPOSED",null,null)));
+            var bindings=context.getBean(ResultBindings.class);
+            bindings.stage(OWNER,chat.id(),turn.turnId(),op,"noticeFixture",result,null,null,() ->
+                    db.update("INSERT INTO notice_fixture_grant VALUES(?,?,?,now()+interval '1 hour',false)",OWNER,result,target));
+            conversations.settleTool(op,"SUCCEEDED",null,null).orElseThrow();
+            var step=new Turn.Step(1,1,reply.sequence()-1,List.of(),reply,Turn.Inputs.EMPTY,List.of(),
+                    List.of(),Map.of(),Map.of(),List.of(),new ConversationContext.Snapshot(scope,List.of(),PersonalContext.EMPTY,null));
+            context.getBean(TurnCompletion.class).finish(turn,step,"STOP");
+            bindings.discard(turn.turnId());
+            assertEquals(result,bindings.active(OWNER,chat.id()).getFirst().resultId());
+            var choice=sessions.submit(OWNER,chat.id(),JSON.convertValue(Map.of("clientMessageId",UUID.randomUUID(),
+                    "text","请按预览提议，先给我审阅","provider","fixture","model","fixture",
+                    "resultSelection",new ResultLink.Selection(result,1,null)),Session.Submission.class));
+            var request=stage(chat.id(),choice,chat.id(),choice.messageId());
+            var source=request.scope().turn();
+            assertTrue(notices.usesResult(OWNER,source.turnId(),request.operation()));
+            String text="指定受众摘要\n2026-06-10T00:00Z · 合成资料";
+            var args=JSON.createObjectNode().put("target",target.toString()).put("mode","EXACT")
+                    .put("material",text).put("review",true);
+            proposal.lockResource(OWNER);
+            assertEquals("SHARE_NOT_AUTHORIZED",proposal.execute(request.scope(),source,1,request.operation(),args).reason());
+            assertTrue(notices.list(OWNER,chat.id()).isEmpty());
+            db.update("UPDATE notice_fixture_grant SET can_deliver=true");
+            var outcome=proposal.execute(request.scope(),source,1,request.operation(),args);
+            assertEquals("SUCCEEDED",outcome.state(),outcome.reason());
+            conversations.settleTool(request.operation(),outcome.state(),null,outcome.receipt().toString()).orElseThrow();
+            db.update("UPDATE conversation_turn SET state='COMPLETED' WHERE id=?",source.turnId());
+            var review=notices.find(OWNER,request.operation()).orElseThrow();
+            assertEquals(text,service.find(OWNER,review.id()).orElseThrow().material());
+            assertEquals("READY",service.review(OWNER,review.id(),new NoticeService.Action(1,"APPROVE",null)).state());
+            var ready=notices.find(OWNER,review.id()).orElseThrow();
+            assertTrue(service.claim(connection,ready,JSON.writeValueAsString(Map.of("text",text))));
+            assertTrue(service.currentDispatch(connection,ready));
+            var pending=channels.uncertain(connection.id(),ready.threadId()).getFirst();
+            assertEquals(ready.id(),pending.id());
+            assertNull(pending.text());
+            var activity=context.getBean(ActivityMapper.class).entry(OWNER,ready.id()).orElseThrow();
+            assertFalse(JSON.writeValueAsString(activity).contains("指定受众摘要"));
+            db.update("UPDATE notice_fixture_grant SET can_deliver=false");
+            assertFalse(service.currentDispatch(connection,ready));
+            var denied=service.find(OWNER,review.id()).orElseThrow();
+            assertTrue(JSON.readTree(denied.composition()).path("withheld").asBoolean());
+            assertFalse(JSON.writeValueAsString(denied).contains("指定受众摘要"));
         });
     }
 

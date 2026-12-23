@@ -1,5 +1,6 @@
 package com.linkmind.channel;
 
+import com.linkmind.conversation.notice.NoticeMapper;
 import org.apache.ibatis.annotations.*;
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -43,7 +44,9 @@ public interface ChannelMapper {
 
     record PendingSend(UUID id,String state,String text) {}
     @Select("""
-        SELECT d.id,d.state,coalesce(e.decision_text,n.output,r.delivery_text,m.text,w.title || E'\\n' || a.text) AS text
+        SELECT d.id,d.state,CASE WHEN n.id IS NOT NULL AND (
+            """ + NoticeMapper.USES_RESULT + """
+            ) THEN NULL ELSE coalesce(e.decision_text,n.output,r.delivery_text,m.text,w.title || E'\\n' || a.text) END AS text
         FROM channel_dispatch_origin d
         LEFT JOIN channel_event e ON e.id=d.id AND e.private_thread_id IS NULL
         LEFT JOIN conversation_notice n ON n.id=d.id

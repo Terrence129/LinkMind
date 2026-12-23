@@ -17,7 +17,7 @@ const operations: Record<string,string> = {FORWARD: '逐条转发', COMBINE: '�
 type Source = {id: string; author: string; preview: string};
 type Evidence = {matchingOutgoing?: boolean; detail?: string; statusCode?: number; checkCode?: number; httpStatus?: number; localRead?: boolean; phoneReceipt?: boolean; partial?: boolean; remoteOutcome?: string;
     items?: {index: number; state: string; serverId?: string; sourceMessageIds: string[]; errorCode?: string}[]};
-type Composition = Partial<Source> & {generated?: boolean;auto?: boolean; evidence?: Evidence; kind?: string; replyTo?: string; mentions?: string[]; sources?: Source[];
+type Composition = Partial<Source> & {withheld?: boolean; generated?: boolean;auto?: boolean; evidence?: Evidence; kind?: string; replyTo?: string; mentions?: string[]; sources?: Source[];
     sourceThread?: string; title?: string; value?: string; fileName?: string; byteLength?: number; sha256?: string};
 type Notice = {
     mainId: string; sourceTurn: string; sourceMessage?: string | null; label: string; composition: string; kind: string; failureReason?: string;
@@ -43,7 +43,7 @@ function NoticeCard({item, refresh, pending}: {item: Notice; pending?: boolean; 
     const summary = noticeSummary(item);
     const operation = details.kind && operations[details.kind];
     const automatic = item.state === 'REVIEW' && details.auto;
-    const review = item.state === 'REVIEW' && !automatic;
+    const review = item.state === 'REVIEW' && !automatic && !details.withheld;
     const question = item.state === 'QUESTION';
     const canSend = item.mode === 'SEND' || item.mode === 'EXACT';
     const body = canSend && !question && !operation ? item.output ?? item.material : item.material;
@@ -67,7 +67,7 @@ function NoticeCard({item, refresh, pending}: {item: Notice; pending?: boolean; 
         {details.sources?.map(source => <div className="work-delivery message-text" key={source.id}>
             {details.sourceThread} · {source.author} · {source.id}{'\n'}{source.preview}</div>)}
         {operation ? <div className="message-text">{details.title || details.fileName} {details.value}</div>
-            : <div className="message-text">{body}</div>}
+            : <div className="message-text">{details.withheld ? '分享内容当前不可查看' : body}</div>}
         {body !== item.material && <details><summary>查看原始委托</summary>
             <div className="message-text">{item.material}</div></details>}
         {details.generated && details.kind==='IMAGE' && <PreviewImage className="channel-thumbnail"
@@ -102,7 +102,7 @@ function NoticeCard({item, refresh, pending}: {item: Notice; pending?: boolean; 
         </details>}
         {pending && (item.state === 'FAILED' || item.state === 'UNKNOWN') &&
             <button disabled={saving} onClick={() => act('ACKNOWLEDGE')}>已知晓</button>}
-        {(review || automatic || question || item.state === 'READY' || item.state === 'RUNNING') && <div className="work-actions">
+        {(item.state === 'REVIEW' || question || item.state === 'READY' || item.state === 'RUNNING') && <div className="work-actions">
             {(review || question) && <button disabled={stopped || saving || (question && !answer.trim())}
                 onClick={() => act(question ? 'ANSWER' : 'APPROVE')}>{operation ? '确认本次操作' : canSend ? '授权本次发送' : '交给目标会话处理'}</button>}
             <button disabled={saving} onClick={() => act('CANCEL')}>撤回指令</button>

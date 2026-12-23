@@ -21,7 +21,7 @@ record NoticeAuthority(NoticeMapper db, Optional<NoticeSharing> sharing) {
         // The status is durable. An expired approval or the model's directory cannot read its payload.
         return new NoticeMapper.Notice(n.id(),n.mainId(),n.sourceTurn(),n.workId(),n.target(),n.title(),
                 n.threadId(),n.mode(),"这条通知的内容受限",n.state(),n.version(),n.targetTurn(),null,
-                n.sendId(),n.serverId(),n.kind(),n.application(),n.label(),"{}",null,n.createdAt(),n.sourceMessage());
+                n.sendId(),n.serverId(),n.kind(),n.application(),n.label(),"{\"withheld\":true}",null,n.createdAt(),n.sourceMessage());
     }
 
     boolean permits(String owner, NoticeMapper.Notice n) {

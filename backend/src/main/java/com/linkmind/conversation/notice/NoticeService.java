@@ -121,12 +121,15 @@ public class NoticeService {
                 && (!channel.ownerIngress(n.sourceTurn()) || channel.ownerTurnAllowed(n.sourceTurn()));
     }
 
+    private boolean lockRoutes(ChannelMapper.Connection expected, NoticeMapper.Notice n) {
+        return channel.lockNoticeRoutes(expected.ownerId(),expected.id(),n.sourceTurn()).stream()
+                .anyMatch(c -> c.enabled() && c.id().equals(expected.id()) && c.version()==expected.version()
+                        && c.accountId().equals(expected.accountId()));
+    }
+
     @Transactional
     public boolean claim(ChannelMapper.Connection expected, NoticeMapper.Notice n,String payload) {
-        var routes = channel.lockNoticeRoutes(expected.ownerId(),expected.id(),n.sourceTurn());
-        if (routes.stream().noneMatch(c -> c.enabled() && c.id().equals(expected.id()) && c.version()==expected.version()
-                && c.accountId().equals(expected.accountId()))
-                || !channel.outboxHead(expected.id(),n.id())) return false;
+        if (!lockRoutes(expected,n) || !channel.outboxHead(expected.id(),n.id())) return false;
         origins.lock(expected.ownerId());
         if (notices.find(expected.ownerId(),n.id()).filter(n::equals).isEmpty()) return false;
         if (!channel.automatic(expected.id(),n.id()) || !n.forDispatch() || !valid(expected.ownerId(),n)
@@ -135,6 +138,21 @@ public class NoticeService {
             return false;
         }
         return accounts.active(expected.ownerId()) && notices.claim(n.id(),n.version(),payload)==1;
+    }
+
+    // Only the winning READY claim may reach a transport. Polling never uses this path.
+    @Transactional
+    public boolean currentDispatch(ChannelMapper.Connection expected, NoticeMapper.Notice ready) {
+        String owner = expected.ownerId();
+        if (!"READY".equals(ready.state()) || !lockRoutes(expected,ready)) return false;
+        origins.lock(owner);
+        var n = notices.find(owner,ready.id()).orElse(null);
+        return n!=null && "DISPATCHED".equals(n.state()) && n.version()==ready.version()+1
+                && n.sourceTurn().equals(ready.sourceTurn()) && n.target().equals(ready.target())
+                && n.threadId().equals(ready.threadId()) && n.mode().equals(ready.mode())
+                && n.material().equals(ready.material()) && n.forDispatch()
+                && channel.forThread(owner,n.target()).filter(c -> c.id().equals(expected.id())).isPresent()
+                && channel.automatic(expected.id(),n.id()) && valid(owner,n) && accounts.active(owner);
     }
 
     @Transactional

@@ -390,13 +390,15 @@ class WechatChannel {
             if (ready && request.body().has("artifactId")) {
                 try {
                     dispatch.attach(account,task,request);
-                    if (!online(connection) || !notices.current(task.id(),task.version()+1)
-                            || (mapper.ownerIngress(task.sourceTurn()) && !mapper.ownerTurnAllowed(task.sourceTurn())))
-                        throw new IllegalArgumentException();
+                    if (!online(connection)) throw new IllegalArgumentException();
                 } catch (IllegalArgumentException | WechatClient.Unavailable failure) {
                     instructions.receipt(task.id(),new DeliveryReceipt("FAILED",null,null,null));
                     return;
                 }
+            }
+            if (ready && !instructions.currentDispatch(connection,task)) {
+                instructions.receipt(task.id(),new DeliveryReceipt("FAILED",null,null,null));
+                return;
             }
             var response=ready ? client.submit(account,request,task.id().toString()) : dispatch.poll(account,task);
             var result=dispatch.result(account,task,response);

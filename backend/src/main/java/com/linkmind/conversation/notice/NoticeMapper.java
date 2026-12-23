@@ -259,7 +259,9 @@ public interface NoticeMapper {
             SELECT n.id,n.state,
               n.state='REVIEW' AND n.composition->>'auto' IS DISTINCT FROM 'true' AS requires_approval,
               n.state='UNKNOWN' AND n.composition @> '{"evidence":{"matchingOutgoing":true}}'::jsonb AS matching_outgoing,
-              CASE WHEN n.state='FAILED' THEN coalesce(n.failure_reason,n.composition#>>'{evidence,detail}') END AS failure_reason
+              CASE WHEN n.state='FAILED' AND NOT (
+                   """ + USES_RESULT + """
+                   ) THEN coalesce(n.failure_reason,n.composition#>>'{evidence,detail}') END AS failure_reason
             FROM conversation_notice n
             """;
 
