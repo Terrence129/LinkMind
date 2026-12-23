@@ -568,7 +568,8 @@ public class PrivateInputs {
             tx.executeWithoutResult(status -> expireReady());
         } catch (CannotCreateTransactionException unavailable) {
             // A later outage is reported by /api/health. Retry the untouched batch on the next tick.
-            if (!unavailable.contains(java.sql.SQLException.class)) throw unavailable;
+            System.getLogger(PrivateInputs.class.getName()).log(System.Logger.Level.WARNING,
+                    "Could not start private input cleanup transaction. Will retry at the next interval.");
         }
     }
 
