@@ -117,6 +117,7 @@ class ResultBindingsDatabaseTest {
         Projection example;
         final OffsetDateTime expires = OffsetDateTime.now().plusHours(1);
         final AtomicInteger reads = new AtomicInteger();
+        final AtomicInteger writer = new AtomicInteger();
         CountDownLatch dispatched;
         CountDownLatch release;
         boolean deliverable;
@@ -130,6 +131,7 @@ class ResultBindingsDatabaseTest {
         void reset() {
             example = json.readValue(getClass().getResourceAsStream("projection.json"),Projection.class);
             reads.set(0);
+            writer.set(0);
             dispatched = new CountDownLatch(1);
             release = new CountDownLatch(1);
             deliverable = unknown = reject = false;
@@ -199,6 +201,8 @@ class ResultBindingsDatabaseTest {
                 case "hide" -> db.update("UPDATE fixture_policy SET epoch=epoch+1,device=NULL WHERE id=?",policy);
                 case "reveal" -> db.update("UPDATE fixture_policy SET device=? WHERE id=?",reader.device(),policy);
                 case "apply", "end", "refresh" -> {
+                    if ("refresh".equals(command.kind()))
+                        writer.set(db.queryForObject("SELECT pg_backend_pid()",Integer.class));
                     if ("keep".equals(command.inputs().get("scenarioPolicy"))) {
                         db.update("INSERT INTO fixture_comparison VALUES(?,?) ON CONFLICT DO NOTHING",ref.resultId(),ref.rev());
                         return;
@@ -420,6 +424,49 @@ class ResultBindingsDatabaseTest {
             Thread.sleep(30);
         }
         throw new AssertionError("command not settled");
+    }
+
+    @Test void pollingDuringRefreshCommitReturnsOneCoherentReceiptAndNeverRedispatches() throws Exception {
+        var initial = deliver(null);
+        var turn = initial.turnId();
+        var request = command(initial,"refresh",Map.of());
+        results.command(session,turn,result,request);
+        assertTrue(source.dispatched.await(10,TimeUnit.SECONDS));
+        // Hold the poll between display checks until the real PostgreSQL writer reaches settlement.
+        var polling = new ResultBindings.Session(owner,session.device(),()->{
+            int reader = db.queryForObject("SELECT pg_backend_pid()",Integer.class);
+            source.release.countDown();
+            long deadline = System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
+            while (System.nanoTime()<deadline) {
+                int writer = source.writer.get();
+                if (writer!=0 && (db.queryForObject("SELECT ? = ANY(pg_blocking_pids(?))",Boolean.class,reader,writer)
+                        || revisions()==2)) return true;
+                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+            }
+            throw new AssertionError("refresh did not reach settlement");
+        });
+        assertEquals("running",results.status(polling,turn,result,request.commandId()).state());
+        var receipt = waitFor(turn,request);
+        assertEquals(new Command.Receipt(request.commandId(),"succeeded",2),receipt);
+        assertEquals(receipt,results.command(session,turn,result,request));
+        assertEquals(receipt,results.reconcile(session,turn,result,request.commandId()));
+        assertEquals(1,source.reads.get());
+        assertEquals(2,revisions());
+        denied(401,()->results.status(new ResultBindings.Session(owner,"other",()->false),turn,result,request.commandId()));
+    }
+
+    @Test void pollingDoesNotConcealAnUnrelatedRevisionConflict() {
+        var initial = deliver(null);
+        var turn = initial.turnId();
+        var first = results.command(session,turn,result,change(initial));
+        var next = command(results.active(owner,conversation).getFirst(),"end",Map.of());
+        var polling = new ResultBindings.Session(owner,session.device(),()->{
+            var competing = CompletableFuture.supplyAsync(()->results.command(session,turn,result,next));
+            assertEquals(3,competing.orTimeout(10,TimeUnit.SECONDS).join().rev());
+            return true;
+        });
+        denied(409,()->results.status(polling,turn,result,first.commandId()));
+        assertEquals(first,results.status(session,turn,result,first.commandId()));
     }
 
     @Test void refreshRequiresExplicitPolicyAndLostReceiptDoesNotRedispatch() throws Exception {

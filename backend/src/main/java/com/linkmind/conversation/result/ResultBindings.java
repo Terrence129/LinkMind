@@ -384,11 +384,14 @@ public final class ResultBindings {
     }
 
     Command.Receipt status(Session s, UUID turn, UUID result, UUID id) {
-        var b = binding(s.owner(),turn,result);
-        var read = open(b,b.rev(),s.device(),"display",null,false);
-        var entry = mapper.entry(b,id).filter(row -> row.turnId().equals(turn)).orElseThrow(ResultBindings::missing);
-        recheck(s,read);
-        return new Command.Receipt(id,entry.state(),entry.rev());
+        // Settlement moves the head and updates this receipt in one commit. Hold only the receipt
+        // while checking display access so that its own commit cannot split the two binding reads.
+        return tx.execute(status -> {
+            var receipt = mapper.poll(s.owner(),turn,result,id).orElseThrow(ResultBindings::missing);
+            var b = binding(s.owner(),turn,result);
+            recheck(s,open(b,b.rev(),s.device(),"display",null,false));
+            return receipt;
+        });
     }
 
     private Command.Receipt apply(Read view, Command command, UUID message, String expectedState) {
