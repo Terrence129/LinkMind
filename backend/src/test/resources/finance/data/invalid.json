@@ -1,0 +1,182 @@
+{
+  "subject": {
+    "issuerId": "00000000-0000-4000-8000-000000000001",
+    "securityId": null,
+    "listingId": "00000000-0000-4000-8000-000000000008",
+    "counter": null,
+    "effectiveOn": "2026-06-30"
+  },
+  "query": {
+    "subjects": [
+      {
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "securityId": null,
+        "listingId": null,
+        "counter": null,
+        "effectiveOn": "2026-06-30"
+      }
+    ],
+    "fields": [
+      {
+        "metric": "operatingCash",
+        "version": "1",
+        "unit": "money",
+        "currency": "CNY",
+        "session": "N/A"
+      }
+    ],
+    "period": {
+      "from": "2026-01-01",
+      "end": "2026-06-30"
+    },
+    "asOf": "2026-08-15T00:00:00Z",
+    "view": "system",
+    "freshness": "HISTORICAL",
+    "adjustment": {
+      "method": "FORWARD",
+      "anchor": null
+    }
+  },
+  "access": {
+    "owner": "fixture",
+    "rightsRef": "00000000-0000-4000-8000-000000000002",
+    "rightsVersion": 0,
+    "sourceFamily": "synthetic",
+    "protocol": "LOCAL",
+    "purpose": "CALCULATE",
+    "destination": "OWNER_WEB",
+    "market": "CN",
+    "dataset": "filing",
+    "region": "local",
+    "operationId": "00000000-0000-4000-8000-000000000003",
+    "expiresAt": "2026-10-01T00:00:00Z",
+    "budget": {
+      "deadline": "2026-08-15T00:01:00Z",
+      "requests": 0,
+      "bytes": 2048,
+      "concurrency": 1,
+      "tokens": 0,
+      "costMicros": 0
+    }
+  },
+  "readResult": {
+    "operationId": "00000000-0000-4000-8000-000000000003",
+    "rightsRef": "00000000-0000-4000-8000-000000000002",
+    "rightsVersion": 1,
+    "sourceFamily": "synthetic",
+    "items": [],
+    "requests": 0,
+    "costMicros": 0,
+    "gaps": []
+  },
+  "factRef": {
+    "documentId": "00000000-0000-4000-8000-000000000004",
+    "rev": 0,
+    "factKey": "p16/table3/row8/col2|operatingCash|consolidated",
+    "mappingVersion": "m1"
+  },
+  "quality": {
+    "presence": "verified",
+    "flags": [],
+    "reason": null
+  },
+  "fact": {
+    "ref": {
+      "documentId": "00000000-0000-4000-8000-000000000004",
+      "rev": 1,
+      "factKey": "p16/table3/row8/col2|operatingCash|consolidated",
+      "mappingVersion": "m1"
+    },
+    "subject": {
+      "issuerId": "00000000-0000-4000-8000-000000000001",
+      "securityId": null,
+      "listingId": null,
+      "counter": null,
+      "effectiveOn": "2026-06-30"
+    },
+    "market": "CN",
+    "metric": "operatingCash",
+    "taxonomy": "CAS",
+    "taxonomyVersion": "2026",
+    "scope": "consolidated",
+    "attribution": "group",
+    "comparabilityId": "original-1",
+    "dimensions": {},
+    "period": {
+      "start": "2026-01-01",
+      "end": "2026-06-30",
+      "basis": "ytd",
+      "fiscalYear": 2026,
+      "weeks": null,
+      "tradingDay": null,
+      "session": null,
+      "zone": "Asia/Shanghai",
+      "observedAt": null,
+      "effectiveAt": null
+    },
+    "raw": "12",
+    "value": "1e999",
+    "text": null,
+    "unit": "money",
+    "currency": "CNY",
+    "scale": "10000",
+    "sign": "reported",
+    "decimals": -4,
+    "conversions": [],
+    "time": {
+      "publishedAt": null,
+      "publishedOn": "2026-08-01",
+      "zone": "Asia/Shanghai",
+      "sourceAvailableAt": null,
+      "receivedAt": "2026-08-10T00:00:00Z",
+      "validatedAt": "2026-08-10T00:00:30Z",
+      "privateImport": true,
+      "confirmedAt": "2026-08-10T01:00:00Z"
+    },
+    "evidence": {
+      "sourceFamily": "synthetic",
+      "externalDocId": "issuer-1-H1",
+      "sourceVersion": "H1",
+      "locator": "p16/table3/row8/col2",
+      "excerpt": "经营现金流（万元） 12",
+      "fingerprint": null,
+      "extractorVersion": "table/1",
+      "receiptPath": null
+    },
+    "quality": {
+      "presence": "available",
+      "flags": [],
+      "reason": null
+    },
+    "rightsRef": "00000000-0000-4000-8000-000000000002",
+    "rightsVersion": 1,
+    "expiresAt": "2026-10-01T00:00:00Z",
+    "costMicros": 0,
+    "conflicts": [],
+    "checks": []
+  },
+  "snapshot": {
+    "id": "00000000-0000-4000-8000-000000000005",
+    "portfolioVersion": null,
+    "asOf": "2026-08-15T00:00:00Z",
+    "view": "system",
+    "members": [
+      {
+        "documentId": "00000000-0000-4000-8000-000000000004",
+        "rev": 1,
+        "factKey": "p16/table3/row8/col2|operatingCash|consolidated",
+        "mappingVersion": "m1"
+      },
+      {
+        "documentId": "00000000-0000-4000-8000-000000000004",
+        "rev": 1,
+        "factKey": "p16/table3/row8/col2|operatingCash|consolidated",
+        "mappingVersion": "m1"
+      }
+    ],
+    "rightsRef": [
+      "00000000-0000-4000-8000-000000000002"
+    ],
+    "expiresAt": "2026-10-01T00:00:00Z"
+  }
+}

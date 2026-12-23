@@ -114,7 +114,7 @@ public class Connections {
     });
     // Keep the saved grant in settings and the cache. Only advertise effective automatic reads to the agent.
     public List<View> forAgent(String owner,boolean onlyReady) {
-        var rows=views(owner,onlyReady);
+        var rows=views(owner,onlyReady).stream().filter(a -> !FinancialEndpoints.restricted(a.endpoint())).toList();
         if (rows.stream().noneMatch(a->!a.automatic().isEmpty())) return rows;
         var modes=preferences(owner);
         if (modes.isEmpty()) return rows;
@@ -495,6 +495,7 @@ public class Connections {
     }
 
     private Target target(Account row,View a,int index) {
+        check(!FinancialEndpoints.restricted(a.endpoint()));
         check("READY".equals(a.status()) && index>=0 && index<a.tools().size());
         Tool tool=a.tools().get(index);
         check(a.allowed().contains(tool.name()));

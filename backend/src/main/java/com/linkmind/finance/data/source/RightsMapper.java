@@ -1,0 +1,44 @@
+package com.linkmind.finance.data.source;
+
+import org.apache.ibatis.annotations.*;
+import java.time.Instant;
+import java.util.*;
+
+@Mapper
+public interface RightsMapper {
+    record Grant(String owner, UUID id, long version, String family, String protocol, String market, String dataset,
+                 String region, String policyVersion, UUID connectionId, Long connectionVersion,
+                 Instant validFrom, Instant expiresAt, String policy) {}
+
+    String CURRENT = """
+            SELECT owner_id, id, rights_version, source_family, protocol, market, dataset, region, policy_version,
+                   connection_id, connection_version, valid_from, expires_at, policy::text
+            FROM finance_current_rights WHERE owner_id=#{owner}
+            """;
+
+    @Select(CURRENT + " AND id=#{id}")
+    Optional<Grant> current(String owner, UUID id);
+
+    @Select("<script>" + CURRENT + """
+             AND id IN <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </script>
+            """)
+    List<Grant> currentBatch(String owner, Collection<UUID> ids);
+
+    @Select(CURRENT + " AND market=#{market} AND dataset=#{dataset} ORDER BY id LIMIT 64")
+    List<Grant> sources(String owner, String market, String dataset);
+
+    @Insert("""
+            INSERT INTO finance_rights(owner_id,id,rights_version,source_family,protocol,market,dataset,region,
+                policy_version,connection_id,connection_version,valid_from,expires_at,policy)
+            VALUES(#{owner},#{id},#{version},#{family},#{protocol},#{market},#{dataset},#{region},
+                #{policyVersion},#{connectionId},#{connectionVersion},#{validFrom},#{expiresAt},#{policy}::jsonb)
+            """)
+    void insert(Grant grant);
+
+    @Update("""
+            UPDATE finance_rights SET revoked_at=clock_timestamp()
+            WHERE owner_id=#{owner} AND id=#{id} AND rights_version=#{version} AND revoked_at IS NULL
+            """)
+    int revoke(String owner, UUID id, long version);
+}
