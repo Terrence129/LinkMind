@@ -320,6 +320,25 @@
         SELECT last_sequence FROM conversation WHERE id = #{conversationId}
     </select>
 
+    <!-- A paired DM shares MAIN ownership, never the Web transcript. Check the source
+         route at read time, including links recorded before recovery was audience-scoped. -->
+    <sql id="ownerHistory">
+        (t.id=#{turnId} OR NOT EXISTS (SELECT FROM channel_owner_entry WHERE turn_id=#{turnId})
+         OR t.id IN (
+            SELECT previous.turn_id FROM channel_event dest JOIN channel_event previous
+                ON previous.connection_id=dest.connection_id AND previous.thread_id=dest.thread_id
+                AND previous.sender_id=dest.sender_id AND previous.grant_version=dest.grant_version
+            JOIN channel_owner_entry src ON src.turn_id=previous.turn_id AND src.allowed
+            WHERE dest.turn_id=#{turnId} AND dest.owner_turn AND previous.owner_turn
+            UNION ALL
+            SELECT previous.turn_id FROM channel_owner_origin target JOIN channel_event dest ON dest.id=target.event_id
+            JOIN channel_event src ON src.connection_id=dest.connection_id AND src.thread_id=dest.thread_id
+                AND src.grant_version=dest.grant_version
+            JOIN channel_owner_origin previous ON previous.event_id=src.id
+            WHERE target.turn_id=#{turnId} AND EXISTS(SELECT FROM channel_owner_request r WHERE r.id=src.id)
+         ))
+    </sql>
+
     <!-- One visibility rule for generation, in-flight checks, source reads and summary publication. -->
     <sql id="visibleMessages">
         WITH RECURSIVE conversation_calls AS MATERIALIZED (
@@ -374,21 +393,7 @@
                         AND x.thread_id=h.thread_id AND x.message_id=sent.server_id))
             WHERE m.conversation_id = #{conversationId} AND m.sequence &lt;= #{cutoff}
               AND (t.id=#{turnId} OR NOT (SELECT channel_limited_contact(#{turnId})))
-              <!-- An authenticated inbound DM shares MAIN ownership, never the Web transcript. -->
-              AND (t.id=#{turnId} OR NOT EXISTS (SELECT FROM channel_owner_entry WHERE turn_id=#{turnId})
-                OR EXISTS (SELECT FROM channel_owner_origin WHERE turn_id=#{turnId})
-                OR EXISTS (SELECT FROM channel_event dest JOIN channel_event previous
-                    ON previous.connection_id=dest.connection_id AND previous.thread_id=dest.thread_id
-                    AND previous.sender_id=dest.sender_id AND previous.grant_version=dest.grant_version
-                    JOIN channel_owner_entry src ON src.turn_id=previous.turn_id AND src.allowed
-                    WHERE dest.turn_id=#{turnId} AND dest.owner_turn AND previous.owner_turn AND previous.turn_id=t.id))
-              AND (NOT EXISTS (SELECT FROM channel_owner_origin WHERE turn_id=#{turnId})
-                OR t.id IN (SELECT previous.turn_id FROM channel_owner_origin target JOIN channel_event dest ON dest.id=target.event_id
-                    JOIN channel_event src ON src.connection_id=dest.connection_id AND src.thread_id=dest.thread_id
-                      AND src.grant_version=dest.grant_version
-                    JOIN channel_owner_origin previous ON previous.event_id=src.id
-                    WHERE target.turn_id=#{turnId}
-                      AND (previous.turn_id=#{turnId} OR EXISTS(SELECT FROM channel_owner_request r WHERE r.id=src.id))))
+              AND <include refid="ownerHistory"/>
               AND ((t.entry &lt;&gt; 'EXTERNAL' AND wx_owner.owner_conversation_id IS NULL) OR t.id=#{turnId} OR wx.id IS NOT NULL
                    OR sent.reply_id IS NOT NULL)
               <!-- A group intake routed to the owner is not ordinary participant history.
@@ -499,10 +504,11 @@
     </sql>
 
     <select id="originalWrite">
+        <bind name="turnId" value="turn"/>
         SELECT tc.operation_id FROM (<include refid="recoveryEdges"/>) edge
         JOIN conversation_turn t ON t.id=edge.source
         JOIN conversation_tool_call tc ON tc.turn_id=t.id
-        WHERE edge.successor=#{turn} AND tc.state='SUCCEEDED'
+        WHERE edge.successor=#{turn} AND <include refid="ownerHistory"/> AND tc.state='SUCCEEDED'
           AND tc.tool=#{row.tool} AND tc.argument_hash=#{row.argumentHash}
         ORDER BY t.first_sequence,tc.step,tc.batch_index LIMIT 1
     </select>
@@ -612,8 +618,8 @@
                 FROM (<include refid="recoveryEdges"/>) edge JOIN conversation_turn next ON next.id=edge.successor
                 LEFT JOIN requests a ON a.id=next.id
                 WHERE NOT p.transcript AND edge.source=p.id AND next.conversation_id=#{conversationId}
-                  AND (a.id IS NOT NULL OR NOT EXISTS (SELECT FROM conversation_message x
-                      WHERE x.turn_id=next.id AND x.role='user')))
+                  AND (a.id IS NOT NULL OR (NOT EXISTS (SELECT FROM channel_owner_entry WHERE turn_id=#{turnId})
+                      AND NOT EXISTS (SELECT FROM conversation_message x WHERE x.turn_id=next.id AND x.role='user'))))
         ))::text
         FROM page p
         LEFT JOIN channel_event e ON e.id=p.event_id
@@ -770,10 +776,13 @@
     </update>
 
     <select id="listRequiredToolResults">
-        SELECT DISTINCT required_tool_result FROM conversation_message
-        WHERE required_tool_result IS NOT NULL AND turn_id IN (
-            <include refid="recoveryLineage"/>
-        )
+        SELECT DISTINCT m.required_tool_result FROM conversation_message m
+        JOIN conversation_tool_call tc ON tc.operation_id=m.required_tool_result
+        WHERE m.turn_id IN (<include refid="recoveryLineage"/>)
+          AND NOT EXISTS (
+              SELECT FROM conversation_turn t WHERE t.id IN (m.turn_id,tc.turn_id)
+                AND NOT <include refid="ownerHistory"/>
+          )
     </select>
 
     <select id="existingProposals">
@@ -926,6 +935,7 @@
 
     <!-- Only the same conversation and audience may continue an interruption. -->
     <select id="recoveryCandidates">
+        <bind name="turnId" value="turn"/>
         SELECT t.id FROM conversation_turn active JOIN conversation_turn t ON t.conversation_id=active.conversation_id
         LEFT JOIN channel_owner_origin source ON source.turn_id=t.id
         LEFT JOIN channel_owner_origin target ON target.turn_id=active.id
@@ -933,6 +943,7 @@
         LEFT JOIN channel_event b ON b.id=target.event_id
         WHERE active.id=#{turn} AND t.state='INTERRUPTED'
           AND t.first_sequence &lt; active.first_sequence
+          AND <include refid="ownerHistory"/>
           AND NOT EXISTS (SELECT FROM (<include refid="recoveryEdges"/>) edge WHERE edge.source=t.id)
           AND ((a.id IS NULL AND b.id IS NULL) OR
                (a.connection_id=b.connection_id AND a.thread_id=b.thread_id AND a.grant_version=b.grant_version))
@@ -942,6 +953,7 @@
 
     <!-- Preserve per-source limits and return status alone for non-reusable receipts. -->
     <select id="recoveryTools">
+        <bind name="turnId" value="turn"/>
         SELECT t.conversation_id, tc.operation_id, tc.turn_id, tc.step, tc.batch_index, tc.call_id, tc.tool,
                tc.definition_version, tc.access_version, tc.argument_hash, tc.state, tc.reason,
                CASE WHEN reusable.operation_id IS NOT NULL THEN tc.receipt END AS receipt
@@ -951,13 +963,14 @@
         LEFT JOIN LATERAL (
             SELECT op.operation_id FROM conversation_tool_call op
             WHERE op.turn_id=t.id AND op.state='SUCCEEDED' AND op.receipt IS NOT NULL
+              AND NOT EXISTS (SELECT FROM finance_guarded_turn f WHERE f.turn_id=t.id)
               AND (EXISTS (SELECT FROM channel_read r WHERE r.operation_id=op.operation_id)
                 OR EXISTS (SELECT FROM connector_read r WHERE r.operation_id=op.operation_id))
               AND NOT EXISTS (SELECT FROM connector_stale_read r WHERE r.operation_id=op.operation_id)
               AND NOT EXISTS (SELECT FROM channel_stale_read r WHERE r.operation_id=op.operation_id)
             ORDER BY op.step DESC,op.batch_index DESC LIMIT 12
         ) reusable ON reusable.operation_id=tc.operation_id
-        WHERE edge.successor=#{turn} AND tc.state IN ('UNKNOWN','DISPATCHED','SUCCEEDED','FAILED')
+        WHERE edge.successor=#{turn} AND <include refid="ownerHistory"/> AND tc.state IN ('UNKNOWN','DISPATCHED','SUCCEEDED','FAILED')
         ORDER BY t.first_sequence,tc.step DESC,tc.batch_index DESC
     </select>
 
