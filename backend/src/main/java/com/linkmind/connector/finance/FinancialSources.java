@@ -13,6 +13,7 @@ import com.linkmind.conversation.ConversationSchema;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.core.env.Environment;
 import org.springframework.http.HttpStatus;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
@@ -90,6 +91,12 @@ public final class FinancialSources {
         this.tx=tx;
         this.instruments=instruments;
         offers=reviewed(env.getProperty("linkmind.finance.offers","[]"));
+        schema.beforeReady(() -> {
+            // The first workspace request may itself be transactional and may still roll back.
+            var retirement=new TransactionTemplate(Objects.requireNonNull(tx.getTransactionManager()));
+            retirement.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            retirement.executeWithoutResult(status -> rights.db().retire(rights.json().writeValueAsString(offers.keySet())));
+        });
     }
 
     static Map<String,Offer> reviewed(String data) {
@@ -107,20 +114,11 @@ public final class FinancialSources {
     }
 
     // Migrations are lazy. Keep the existing health endpoint usable when the database is offline.
-    private volatile boolean reconciled;
-
     @Scheduled(fixedDelay=60000)
     public void maintain() {
         if (!schema.isReady()) return;
-        reconcile();
         rights.db().expireOffers();
         for (var owner:evidence.db().expiredOwners()) evidence.expire(owner);
-    }
-
-    private synchronized void reconcile() {
-        if (reconciled) return;
-        rights.db().retire(rights.json().writeValueAsString(offers.keySet()));
-        reconciled=true;
     }
 
     private boolean available(Offer offer) {
@@ -143,7 +141,6 @@ public final class FinancialSources {
     @GetMapping
     List<View> list(HttpServletRequest req) {
         var owner=accounts.requireWorkspace(req);
-        reconcile();
         var current=rights.db().activeOffers(owner);
         var views=new ArrayList<View>();
         offers.forEach((version,o)->{
@@ -168,7 +165,6 @@ public final class FinancialSources {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void approve(HttpServletRequest req,@RequestBody Selection input) {
         String owner=accounts.requireWorkspace(req);
-        reconcile();
         var o=offers.get(input.version());
         if (o==null || !o.owner().equals(owner) || input.rightsRef()!=null) throw denied();
         tx.executeWithoutResult(status->{

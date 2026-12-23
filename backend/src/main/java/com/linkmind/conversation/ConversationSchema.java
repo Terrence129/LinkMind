@@ -1,5 +1,7 @@
 package com.linkmind.conversation;
 
+import java.util.ArrayList;
+import java.util.List;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
 import org.springframework.stereotype.Component;
@@ -7,10 +9,17 @@ import org.springframework.stereotype.Component;
 @Component
 public class ConversationSchema {
     private final Flyway flyway;
+    private final List<Runnable> afterMigration = new ArrayList<>();
     private volatile boolean ready;
 
     public ConversationSchema(DataSource dataSource) {
         flyway = Flyway.configure().dataSource(dataSource).load();
+    }
+
+    // Register at construction. A failed initialization keeps readers and jobs out until retry.
+    public synchronized void beforeReady(Runnable action) {
+        if (ready) action.run();
+        else afterMigration.add(action);
     }
 
     // Keep the existing health endpoint reachable when PostgreSQL is unavailable at startup.
@@ -18,6 +27,8 @@ public class ConversationSchema {
         if (!ready) {
             // 迁移成功才让后台领取任务。数据库暂时不可用时，下次请求可以重试。
             flyway.migrate();
+            afterMigration.forEach(Runnable::run);
+            afterMigration.clear();
             ready = true;
         }
     }

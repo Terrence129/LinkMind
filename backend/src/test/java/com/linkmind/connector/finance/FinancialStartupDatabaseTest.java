@@ -9,6 +9,7 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
 import java.net.*;
 import java.net.http.*;
 import java.time.*;
@@ -49,20 +50,33 @@ class FinancialStartupDatabaseTest {
         var sql=new JdbcTemplate(new DriverManagerDataSource(url,System.getenv().getOrDefault("LINKMIND_DB_USER",
                 System.getProperty("user.name")),System.getenv().getOrDefault("LINKMIND_DB_PASSWORD","")));
         sql.execute("CREATE SCHEMA "+schema);
-        try (var context=boot(url)) {
-            var migrations=context.getBean(ConversationSchema.class);
-            var sources=context.getBean(FinancialSources.class);
-            assertFalse(migrations.isReady());
-            sources.maintain();
-            assertTrue(sql.queryForObject("SELECT to_regclass('finance_rights') IS NULL",Boolean.class));
-            migrations.ensureReady();
-            var rights=context.getBean(SourceRights.class);
-            var id=UUID.randomUUID();
-            var now=Instant.now();
-            rights.db().insert(new RightsMapper.Grant("replay-a",id,1,"issuer","LOCAL","HK","identity","local",
-                    "offer/removed",null,null,now.minusSeconds(1),now.plusSeconds(3600),"{}"));
-            sources.maintain();
-            assertTrue(rights.db().current("replay-a",id).isEmpty());
+        var id=UUID.randomUUID();
+        try {
+            try (var context=boot(url)) {
+                var migrations=context.getBean(ConversationSchema.class);
+                var sources=context.getBean(FinancialSources.class);
+                assertFalse(migrations.isReady());
+                sources.maintain();
+                assertTrue(sql.queryForObject("SELECT to_regclass('finance_rights') IS NULL",Boolean.class));
+                migrations.ensureReady();
+                var rights=context.getBean(SourceRights.class);
+                var now=Instant.now();
+                rights.db().insert(new RightsMapper.Grant("replay-a",id,1,"issuer","LOCAL","HK","identity","local",
+                        "offer/removed",null,null,now.minusSeconds(1),now.plusSeconds(3600),"{}"));
+                assertTrue(rights.db().current("replay-a",id).isPresent());
+            }
+            try (var restarted=boot(url)) {
+                var migrations=restarted.getBean(ConversationSchema.class);
+                var rights=restarted.getBean(SourceRights.class);
+                assertFalse(migrations.isReady());
+                assertTrue(rights.db().current("replay-a",id).isPresent());
+                restarted.getBean(TransactionTemplate.class).executeWithoutResult(request -> {
+                    migrations.ensureReady();
+                    request.setRollbackOnly();
+                });
+                assertTrue(migrations.isReady());
+                assertTrue(rights.db().current("replay-a",id).isEmpty());
+            }
         } finally {
             sql.execute("DROP SCHEMA "+schema+" CASCADE");
         }
