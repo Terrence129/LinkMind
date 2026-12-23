@@ -13,7 +13,9 @@ DATA = json.loads(INPUT.read_text(), parse_float=Decimal)
 def rounded(value, places):
     """Round once, ties to even, including negative values. No floating point conversion."""
     units = round(F(value) * 10**places)
-    return format(Decimal(units).scaleb(-places), f'.{places}f')
+    with localcontext() as context:
+        context.prec = max(context.prec, len(str(abs(units))))
+        return format(Decimal(units).scaleb(-places), f'.{places}f')
 
 
 def dcf(flows, rate, growth):
