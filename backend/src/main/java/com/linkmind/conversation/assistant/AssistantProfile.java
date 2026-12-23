@@ -10,7 +10,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.Base64;
 
-record AssistantProfile(Long revision, String displayName, String avatar, String style, String instructions, Boolean introduced, boolean deleted) {
+record AssistantProfile(Long revision, String displayName, String avatar, String style, String instructions, Boolean introduced, boolean deleted,
+                        boolean paused, long generation) {
+    @org.apache.ibatis.annotations.AutomapConstructor
+    AssistantProfile {}
+
+    AssistantProfile(Long revision, String displayName, String avatar, String style, String instructions, Boolean introduced, boolean deleted) {
+        this(revision,displayName,avatar,style,instructions,introduced,deleted,false,1);
+    }
     static final AssistantProfile EMPTY = new AssistantProfile(0L, "", "", "", "", false, false);
     private static final String JPEG = "data:image/jpeg;base64,";
 

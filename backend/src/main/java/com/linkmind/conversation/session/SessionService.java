@@ -1,6 +1,7 @@
 package com.linkmind.conversation.session;
 
 import com.linkmind.agent.tool.AgentTool;
+import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper.ExistingMessage;
 import com.linkmind.conversation.ConversationMapper.QueueItem;
@@ -54,6 +55,7 @@ public class SessionService {
     private final ModelCatalog models;
     private final RuntimeSettings runtime;
     private final WorkAccess works;
+    private final OriginMapper origins;
     private final ChatHistoryMapper chats;
     private final ConversationMemoryMapper dependencies;
     private final AudienceDraft drafts;
@@ -63,7 +65,7 @@ public class SessionService {
     private final List<AgentTool.History> reusable;
 
     SessionService(com.linkmind.media.MediaMapper media, ConversationMapper mapper, ObjectMapper json, ModelCatalog models,
-                   RuntimeSettings runtime, WorkAccess works, ChatHistoryMapper chats,
+                   RuntimeSettings runtime, WorkAccess works, OriginMapper origins, ChatHistoryMapper chats,
                    ConversationMemoryMapper dependencies, AudienceDraft drafts, ChannelMapper channel,
                    TurnJournal journal, List<AgentTool.History> reusable, com.linkmind.voice.VoiceService voices) {
         this.media=media;
@@ -73,6 +75,7 @@ public class SessionService {
         this.models = models;
         this.runtime = runtime;
         this.works = works;
+        this.origins = origins;
         this.chats = chats;
         this.dependencies = dependencies;
         this.drafts = drafts;
@@ -82,7 +85,8 @@ public class SessionService {
     }
 
     public List<Session> list(String owner) {
-        return mapper.listConversations(owner);
+        return mapper.listConversations(owner).stream()
+                .filter(c -> !"MAIN".equals(c.entry()) || chats.hasHistory(c.id())).toList();
     }
 
     public Session create(String owner) {
@@ -91,8 +95,13 @@ public class SessionService {
 
     @Transactional
     public Session main(String owner) {
-        mapper.insertMainIfMissing(owner, UUID.randomUUID());
+        origins.ensureMain(owner);
         return mapper.findMain(owner);
+    }
+
+    private void requireEnabled(String owner) {
+        if (!origins.enabled(owner))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "助手已暂停或删除，请在设置中恢复，或新建对话");
     }
 
     /**
@@ -137,6 +146,7 @@ public class SessionService {
             return new Receipt(original.messageId(), original.turnId());
         }
 
+        if ("MAIN".equals(conversation.entry())) requireEnabled(owner);
         Snapshot target = targeted ? journal.ownedTurn(owner, input.targetTurnId()) : null;
         if (target != null && !target.conversationId().equals(id)) throw notFound();
         if (target != null && target.state().equals("QUEUED")) {
@@ -170,6 +180,7 @@ public class SessionService {
         }
         var submitted = new Input(id, conversation.entry(), owner, choice, input.text(), input.clientMessageId());
         Message message = append(submitted, destination, webSearch, () -> route);
+        if (chats.submitted(owner,message.id())!=1) throw notFound();
         for (int i=0;i<files.size();i++) {
             if (media.bind(files.get(i),id,message.id(),i)!=1) throw new ResponseStatusException(HttpStatus.CONFLICT,"附件不可用，请重新上传");
         }
@@ -222,7 +233,7 @@ public class SessionService {
 
     @Transactional
     public UUID changeQueue(String owner, UUID conversationId, UUID messageId, QueueChange change) {
-        journal.ownedConversation(owner, conversationId, true);
+        if ("MAIN".equals(journal.ownedConversation(owner, conversationId, true).entry())) requireEnabled(owner);
         Message moved = changeQueueLocked(conversationId, messageId, change);
         return moved == null ? null : moved.turnId();
     }
@@ -245,6 +256,7 @@ public class SessionService {
             case EDIT -> {
                 validateMessage(change.text());
                 mapper.editQueuedMessage(messageId, change.text());
+                chats.edited(messageId);
                 mapper.updateQueuePosition(item.turnId(), item.position());
             }
             case REMOVE -> journal.endTurn(item.turnId(), "CANCELLED", "QUEUE_WITHDRAWN");
@@ -361,6 +373,7 @@ public class SessionService {
         // 编辑问题需要新用户消息；重新生成回答时，刚复制的历史已含当时的问题。
         if (edit) {
             var revised = mapper.insertMessage(UUID.randomUUID(), child.id(), turn, sequence, "user", input.operationId(), input.text());
+            if (chats.submitted(owner,revised.id())!=1) throw notFound();
             media.copy(anchor.id(),child.id(),revised.id());
             journal.appendEvent(turn, "message", revised);
         }
@@ -379,11 +392,18 @@ public class SessionService {
 
     @Transactional
     public void changeHistory(String owner, UUID id, String action) {
-        if (!journal.ownedConversation(owner, id, true).entry().equals("CHAT")) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "只能整理普通聊天");
+        if ("delete".equals(action)) {
+            origins.lock(owner);
+            origins.lockMain(owner);
+        }
+        var conversation = journal.ownedConversation(owner, id, true);
         switch (action) {
             case "archive" -> chats.archive(id, true);
             case "unarchive" -> chats.archive(id, false);
             case "delete" -> {
+                if (!conversation.entry().equals("CHAT"))
+                    throw new ResponseStatusException(HttpStatus.CONFLICT,"请在助手设置中确认删除和共享记忆的清理范围");
+                works.retire(owner,id);
                 for (UUID turn : works.liveTurns(id)) {
                     mapper.cancelUnfinishedCalls(turn, "CONVERSATION_DELETED");
                     journal.skipUnstarted(turn, "CONVERSATION_DELETED");

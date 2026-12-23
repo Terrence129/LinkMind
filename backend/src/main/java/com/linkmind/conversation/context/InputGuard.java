@@ -86,7 +86,10 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
 
     /** Resource locks (if needed) precede the main conversation, then its worker. */
     public void lockToolScope(Turn work) {
-        works.worker(work.conversationId()).ifPresent(item -> journal.lock(item.mainId()));
+        works.worker(work.conversationId()).ifPresent(item -> {
+            journal.lock(item.mainId());
+            if (!item.originConversationId().equals(item.mainId())) journal.lock(item.originConversationId());
+        });
         journal.lock(work.conversationId());
     }
 
@@ -104,8 +107,10 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
         if (live.version() != step.accessVersion() || tool != null && tool.accessVersion() != step.accessVersion())
             return "TOOL_ACCESS_CHANGED";
         if (!live.available()) return "MATERIAL_UNAVAILABLE";
+        if ((!"CHAT".equals(live.entry()) || live.ownerIngress()) && !works.currentTurn(work.owner(),work.turnId()))
+            return "ASSISTANT_ACCESS_CHANGED";
         if ("WORKER".equals(live.entry()) && works.worker(work.conversationId())
-                .filter(item -> "ACTIVE".equals(item.state()) && validGrant(item) && chats.available(item.mainId()))
+                .filter(item -> "ACTIVE".equals(item.state()) && !item.observation() && validGrant(item))
                 .isEmpty()) return "WORK_ACCESS_CHANGED";
         return null;
     }
@@ -135,7 +140,7 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
     }
 
     public boolean validGrant(WorkAccess.Item work) {
-        return mapper.toolAccess(work.mainId()).version() == work.grantVersion();
+        return works.authorized(work.id(),work.version());
     }
 
     public boolean externalInputCurrent(Turn work) {
