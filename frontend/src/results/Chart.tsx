@@ -79,7 +79,11 @@ function draw(model: ReturnType<typeof seriesOf>, mark: ChartNode['mark'], width
             } else {
                 if (mark === 'band') marks.push(Plot.area(data, {x1: 'x', y1: 'y', y2: 'high', fill: color,
                     fillOpacity: 0.13, curve: 'linear'}), Plot.line(data, {x: 'x', y: 'high', ...style}));
-                if (mark !== 'dot') marks.push(Plot.line(data, {x: 'x', y: 'y', curve: 'linear', ...style}));
+                if (mark !== 'dot') {
+                    const joined = phase === 0 ? data : data.map((point, i) =>
+                        point.phase !== phase && points[i + 1]?.phase === phase ? points[i] : point);
+                    marks.push(Plot.line(joined, {x: 'x', y: 'y', curve: 'linear', ...style}));
+                }
                 if (mark === 'dot' || points.length < 70) marks.push(Plot.dot(data, {x: 'x', y: 'y', r: 3.5,
                     symbol, stroke: color, strokeWidth: 1.5, fill: phase ? 'var(--bg)' : color}));
             }
@@ -150,7 +154,7 @@ export default function Chart({node, data, name, inspect}: DataProps & {node: Ch
     if (failed) return <p role="status">无法绘图，请查看数据表。</p>;
     return <figure className="result-chart">
         <figcaption>{columnLabel(metric)}{upper && ' – ' + columnLabel(upper)}
-            {phases.length === 2 && <span>实线 {phases[0]} · 虚线 {phases[1]}</span>}
+            {phases.length === 2 && <span>{node.mark === 'bar' || node.mark === 'dot' ? <>实心 {phases[0]} · 浅色 {phases[1]}</> : <>实线 {phases[0]} · 虚线 {phases[1]}</>}</span>}
         </figcaption>
         <div role="slider" tabIndex={0} aria-label={columnLabel(model.dimension) + '读数'}
             aria-valuemin={1} aria-valuemax={keys.length} aria-valuenow={selected + 1}
