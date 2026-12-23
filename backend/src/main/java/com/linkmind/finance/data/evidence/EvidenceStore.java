@@ -165,8 +165,13 @@ public record EvidenceStore(EvidenceMapper db, SourceRights rights, ObjectMapper
                                  Purpose purpose, String destination) {
         if (refs.isEmpty()) return List.of();
         if (refs.size()>4096) throw new IllegalArgumentException("evidence_size");
-        return db.batch(owner,json.writeValueAsString(refs),asOf,view.wire(),purpose.name(),destination)
-                .stream().map(row->json.readValue(row,Fact.class)).toList();
+        // A projection's row and evidence ids are ordinal. Database scan order must not change cell identity.
+        var byRef=new HashMap<FactRef,Fact>();
+        for (var row:db.batch(owner,json.writeValueAsString(refs),asOf,view.wire(),purpose.name(),destination)) {
+            var fact=json.readValue(row,Fact.class);
+            byRef.put(fact.ref(),fact);
+        }
+        return refs.stream().distinct().map(byRef::get).filter(Objects::nonNull).toList();
     }
 
     /** Reconstruct the historical record. Active projections additionally call resolve to honor later withdrawals. */

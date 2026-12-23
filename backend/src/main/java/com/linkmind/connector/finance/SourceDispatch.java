@@ -22,6 +22,7 @@ final class SourceDispatch implements ConnectorHttp.Guard {
     private final TransactionTemplate tx;
     private final BooleanSupplier active;
     private final String quota;
+    private final Set<UUID> identities=new HashSet<>();
     private int requests;
     private int left;
     private long cost;
@@ -49,9 +50,16 @@ final class SourceDispatch implements ConnectorHttp.Guard {
         left=access.budget().bytes();
     }
 
+    void identifiers(Collection<UUID> refs) {
+        if (refs.isEmpty()) throw new Rejected("identifier_denied");
+        identities.addAll(refs);
+    }
+
     void check() {
         if (TransactionSynchronizationManager.isActualTransactionActive()) throw new Rejected("transaction_open");
         if (!active.getAsBoolean() || rights.current(access,fields).isEmpty()) throw new Rejected("access_changed");
+        if (!identities.isEmpty() && !rights.allows(access.owner(),identities,Purpose.SEND_IDENTIFIER,access.sourceFamily()))
+            throw new Rejected("identifier_denied");
         if (!access.budget().deadline().isAfter(Instant.now())) throw new Rejected("deadline");
     }
 

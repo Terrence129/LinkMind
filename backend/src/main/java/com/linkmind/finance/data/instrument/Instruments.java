@@ -30,6 +30,8 @@ public record Instruments(InstrumentMapper db, SourceRights rights, ObjectMapper
             for (var v : versions) {
                 checkSource(owner,v.rightsRef,v.locator,v.sourceVersion);
                 if (v.externalId.isBlank() || v.label.isBlank() || v.label.length() > 160 || v.externalId.length() > 64
+                        || "CIK".equals(v.namespace) && (v.kind!=Kind.ISSUER || !"US".equals(v.market)
+                            || !v.externalId.matches("[0-9]{1,10}") || Long.parseLong(v.externalId)==0)
                         || v.kind == Kind.LISTING && !v.currency.matches("[A-Z]{3}"))
                     throw new IllegalArgumentException("invalid_identity");
                 db.ensure(owner,v.id,v.kind.name());
@@ -72,6 +74,17 @@ public record Instruments(InstrumentMapper db, SourceRights rights, ObjectMapper
         var rows = db.lookup(owner,symbol,market,day,purpose.name(),destination);
         if (rows.size() > 128) throw new IllegalArgumentException("too_many_candidates");
         var matches = new LinkedHashMap<List<?>,Match>();
+        if (level==Level.ISSUER) {
+            var issuers=db.issuers(owner,symbol,market,day,purpose.name(),destination);
+            if (issuers.size()>128) throw new IllegalArgumentException("too_many_candidates");
+            for (var i:issuers) {
+                if (!json.readValue(i.time(),InformationTime.class).visible(asOf,view)) continue;
+                var subject=new Subject(i.id(),null,null,null,day);
+                var match=new Match(subject,null,i.name(),null,null,null,null,i.start(),i.end(),null,null,
+                        List.of(i.version()+" · "+i.locator()),Set.of(i.rightsRef()));
+                matches.putIfAbsent(Arrays.asList(subject,null,null,null,null),match);
+            }
+        }
         for (var r : rows) {
             var locators = new ArrayList<String>();
             var refs = new HashSet<UUID>();

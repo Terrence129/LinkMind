@@ -2,6 +2,7 @@ package com.linkmind.connector.finance;
 
 import com.linkmind.Sha256;
 import com.linkmind.finance.data.evidence.Quality;
+import com.linkmind.finance.data.evidence.SourceResults;
 import com.linkmind.finance.data.instrument.Subject;
 import com.linkmind.finance.data.source.*;
 import org.junit.jupiter.api.Test;
@@ -104,6 +105,12 @@ class MarketRowsTest {
         assertEquals(now.minusSeconds(300).toString(),pre.fields().get("observedAt"));
         assertEquals("America/New_York",pre.fields().get("zone"));
         assertTrue(pre.quality().flags().contains(Quality.Flag.STALE));
+        var display=SourceResults.observed("X",pre,List.of(new Query.Field("price","1","price","USD","pre"))).getFirst();
+        assertEquals("price",display.metric());
+        assertEquals("最新成交价",display.caption());
+        assertEquals("USD",display.unit());
+        assertTrue(display.period().contains("盘前") && display.period().contains("-04:00"));
+        assertTrue(display.quality().contains("非实时"));
         var hongKong=new ArrayList<MarketRows.Symbol>();
         var hk=SourceReader.JSON.createObjectNode();
         var groups=hk.putArray("secu_quote");

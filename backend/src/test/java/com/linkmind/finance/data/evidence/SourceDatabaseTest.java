@@ -99,6 +99,9 @@ class SourceDatabaseTest {
         assertTrue(store.record(owner,List.of(a,unrelated)));
         assertFalse(store.record(owner,List.of(a,unrelated)));
         assertTrue(store.record(owner,List.of(b)));
+        var order=List.of(b.ref(),unrelated.ref(),a.ref());
+        assertEquals(order,store.resolveAll(owner,order,t.plusSeconds(45),SYSTEM,Purpose.READ,OWNER_WEB).stream()
+                .map(Fact::ref).toList());
         store.event(owner,a.ref(),false,UUID.randomUUID(),EvidenceStore.Event.SUPERSEDE,b.ref(),b.time());
         var expected=Map.of(PUBLIC,"-,120,120,120,100,100,100",SYSTEM,"-,-,120,120,120,120,100",
                 PROVIDER,"-,-,120,120,120,100,100");
@@ -193,6 +196,84 @@ class SourceDatabaseTest {
         store.expire(owner);
         assertTrue(store.db().load(owner,snapshot.id()).isEmpty());
         assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM finance_fact WHERE owner_id=?",Integer.class,owner));
+    }
+
+    @Test void issuerWithoutListingResolvesOnlyWhileTheDatedIdentifiersAreAllowed() {
+        var day=LocalDate.of(2024,3,1);
+        var id=UUID.randomUUID();
+        var cutoff=day.plusYears(1);
+        var time=times(1,2,3);
+        instruments.register(owner,List.of(
+                new Instruments.Identity(id,Instruments.Kind.ISSUER,"CIK","12345","Prior name","issuer",
+                        "US","US",null,"USD",day,cutoff,time,"one","index 1",grant),
+                new Instruments.Identity(id,Instruments.Kind.ISSUER,"CIK","0000012345","New name","issuer",
+                        "US","US",null,"USD",cutoff,null,time,"two","index 2",grant)),List.of());
+        var before=lookup("CIK0000012345",day,Instruments.Level.ISSUER).getFirst();
+        assertEquals("Prior name",before.label());
+        assertEquals(id,before.subject().issuerId());
+        assertNull(before.subject().securityId());
+        assertEquals("New name",lookup("12345",cutoff,Instruments.Level.ISSUER).getFirst().label());
+        assertTrue(lookup("Prior name",cutoff,Instruments.Level.ISSUER).isEmpty());
+        assertTrue(lookup("12345",day,Instruments.Level.LISTING).isEmpty());
+        assertTrue(instruments.db().cik(owner,id,day).isEmpty());
+        assertTrue(instruments.resolve(owner,"12345","US",day,t,SYSTEM,Instruments.Level.ISSUER,
+                Purpose.DISPLAY,OWNER_WEB).isEmpty());
+        assertTrue(rights.revoke(owner,grant,1));
+        assertTrue(lookup("CIK12345",day,Instruments.Level.ISSUER).isEmpty());
+        UUID reviewed=UUID.randomUUID();
+        var allow=Map.of(OWNER_WEB,Decision.ALLOW);
+        var policy=new SourceRights.Policy(Set.of("identity"),Map.of(Purpose.READ,allow,Purpose.DISPLAY,allow,
+                Purpose.RETAIN,allow,Purpose.RETAIN_IDENTIFIER,allow,Purpose.SEND_IDENTIFIER,Map.of("sec",Decision.ALLOW)),
+                "test","synthetic",0L,null,0,0,0,0,7200L);
+        rights.db().insert(new RightsMapper.Grant(owner,reviewed,1,"issuer","LOCAL","US","identity","local","test",
+                null,null,t,expires,json.writeValueAsString(policy)));
+        instruments.register(owner,List.of(new Instruments.Identity(id,Instruments.Kind.ISSUER,"CIK","12345","Company",
+                "issuer","US","US",null,"USD",day,cutoff,time,"one","index 1",reviewed)),List.of());
+        var row=instruments.db().cik(owner,id,day).getFirst();
+        assertEquals("12345",row.id());
+        assertEquals(reviewed,row.rightsRef());
+        assertTrue(instruments.db().cik(owner,id,cutoff).isEmpty());
+    }
+
+    @Test void marketAndVenueAreDatedAndNamesNeverCreateEquityLinks() {
+        var start=LocalDate.of(2025,1,1);
+        var cutoff=start.plusYears(1);
+        var time=times(1,2,3);
+        UUID issuer=UUID.randomUUID(),fund=UUID.randomUUID();
+        var versions=new ArrayList<Instruments.Identity>();
+        var links=new ArrayList<Instruments.Relation>();
+        for (var id:List.of(issuer,fund)) versions.add(new Instruments.Identity(id,Instruments.Kind.ISSUER,
+                "issuer",id.toString(),"Same name","issuer","CN","BJ",null,"CNY",start,null,time,"1","index",grant));
+        for (var venue:List.of("BJ","HK","SH")) {
+            String market=venue.equals("HK")?"HK":"CN";
+            String currency=market.equals("HK")?"HKD":"CNY";
+            String asset=venue.equals("SH")?"ETF":"stock";
+            UUID stock=UUID.randomUUID(),listing=UUID.randomUUID();
+            versions.add(new Instruments.Identity(stock,Instruments.Kind.SECURITY,"class",stock.toString(),"Same name",
+                    asset,market,venue,null,currency,start,null,time,"1","rights",grant));
+            versions.add(new Instruments.Identity(listing,Instruments.Kind.LISTING,"symbol",
+                    venue.equals("HK")?"00100":"000100","Same name",asset,market,venue,currency,currency,start,
+                    venue.equals("BJ")?cutoff:null,time,"1","listing",grant));
+            links.add(new Instruments.Relation(stock,venue.equals("SH")?fund:issuer,Instruments.Link.CLASS_OF,null,
+                    start,null,time,"1","class",grant));
+            links.add(new Instruments.Relation(listing,stock,Instruments.Link.LISTS,null,start,null,time,"1","code",grant));
+        }
+        instruments.register(owner,versions,links);
+        assertEquals(3,lookup("Same name",start,Instruments.Level.LISTING).size());
+        assertEquals(2,lookup("Same name",start,Instruments.Level.ISSUER).size());
+        var bj=lookup("000100.BJ",start,Instruments.Level.LISTING).getFirst();
+        var hk=lookup("100.HK",start,Instruments.Level.LISTING).getFirst();
+        assertEquals(bj.subject().issuerId(),hk.subject().issuerId());
+        assertNotEquals(bj.subject().securityId(),hk.subject().securityId());
+        for (var m:List.of(bj,hk)) {
+            var subject=m.subject();
+            assertEquals(issuer,subject.issuerId());
+            assertNotEquals(subject.issuerId(),subject.securityId());
+            assertNotEquals(subject.securityId(),subject.listingId());
+            assertEquals(m,lookup(subject.listingId().toString(),start,Instruments.Level.LISTING).getFirst());
+        }
+        assertEquals("ETF",lookup("000100.SH",start,Instruments.Level.LISTING).getFirst().assetType());
+        assertTrue(lookup("000100.BJ",cutoff,Instruments.Level.LISTING).isEmpty());
     }
 
     @Test void sameNameDifferentCountersAndDatedDepositaryRatios() {
