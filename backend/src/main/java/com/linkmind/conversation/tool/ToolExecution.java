@@ -50,6 +50,10 @@ public class ToolExecution {
 
     public record Dispatch(ToolProgress progress, boolean acquired) {}
 
+    private boolean unavailable(ToolRow row, AgentTool.Scope scope) {
+        return journal.protects(row.tool()) && (!scope.allowed() || !scope.webOwner());
+    }
+
     @Transactional
     public Dispatch authorizeTool(Turn work, Step step, String callId, Definition definition, boolean write,
                                       boolean validArguments, String budgetStop) {
@@ -66,7 +70,8 @@ public class ToolExecution {
         var live = mapper.turnAccess(work);
         String denial = budgetStop != null ? budgetStop : guard.checkTool(work, step, row, live, write,
                 () -> guard.materialsCurrent(work, step));
-        if (!granted || live == null || authorized == null && !live.allowed()) denial = "TOOL_ACCESS_CHANGED";
+        if (!granted || live == null || authorized == null && !live.allowed() || unavailable(row, live.scope(work)))
+            denial = "TOOL_ACCESS_CHANGED";
         if (denial == null && (!row.tool().equals(definition.name()) || !step.definitions().contains(definition))) denial = "TOOL_NOT_DECLARED";
         if (!"PROPOSED".equals(row.state()))
             return new Dispatch(denial == null ? journal.progress(row) : redacted(row, denial), false);
@@ -112,11 +117,18 @@ public class ToolExecution {
         if (denial == null) denial = guard.checkTool(work, step, row, live, write, () -> guard.materialsCurrent(work, step));
         var scope = live == null ? null : live.scope(work);
         if (!row.tool().equals(call.name()) || !row.argumentHash().equals(call.fingerprint())) denial = "TOOL_CALL_CONFLICT";
-        if (denial == null && (!tool.available(scope) || !step.definitions().contains(tool.definition(scope)))) denial = "TOOL_ACCESS_CHANGED";
+        if (denial == null && (unavailable(row, scope) || !tool.available(scope))) denial = "TOOL_ACCESS_CHANGED";
+        if (denial == null) {
+            var definition = tool.definition(scope);
+            if (!row.tool().equals(definition.name()) || !step.definitions().contains(definition))
+                denial = "TOOL_ACCESS_CHANGED";
+        }
         if (!"PROPOSED".equals(row.state())) return denial == null ? journal.progress(row) : redacted(row, denial);
         if (denial != null) return journal.settle(row, new Outcome("SKIPPED", denial, null));
         var outcome = tool.execute(scope, work, step.number(), row.operationId(), input.arguments());
-        if (tool instanceof LocalReadTool read && !read.retainReceipt() && outcome.receipt() != null) {
+        // Non-retained model evidence and a protected direct result are separate permissions.
+        if (tool instanceof LocalReadTool read && !read.retainReceipt() && outcome.receipt() != null
+                && !journal.protects(row.tool())) {
             var saved = journal.settle(row, new Outcome(outcome.state(), outcome.reason(), null));
             return new ToolProgress(saved.operationId(), saved.turnId(), saved.step(), saved.tool(),
                     saved.state(), saved.reason(), outcome.receipt());
