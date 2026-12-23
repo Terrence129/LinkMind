@@ -2,6 +2,7 @@ package com.linkmind.conversation.notice;
 
 import com.linkmind.LinkMindApplication;
 import com.linkmind.agent.tool.AgentTool;
+import com.linkmind.channel.activity.ActivityMapper;
 import com.linkmind.channel.ChannelInbox;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.ChannelText;
@@ -18,6 +19,7 @@ import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.conversation.work.WorkService;
+import com.linkmind.conversation.work.WorkSearch;
 import com.linkmind.memory.PersonalContext;
 import com.linkmind.model.ModelCatalog;
 import org.junit.jupiter.api.*;
@@ -197,6 +199,28 @@ class NoticeAuthorizationDatabaseTest {
         });
     }
 
+    private Turn.ToolProgress workTool(Session source,Session.Receipt submission,String tool,tools.jackson.databind.JsonNode args) {
+        var turn=new Turn(submission.turnId(),source.id(),OWNER,MODEL,context.getBean(ModelCatalog.class).settings(MODEL),null);
+        var reply=begin(turn,submission.messageId());
+        var scope=conversations.turnAccess(turn).scope(turn);
+        var definitions=context.getBean("workCapabilities",AgentTool.Provider.class).tools(scope)
+                .stream().map(AgentTool::definition).toList();
+        var version=definitions.stream().filter(d -> tool.equals(d.name())).findFirst().orElseThrow().version();
+        conversations.insertTools(List.of(new ConversationMapper.ToolRow(source.id(),UUID.randomUUID(),turn.turnId(),
+                1,0,"work",tool,version,scope.grantVersion(),"fixture","PROPOSED",null,null)));
+        var step=new Turn.Step(1,1,reply.sequence()-1,List.of(),reply,Turn.Inputs.EMPTY,definitions,List.of(),
+                Map.of(),Map.of(),List.of(),new ConversationContext.Snapshot(scope,List.of(),PersonalContext.EMPTY,null));
+        var result=context.getBean(WorkService.class).executeWorkTool(turn,step,tool,"work",args,()->null);
+        context.getBean(TurnJournal.class).endTurn(turn.turnId(),"COMPLETED","STOP");
+        return result;
+    }
+
+    private UUID accept(Session source,Session.Receipt submission,String title) {
+        var result=workTool(source,submission,"accept_work",JSON.createObjectNode().put("title",title).put("goal","发出前检查"));
+        assertEquals("SUCCEEDED",result.state(),result.reason());
+        return UUID.fromString(result.receipt().path("workId").asString());
+    }
+
     @Test void workerNeedsAnExplicitWatchAndBothWebGrantsThroughReview() {
         within(inbox -> {
             paired();
@@ -207,21 +231,7 @@ class NoticeAuthorizationDatabaseTest {
             var submission=sessions.submit(OWNER,chat.id(),JSON.convertValue(Map.of(
                     "clientMessageId",UUID.randomUUID(),"text","跟进这个联系人的回复，发出前让我检查",
                     "provider","fixture","model","fixture"),Session.Submission.class));
-            var turn=new Turn(submission.turnId(),chat.id(),OWNER,MODEL,context.getBean(ModelCatalog.class).settings(MODEL),null);
-            var reply=begin(turn,submission.messageId());
-            var scope=conversations.turnAccess(turn).scope(turn);
-            var definitions=context.getBean("workCapabilities",AgentTool.Provider.class).tools(scope)
-                    .stream().map(AgentTool::definition).toList();
-            var version=definitions.stream().filter(d -> "accept_work".equals(d.name())).findFirst().orElseThrow().version();
-            conversations.insertTools(List.of(new ConversationMapper.ToolRow(chat.id(),UUID.randomUUID(),turn.turnId(),
-                    1,0,"work","accept_work",version,scope.grantVersion(),"fixture","PROPOSED",null,null)));
-            var step=new Turn.Step(1,1,reply.sequence()-1,List.of(),reply,Turn.Inputs.EMPTY,definitions,List.of(),
-                    Map.of(),Map.of(),List.of(),new ConversationContext.Snapshot(scope,List.of(),PersonalContext.EMPTY,null));
-            var accepted=context.getBean(WorkService.class).executeWorkTool(turn,step,"accept_work","work",
-                    JSON.createObjectNode().put("title","跟进回复").put("goal","发出前检查"),()->null);
-            assertEquals("SUCCEEDED",accepted.state(),accepted.reason());
-            context.getBean(TurnJournal.class).endTurn(turn.turnId(),"COMPLETED","STOP");
-            var work=UUID.fromString(accepted.receipt().path("workId").asString());
+            var work=accept(chat,submission,"跟进回复");
             assertEquals(0,db.queryForObject("SELECT count(*) FROM channel_work_target WHERE work_id=?",Integer.class,work));
             var worker=db.queryForObject("SELECT worker_id FROM delegated_work WHERE id=?",UUID.class,work);
             var item=context.getBean(WorkAccess.class).worker(worker).orElseThrow();
@@ -285,9 +295,13 @@ class NoticeAuthorizationDatabaseTest {
             service.activate(OWNER,notice);
             var ready=notices.find(OWNER,notice.id()).orElseThrow();
             assertEquals("READY",ready.state());
+            var activity=context.getBean(ActivityMapper.class);
+            assertTrue(activity.entry(OWNER,notice.id()).isPresent());
             sessions.changeHistory(OWNER,chat.id(),"archive");
             assertTrue(notices.find(OWNER,notice.id()).isPresent());
             sessions.changeHistory(OWNER,chat.id(),"delete");
+            assertTrue(activity.entry(OWNER,notice.id()).isEmpty());
+            assertEquals(0,activity.noticeAttention(OWNER));
             assertTrue(notices.list(OWNER,chat.id()).isEmpty());
             assertTrue(notices.find(OWNER,notice.id()).isEmpty());
             assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
@@ -423,6 +437,36 @@ class NoticeAuthorizationDatabaseTest {
             assertEquals(3,channels.connection(OWNER,connection.id()).orElseThrow().cursor());
             assertFalse(notices.current(notice.id(),notice.version()));
             assertTrue(notices.pending(OWNER).isEmpty());
+        });
+    }
+
+    private Session.Receipt incoming(ChannelInbox inbox,long cursor) {
+        String id="event-"+cursor;
+        inbox.receive(connection,cursor,cursor+1,new Incoming(id,OffsetDateTime.now()),null);
+        var event=channels.message(OWNER,connection.id(),"paired",id).orElseThrow();
+        var message=db.queryForObject("SELECT id FROM conversation_message WHERE turn_id=? AND role='user'",UUID.class,event.turnId());
+        return new Session.Receipt(message,event.turnId());
+    }
+
+    @Test void pairedInputFindsOnlyWorkAcceptedForThatSameDestination() {
+        within(inbox -> {
+            paired();
+            var main=sessions.main(OWNER);
+            var web=sessions.submit(OWNER,main.id(),JSON.convertValue(Map.of("clientMessageId",UUID.randomUUID(),
+                    "text","跟进个人资料","provider","fixture","model","fixture"),Session.Submission.class));
+            var hidden=accept(main,web,"Web 私密事项");
+            var visible=accept(main,incoming(inbox,0),"渠道跟进");
+            var read=incoming(inbox,1);
+            var turn=new Turn(read.turnId(),main.id(),OWNER,MODEL,context.getBean(ModelCatalog.class).settings(MODEL),null);
+            var scope=conversations.turnAccess(turn).scope(turn);
+            assertTrue(scope.ownerIngress());
+            var page=context.getBean(WorkSearch.class).read(scope,JSON.createObjectNode().put("query","").put("offset",0)).orElseThrow();
+            assertEquals(1,page.path("items").size());
+            assertEquals(visible.toString(),page.path("items").get(0).path("workId").asString());
+            assertFalse(page.toString().contains("Web 私密事项"));
+            assertEquals("SUCCEEDED",workTool(main,read,"read_work",JSON.createObjectNode().put("workId",visible.toString())).state());
+            assertEquals("WORK_NOT_VISIBLE",workTool(main,incoming(inbox,2),"read_work",
+                    JSON.createObjectNode().put("workId",hidden.toString())).reason());
         });
     }
 
