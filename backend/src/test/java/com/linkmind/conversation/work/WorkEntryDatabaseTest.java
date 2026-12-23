@@ -31,6 +31,7 @@ import java.net.URI;
 import java.net.http.*;
 import java.time.OffsetDateTime;
 import java.util.*;
+import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -335,6 +336,8 @@ class WorkEntryDatabaseTest {
                 assertTrue(mapper.findRecovery(stale).isEmpty());
             }
             var current=interrupt(chat).turnId();
+            var ordinary=submit(chat,"QUEUE",null).turnId();
+            assertEquals(List.of(current),mapper.recoveryCandidates(ordinary));
             var operation=UUID.randomUUID();
             var successor=queue.recover(OTHER,current,operation);
             assertEquals(successor,queue.recover(OTHER,current,operation));
@@ -375,9 +378,54 @@ class WorkEntryDatabaseTest {
                     """,event,OTHER,connection.id(),inbound);
             db.update("UPDATE conversation_turn SET state='INTERRUPTED' WHERE id=?",inbound);
             assertTrue(channels.ownerTurnAllowed(inbound));
+            assertTrue(mapper.recoveryCandidates(submit(main,"QUEUE",null).turnId()).isEmpty());
             assertEquals(409,assertThrows(ResponseStatusException.class,
                     () -> queue.recover(OTHER,inbound,UUID.randomUUID())).getStatusCode().value());
             assertTrue(mapper.findRecovery(inbound).isEmpty());
+        });
+    }
+
+    @Test void twoWebRecoveryRequestsCreateOneSuccessorAndNoNewWebInput() throws Exception {
+        var chat=sessions.create(OWNER);
+        try (var pool=Executors.newFixedThreadPool(2)) {
+            var original=tx.execute(status -> {
+                var source=sessions.submit(OWNER,chat.id(),JSON.convertValue(input("重新核对"),Session.Submission.class));
+                app.getBean(TurnJournal.class).endTurn(source.turnId(),"INTERRUPTED","WORKER_INTERRUPTED");
+                proposal(OWNER,chat,true,WorkTools.ACCEPT); // Hold the queue without invoking a model.
+                return source.turnId();
+            });
+            Callable<JsonNode> resume=() -> request("/turns/"+original+"/resume",Map.of("operationId",UUID.randomUUID()),202);
+            var responses=pool.invokeAll(List.of(resume,resume));
+            var receipt=responses.getFirst().get();
+            assertEquals(receipt,responses.getLast().get());
+            var successor=mapper.findRecovery(original).orElseThrow();
+            assertEquals(successor.toString(),receipt.path("turnId").asString());
+            assertEquals(2,db.queryForObject("""
+                    SELECT count(*) FROM conversation_recovery_request
+                    WHERE interrupted_turn_id=? AND successor_turn_id=?
+                    """,Integer.class,original,successor));
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM conversation_message WHERE turn_id=?",Integer.class,successor));
+        } finally {
+            sessions.changeHistory(OWNER,chat.id(),"delete");
+        }
+    }
+
+    @Test void directRecoveryRetainsHistoryButStopsWhenTheOriginalReplyLostItsSource() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            var chat=sessions.create(OTHER);
+            var interrupted=proposal(OTHER,chat,true,WorkTools.ACCEPT).turn().turnId();
+            app.getBean(TurnJournal.class).endTurn(interrupted,"INTERRUPTED","WORKER_INTERRUPTED");
+            var reply=mapper.listReplies(interrupted).getFirst();
+            assertTrue(app.getBean(ChannelMapper.class).replyMemoryCurrent(interrupted));
+            db.update("INSERT INTO conversation_background(message_id,item_id,revision) VALUES(?,?,1)",
+                    reply.id(),UUID.randomUUID());
+            assertFalse(app.getBean(ChannelMapper.class).replyMemoryCurrent(interrupted));
+            var queue=app.getBean(TurnQueue.class);
+            assertEquals(409,assertThrows(ResponseStatusException.class,
+                    () -> queue.recover(OTHER,interrupted,UUID.randomUUID())).getStatusCode().value());
+            assertTrue(mapper.findRecovery(interrupted).isEmpty());
+            assertEquals(List.of(reply),mapper.listReplies(interrupted));
         });
     }
 
@@ -436,6 +484,14 @@ class WorkEntryDatabaseTest {
             request(revise,Map.of("action","EDIT","version",item.version()+3,"text","仅核对刚才的材料"),204);
             inputs.checkOrigin(OWNER,chat.id(),ref,id);
             assertEquals(0,db.queryForObject("SELECT count(*) FROM finance_private_binding WHERE message_id=?",Integer.class,id));
+            tx.executeWithoutResult(status -> {
+                status.setRollbackOnly();
+                app.getBean(TurnJournal.class).endTurn(queued.turnId(),"INTERRUPTED","WORKER_INTERRUPTED");
+                assertTrue(mapper.recoveryCandidates(item.turnId()).isEmpty());
+                assertThrows(ResponseStatusException.class,
+                        () -> app.getBean(TurnQueue.class).recover(OWNER,queued.turnId(),UUID.randomUUID()));
+                assertTrue(mapper.findRecovery(queued.turnId()).isEmpty());
+            });
             request(edit,Map.of("action","REMOVE","version",queued.version()),204);
             assertThrows(ResponseStatusException.class,()->inputs.checkOrigin(OWNER,chat.id(),ref,message));
         } finally {
