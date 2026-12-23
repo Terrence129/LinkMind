@@ -271,7 +271,9 @@ public class SessionService {
             case EDIT -> {
                 validateMessage(change.text());
                 mapper.editQueuedMessage(messageId, change.text());
-                chats.edited(messageId);
+                // Only an existing Web admission can follow an edit. No bindings are copied
+                // from a previous login, a worker input or a legacy queue item.
+                if (chats.edited(messageId)==1) privateInputs.bind(owner,conversationId,messageId,List.of());
                 mapper.updateQueuePosition(item.turnId(), item.position());
             }
             case REMOVE -> journal.endTurn(item.turnId(), "CANCELLED", "QUEUE_WITHDRAWN");

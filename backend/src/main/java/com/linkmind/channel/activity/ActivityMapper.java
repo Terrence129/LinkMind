@@ -1,5 +1,6 @@
 package com.linkmind.channel.activity;
 
+import com.linkmind.conversation.notice.NoticeMapper;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
@@ -33,9 +34,10 @@ public interface ActivityMapper {
                   AND (a.work_id IS NULL OR EXISTS (SELECT FROM work_visible w WHERE w.owner_id=a.owner_id AND w.id=a.work_id))
                 UNION ALL
                 SELECT n.id,n.owner_id,c.application,n.target,n.title,h.kind,coalesce(n.target_turn,n.source_turn),
-                       CASE WHEN n.composition->>'kind'='TEXT' AND n.mode IN ('SEND','EXACT')
+                       CASE WHEN privacy.restricted THEN '这条通知的内容受限'
+                            WHEN n.composition->>'kind'='TEXT' AND n.mode IN ('SEND','EXACT')
                             THEN coalesce(n.dispatch_payload->>'text',n.output,n.material) ELSE n.material END,
-                       'NOTICE',coalesce(n.dispatch_payload->>'text',n.output),
+                       'NOTICE',CASE WHEN NOT privacy.restricted THEN coalesce(n.dispatch_payload->>'text',n.output) END,
                        CASE WHEN n.state='REVIEW' AND n.composition->>'auto'='true' THEN 'READY' ELSE n.state END,
                        t.state,n.created_at,
                        CASE WHEN w.origin_grant_version=m.fixture_tools_version THEN w.id END,
@@ -46,6 +48,9 @@ public interface ActivityMapper {
                 JOIN channel_resource h ON h.conversation_id=n.target JOIN conversation_available m ON m.id=n.main_id AND m.owner_id=n.owner_id
                 LEFT JOIN work_visible w ON w.id=n.work_id AND w.owner_id=n.owner_id
                 LEFT JOIN conversation_turn t ON t.id=n.target_turn
+                CROSS JOIN LATERAL (
+                """ + NoticeMapper.USES_RESULT + """
+                ) privacy(restricted)
                 WHERE n.owner_id=#{owner} AND (n.work_id IS NULL OR w.id IS NOT NULL)
             ) activity LEFT JOIN channel_owner_origin origin ON origin.event_id=activity.id AND origin.initial
             LEFT JOIN LATERAL (SELECT t.state,t.reason,t.id AS execution_id FROM conversation_turn t

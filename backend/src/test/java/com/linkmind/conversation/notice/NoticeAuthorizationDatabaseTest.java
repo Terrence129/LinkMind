@@ -393,6 +393,7 @@ class NoticeAuthorizationDatabaseTest {
             var ready=service.review(OWNER,notice.id(),new NoticeService.Action(notice.version(),"APPROVE",null));
             assertEquals("READY",ready.state());
             assertEquals("限定正文",ready.output());
+            assertEquals("限定正文",context.getBean(ActivityMapper.class).entry(OWNER,notice.id()).orElseThrow().text());
             assertNull(db.queryForObject("SELECT dispatch_payload FROM conversation_notice WHERE id=?",String.class,notice.id()));
         });
     }
@@ -473,6 +474,11 @@ class NoticeAuthorizationDatabaseTest {
                     SELECT owner_id,?,?,?,?,1,1,message_id,revision,? FROM conversation_web_input WHERE message_id=?
                     """,result,turn,assistant,Session.digest("受限分析"),operation,request.message()));
             assertTrue(notices.usesResult(OWNER,turn,notice.id()));
+            var activity=context.getBean(ActivityMapper.class);
+            var row=activity.entry(OWNER,notice.id()).orElseThrow();
+            assertEquals("READY",row.sendState());
+            assertFalse(JSON.writeValueAsString(row).contains("限定正文"));
+            assertEquals(row,activity.records(OWNER,null,target,null,false,null,null,10).getFirst());
             assertFalse(service.claim(connection,ready,"{\"text\":\"限定正文\"}"));
             assertEquals("CANCELLED",notices.find(OWNER,notice.id()).orElseThrow().state());
             assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());

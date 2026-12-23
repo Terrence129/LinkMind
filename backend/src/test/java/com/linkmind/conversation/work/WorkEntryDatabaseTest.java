@@ -2,6 +2,7 @@ package com.linkmind.conversation.work;
 
 import com.linkmind.LinkMindApplication;
 import com.linkmind.agent.tool.AgentTool;
+import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.assistant.OriginMapper;
@@ -10,6 +11,7 @@ import com.linkmind.conversation.session.Session;
 import com.linkmind.conversation.session.SessionService;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.TurnJournal;
+import com.linkmind.conversation.turn.TurnQueue;
 import com.linkmind.finance.input.PrivateInputs;
 import com.linkmind.memory.PersonalContext;
 import com.linkmind.model.ModelCatalog;
@@ -27,6 +29,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.net.CookieManager;
 import java.net.URI;
 import java.net.http.*;
+import java.time.OffsetDateTime;
 import java.util.*;
 import java.util.concurrent.Executors;
 
@@ -86,10 +89,14 @@ class WorkEntryDatabaseTest {
     }
 
     private JsonNode request(String path,Object body,int status) throws Exception {
+        return request(http,path,body,status);
+    }
+
+    private JsonNode request(HttpClient browser,String path,Object body,int status) throws Exception {
         var request=HttpRequest.newBuilder(URI.create(base+path)).header("Origin",ORIGIN);
         if (body!=null) request.header("Content-Type","application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body)));
-        var response=http.send(request.build(),HttpResponse.BodyHandlers.ofString());
+        var response=browser.send(request.build(),HttpResponse.BodyHandlers.ofString());
         assertEquals(status,response.statusCode(),path);
         return response.body().isEmpty() ? JSON.nullNode() : JSON.readTree(response.body());
     }
@@ -308,6 +315,72 @@ class WorkEntryDatabaseTest {
         });
     }
 
+    private Session.Receipt interrupt(Session chat) {
+        var receipt=submit(chat,"QUEUE",null);
+        app.getBean(TurnJournal.class).endTurn(receipt.turnId(),"INTERRUPTED","WORKER_INTERRUPTED");
+        return receipt;
+    }
+
+    @Test void directRecoveryStaysIdempotentAndCannotRestoreAnotherGeneration() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            var queue=app.getBean(TurnQueue.class);
+            var chat=sessions.create(OTHER);
+            var before=interrupt(chat).turnId();
+            var main=interrupt(sessions.main(OTHER)).turnId();
+            pause();
+            for (var stale:List.of(before,main)) {
+                assertEquals(409,assertThrows(ResponseStatusException.class,
+                        () -> queue.recover(OTHER,stale,UUID.randomUUID())).getStatusCode().value());
+                assertTrue(mapper.findRecovery(stale).isEmpty());
+            }
+            var current=interrupt(chat).turnId();
+            var operation=UUID.randomUUID();
+            var successor=queue.recover(OTHER,current,operation);
+            assertEquals(successor,queue.recover(OTHER,current,operation));
+            assertEquals(successor,queue.recover(OTHER,current,UUID.randomUUID()));
+            assertEquals(current,mapper.findScopedTurn(chat.id(),successor).orElseThrow().resumedFrom());
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM conversation_message WHERE turn_id=?",Integer.class,successor));
+            var other=interrupt(chat).turnId();
+            assertThrows(ResponseStatusException.class,() -> queue.recover(OTHER,other,operation));
+            assertTrue(mapper.findRecovery(other).isEmpty());
+        });
+    }
+
+    @Test void directRecoveryRechecksTheRecordedRevisionAndKeepsPairedRequestsOnTheirChannel() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            var queue=app.getBean(TurnQueue.class);
+            var changed=interrupt(sessions.create(OTHER));
+            db.update("UPDATE conversation_message SET text='已修订' WHERE id=?",changed.messageId());
+            assertThrows(ResponseStatusException.class,() -> queue.recover(OTHER,changed.turnId(),UUID.randomUUID()));
+            assertTrue(mapper.findRecovery(changed.turnId()).isEmpty());
+
+            var channels=app.getBean(ChannelMapper.class);
+            var connection=new ChannelMapper.Connection(OTHER,"synthetic","local",true,1,0,
+                    "fixture","fixture","test","test",UUID.randomUUID());
+            assertEquals(1,channels.enable(connection));
+            var peer=new ChannelMapper.Thread(OTHER,"dm",UUID.randomUUID(),"dm","direct","",null,true,null,0,connection.id());
+            channels.createConversation(peer);
+            channels.createThread(peer);
+            channels.challenge(connection,"dm","fixture",OffsetDateTime.now().plusMinutes(1));
+            channels.link(connection.id(),"dm","sender");
+            var main=sessions.main(OTHER);
+            var event=UUID.randomUUID();
+            var inbound=sessions.deliver(new Session.Input(main.id(),"MAIN",OTHER,CHOICE,"本机测试",event),
+                    null,Turn.WebSearch.OFF).turnId();
+            db.update("""
+                    INSERT INTO channel_event(id,owner_id,connection_id,thread_id,message_id,sender_id,grant_version,
+                        text,owner_turn,turn_id) VALUES(?,?,?,'dm','input','sender',1,'本机测试',true,?)
+                    """,event,OTHER,connection.id(),inbound);
+            db.update("UPDATE conversation_turn SET state='INTERRUPTED' WHERE id=?",inbound);
+            assertTrue(channels.ownerTurnAllowed(inbound));
+            assertEquals(409,assertThrows(ResponseStatusException.class,
+                    () -> queue.recover(OTHER,inbound,UUID.randomUUID())).getStatusCode().value());
+            assertTrue(mapper.findRecovery(inbound).isEmpty());
+        });
+    }
+
     @Test void privateSubmissionQueuesAloneAndLaterEmptyRefsStillBindTheLogin() throws Exception {
         var chat=sessions.create(OWNER);
         var path="/conversations/"+chat.id();
@@ -340,6 +413,29 @@ class WorkEntryDatabaseTest {
             var inputs=app.getBean(PrivateInputs.class);
             inputs.checkOrigin(OWNER,chat.id(),ref,UUID.fromString(next.path("messageId").asString()));
             assertThrows(ResponseStatusException.class,()->inputs.checkOrigin(OWNER,chat.id(),ref,busy.message()));
+
+            var plain=new HashMap<>(input("排队核对"));
+            plain.put("delivery","QUEUE");
+            var original=request(path+"/turns",plain,202);
+            var item=mapper.listQueue(List.of(chat.id())).getLast();
+            var id=item.messageId();
+            assertEquals(id.toString(),original.path("messageId").asString());
+            var revise=path+"/queue/"+id;
+            request(revise,Map.of("action","EDIT","version",item.version(),"text","按原口径复核"),204);
+            inputs.checkOrigin(OWNER,chat.id(),ref,id);
+            assertEquals(original,request(path+"/turns",plain,202));
+            try (var otherLogin=HttpClient.newBuilder().cookieHandler(new CookieManager()).build()) {
+                request(otherLogin,"/session",Map.of("username",OWNER,"password","alpha"),200);
+                request(otherLogin,revise,Map.of("action","EDIT","version",item.version(),"text","不同口径"),409);
+                inputs.checkOrigin(OWNER,chat.id(),ref,id);
+                request(otherLogin,revise,Map.of("action","EDIT","version",item.version()+1,"text","重新核对"),204);
+                assertThrows(ResponseStatusException.class,()->inputs.checkOrigin(OWNER,chat.id(),ref,id));
+            }
+            request(revise,Map.of("action","EDIT","version",item.version()+2,"text","重新核对"),204);
+            assertThrows(ResponseStatusException.class,()->inputs.checkOrigin(OWNER,chat.id(),ref,id));
+            request(revise,Map.of("action","EDIT","version",item.version()+3,"text","仅核对刚才的材料"),204);
+            inputs.checkOrigin(OWNER,chat.id(),ref,id);
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM finance_private_binding WHERE message_id=?",Integer.class,id));
             request(edit,Map.of("action","REMOVE","version",queued.version()),204);
             assertThrows(ResponseStatusException.class,()->inputs.checkOrigin(OWNER,chat.id(),ref,message));
         } finally {

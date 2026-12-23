@@ -2,6 +2,7 @@ package com.linkmind.conversation.turn;
 
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.RuntimeSettings;
+import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.session.Session;
 import com.linkmind.conversation.turn.Turn.Snapshot;
 import com.linkmind.conversation.turn.Turn.Transition;
@@ -29,17 +30,19 @@ public class TurnQueue {
     private final int leaseSeconds;
     private final RuntimeSettings runtime;
     private final TurnJournal journal;
+    private final OriginMapper origins;
     private final DreamingJobs dreaming;
 
     TurnQueue(ConversationMapper mapper, ObjectMapper json, ModelCatalog models,
               @Value("${linkmind.runtime.lease-seconds}") int leaseSeconds, RuntimeSettings runtime,
-              TurnJournal journal, DreamingJobs dreaming) {
+              TurnJournal journal, DreamingJobs dreaming, OriginMapper origins) {
         this.mapper = mapper;
         this.json = json;
         this.models = models;
         this.leaseSeconds = leaseSeconds;
         this.runtime = runtime;
         this.journal = journal;
+        this.origins = origins;
         this.dreaming = dreaming;
         if (leaseSeconds < 3) throw new IllegalArgumentException("Invalid runtime.lease-seconds");
     }
@@ -68,9 +71,15 @@ public class TurnQueue {
         if (operation == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少恢复操作标识");
         }
-        Snapshot previous = journal.ownedTurn(owner, source);
-        Session conversation = journal.ownedConversation(owner, previous.conversationId(), true);
-        previous = journal.ownedTurn(owner, source);
+        // The Web button has no active turn for recoveryCandidates. Check its own audience
+        // and the same live source dependencies before recording even a second recovery key.
+        origins.lock(owner);
+        UUID conversationId = journal.ownedTurn(owner, source).conversationId();
+        Session conversation = journal.ownedConversation(owner, conversationId, true);
+        Snapshot previous = mapper.findScopedTurn(conversationId, source).orElseThrow(TurnJournal::notFound);
+        if (!origins.canContinue(owner, source) || !journal.channel().replyMemoryCurrent(source)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "来源或授权已变化，请重新提交问题");
+        }
         if (mapper.findRecoveryOperation(conversation.id(), operation).filter(id -> !id.equals(source)).isPresent()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "该恢复标识已使用");
         }
@@ -82,8 +91,6 @@ public class TurnQueue {
         if (!previous.state().equals("INTERRUPTED")) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "本轮不处于可恢复的中断状态");
         }
-        if (journal.channel().ownerIngress(source) && !journal.channel().ownerTurnAllowed(source))
-            throw new ResponseStatusException(HttpStatus.CONFLICT,"来源会话已失效");
         Choice choice = new Choice(previous.provider(), previous.model());
         long sequence = mapper.nextMessageSequence(conversation.id());
         UUID resumed = journal.createTurn(conversation.id(), conversation.entry(), sequence, choice,
