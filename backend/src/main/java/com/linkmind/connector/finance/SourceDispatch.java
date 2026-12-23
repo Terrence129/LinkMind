@@ -83,12 +83,16 @@ final class SourceDispatch implements ConnectorHttp.Guard {
             if (db.claim(a.owner(),a.operationId(),number,a.rightsRef(),quota,policy.unitCostMicros())!=1)
                 throw new Rejected("already_dispatched_or_revoked");
         });
+        try { check(); }
+        catch (RuntimeException unavailable) {
+            db.cancelled(a.owner(),a.operationId(),number);
+            throw unavailable;
+        }
         requests=number;
         cost+=policy.unitCostMicros();
         String state="transport_failed";
         Instant retry=null;
         try {
-            check();
             var response=request.get();
             int status=response.status();
             left-=response.body().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;

@@ -98,6 +98,17 @@ class SourceDispatchDatabaseTest {
         assertFalse(rights.allows(owner,List.of(a.rightsRef()),Purpose.MODEL,"test"));
     }
 
+    @Test void changeBetweenReservationAndWireDoesNotCountAsExchange() {
+        var p=policy(UUID.randomUUID().toString(),1,0L);
+        var a=grant(p,Protocol.REST);
+        var checks=new AtomicInteger();
+        var dispatch=new SourceDispatch(a,rights,Set.of("price"),p,db,tx,()->checks.incrementAndGet()==1);
+        denied("access_changed",()->dispatch.exchange(()->fail("late send")));
+        assertEquals(0,dispatch.requests());
+        assertEquals(0,db.usage("synthetic:"+p.quotaDomain(),Instant.EPOCH).daily());
+        denied("already_dispatched_or_revoked",()->gate(a,p).exchange(()->fail("recovery")));
+    }
+
     @Test void zeroBudgetBlocksPaidUnknownAndTransactions() {
         var p=policy(UUID.randomUUID().toString(),10,1L);
         var a=grant(p,Protocol.REST);

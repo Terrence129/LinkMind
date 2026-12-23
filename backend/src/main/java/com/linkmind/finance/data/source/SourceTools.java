@@ -146,7 +146,7 @@ record SourceTools(ToolExecution tools,InputGuard guard,OriginMapper origins,Res
         if (!inputs.bound(scope).isEmpty()) return gap(r,"已绑定私密输入，本次只在本地处理。请单独查询明确指定的公开标的。");
         var fields=r.fields().stream().map(Query.Field::metric).toList();
         var sources=rights.db().sources(owner,r.market(),r.dataset()).stream()
-                .filter(g->!"LOCAL".equals(g.protocol()))
+                .filter(g->!"LOCAL".equals(g.protocol()) && !"connector".equals(g.family()))
                 .filter(g->{
                     var p=rights.policy(g);
                     return p.fields().containsAll(fields) && p.permits(Purpose.READ,OWNER_WEB) && p.permits(Purpose.DISPLAY,OWNER_WEB)
@@ -168,6 +168,7 @@ record SourceTools(ToolExecution tools,InputGuard guard,OriginMapper origins,Res
             String reason=response.gaps().isEmpty()?"missing":response.gaps().getFirst();
             return gap(r,failure(reason)+"（"+reason+"）。本次派发 "+response.requests()+" 次。");
         }
+        grants.add(g.id());
         grants.add(response.rightsRef());
         var rows=new ArrayList<Line>();
         boolean partial=false;

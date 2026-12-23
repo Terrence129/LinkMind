@@ -56,9 +56,18 @@ public final class SourceReader {
         this.parser=parser;
     }
 
-    private record Key(String owner,String family,String dataset,String market,String region,String policyVersion,
+    record Key(String owner,String family,String dataset,String market,String region,String policyVersion,
                        SourceRights.Policy policy,UUID connection,Long connectionVersion,long rightsVersion,
                        Instant expiresAt,Purpose purpose,String destination,Query query,UUID refresh) {}
+
+    // For approved offers the version digest includes the protocol. The complete policy, consent
+    // generation, fixed connection and exact expiry below must still match, including quota domain.
+    static Key semanticKey(Query query,Access access,RightsMapper.Grant g,SourceRights.Policy policy) {
+        String version=g.policyVersion().startsWith("offer/")?"offer":g.policyVersion();
+        return new Key(g.owner(),g.family(),g.dataset(),g.market(),g.region(),version,policy,g.connectionId(),
+                g.connectionVersion(),g.version(),g.expiresAt(),access.purpose(),access.destination(),query,
+                query.freshness()==Query.Freshness.REFRESH?access.operationId():null);
+    }
 
     private final ConcurrentMap<Key,CompletableFuture<ReadResult>> pending=new ConcurrentHashMap<>();
 
@@ -70,16 +79,20 @@ public final class SourceReader {
         var policy=rights.policy(g);
         if (!"hkma".equals(g.family()) && !policy.permits(Purpose.SEND_IDENTIFIER,g.family()))
             return failed(query,access,null,"identifier_denied");
-        var key=new Key(g.owner(),g.family(),g.dataset(),g.market(),g.region(),g.policyVersion(),policy,
-                g.connectionId(),g.connectionVersion(),g.version(),g.expiresAt(),access.purpose(),access.destination(),query,
-                query.freshness()==Query.Freshness.REFRESH?access.operationId():null);
+        try { validate(query,access); }
+        catch (Rejected invalid) { return failed(query,access,null,invalid.getMessage()); }
+        if (policy.unitCostMicros()==null) return failed(query,access,null,"cost_unknown");
+        if (policy.unitCostMicros()>access.budget().costMicros() || access.budget().requests()<1
+                || !access.budget().deadline().isAfter(Instant.now())) return failed(query,access,null,"budget");
+        var key=semanticKey(query,access,g,policy);
         var future=new CompletableFuture<ReadResult>();
         var running=pending.putIfAbsent(key,future);
         if (running!=null) {
             try {
                 var result=running.get(Math.max(1,Duration.between(Instant.now(),access.budget().deadline()).toMillis()),
                         TimeUnit.MILLISECONDS);
-                if (!active.getAsBoolean() || rights.current(access,fields).isEmpty()
+                if (!active.getAsBoolean() || !access.budget().deadline().isAfter(Instant.now())
+                        || rights.current(access,fields).isEmpty()
                         || rights.db().current(access.owner(),result.rightsRef()).isEmpty())
                     return failed(query,access,null,"access_changed");
                 return new ReadResult(result.operationId(),result.rightsRef(),result.rightsVersion(),result.sourceFamily(),
@@ -103,8 +116,9 @@ public final class SourceReader {
                                SourceRights.Policy policy) {
         SourceDispatch gate=null;
         try {
-            validate(query,a);
-            gate=new SourceDispatch(a,rights,fields,policy,db,tx,active);
+            gate=new SourceDispatch(a,rights,fields,policy,db,tx,()->active.getAsBoolean()
+                    && (grant.connectionId()==null || connections.account(a.owner(),grant.connectionId())
+                    .filter(c->!"ASK".equals(credentials.reviewMode(c))).isPresent()));
             gate.check();
             List<Item> rows=switch (grant.family()) {
                 case "hkma" -> fx(query,a,gate);

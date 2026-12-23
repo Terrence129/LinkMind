@@ -363,7 +363,8 @@ public class Connections {
     // A single owner-initiated GET for OpenAPI verification. No change to grants, chat or reusable result.
     ProbeResult probe(String owner,UUID id,Probe input) {
         var a=db.account(owner,id).orElseThrow(Connections::missing);
-        check(a.version()==input.version() && Set.of("REVIEW","READY").contains(a.status()) && a.spec()!=null);
+        check(a.version()==input.version() && Set.of("REVIEW","READY").contains(a.status()) && a.spec()!=null
+                && !FinancialEndpoints.restricted(a.endpoint()));
         if ("READY".equals(a.status())) check(view(a).allowed().contains(input.tool()));
         var tool=view(a).tools().stream().filter(t->t.readOnly() && t.name().equals(input.tool()))
                 .findFirst().orElseThrow(Connections::missing);

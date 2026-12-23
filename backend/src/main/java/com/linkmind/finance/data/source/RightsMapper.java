@@ -52,6 +52,12 @@ public interface RightsMapper {
             """)
     int retire(String versions);
 
+    @Update("""
+            UPDATE finance_rights SET revoked_at=clock_timestamp()
+            WHERE policy_version LIKE 'offer/%' AND revoked_at IS NULL AND expires_at<=clock_timestamp()
+            """)
+    int expireOffers();
+
     @Insert("""
             INSERT INTO finance_rights(owner_id,id,rights_version,source_family,protocol,market,dataset,region,
                 policy_version,connection_id,connection_version,valid_from,expires_at,policy)

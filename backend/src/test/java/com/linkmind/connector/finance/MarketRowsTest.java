@@ -22,6 +22,30 @@ class MarketRowsTest {
                 new Query.Adjustment(Query.Method.NONE,null));
     }
 
+    @Test void offerProtocolIsNotAnIndependentSourceButRightsAndRefreshRemainDistinct() {
+        var p=new SourceRights.Policy(Set.of("price"),Map.of(),"review","synthetic",0L,"quota",5,1,10,0,90);
+        var connection=UUID.randomUUID();
+        var rest=new RightsMapper.Grant("owner",UUID.randomUUID(),1,"fuyao","REST","CN","quote","local",
+                "offer/rest",connection,1L,now.minusSeconds(1),now.plusSeconds(60),"{}");
+        var mcp=new RightsMapper.Grant("owner",UUID.randomUUID(),1,"fuyao","MCP","CN","quote","local",
+                "offer/mcp",connection,1L,now.minusSeconds(1),now.plusSeconds(60),"{}");
+        var q=query("CNY","regular","price");
+        var budget=new Access.Budget(now.plusSeconds(10),1,1000,1,0,0);
+        var first=new Access("owner",rest.id(),1,"fuyao",Access.Protocol.REST,Access.Purpose.DISPLAY,Access.OWNER_WEB,
+                "CN","quote","local",UUID.randomUUID(),rest.expiresAt(),budget);
+        var second=new Access("owner",mcp.id(),1,"fuyao",Access.Protocol.MCP,Access.Purpose.DISPLAY,Access.OWNER_WEB,
+                "CN","quote","local",UUID.randomUUID(),mcp.expiresAt(),budget);
+        var key=SourceReader.semanticKey(q,first,rest,p);
+        assertEquals(key,SourceReader.semanticKey(q,second,mcp,p));
+        var refresh=new Query(q.subjects(),q.fields(),q.period(),q.asOf(),q.view(),Query.Freshness.REFRESH,q.adjustment());
+        assertNotEquals(SourceReader.semanticKey(refresh,first,rest,p),SourceReader.semanticKey(refresh,second,mcp,p));
+        assertNotEquals(key,SourceReader.semanticKey(query("CNY","post","price"),second,mcp,p));
+        var changed=new SourceRights.Policy(Set.of("price"),Map.of(),"other","synthetic",0L,"quota",5,1,10,0,90);
+        assertNotEquals(key,SourceReader.semanticKey(q,second,mcp,changed));
+        var exact=com.linkmind.connector.protocol.ConnectorTransport.parseArguments("{\"price\":12.1234567890123456789}");
+        assertEquals("12.1234567890123456789",MarketRows.decimal(exact.path("price")));
+    }
+
     @Test void fuyaoSnapshotCannotUseGroupTimestampOrPositionToInventATick() {
         var data=SourceReader.JSON.readTree("""
                 {"timestamp":1786327200000,"item":[{"thscode":"000010.SZ","last_price":12.50,

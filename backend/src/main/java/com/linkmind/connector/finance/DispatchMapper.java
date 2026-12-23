@@ -13,7 +13,7 @@ public interface DispatchMapper {
             SELECT count(*) FILTER (WHERE dispatched_at>clock_timestamp()-interval '1 second') AS recent,
                    count(*) FILTER (WHERE finished_at IS NULL AND dispatched_at>clock_timestamp()-interval '40 seconds') AS active,
                    count(*) FILTER (WHERE dispatched_at>=#{midnight}) AS daily, max(retry_at) AS retry_at
-            FROM finance_source_dispatch WHERE quota_domain=#{domain}
+            FROM finance_source_dispatch WHERE quota_domain=#{domain} AND status<>'cancelled_before_send'
               AND (dispatched_at>=least(#{midnight},clock_timestamp()-interval '40 seconds') OR retry_at>clock_timestamp())
             """)
     Usage usage(String domain, Instant midnight);
@@ -27,6 +27,12 @@ public interface DispatchMapper {
             ON CONFLICT DO NOTHING
             """)
     int claim(String owner,UUID operation,int number,UUID ref,String domain,long cost);
+
+    @Update("""
+            UPDATE finance_source_dispatch SET status='cancelled_before_send',cost_micros=0,finished_at=clock_timestamp()
+            WHERE owner_id=#{owner} AND operation_id=#{operation} AND request_no=#{number} AND finished_at IS NULL
+            """)
+    int cancelled(String owner,UUID operation,int number);
 
     @Update("""
             UPDATE finance_source_dispatch SET status=#{status},retry_at=#{retryAt},finished_at=clock_timestamp()

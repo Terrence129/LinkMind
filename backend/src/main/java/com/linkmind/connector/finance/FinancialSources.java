@@ -8,8 +8,8 @@ import com.linkmind.finance.data.source.*;
 import com.linkmind.finance.data.source.Access.*;
 import com.linkmind.finance.data.source.RightsMapper.Grant;
 import jakarta.servlet.http.HttpServletRequest;
-import org.springframework.boot.context.event.ApplicationReadyEvent;
-import org.springframework.context.event.EventListener;
+import com.linkmind.conversation.ConversationSchema;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.core.env.Environment;
 import org.springframework.http.HttpStatus;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -35,13 +35,15 @@ public final class FinancialSources {
                     || !Set.of("CN","HK","US").contains(market)
                     || !policy.permits(Purpose.READ,OWNER_WEB) || !policy.permits(Purpose.DISPLAY,OWNER_WEB)
                     || (connectionId==null)!=(connectionVersion==null)
-                    || (connectionId!=null)!=Set.of("longbridge","fuyao").contains(family)
+                    || (connectionId!=null)!=Set.of("longbridge","fuyao","connector").contains(family)
+                    || "connector".equals(family) && policy.fields().stream().anyMatch(field->!field.startsWith("/"))
                     || !"identity".equals(dataset) && (!identities.isEmpty() || !relations.isEmpty())
                     || !supported(family,protocol,market,dataset)) throw new IllegalArgumentException("invalid_offer");
         }
 
         private static boolean supported(String family,Protocol protocol,String market,String dataset) {
             return switch (family) {
+                case "connector" -> protocol!=Protocol.LOCAL && dataset.matches("[A-Za-z0-9_.-]{1,128}");
                 case "sec" -> protocol==Protocol.REST && "US".equals(market) && "filing".equals(dataset);
                 case "hkma" -> protocol==Protocol.REST && "HK".equals(market) && "fx".equals(dataset);
                 case "longbridge" -> protocol==Protocol.REST && !"CN".equals(market) && "quote".equals(dataset);
@@ -72,9 +74,11 @@ public final class FinancialSources {
     private final Connections connections;
     private final TransactionTemplate tx;
     private final Instruments instruments;
+    private final ConversationSchema schema;
 
     public FinancialSources(Environment env,SourceRights rights,AccountAccess accounts,ConnectorMapper db,
-                            Connections connections,TransactionTemplate tx,Instruments instruments) {
+                            Connections connections,TransactionTemplate tx,Instruments instruments,ConversationSchema schema) {
+        this.schema=schema;
         this.rights=rights;
         this.accounts=accounts;
         this.db=db;
@@ -98,17 +102,33 @@ public final class FinancialSources {
         return Collections.unmodifiableMap(result);
     }
 
-    @EventListener(ApplicationReadyEvent.class)
-    public void reconcile() {
+    // Migrations are lazy. Keep the existing health endpoint usable when the database is offline.
+    private volatile boolean reconciled;
+
+    @Scheduled(fixedDelay=60000)
+    public void maintain() {
+        if (!schema.isReady()) return;
+        reconcile();
+        rights.db().expireOffers();
+    }
+
+    private synchronized void reconcile() {
+        if (reconciled) return;
         rights.db().retire(rights.json().writeValueAsString(offers.keySet()));
+        reconciled=true;
     }
 
     private boolean available(Offer offer) {
-        return offer.expiresAt().isAfter(Instant.now()) && (offer.connectionId()==null
-                || db.account(offer.owner(),offer.connectionId()).filter(c->c.version()==offer.connectionVersion()
-                && "READY".equals(c.status()) && "API_KEY".equals(c.auth())
-                && ("longbridge".equals(offer.family()) ? Longbridge.SERVICE.equals(c.serviceId())
-                && Longbridge.ENDPOINT.equals(c.endpoint()) : (Fuyao.HOST+"/mcp/a-share").equals(c.endpoint()))).isPresent());
+        if (!offer.expiresAt().isAfter(Instant.now())) return false;
+        if (offer.connectionId()==null) return true;
+        return db.account(offer.owner(),offer.connectionId()).filter(c->c.version()==offer.connectionVersion()
+                && "READY".equals(c.status())).filter(c->switch(offer.family()) {
+            case "connector" -> !FinancialEndpoints.restricted(c.endpoint()) && connections.view(c).allowed().contains(offer.dataset());
+            case "longbridge" -> "API_KEY".equals(c.auth()) && Longbridge.SERVICE.equals(c.serviceId())
+                    && Longbridge.ENDPOINT.equals(c.endpoint());
+            case "fuyao" -> "API_KEY".equals(c.auth()) && (Fuyao.HOST+"/mcp/a-share").equals(c.endpoint());
+            default -> false;
+        }).isPresent();
     }
 
     record View(String version,UUID rightsRef,String family,Protocol protocol,String market,String dataset,String region,
@@ -118,6 +138,7 @@ public final class FinancialSources {
     @GetMapping
     List<View> list(HttpServletRequest req) {
         var owner=accounts.requireWorkspace(req);
+        reconcile();
         var current=rights.db().activeOffers(owner);
         var views=new ArrayList<View>();
         offers.forEach((version,o)->{
@@ -139,8 +160,10 @@ public final class FinancialSources {
     record Selection(String version,UUID rightsRef) {}
 
     @PostMapping("/approve")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
     void approve(HttpServletRequest req,@RequestBody Selection input) {
         String owner=accounts.requireWorkspace(req);
+        reconcile();
         var o=offers.get(input.version());
         if (o==null || !o.owner().equals(owner) || input.rightsRef()!=null) throw denied();
         tx.executeWithoutResult(status->{
@@ -155,6 +178,7 @@ public final class FinancialSources {
     }
 
     @PostMapping("/revoke")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
     void revoke(HttpServletRequest req,@RequestBody Selection input) {
         String owner=accounts.requireWorkspace(req);
         tx.executeWithoutResult(status->{
