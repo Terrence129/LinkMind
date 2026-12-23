@@ -436,12 +436,22 @@ class WorkEntryDatabaseTest {
         var busy=tx.execute(status -> proposal(OWNER,chat,true,WorkTools.ACCEPT));
         assertNotNull(busy);
         try {
+            var before=new HashMap<>(input("普通问题"));
+            before.put("delivery","QUEUE");
+            request(path+"/turns",before,202);
+            var waiting=mapper.listQueue(List.of(chat.id())).getFirst();
             var cash=Map.of("positionId",UUID.randomUUID(),"kind","cash","currency","CNY","cash","17.51");
             var receipt=request(path+"/private-inputs",Map.of("operationId",UUID.randomUUID(),
                     "kind","portfolio","retention","memory","purposes",List.of("calculate","display"),
                     "data",Map.of("asOf","2025-11-08T09:00:00Z","baseCurrency","CNY","positions",List.of(cash))),200);
             UUID ref=UUID.fromString(receipt.path("privateInputRef").asString());
             request(path+"/private-inputs/"+ref+"/confirm",Map.of("operationId",UUID.randomUUID(),"expectedRev",1),200);
+            var inputs=app.getBean(PrivateInputs.class);
+            // Saving unchanged text does not admit the old message to newly confirmed material.
+            var waitingPath=path+"/queue/"+waiting.messageId();
+            request(waitingPath,Map.of("action","EDIT","version",waiting.version(),"text",waiting.text()),204);
+            assertThrows(ResponseStatusException.class,()->inputs.checkOrigin(OWNER,chat.id(),ref,waiting.messageId()));
+            request(waitingPath,Map.of("action","REMOVE","version",waiting.version()+1),204);
             var body=new HashMap<>(input("按这份材料核对"));
             body.put("privateInputRefs",List.of(ref));
             var accepted=request(path+"/turns",body,202);
@@ -458,7 +468,6 @@ class WorkEntryDatabaseTest {
             request(edit,Map.of("action","STEER","version",queued.version(),"targetTurnId",busy.turn().turnId()),409);
             var next=request(path+"/turns",input("沿用刚才的范围"),202);
             assertNotEquals(accepted.path("turnId"),next.path("turnId"));
-            var inputs=app.getBean(PrivateInputs.class);
             inputs.checkOrigin(OWNER,chat.id(),ref,UUID.fromString(next.path("messageId").asString()));
             assertThrows(ResponseStatusException.class,()->inputs.checkOrigin(OWNER,chat.id(),ref,busy.message()));
 
