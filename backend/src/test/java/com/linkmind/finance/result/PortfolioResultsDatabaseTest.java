@@ -239,8 +239,8 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
                 INSERT INTO channel_resource(owner_id,thread_id,conversation_id,title,kind,connection_id,available)
                 VALUES(?,'test',?,'test',?,?,true)
                 """,owner,target,kind,route);
-        var identity=json.writeValueAsString(List.of(route,1,route.toString(),"test"));
-        return new Destination(route,target,"CHANNEL:"+kind+":"+target+":"+Sha256.hex(identity));
+        var identity=json.writeValueAsString(List.of("calculation",target,route,1,route.toString(),"test",kind));
+        return new Destination(route,target,kind+":"+Sha256.hex(identity));
     }
 
     private String share(HttpClient browser,ResultLink link,Destination destination,int status) throws Exception {
@@ -254,10 +254,18 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         var grant=UUID.randomUUID();
         var allow=SourceRights.Decision.ALLOW;
         var link=publicCash(grant,Map.of(Purpose.SHARE,Map.of(user.key(),allow),
+                Purpose.RETAIN,Map.of(Access.OWNER_WEB,allow,user.key(),allow),
                 Purpose.RETAIN_DERIVED,Map.of(Access.OWNER_WEB,allow,user.key(),allow),
-                Purpose.RETAIN_DIGEST,Map.of(Access.OWNER_WEB,allow)));
+                Purpose.RETAIN_DIGEST,Map.of(Access.OWNER_WEB,allow,user.key(),allow)));
+        var channels=context.getBean(ChannelMapper.class);
+        assertEquals(user.key(),FinanceAudience.destination(channels,json,owner,user.id(),"calculation").orElseThrow());
+        assertNotEquals(user.key(),FinanceAudience.destination(channels,json,owner,user.id(),"research").orElseThrow());
+        assertTrue(FinanceAudience.destination(channels,json,owner,user.id(),"portfolio").isEmpty());
         share(stranger,link,user,404);
         share(first,link,team,404);
+        var recipients=json.readTree(send(first,"GET",route(link)+"/recipients?revision=1","",200));
+        assertEquals(1,recipients.size());
+        assertEquals(user.id().toString(),recipients.get(0).path("id").asString());
         var text=share(first,link,user,200);
         assertTrue(text.contains("40000.00 CNY"));
         assertTrue(text.contains("synthetic"));
