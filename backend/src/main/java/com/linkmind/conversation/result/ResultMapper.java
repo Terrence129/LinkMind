@@ -30,16 +30,16 @@ interface ResultMapper {
             JOIN conversation_result_binding b USING(owner_id,result_id)
             JOIN conversation_available c ON c.id=h.conversation_id AND c.owner_id=h.owner_id
             JOIN conversation_turn t ON t.id=b.turn_id AND t.conversation_id=c.id AND t.state='COMPLETED'
-            JOIN conversation_message m ON m.id=b.message_id AND m.turn_id=t.id AND m.role='assistant'
+            JOIN conversation_message m ON m.id=b.message_id AND m.turn_id=t.id AND m.conversation_id=c.id AND m.role='assistant'
             JOIN conversation_tool_call op ON op.operation_id=b.operation_id AND op.turn_id=t.id
                 AND op.state='SUCCEEDED' AND op.access_version=c.fixture_tools_version
             JOIN conversation_web_input w ON w.message_id=b.origin_message AND w.owner_id=h.owner_id
                 AND w.conversation_id=c.id AND w.revision=b.origin_revision
-            JOIN conversation_message u ON u.id=w.message_id AND u.turn_id=t.id AND u.role='user'
+            JOIN conversation_message u ON u.id=w.message_id AND u.turn_id=t.id AND u.conversation_id=c.id AND u.role='user'
             LEFT JOIN assistant_preferences p ON p.owner_id=c.owner_id
             WHERE h.owner_id=#{owner} AND c.entry IN ('MAIN','CHAT') AND c.fixture_tools_allowed
               AND (c.entry='CHAT' OR NOT coalesce(p.paused OR p.deleted,false))
-              AND w.assistant_generation=coalesce(p.generation,1)
+              AND w.assistant_generation=coalesce(p.generation,1) AND t.assistant_generation=w.assistant_generation
               AND encode(sha256(convert_to(u.text,'UTF8')),'hex')=b.origin_revision
               AND encode(sha256(convert_to(m.text,'UTF8')),'hex')=b.message_revision
               AND NOT EXISTS (SELECT FROM channel_owner_entry WHERE turn_id=t.id)

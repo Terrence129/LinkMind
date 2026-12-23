@@ -93,6 +93,10 @@ class ResultHttpTest {
             assertEquals(422, send(browser, result + "/evidence/constructor?revision=1", null, owner, null).statusCode());
             assertEquals(422, send(browser, detail + "&revision=1", null, owner, null).statusCode());
             assertEquals(404, send(browser, commands + "/" + UUID.randomUUID(), null, owner, null).statusCode());
+            var recovery = commands + "/" + UUID.randomUUID();
+            assertEquals(403, send(browser, recovery, null, owner, "{}").statusCode());
+            assertEquals(422, send(browser, recovery, ORIGIN, owner, "{\"force\":true}").statusCode());
+            assertEquals(404, send(browser, recovery, ORIGIN, owner, "{}").statusCode());
             var unknown = send(browser, detail, null, owner, null);
             assertEquals(404, unknown.statusCode());
             assertFalse(unknown.body().contains("turns/"));

@@ -63,7 +63,7 @@ class ResultBindingsDatabaseTest {
         Flyway.configure().dataSource(ds).schemas(schema).load().migrate();
         db.execute("CREATE TABLE fixture_revision(id uuid,rev int,status text,base uuid,PRIMARY KEY(id,rev))");
         db.execute("CREATE TABLE fixture_policy(id uuid primary key,epoch int,device text,revoked boolean)");
-        db.execute("CREATE TABLE fixture_receipt(operation uuid primary key, confirmed boolean)");
+        db.execute("CREATE TABLE fixture_receipt(operation uuid primary key, receipt text)");
         db.execute("CREATE TABLE fixture_comparison(result uuid, rev int, primary key(result,rev))");
         tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
         context.registerBean(DataSource.class, () -> ds);
@@ -164,9 +164,9 @@ class ResultBindingsDatabaseTest {
             return project(ref,reader,link);
         }
 
-        public boolean confirmedRefresh(ResultRef ref, Command command, ReaderContext reader) {
-            return db.queryForObject("SELECT EXISTS(SELECT FROM fixture_receipt WHERE operation=? AND confirmed)",
-                    Boolean.class,command.commandId());
+        public Optional<Command> confirmedRefresh(ResultRef ref, UUID commandId, ReaderContext reader) {
+            return db.query("SELECT receipt FROM fixture_receipt WHERE operation=?",
+                    (rs,n) -> json.readValue(rs.getString(1),Command.class),commandId).stream().findFirst();
         }
 
         public void refresh(ResultRef ref, Command command, ReaderContext reader) {
@@ -418,10 +418,48 @@ class ResultBindingsDatabaseTest {
         source.unknown=true;
         results.command(session,turn,result,refresh);
         assertEquals("unknown",waitFor(turn,refresh).state());
-        db.update("INSERT INTO fixture_receipt VALUES(?,true)",refresh.commandId());
+        db.update("INSERT INTO fixture_receipt VALUES(?,?)",refresh.commandId(),json.writeValueAsString(refresh));
         restart();
+        assertEquals("unknown",results.status(session,turn,result,refresh.commandId()).state());
+        assertEquals(2,results.reconcile(session,turn,result,refresh.commandId()).rev());
+        assertEquals(2,results.reconcile(session,turn,result,refresh.commandId()).rev());
         assertEquals(2,results.command(session,turn,result,refresh).rev());
-        assertEquals(2,results.command(session,turn,result,refresh).rev());
+        assertEquals(1,source.reads.get());
+        assertEquals(2,revisions());
+    }
+
+    @Test void lostSettlementRollsBackAndOnlyAnExactReceiptCanFinishTheRefresh() throws Exception {
+        var base = deliver(null);
+        var turn = base.turnId();
+        var request = command(base,"refresh",Map.of());
+        source.reject = true;
+        source.release.countDown();
+        results.command(session,turn,result,request);
+        assertEquals("unknown",waitFor(turn,request).state());
+        assertEquals(1,revisions());
+        source.reject = false;
+        db.update("INSERT INTO fixture_receipt VALUES(?,?)",request.commandId(),json.writeValueAsString(request));
+        assertEquals(2,results.command(session,turn,result,request).rev());
+        assertEquals(1,source.reads.get());
+        assertEquals(2,revisions());
+    }
+
+    @Test void reconciliationCannotDispatchOrChangeTheRegisteredPolicy() throws Exception {
+        var active = deliver(change(deliver(null)));
+        var turn = active.turnId();
+        var refresh = command(active,"refresh",Map.of("scenarioPolicy","keep"));
+        var id = refresh.commandId();
+        denied(404,()->results.reconcile(session,turn,result,id));
+        source.unknown = true;
+        results.command(session,turn,result,refresh);
+        assertEquals("unknown",waitFor(turn,refresh).state());
+        var incorrect = new Command(id,refresh.expectedRev(),refresh.baseRef(),refresh.privacyEpoch(),
+                "refresh",Map.of("scenarioPolicy","end"));
+        db.update("INSERT INTO fixture_receipt VALUES(?,?)",id,json.writeValueAsString(incorrect));
+        denied(409,()->results.reconcile(session,turn,result,id));
+        db.update("UPDATE fixture_receipt SET receipt=? WHERE operation=?",json.writeValueAsString(refresh),id);
+        db.update("UPDATE fixture_policy SET epoch=epoch+1 WHERE id=?",policy);
+        assertEquals("unknown",results.reconcile(session,turn,result,id).state());
         assertEquals(1,source.reads.get());
         assertEquals(2,revisions());
     }

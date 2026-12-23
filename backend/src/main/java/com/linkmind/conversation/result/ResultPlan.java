@@ -180,7 +180,8 @@ public final class ResultPlan {
         if (node.has("y2")) {
             var upper = column(data, node.get("y2"));
             check(!upper.equals(x) && !upper.equals(y) && y.kind().equals(upper.kind())
-                    && Objects.equals(y.unit(), upper.unit()) && Objects.equals(y.basis(), upper.basis()));
+                    && Objects.equals(y.unit(), upper.unit()) && Objects.equals(y.format(), upper.format())
+                    && Objects.equals(y.basis(), upper.basis()));
         }
         String group = dimension(data, node.get("group"));
         String boundary = dimension(data, node.get("boundary"));
@@ -195,7 +196,8 @@ public final class ResultPlan {
             if (group != null) groups.add(cells.get(group));
             if (boundary != null) phases.add(cells.get(boundary));
             String value = cells.get(y.id());
-            if (value == null || cells.get(x.id()) == null) continue;
+            check(cells.get(x.id()) != null);
+            if (value == null) continue;
             if (node.has("y2")) {
                 String upper = cells.get(node.get("y2").asString());
                 if (upper == null) continue;

@@ -243,15 +243,15 @@ public final class ResultBindings {
                 read.access().rightsEpoch(),read.access().privacyEpoch(),read.access().baseRef(),read.ref().rev())));
     }
 
-    private Read locked(Session s, UUID turn, UUID result, Command command) {
+    private Read locked(Session s, UUID turn, UUID result, String purpose) {
         s.verify();
         var b = binding(s.owner(),turn,result);
         origins.lock(s.owner());
         // Provider resource locks precede the conversation and the result CAS.
-        open(b,b.rev(),s.device(),command.kind(),null,true);
+        open(b,b.rev(),s.device(),purpose,null,true);
         mapper.lock(s.owner(),b.conversationId()).orElseThrow(ResultBindings::missing);
         var locked = binding(s.owner(),turn,result);
-        return open(locked,locked.rev(),s.device(),command.kind(),null,true);
+        return open(locked,locked.rev(),s.device(),purpose,null,true);
     }
 
     private void validate(Read view, Command command) {
@@ -270,20 +270,14 @@ public final class ResultBindings {
     Command.Receipt command(Session s, UUID turn, UUID result, Command command) {
         String hash = fingerprint(turn,command);
         return tx.execute(status -> {
-            var view = locked(s,turn,result,command);
+            var view = locked(s,turn,result,command.kind());
             var b = view.binding();
             var previous = mapper.entry(b,command.commandId());
             if (previous.isPresent()) {
                 var entry = previous.get();
                 current(entry.turnId().equals(turn) && entry.fingerprint().equals(hash));
-                if (entry.state().equals("unknown") && command.kind().equals("refresh")
-                        && entry.contextHash().equals(contextHash(view))
-                        && view.provider().confirmedRefresh(view.ref(),command,view.reader())) {
-                    validate(view,command);
-                    var recovered = apply(view,command,b.messageId(),"unknown");
-                    s.verify();
-                    return recovered;
-                }
+                if (command.kind().equals("refresh")) return recover(s,view,entry,command.commandId());
+                s.verify();
                 return new Command.Receipt(command.commandId(),entry.state(),entry.rev());
             }
             validate(view,command);
@@ -295,12 +289,40 @@ public final class ResultBindings {
                                 refreshes.submit(() -> refresh(s,view,command));
                             }
                         });
+                s.verify();
                 return new Command.Receipt(command.commandId(),"registered",null);
             }
             var receipt = apply(view,command,b.messageId(),"registered");
             s.verify();
             return receipt;
         });
+    }
+
+    /** Authenticated POST for clients that retained only the command ID. Never registers a command. */
+    Command.Receipt reconcile(Session s, UUID turn, UUID result, UUID id) {
+        return tx.execute(status -> {
+            var view = locked(s,turn,result,"refresh");
+            var entry = mapper.entry(view.binding(),id).filter(row -> row.turnId().equals(turn))
+                    .orElseThrow(ResultBindings::missing);
+            return recover(s,view,entry,id);
+        });
+    }
+
+    private Command.Receipt recover(Session s, Read view, ResultMapper.Entry entry, UUID id) {
+        if (entry.state().equals("unknown") && entry.contextHash().equals(contextHash(view))) {
+            var receipt = view.provider().confirmedRefresh(view.ref(),id,view.reader());
+            if (receipt.isPresent()) {
+                var command = receipt.get();
+                current(id.equals(command.commandId()) && "refresh".equals(command.kind())
+                        && entry.fingerprint().equals(fingerprint(entry.turnId(),command)));
+                validate(view,command);
+                var recovered = apply(view,command,view.binding().messageId(),"unknown");
+                s.verify();
+                return recovered;
+            }
+        }
+        s.verify();
+        return new Command.Receipt(id,entry.state(),entry.rev());
     }
 
     Command.Receipt status(Session s, UUID turn, UUID result, UUID id) {
@@ -347,7 +369,7 @@ public final class ResultBindings {
     }
 
     private Read refreshable(Session s, Read initial, Command command) {
-        var view = locked(s,initial.link().turnId(),initial.ref().resultId(),command);
+        var view = locked(s,initial.link().turnId(),initial.ref().resultId(),command.kind());
         current(initial.binding().equals(view.binding()) && initial.access().equals(view.access()));
         validate(view,command);
         return view;
@@ -366,7 +388,6 @@ public final class ResultBindings {
             s.verify();
             dispatched = true;
             view.provider().refresh(view.ref(),command,view.reader());
-            dispatched = false;
             tx.executeWithoutResult(status -> {
                 var latest = refreshable(s,initial,command);
                 apply(latest,command,latest.binding().messageId(),"running");
@@ -374,9 +395,9 @@ public final class ResultBindings {
             });
         } catch (RuntimeException failure) {
             // A lost reply is never a license to dispatch a second upstream request.
-            String outcome = failure instanceof ResponseStatusException denied
-                    && Set.of(401,403,404,409,410).contains(denied.getStatusCode().value()) ? "superseded"
-                    : dispatched && !(failure instanceof ResponseStatusException) ? "unknown" : "failed";
+            int code = failure instanceof ResponseStatusException error ? error.getStatusCode().value() : 0;
+            String outcome = Set.of(401,403,404,409,410).contains(code) ? "superseded"
+                    : dispatched && (code==0 || code>=500 || code==408) ? "unknown" : "failed";
             mapper.settle(initial.binding(),command.commandId(),state,outcome,null);
         }
     }
