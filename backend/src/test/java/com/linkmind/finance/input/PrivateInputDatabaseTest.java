@@ -49,7 +49,8 @@ class PrivateInputDatabaseTest extends PrivateInputFixture {
         assertEquals(2,inputs.hide(owner,conversation,id,null));
         assertEquals(2,inputs.bound(scope).getFirst().privacyEpoch());
         var fresh=new PrivateInputs(context.getBean(AccountAccess.class),context.getBean(PrivateMapper.class),
-                context.getBean(SourceRights.class),context.getBean(ConversationSchema.class),context.getBean(PlatformTransactionManager.class));
+                context.getBean(SourceRights.class),context.getBean(ConversationSchema.class),context.getBean(PlatformTransactionManager.class),
+                context.getBean(PrivateFilings.class));
         assertThrows(ResponseStatusException.class,() -> fresh.bound(scope));
         send(first,"DELETE",path+"/"+id,"",200);
         assertThrows(ResponseStatusException.class,() -> inputs.bound(scope));
@@ -69,7 +70,8 @@ class PrivateInputDatabaseTest extends PrivateInputFixture {
         assertEquals(2,count(id,"finance_private_observation","input_id"));
         assertEquals(1,count(id,"finance_portfolio_supplement","portfolio_version"));
         var fresh=new PrivateInputs(context.getBean(AccountAccess.class),context.getBean(PrivateMapper.class),
-                context.getBean(SourceRights.class),context.getBean(ConversationSchema.class),context.getBean(PlatformTransactionManager.class));
+                context.getBean(SourceRights.class),context.getBean(ConversationSchema.class),context.getBean(PlatformTransactionManager.class),
+                context.getBean(PrivateFilings.class));
         var value=fresh.bound(scope).getFirst();
         assertTrue(value.saved());
         assertEquals(new BigDecimal("0.9000000000000000001"),value.market().fx().getFirst().rate());
@@ -145,5 +147,51 @@ class PrivateInputDatabaseTest extends PrivateInputFixture {
             send(first,"POST","/api/session",credentials,200);
         }
         send(first,"GET",path+"/"+ref,"",404);
+    }
+
+    private String filing(boolean save,String format,String content) {
+        return JSON.writeValueAsString(Map.of("operationId",UUID.randomUUID(),"kind","filing",
+                "retention",save ? "saved":"memory","purposes",List.of("display","calculate"),
+                "data",Map.of("format",format,"contentBase64",Base64.getEncoder().encodeToString(
+                        content.getBytes(java.nio.charset.StandardCharsets.UTF_8)))));
+    }
+
+    @Test void ownerTablesKeepTheirOriginAndDoNotTurnIntoAuditedFacts() throws Exception {
+        String table="""
+                {"rows":[{"metric":"operatingCash","raw":"11.5","unit":"money","currency":"CNY","scale":"1000",
+                  "sign":"reported","decimals":1,"period":{"start":"2026-01-01","end":"2026-03-31","basis":"ytd",
+                  "fiscalYear":2026,"zone":"Asia/Shanghai"},"taxonomy":"local","taxonomyVersion":"1","scope":"consolidated",
+                  "attribution":"all","comparabilityId":"baseline","dimensions":{},"locator":"probe-secret"}]}
+                """;
+        for (var save:List.of(false,true)) {
+            var ref=upload(filing(save,"json",table));
+            confirm(ref);
+            assertThrows(ResponseStatusException.class,() -> inputs.facts(owner,conversation,ref,null,"calculate"));
+            var scope=bind(ref);
+            var material=inputs.bound(scope).getFirst();
+            var facts=inputs.facts(scope);
+            assertEquals(1,facts.size());
+            var fact=facts.getFirst();
+            assertEquals(ref,fact.ref().documentId());
+            assertEquals(material.rightsRef(),fact.rightsRef());
+            assertTrue(fact.time().privateImport());
+            assertEquals(0,new BigDecimal("11500").compareTo(new BigDecimal(fact.value())));
+            assertFalse(fact.quality().verified());
+            assertEquals(facts,inputs.facts(owner,conversation,ref,null,"calculate"));
+            assertThrows(ResponseStatusException.class,() -> inputs.facts(owner,conversation,ref,null,"export"));
+            assertEquals(save ? 1 : 0,count(ref,"finance_fact","document_id"));
+            if (!save) {
+                assertEquals(0,sql.queryForObject("SELECT count(*) FROM finance_rights WHERE policy::text LIKE '%probe-secret%'",
+                        Integer.class));
+                assertEquals(0,count(ref,"finance_private_input","id"));
+            }
+            send(first,"DELETE",path+"/"+ref,"",200);
+            assertThrows(ResponseStatusException.class,() -> inputs.facts(owner,conversation,ref,null,"calculate"));
+            assertEquals(0,count(ref,"finance_fact","document_id"));
+            end();
+        }
+        send(first,"POST",path,filing(false,"pdf","%PDF-probe-secret"),422);
+        send(first,"POST",path,filing(false,"ixbrl","<probe-secret/>"),422);
+        send(first,"POST",path,filing(false,"json",table.replace("rows","audited")),422);
     }
 }

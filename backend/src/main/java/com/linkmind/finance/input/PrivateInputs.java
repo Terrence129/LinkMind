@@ -4,6 +4,7 @@ import com.linkmind.Sha256;
 import com.linkmind.account.AccountAccess;
 import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.conversation.ConversationSchema;
+import com.linkmind.finance.data.evidence.Fact;
 import com.linkmind.finance.data.source.Access;
 import com.linkmind.finance.data.source.Access.Purpose;
 import com.linkmind.finance.data.source.SourceRights;
@@ -46,7 +47,9 @@ public class PrivateInputs {
         @Override public String toString() { return "Material[private]"; }
     }
 
-    private record Temporary(Header header, UUID slot, Parsed data, HttpSession session, boolean save, int bytes) {
+    private record Temporary(Header header, UUID slot, Parsed data, PrivateFilings.Document document,
+                             HttpSession session, boolean save, int bytes) {
+        boolean ownGrant() { return document==null || document.source()==null; }
         @Override public String toString() { return "Temporary[private]"; }
     }
     private record Supplement(List<PortfolioPerformance.Entry> ledger, List<PortfolioExposure.Fund> funds) {}
@@ -58,10 +61,12 @@ public class PrivateInputs {
     private final PrivateMapper db;
     private final SourceRights rights;
     private final ConversationSchema schema;
+    private final PrivateFilings filings;
     private final TransactionTemplate tx;
 
     PrivateInputs(AccountAccess accounts, PrivateMapper db, SourceRights rights, ConversationSchema schema,
-                  PlatformTransactionManager transactions) {
+                  PlatformTransactionManager transactions, PrivateFilings filings) {
+        this.filings=filings;
         this.accounts=accounts;
         this.db=db;
         this.rights=rights;
@@ -109,8 +114,14 @@ public class PrivateInputs {
         var session=login(owner);
         var received=now();
         var id=UUID.randomUUID();
-        var parsed=PrivateImport.positions(request,id,received);
         var digest=PrivateImport.fingerprint(request);
+        var existing=operation(owner,conversation,request.operationId());
+        if (existing!=null) {
+            if (!request.operationId().equals(existing.importId()) || !digest.equals(existing.fingerprint())) throw conflict();
+            return inspect(owner,conversation,existing.id());
+        }
+        var document=request.kind()==Kind.filing ? filings.parse(owner,request) : null;
+        var parsed=document==null ? PrivateImport.positions(request,id,received) : new Parsed(null,null);
         int bytes=JSON.writeValueAsBytes(request).length;
         return tx.execute(status -> {
             var current=context(owner,conversation,true);
@@ -121,9 +132,10 @@ public class PrivateInputs {
             }
             var header=new Header(owner,id,conversation,current.grantVersion(),request.kind(),request.operationId(),
                     null,digest,null,1,1,request.purposes().contains(PrivateInput.Purpose.export),
-                    parsed.market().asOf(),parsed.portfolio()==null ? null : parsed.portfolio().baseCurrency(),
+                    parsed.market()==null ? null : parsed.market().asOf(),
+                    parsed.portfolio()==null ? null : parsed.portfolio().baseCurrency(),
                     received,null,received.plus(Duration.ofMinutes(20)),null);
-            remember(new Temporary(header,UUID.randomUUID(),parsed,session,request.retention()==Retention.saved,bytes));
+            remember(new Temporary(header,UUID.randomUUID(),parsed,document,session,request.retention()==Retention.saved,bytes));
             return describe(header);
         });
     }
@@ -184,13 +196,32 @@ public class PrivateInputs {
         if (pending.save) purposes.addAll(EnumSet.of(Purpose.RETAIN,Purpose.REPLAY,Purpose.RETAIN_IDENTIFIER,
                 Purpose.RETAIN_DERIVED,Purpose.RETAIN_DIGEST));
         if (h.allowExport()) purposes.add(Purpose.EXPORT);
-        var grant=rights.ownedInput(owner,pending.save ? id : pending.slot,1,h.kind().name(),"local",
-                Set.of(h.kind().name()),purposes,expires);
+        UUID grant;
+        long version=1;
+        if (pending.ownGrant()) {
+            if (pending.save) purposes.add(Purpose.RETAIN_RAW);
+            var fields=pending.document==null ? Set.of(h.kind().name()) : filings.fields(pending.document,pending.save);
+            grant=rights.ownedInput(owner,pending.save ? id : pending.slot,1,h.kind().name(),"local",fields,purposes,expires);
+            if (pending.document!=null && pending.save) {
+                var authorization=rights.db().current(owner,grant).orElseThrow(PrivateInputs::unavailable);
+                expires=h.receivedAt().plusSeconds(rights.policy(authorization).cacheSeconds());
+                if (!expires.isAfter(confirmed)) throw unavailable();
+            }
+        } else {
+            var source=pending.document.source();
+            grant=source.id();
+            version=source.version();
+            for (var purpose:purposes)
+                if (!rights.permits(owner,grant,version,"filing",purpose,Access.OWNER_WEB)) throw unavailable();
+            if (source.expiresAt().isBefore(expires)) expires=source.expiresAt();
+        }
         var active=new Header(owner,id,conversation,h.grantVersion(),h.kind(),h.importId(),request.operationId(),
-                h.fingerprint(),grant,1,1,h.allowExport(),h.asOf(),h.baseCurrency(),h.receivedAt(),confirmed,expires,null);
+                h.fingerprint(),grant,version,1,h.allowExport(),h.asOf(),h.baseCurrency(),h.receivedAt(),confirmed,expires,null);
         if (pending.save) {
             require(active,Purpose.RETAIN);
-            persist(active,pending.data);
+            db.save(active);
+            if (pending.document!=null) filings.save(active,pending.document);
+            else persist(active,pending.data);
             // Remove the pending view before releasing the conversation lock. A concurrent retry will
             // see the confirmed database header, or the restored pending input if this transaction fails.
             memory.remove(id,pending);
@@ -200,13 +231,12 @@ public class PrivateInputs {
                 }
             });
         } else {
-            replace(pending,new Temporary(active,pending.slot,pending.data,session,false,pending.bytes));
+            replace(pending,new Temporary(active,pending.slot,pending.data,pending.document,session,false,pending.bytes));
         }
         return describe(active);
     }
 
     private void persist(Header h, Parsed parsed) {
-        db.save(h);
         var portfolio=parsed.portfolio();
         if (portfolio!=null) {
             db.savePositions(h.owner(),h.id(),JSON.writeValueAsString(portfolio.positions()));
@@ -220,6 +250,7 @@ public class PrivateInputs {
 
     private Parsed restore(Header h) {
         require(h,Purpose.REPLAY);
+        if (h.kind()==Kind.filing) return new Parsed(null,null);
         Portfolio portfolio=null;
         if (h.kind()==Kind.portfolio) {
             String extra=db.supplementJson(h.owner(),h.id());
@@ -242,8 +273,21 @@ public class PrivateInputs {
             case action -> "请核对生效时点、每旧股分配和拆合比例。";
             case filing -> "请核对原件、报告范围、期间和使用许可。";
         };
-        return new PrivateInput(h.id(),1,h.kind(),state,h.expiresAt(),
-                state==State.pending ? List.of(notice,"仅确认本人有权处理的材料。隐藏金额，不会发给模型。") : List.of());
+        if (state!=State.pending) return new PrivateInput(h.id(),1,h.kind(),state,h.expiresAt(),List.of());
+        var checks=new ArrayList<String>();
+        checks.add(notice);
+        var pending=memory.get(h.id());
+        if (pending!=null && pending.document()!=null)
+            checks.add(pending.ownGrant() ? "仅确认自己制作的表格，所填数字将标记为未经核实。"
+                    : "已提取原件候选，缺少已核定的主体或报表口径，不能参与计算。");
+        if (pending!=null && pending.data.market()!=null) {
+            var market=pending.data.market();
+            checks.add("快照时点 "+market.asOf()+"。");
+            if (h.baseCurrency()!=null) checks.add("报告币种 "+h.baseCurrency()+"，证券数量以单份为单位。");
+            market.fx().stream().limit(6).forEach(fx -> checks.add("汇率方向 "+fx.from()+" → "+fx.to()+"。"));
+        }
+        checks.add("仅确认本人有权处理的材料。隐藏金额，不会发给模型。");
+        return new PrivateInput(h.id(),1,h.kind(),state,h.expiresAt(),List.copyOf(checks));
     }
 
     private void require(Header h, Purpose purpose) {
@@ -349,6 +393,22 @@ public class PrivateInputs {
         });
     }
 
+    /** Never hand a model raw facts, ids or locations. The calculator checks E quality independently. */
+    public List<Fact> facts(AgentTool.Scope scope) {
+        return bound(scope).stream().filter(m -> "filing".equals(m.kind()))
+                .flatMap(m -> facts(scope.owner(),scope.conversationId(),m.privateInputRef(),null,"calculate").stream())
+                .toList();
+    }
+
+    public List<Fact> facts(String owner, UUID conversationId, UUID ref, String device, String purpose) {
+        var material=read(owner,conversationId,ref,device,purpose);
+        if (!"filing".equals(material.kind())) throw unavailable();
+        if (material.saved()) return filings.saved(owner,ref,Purpose.valueOf(purpose.toUpperCase(Locale.ROOT)));
+        var temp=memory.get(ref);
+        if (temp==null || temp.document==null || temp.header.revokedAt()!=null) throw unavailable();
+        return filings.temporary(temp.header,temp.document);
+    }
+
     private Material material(Header h, Purpose purpose) {
         if (h.confirmedAt()==null) throw unavailable();
         require(h,Purpose.CALCULATE);
@@ -374,7 +434,7 @@ public class PrivateInputs {
         var hidden=new Header(owner,ref,conversationId,h.grantVersion(),h.kind(),h.importId(),h.confirmId(),h.fingerprint(),
                 h.rightsRef(),h.rightsVersion(),h.privacyEpoch()+1,h.allowExport(),h.asOf(),h.baseCurrency(),
                 h.receivedAt(),h.confirmedAt(),h.expiresAt(),null);
-        replace(temp,new Temporary(hidden,temp.slot,temp.data,temp.session,false,temp.bytes));
+        replace(temp,new Temporary(hidden,temp.slot,temp.data,temp.document,temp.session,false,temp.bytes));
         return hidden.privacyEpoch();
     }
 
@@ -388,12 +448,12 @@ public class PrivateInputs {
                 || temp!=null && !device.equals(device(temp.session))) throw unavailable();
         if (temp==null) forget(h);
         else if (h.revokedAt()==null) {
-            if (h.rightsRef()!=null) rights.revoke(owner,h.rightsRef(),h.rightsVersion());
+            if (h.rightsRef()!=null && temp.ownGrant()) rights.revoke(owner,h.rightsRef(),h.rightsVersion());
             // Keep only operation keys until expiry so a late upload retry cannot revive cancelled input.
             var tombstone=new Header(owner,ref,conversation,h.grantVersion(),h.kind(),h.importId(),h.confirmId(),
                     null,null,h.rightsVersion(),h.privacyEpoch()+1,false,null,null,h.receivedAt(),
                     h.confirmedAt(),h.expiresAt(),now());
-            replace(temp,new Temporary(tombstone,temp.slot,null,temp.session,false,0));
+            replace(temp,new Temporary(tombstone,temp.slot,null,null,temp.session,false,0));
         }
         return new PrivateInput(ref,1,h.kind(),State.revoked,h.expiresAt(),List.of());
     }
@@ -418,7 +478,7 @@ public class PrivateInputs {
             try { temp.session.getCreationTime(); }
             catch (IllegalStateException expired) { invalid=true; }
             if (invalid) {
-                if (h.rightsRef()!=null) rights.revoke(h.owner(),h.rightsRef(),h.rightsVersion());
+                if (h.rightsRef()!=null && temp.ownGrant()) rights.revoke(h.owner(),h.rightsRef(),h.rightsVersion());
                 release(temp);
             }
         }

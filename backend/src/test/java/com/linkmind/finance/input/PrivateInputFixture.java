@@ -5,6 +5,8 @@ import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.finance.data.source.SourceRights;
+import com.linkmind.finance.data.evidence.FilingImport;
+import com.linkmind.finance.data.evidence.EvidenceStore;
 import jakarta.servlet.http.HttpServletRequest;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.tomcat.util.descriptor.web.FilterDef;
@@ -107,7 +109,7 @@ public abstract class PrivateInputFixture {
         context.getEnvironment().setActiveProfiles("private-input-fixture");
         context.scan("com.linkmind.persistence");
         context.register(Web.class,Bind.class,AccountAccess.class,ConversationSchema.class,SourceRights.class,
-                PrivateInputs.class,PrivateInputController.class);
+                EvidenceStore.class,FilingImport.class,PrivateFilings.class,PrivateInputs.class,PrivateInputController.class);
         for (var name:List.of("AccountController","AccountLimits","AccountWebConfiguration","Passwords"))
             context.register(Class.forName("com.linkmind.account."+name));
         configure(context);

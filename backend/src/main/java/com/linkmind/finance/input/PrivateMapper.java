@@ -1,5 +1,6 @@
 package com.linkmind.finance.input;
 
+import com.linkmind.finance.data.evidence.EvidenceMapper;
 import com.linkmind.finance.portfolio.Portfolio;
 import org.apache.ibatis.annotations.*;
 
@@ -30,6 +31,10 @@ interface PrivateMapper {
 
     @Select("SELECT id FROM conversation WHERE id=#{conversationId} AND owner_id=#{owner} FOR UPDATE")
     UUID lock(String owner, UUID conversationId);
+
+    @Select(EvidenceMapper.READ + " AND f.document_id=#{id} AND f.revision=1 "
+            + EvidenceMapper.VISIBLE + EvidenceMapper.NOT_WITHDRAWN + " ORDER BY f.fact_key LIMIT 4096")
+    List<String> filing(String owner, UUID id, Instant asOf, String view, String purpose, String destination);
 
     String HEADER = """
             SELECT owner_id,id,conversation_id,grant_version,kind,import_id,confirm_id,fingerprint,rights_ref,
