@@ -129,7 +129,10 @@ function reply(page, text) {
 function checkContext(request, users) {
     assert.deepEqual(request.messages.filter(message => message.role === 'user').map(message => message.content), users);
     assert.deepEqual(Object.keys(request).sort(), ['max_tokens', 'messages', 'model', 'stream', 'stream_options']);
-    assert(request.messages.every(message => ['assistant', 'user'].includes(message.role)));
+    const [capability, ...history] = request.messages;
+    assert.deepEqual(capability, {role: 'system',
+        content: 'No tools on this route. You cannot verify fresh facts or perform actions. Explain any relevant gap.'});
+    assert(history.every(message => ['assistant', 'user'].includes(message.role)));
 }
 
 async function main() {
