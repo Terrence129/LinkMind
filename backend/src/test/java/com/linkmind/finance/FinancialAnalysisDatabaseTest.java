@@ -76,7 +76,8 @@ class FinancialAnalysisDatabaseTest {
                         region,policy_version,connection_id,connection_version,valid_from,expires_at,policy)
                     VALUES(?,?,1,'fixture','MCP','CN','statement','local','1',?,1,now()-interval '1 hour',
                       now()+interval '1 hour','{"fields":["/rows/0/x","/data/rows/0/x"],"permissions":{
-                       "CALCULATE":{"OWNER_WEB":"ALLOW"},"DISPLAY":{"OWNER_WEB":"ALLOW"},
+                       "READ":{"OWNER_WEB":"ALLOW"},"CALCULATE":{"OWNER_WEB":"ALLOW"},
+                       "DISPLAY":{"OWNER_WEB":"ALLOW"},
                        "MODEL":{"fixture/fixture":"ALLOW"}}}')
                     """,owner,grant,connection);
             var reply=mapper.insertMessage(UUID.randomUUID(),chat,id,1,"assistant",null,"");
@@ -109,6 +110,10 @@ class FinancialAnalysisDatabaseTest {
                 assertEquals(55,tool.read(scope,args).orElseThrow()
                         .at("/statements/2025-12-31/inputs/operatingCash/value").asInt());
                 assertTrue(tool.read(scope,json.readTree(args.toString().replace("/0/x","/0/restricted"))).isEmpty());
+                jdbc.execute("SAVEPOINT missing_read");
+                jdbc.update("UPDATE finance_rights SET policy=policy #- '{permissions,READ}' WHERE id=?",grant);
+                assertTrue(tool.read(scope,args).isEmpty());
+                jdbc.execute("ROLLBACK TO SAVEPOINT missing_read");
                 jdbc.execute("SAVEPOINT revoke_source");
                 jdbc.update("UPDATE finance_rights SET revoked_at=now() WHERE id=?",grant);
                 assertTrue(tool.read(scope,args).isEmpty());
