@@ -85,7 +85,11 @@ public final class ResultBindings {
                         ResultRef ref, Access access, ResultLink link) {}
 
     private Read open(Binding b, int revision, String device, String purpose, UUID destination, boolean write) {
-        current(revision == b.rev() || revision == b.boundRev());
+        if (revision != b.rev() && revision != b.boundRev()) {
+            // An unavailable result is indistinguishable from an unknown one even at a forged revision.
+            access(provider(b.provider()),b.ref(b.rev()),new ReaderContext(purpose,destination,null,false));
+            throw new ResponseStatusException(CONFLICT);
+        }
         boolean active = b.active() && revision == b.rev();
         var reader = new ReaderContext(purpose, destination, active && destination==null ? device : null, write);
         var provider = provider(b.provider());
@@ -215,6 +219,7 @@ public final class ResultBindings {
     private Read locked(Session s, UUID turn, UUID result, Command command) {
         s.verify();
         var b = binding(s.owner(),turn,result);
+        origins.lock(s.owner());
         // Provider resource locks precede the conversation and the result CAS.
         open(b,b.rev(),s.device(),command.kind(),null,true);
         mapper.lock(s.owner(),b.conversationId()).orElseThrow(ResultBindings::missing);
@@ -288,7 +293,7 @@ public final class ResultBindings {
             var next = access(view.provider(),b.ref(revision),new ReaderContext("display",null,null,false));
             if (kind.equals("apply") || kind.equals("end")) current(next.baseRef().equals(view.access().baseRef()));
             if (kind.equals("end")) current(!next.status().equals("scenario"));
-            boolean end = scenario && (!next.status().equals("scenario") || kind.equals("refresh"));
+            boolean end = scenario && advance && (!next.status().equals("scenario") || kind.equals("refresh"));
             current(mapper.advance(b,message,revision,next.expiresAt(),end)==1);
             if (message.equals(b.messageId())) current(mapper.display(b,revision)==1);
         }
@@ -367,14 +372,29 @@ public final class ResultBindings {
                 pending.computeIfPresent(turn,(id,item) -> item.expires().isAfter(now()) ? item : null));
     }
 
+    /** Reserve in the same order as a button command, before TurnCompletion takes the conversation lock. */
+    public void lockPending(Turn work) {
+        var candidate = pending.get(work.turnId());
+        if (candidate == null) return;
+        origins.lock(work.owner());
+        if (candidate.command()!=null) {
+            var request = new ReaderContext(candidate.command().kind(),null,null,true);
+            provider(candidate.provider()).access(candidate.ref(),request);
+        }
+    }
+
     public void discard(UUID turn) {
         pending.remove(turn);
     }
 
     /** Called under the conversation lock, after STOP and the last correction check, before endTurn. */
     public void finish(Turn work, Turn.Step step, boolean currentScope) {
-        var staged = pending.remove(work.turnId());
+        var staged = pending.get(work.turnId());
         if (staged == null) return;
+        org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                new org.springframework.transaction.support.TransactionSynchronization() {
+                    @Override public void afterCommit() { pending.remove(work.turnId(),staged); }
+                });
         var turn = work.turnId();
         var message = step.assistant().id();
         var ref = staged.ref();

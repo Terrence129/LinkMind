@@ -36,6 +36,7 @@ public record TurnCompletion(DreamingJobs dreaming, ConversationMapper mapper, W
         var scope = step.audience().scope();
         boolean ownerChannel = scope.ownerIngress();
         boolean external = "EXTERNAL".equals(scope.entry());
+        if (scope.webOwner()) results.lockPending(work);
         var connection = external || ownerChannel ? channel.lockTurn(work.owner(),work.turnId()) : Optional.<ChannelMapper.Connection>empty();
         journal.lock(work.conversationId());
         var live = mapper.turnAccess(work);
