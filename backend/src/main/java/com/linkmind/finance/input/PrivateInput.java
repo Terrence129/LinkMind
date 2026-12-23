@@ -10,6 +10,8 @@ import java.util.UUID;
  * POST /api/conversations/{id}/private-inputs accepts Upload as application/json, never multipart.
  * Inspect or revoke with GET / DELETE /{privateInputRef}. POST /{privateInputRef}/confirm takes Confirm.
  * Only this record, without the request, filename or user-supplied text, is returned to the browser.
+ * SessionService.submit calls PrivateInputs.bind(owner, conversationId, messageId, List&lt;UUID&gt; refs)
+ * while the new queued user message is locked. Empty references require no private input I/O.
  * The confirmed pair (privateInputRef,inputRev) denotes immutable content. A replacement gets a new id.
  */
 public record PrivateInput(UUID privateInputRef, int inputRev, Kind kind, State state, Instant expiresAt,
@@ -22,9 +24,11 @@ public record PrivateInput(UUID privateInputRef, int inputRev, Kind kind, State 
     /**
      * Request purposes include display and calculate. Export is separately optional.
      * Times use ISO 8601 with an offset, monetary values, ratios and quantities are plain decimal strings.
-     * portfolio data: {asOf,baseCurrency,positions,quotes?,fx?,actions?}. The server assigns portfolioVersion.
+     * portfolio data: {asOf,baseCurrency,positions,quotes?,fx?,actions?,ledger?,funds?}. The server assigns portfolioVersion.
      * Position: {positionId:UUID,kind:security,market:MIC,instrument:listing UUID,currency,quantity,
      *            corporateActionBasis,cost?} or {positionId:UUID,kind:cash|liability,currency,cash}.
+     * Optional ledger entry: {at,kind:opening|deposit|withdrawal|dividend|fee|trade|closing,amount,currency,fx?,before?}.
+     * A fund breakdown is {instrument,asOf,parts:[{instrument,weight}]} with weights in decimal fractions.
      * quote, fx or action data: {asOf,quotes|fx|actions} with exactly the corresponding array.
      * Quote: {instrument,currency,price,multiplier,corporateActionBasis,tick}.
      * Fx: {from,to,rate,tick}. One unit of from buys rate units of to.

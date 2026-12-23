@@ -1,0 +1,186 @@
+package com.linkmind.finance.input;
+
+import com.linkmind.finance.portfolio.Portfolio;
+import org.apache.ibatis.annotations.*;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+
+@Mapper
+interface PrivateMapper {
+    record Context(long grantVersion, Instant clearedAt) {}
+    record Header(String owner, UUID id, UUID conversationId, long grantVersion, PrivateInput.Kind kind,
+                  UUID importId, UUID confirmId, String fingerprint, UUID rightsRef, long rightsVersion,
+                  long privacyEpoch, boolean allowExport, Instant asOf, String baseCurrency, Instant receivedAt,
+                  Instant confirmedAt, Instant expiresAt, Instant revokedAt) {
+        @Override public String toString() { return "Header[private]"; }
+    }
+    record Slot(UUID id, UUID inputId) {}
+
+    @Select("""
+            SELECT c.fixture_tools_version,o.cleared_at
+              FROM conversation_available c LEFT JOIN memory_owner o ON o.owner_id=c.owner_id
+             WHERE c.id=#{conversationId} AND c.owner_id=#{owner} AND c.entry IN ('CHAT','MAIN')
+               AND c.fixture_tools_allowed
+               AND NOT EXISTS(SELECT FROM channel_thread WHERE owner_conversation_id=c.id)
+            """)
+    Context context(String owner, UUID conversationId);
+
+    @Select("SELECT id FROM conversation WHERE id=#{conversationId} AND owner_id=#{owner} FOR UPDATE")
+    UUID lock(String owner, UUID conversationId);
+
+    String HEADER = """
+            SELECT owner_id,id,conversation_id,grant_version,kind,import_id,confirm_id,fingerprint,rights_ref,
+                   rights_version,privacy_epoch,allow_export,as_of,base_currency,received_at,confirmed_at,expires_at,revoked_at
+              FROM finance_private_input
+             WHERE owner_id=#{owner} AND conversation_id=#{conversationId} AND revision=1
+            """;
+
+    @Select(HEADER + " AND id=#{ref}")
+    Header header(String owner, UUID conversationId, UUID ref);
+
+    @Select(HEADER + " AND (import_id=#{key} OR confirm_id=#{key})")
+    Header operation(String owner, UUID conversationId, UUID key);
+
+    @Insert("""
+            INSERT INTO finance_private_input(owner_id,id,revision,conversation_id,grant_version,kind,import_id,
+                confirm_id,fingerprint,rights_ref,rights_version,privacy_epoch,allow_export,as_of,base_currency,
+                received_at,confirmed_at,expires_at)
+            VALUES(#{owner},#{id},1,#{conversationId},#{grantVersion},#{kind},#{importId},#{confirmId},#{fingerprint},
+                #{rightsRef},#{rightsVersion},#{privacyEpoch},#{allowExport},#{asOf},#{baseCurrency},
+                #{receivedAt},#{confirmedAt},#{expiresAt})
+            """)
+    void save(Header header);
+
+    @Insert("""
+            INSERT INTO finance_portfolio_position(owner_id,portfolio_version,revision,ordinal,position_id,kind,
+                   instrument,market,quantity,cash,currency,corporate_action_basis,cost)
+            SELECT #{owner},#{id},1,ordinality,(p->>'positionId')::uuid,p->>'kind',(p->>'instrument')::uuid,
+                   p->>'market',(p->>'quantity')::numeric,(p->>'cash')::numeric,p->>'currency',
+                   (p->>'corporateActionBasis')::timestamptz,(p->>'cost')::numeric
+              FROM jsonb_array_elements(CAST(#{positions} AS jsonb)) WITH ORDINALITY AS rows(p,ordinality)
+            """)
+    void savePositions(String owner, UUID id, String positions);
+
+    @Select("""
+            SELECT position_id,kind,instrument,market,quantity,cash,currency,corporate_action_basis,cost
+              FROM finance_portfolio_position
+             WHERE owner_id=#{owner} AND portfolio_version=#{id} AND revision=1 ORDER BY ordinal
+            """)
+    List<Portfolio.Position> positions(String owner, UUID id);
+
+    @Insert("""
+            INSERT INTO finance_portfolio_supplement(owner_id,portfolio_version,revision,ledger,funds)
+            VALUES(#{owner},#{id},1,CAST(#{ledger} AS jsonb),CAST(#{funds} AS jsonb))
+            """)
+    void supplement(String owner, UUID id, String ledger, String funds);
+
+    @Select("""
+            SELECT jsonb_build_object('ledger',ledger,'funds',funds)::text
+              FROM finance_portfolio_supplement
+             WHERE owner_id=#{owner} AND portfolio_version=#{id} AND revision=1
+            """)
+    String supplementJson(String owner, UUID id);
+
+    @Delete("""
+            DELETE FROM finance_portfolio_supplement s USING finance_private_input i
+             WHERE i.owner_id=#{owner} AND i.id=#{id} AND i.revoked_at IS NOT NULL
+               AND s.owner_id=i.owner_id AND s.portfolio_version=i.id AND s.revision=i.revision
+            """)
+    void forgetSupplement(String owner, UUID id);
+
+    @Insert("""
+            INSERT INTO finance_private_observation(owner_id,input_id,revision,ordinal,kind,instrument,currency,
+                   quote_currency,price,multiplier,corporate_action_basis,rate,effective_at,split_ratio,cash_per_share,
+                   source,observed_at,received_at,zone,session,delay_status)
+            SELECT #{owner},#{id},1,ordinality,
+                   CASE WHEN p->>'rate' IS NOT NULL THEN 'fx' WHEN p->>'price' IS NOT NULL THEN 'quote' ELSE 'action' END,
+                   (p->>'instrument')::uuid,coalesce(p->>'currency',p->>'from'),p->>'to',
+                   (p->>'price')::numeric,(p->>'multiplier')::numeric,(p->>'corporateActionBasis')::timestamptz,
+                   (p->>'rate')::numeric,(p->>'effectiveAt')::timestamptz,(p->>'splitRatio')::numeric,
+                   (p->>'cashPerShare')::numeric,p->'tick'->>'source',(p->'tick'->>'observedAt')::timestamptz,
+                   (p->'tick'->>'receivedAt')::timestamptz,p->'tick'->>'zone',p->'tick'->>'session',p->'tick'->>'delayStatus'
+              FROM jsonb_array_elements(CAST(#{rows} AS jsonb)) WITH ORDINALITY AS obs(p,ordinality)
+            """)
+    void saveObservations(String owner, UUID id, String rows);
+
+    @Select("""
+            SELECT jsonb_build_object('asOf',#{asOf}::timestamptz,
+                   'quotes',coalesce(jsonb_agg(row ORDER BY ordinal) FILTER(WHERE kind='quote'),'[]'::jsonb),
+                   'fx',coalesce(jsonb_agg(row ORDER BY ordinal) FILTER(WHERE kind='fx'),'[]'::jsonb),
+                   'actions',coalesce(jsonb_agg(row ORDER BY ordinal) FILTER(WHERE kind='action'),'[]'::jsonb))::text
+              FROM (SELECT kind,ordinal,jsonb_strip_nulls(jsonb_build_object(
+                       'instrument',instrument,'currency',CASE WHEN kind<>'fx' THEN currency END,
+                       'from',CASE WHEN kind='fx' THEN currency END,'to',quote_currency,'price',price::text,
+                       'multiplier',multiplier::text,'corporateActionBasis',corporate_action_basis,'rate',rate::text,
+                       'effectiveAt',effective_at,'splitRatio',split_ratio::text,'cashPerShare',cash_per_share::text,
+                       'tick',jsonb_build_object('source',source,'observedAt',observed_at,'receivedAt',received_at,
+                               'zone',zone,'session',session,'delayStatus',delay_status))) AS row
+                     FROM finance_private_observation
+                    WHERE owner_id=#{owner} AND input_id=#{id} AND revision=1) AS observations
+            """)
+    String market(Header header);
+
+    @Insert("""
+            INSERT INTO finance_private_binding(owner_id,conversation_id,message_id,message_revision,ordinal,slot,input_id,revision)
+            SELECT #{owner},#{conversationId},m.id,encode(sha256(convert_to(m.text,'UTF8')),'hex'),#{ordinal},#{slot},
+                   #{inputId},CASE WHEN #{inputId}::uuid IS NOT NULL THEN 1 END
+              FROM conversation_message m JOIN conversation_turn t ON t.id=m.turn_id
+             WHERE m.id=#{messageId} AND m.conversation_id=#{conversationId} AND m.role='user'
+               AND t.entry IN ('MAIN','CHAT') AND t.state='QUEUED'
+               AND NOT EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=t.id)
+            """)
+    int bind(String owner, UUID conversationId, UUID messageId, int ordinal, UUID slot, UUID inputId);
+
+    String BINDINGS = """
+              FROM finance_private_binding b
+              JOIN conversation_message m ON m.id=b.message_id AND m.conversation_id=b.conversation_id
+              JOIN conversation_turn t ON t.id=m.turn_id
+             WHERE b.owner_id=#{owner} AND b.conversation_id=#{conversationId}
+               AND m.role='user' AND b.message_revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')
+               AND t.entry IN ('MAIN','CHAT') AND t.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN'
+               AND NOT EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=t.id)
+            """;
+
+    @Select("SELECT b.slot,b.input_id " + BINDINGS + " AND t.id=#{turnId} AND t.state='RUNNING' ORDER BY m.sequence,b.ordinal")
+    List<Slot> slots(String owner, UUID conversationId, UUID turnId);
+
+    @Select("SELECT EXISTS(SELECT " + BINDINGS + " AND b.slot=#{slot})")
+    boolean bound(String owner, UUID conversationId, UUID slot);
+
+    @Select(value="""
+            UPDATE finance_private_input SET privacy_epoch=privacy_epoch+1
+             WHERE owner_id=#{owner} AND id=#{id} AND revision=1 AND revoked_at IS NULL
+               AND expires_at>clock_timestamp() RETURNING privacy_epoch
+            """,affectData=true)
+    Long hide(String owner, UUID id);
+
+    @Update("""
+            UPDATE finance_private_input SET revoked_at=clock_timestamp(),privacy_epoch=privacy_epoch+1,fingerprint=NULL
+             WHERE owner_id=#{owner} AND id=#{id} AND revision=1 AND revoked_at IS NULL
+            """)
+    int revoke(String owner, UUID id);
+
+    @Delete("""
+            DELETE FROM finance_portfolio_position p USING finance_private_input i
+             WHERE i.owner_id=#{owner} AND i.id=#{id} AND i.revoked_at IS NOT NULL
+               AND p.owner_id=i.owner_id AND p.portfolio_version=i.id AND p.revision=i.revision
+            """)
+    void forgetPositions(String owner, UUID id);
+
+    @Delete("""
+            DELETE FROM finance_private_observation o USING finance_private_input i
+             WHERE i.owner_id=#{owner} AND i.id=#{id} AND i.revoked_at IS NOT NULL
+               AND o.owner_id=i.owner_id AND o.input_id=i.id AND o.revision=i.revision
+            """)
+    void forgetMarket(String owner, UUID id);
+
+    @Select("""
+            SELECT owner_id,id,conversation_id,grant_version,kind,import_id,confirm_id,fingerprint,rights_ref,
+                   rights_version,privacy_epoch,allow_export,as_of,base_currency,received_at,confirmed_at,expires_at,revoked_at
+              FROM finance_private_input WHERE revoked_at IS NULL AND expires_at<=clock_timestamp()
+             ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED
+            """)
+    List<Header> expired();
+}
