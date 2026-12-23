@@ -75,6 +75,13 @@ class ConversationMapperDatabaseTest {
             var fresh = UUID.randomUUID();
             mapper.insertTurn(fresh, chat, "CHAT", 3, "fixture", "local", "{}", WebSearch.AUTO);
             assertEquals(fresh, mapper.findPendingTail(chat).orElseThrow().id());
+            db.update("UPDATE conversation_turn SET state='INTERRUPTED' WHERE id=?", running);
+            db.update("UPDATE conversation_turn SET state='RUNNING' WHERE id=?", fresh);
+            assertTrue(mapper.recoveryCandidates(fresh).isEmpty());
+            // A plain Web question may acquire protected material only after dispatch.
+            receipt(db, fresh, "financial_data", 1);
+            assertTrue(mapper.findPendingTail(chat).isEmpty());
+            assertTrue(mapper.needsSteerReceipt(fresh, 3, 4));
         });
     }
 

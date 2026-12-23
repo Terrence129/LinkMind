@@ -96,18 +96,11 @@
                        WHERE turn_id = #{turnId} AND pending_steer_through IS NOT NULL)
     </select>
 
-    <!-- A bound message needs a fresh turn even when its material has expired or been edited. -->
-    <sql id="boundInput">
-        EXISTS (SELECT 1 FROM conversation_result_selection s WHERE s.message_id=m.id)
-        OR EXISTS (SELECT 1 FROM conversation c JOIN finance_private_binding b ON b.owner_id=c.owner_id
-                   WHERE c.id=m.conversation_id AND b.message_id=m.id)
-    </sql>
-
     <select id="needsSteerReceipt">
-        SELECT EXISTS (
+        SELECT EXISTS (SELECT FROM finance_guarded_turn WHERE turn_id=#{turnId}) OR EXISTS (
             SELECT 1 FROM conversation_message m
-            WHERE m.turn_id = #{turnId} AND m.role = 'user' AND m.sequence &lt;= #{through}
-              AND ((m.sequence &gt; #{after} AND m.required_tool_result IS NOT NULL) OR <include refid="boundInput"/>)
+            WHERE m.turn_id=#{turnId} AND m.role='user' AND m.required_tool_result IS NOT NULL
+              AND m.sequence &gt; #{after} AND m.sequence &lt;= #{through}
         )
     </select>
 
@@ -186,15 +179,12 @@
     <select id="findPendingTail">
         SELECT <include refid="turnColumns"/>
         FROM (
-            SELECT pending.*, binding.bound FROM conversation_turn pending
+            SELECT pending.*, scope.guarded FROM conversation_turn pending
             CROSS JOIN LATERAL (
-                SELECT EXISTS (
-                    SELECT 1 FROM conversation_message m WHERE m.turn_id=pending.id AND m.role='user'
-                      AND (<include refid="boundInput"/>)
-                ) AS bound
-            ) binding
+                SELECT EXISTS (SELECT FROM finance_guarded_turn WHERE turn_id=pending.id) AS guarded
+            ) scope
             WHERE conversation_id = #{conversationId} AND state IN ('QUEUED', 'RUNNING')
-              AND (state = 'RUNNING' OR NOT deferred OR binding.bound)
+              AND (state = 'RUNNING' OR NOT deferred OR scope.guarded)
               AND NOT EXISTS (SELECT 1 FROM channel_owner_entry w WHERE w.turn_id=pending.id)
             ORDER BY first_sequence DESC LIMIT 1
         ) t
@@ -202,7 +192,7 @@
              a new Web submission with a running turn's pre-reset generation. -->
         JOIN conversation c ON c.id=t.conversation_id
         LEFT JOIN assistant_preferences p ON p.owner_id=c.owner_id
-        WHERE NOT t.bound AND t.assistant_generation=coalesce(p.generation,1)
+        WHERE NOT t.guarded AND t.assistant_generation=coalesce(p.generation,1)
     </select>
 
     <update id="updateTitle">
