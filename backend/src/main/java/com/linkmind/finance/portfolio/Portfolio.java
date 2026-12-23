@@ -6,19 +6,41 @@ import java.time.ZoneId;
 import java.util.*;
 
 /** Confirmed custody rows. All numbers are in base units, never lots, minor currency units or percentages. */
-public record Portfolio(UUID portfolioVersion, Instant asOf, String baseCurrency, List<Position> positions) {
+public record Portfolio(UUID portfolioVersion, Instant asOf, String baseCurrency, List<Position> positions,
+                        List<PortfolioPerformance.Entry> ledger, List<PortfolioExposure.Fund> funds) {
     public enum Kind { security, cash, liability }
     public enum Delay { realtime, delayed, unknown, snapshot, stale, suspended, closed }
+
+    public Portfolio(UUID portfolioVersion,Instant asOf,String baseCurrency,List<Position> positions) {
+        this(portfolioVersion,asOf,baseCurrency,positions,List.of(),List.of());
+    }
 
     public Portfolio {
         check(portfolioVersion!=null && asOf!=null,"invalid_portfolio");
         requireCurrency(baseCurrency);
         positions=List.copyOf(positions);
         check(!positions.isEmpty() && positions.size()<=10000,"position_count");
+        ledger=ledger==null ? List.of() : List.copyOf(ledger);
+        funds=funds==null ? List.of() : List.copyOf(funds);
+        check(ledger.size()<=10000 && funds.size()<=positions.size(),"portfolio_size");
+        var ledgerTimes=new HashSet<Instant>();
+        for (var flow:ledger) {
+            check(!flow.at().isAfter(asOf) && (flow.fx()==null || !flow.fx().tick().receivedAt().isAfter(asOf)),
+                    "future_flow");
+            check(ledgerTimes.add(flow.at()),"duplicate_flow");
+        }
         var seen=new HashSet<UUID>();
+        var held=new HashSet<UUID>();
         for (var row:positions) {
             check(seen.add(row.positionId),"duplicate_position");
+            if (row.instrument!=null) held.add(row.instrument);
             check(row.corporateActionBasis==null || !row.corporateActionBasis.isAfter(asOf),"future_basis");
+        }
+        int partCount=0;
+        for (var fund:funds) {
+            check(!fund.asOf().isAfter(asOf) && held.remove(fund.instrument()),"invalid_fund");
+            partCount+=fund.parts().size();
+            check(partCount<=50000,"fund_size");
         }
     }
 
