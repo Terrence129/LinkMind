@@ -32,7 +32,8 @@ record ActivitySearch(ConversationMapper mapper, ChannelMapper channel, ArchiveM
     public Definition definition() { return SEARCH; }
 
     public boolean available(Scope scope) {
-        return Set.of("CHAT","MAIN","EXTERNAL","WORKER").contains(scope.entry());
+        return Set.of("CHAT","MAIN","EXTERNAL","WORKER").contains(scope.entry())
+                && (!scope.ownerIngress() || "EXTERNAL".equals(scope.entry()));
     }
 
     public boolean retainReceipt() { return false; }

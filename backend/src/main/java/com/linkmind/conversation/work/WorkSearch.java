@@ -16,10 +16,10 @@ public record WorkSearch(WorkMapper works, ObjectMapper json) implements LocalRe
 
     public Definition definition() { return SEARCH; }
 
-    public boolean available(Scope scope) { return "MAIN".equals(scope.entry()); }
+    public boolean available(Scope scope) { return scope.allowed() && scope.webOwner() && works.accepts(scope.owner(),scope.turn().turnId()); }
 
     public Optional<JsonNode> read(Scope scope, JsonNode args) {
-        if (!LocalReadTool.validSearch(args) || args.path("query").asString().indexOf(0) >= 0) return Optional.empty();
+        if (!available(scope) || !LocalReadTool.validSearch(args) || args.path("query").asString().indexOf(0) >= 0) return Optional.empty();
         int offset = args.path("offset").asInt();
         var matches = works.discover(scope.conversationId(), scope.grantVersion(), false,
                 args.path("query").asString(), 13, offset);

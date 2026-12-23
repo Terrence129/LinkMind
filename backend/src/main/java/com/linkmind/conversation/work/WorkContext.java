@@ -15,7 +15,7 @@ import java.util.Optional;
 record WorkContext(ChannelMapper channel, WorkMapper works, WorkSearch workSearch, ObjectMapper json, HistoryWork history) implements ConversationContext.Source {
     public String instructions(AgentTool.Scope scope, Optional<ConversationContext.Assignment> worker) {
         if ("MAIN".equals(scope.entry())) {
-            var items = scope.ownerIngress() && channel.groupOrigin(scope.turn().turnId()).isPresent()
+            var items = !scope.allowed() || scope.ownerIngress()
                     ? java.util.List.of() : works.discover(scope.conversationId(), scope.grantVersion(), true, "", 6, 0)
                     .stream().map(workSearch::summary).toList();
             return "You are the user's main assistant. Local time: " + ZonedDateTime.now().withNano(0) + ". "

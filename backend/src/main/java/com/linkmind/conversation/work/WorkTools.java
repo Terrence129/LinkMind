@@ -19,6 +19,7 @@ import java.util.UUID;
 
 @Component
 public class WorkTools {
+    static final String TARGETS = "read_observation_targets";
     static final String RECURRING = "accept_recurring_work";
     static final String CHANGE_SCHEDULE = "manage_schedule";
     static final String ACCEPT = "accept_work";
@@ -37,8 +38,10 @@ public class WorkTools {
 
     WorkTools(ObjectMapper json) {
         main = List.of(
-            tool(json, ACCEPT, "Delegate non-recurring work across turns. Include goal, limits, dependencies and decisions.",
-                    "title", "goal"),
+            tool(json, ACCEPT, "Accept an explicit assignment across turns. Include limits, dependencies and decisions. "
+                    + "Set observation only for an authorized read-only follow-up, otherwise null.",
+                    "title", "goal", "observation"),
+            tool(json, TARGETS, "List eligible read-only observation targets for an explicit private follow-up. Listing does not subscribe."),
             tool(json, RECURRING, "Schedule from the next match. Reports return to the originating chat (public in a group) or Web for Web requests. Use fixedText only for an explicitly requested constant message, otherwise null to run the goal. ISO days 1–7 "
                     + "(Mon–Sun), HH:mm, IANA zone. No date bounds or holiday exclusions. Confirm saved zone and next run.",
                     "title", "goal", "days", "time", "zone", "fixedText"),
@@ -69,6 +72,7 @@ public class WorkTools {
     List<Definition> forEntry(String entry) {
         return switch (entry) {
             case "MAIN" -> main;
+            case "CHAT" -> main.stream().filter(d -> !HISTORY.equals(d.name())).toList();
             case "WORKER" -> worker;
             default -> List.of();
         };
@@ -83,7 +87,7 @@ public class WorkTools {
     }
 
     public boolean readOnly(String name) {
-        return READ.equals(name);
+        return READ.equals(name) || TARGETS.equals(name);
     }
 
     static boolean scheduleTool(String name) {
@@ -107,7 +111,10 @@ public class WorkTools {
                                 args.path("days").isNull() && args.path("zone").isNull() && args.path("time").isNull();
                         default -> false;
                     };
-            case ACCEPT -> args.size() == 2 && validText(args, "title", 90) && validText(args, "goal", 6000);
+            case TARGETS -> args.isEmpty();
+            case ACCEPT -> (args.size()==2 || args.size()==3 && args.has("observation")
+                    && (args.path("observation").isNull() || ObservationSpec.valid(args.path("observation"))))
+                    && validText(args, "title", 90) && validText(args, "goal", 6000);
             case READ -> args.size() == 1 && id(args) != null;
             case MANAGE -> args.size() == 4 && versioned(args) && validManagement(args);
             case SCHEDULE -> args.size()==2 && validText(args,"at",64) && validText(args,"reason",1000);
@@ -153,6 +160,7 @@ public class WorkTools {
 
     private static Definition tool(ObjectMapper json, String name, String description, String... keys) {
         var definition = AgentTool.define(name, description, key -> {
+            if ("observation".equals(key)) return ObservationSpec.schema(json);
             var field = json.createObjectNode();
             boolean edit = CHANGE_SCHEDULE.equals(name);
             String type = switch (key) {
@@ -169,15 +177,18 @@ public class WorkTools {
                     : List.of("reply", "queue", "pause", "resume", "interrupt_and_send", "withdraw")));
             return field;
         }, keys);
-        return WAIT.equals(name) ? new Definition(name,description,definition.parameters(),2) : definition;
+        return WAIT.equals(name) || ACCEPT.equals(name) ? new Definition(name,description,definition.parameters(),2) : definition;
     }
 
     @Bean
     AgentTool.Provider workCapabilities(WorkService service, ArchiveTools archives,
                                        HistoryWork history) {
         return scope -> {
+            if (!scope.allowed() || (!scope.personal() && !"WORKER".equals(scope.entry()))
+                    || "CHAT".equals(scope.entry()) && !scope.webOwner() || !service.available(scope)) return List.of();
             boolean schedules=!scope.ownerIngress() || service.scheduleAllowed(scope.turn(),null);
             return forEntry(scope.entry()).stream()
+                .filter(def -> scope.webOwner() || !TARGETS.equals(def.name()))
                 .filter(def -> schedules || !scheduleTool(def.name()))
                 .filter(def -> !def.name().equals(HISTORY) || archives.available(scope.owner(),scope.conversationId(),scope.entry()))
                 .filter(def -> !def.name().equals(CHECKPOINT) || history.progress(scope.conversationId()).isPresent())

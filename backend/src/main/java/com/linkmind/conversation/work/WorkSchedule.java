@@ -113,7 +113,7 @@ record WorkSchedule(int dayMask, String time, String zone) {
         return candidate;
     }
 
-    private OffsetDateTime at(LocalDate date, String value) {
+    OffsetDateTime at(LocalDate date, String value) {
         var rules = ZoneId.of(zone).getRules();
         var local = date.atTime(LocalTime.parse(value));
         var offsets = rules.getValidOffsets(local);

@@ -37,13 +37,13 @@ public interface ActivityMapper {
                        'NOTICE',coalesce(n.dispatch_payload->>'text',n.output),
                        CASE WHEN n.state='REVIEW' AND n.composition->>'auto'='true' THEN 'READY' ELSE n.state END,
                        t.state,n.created_at,
-                       CASE WHEN w.grant_version=m.fixture_tools_version THEN w.id END,
-                       CASE WHEN w.grant_version=m.fixture_tools_version THEN w.title END,
+                       CASE WHEN w.origin_grant_version=m.fixture_tools_version THEN w.id END,
+                       CASE WHEN w.origin_grant_version=m.fixture_tools_version THEN w.title END,
                        """ + NOTICE_PENDING + """
                        ,n.composition->>'kind'
                 FROM conversation_notice n JOIN channel_connection c ON c.id=n.connection_id
                 JOIN channel_resource h ON h.conversation_id=n.target JOIN conversation m ON m.id=n.main_id AND m.owner_id=n.owner_id
-                LEFT JOIN delegated_work w ON w.id=n.work_id
+                LEFT JOIN work_visible w ON w.id=n.work_id AND w.owner_id=n.owner_id
                 LEFT JOIN conversation_turn t ON t.id=n.target_turn
                 WHERE n.owner_id=#{owner}
             ) activity LEFT JOIN channel_owner_origin origin ON origin.event_id=activity.id AND origin.initial
@@ -93,7 +93,7 @@ public interface ActivityMapper {
     List<ThreadRef> recordedThreads(String owner);
 
     @Select("""
-            SELECT w.id, w.title FROM delegated_work w JOIN conversation main ON main.id=w.main_id
+            SELECT w.id, w.title FROM work_visible w JOIN conversation main ON main.id=w.main_id
             WHERE main.owner_id=#{owner} AND w.grant_version=main.fixture_tools_version
               AND (EXISTS (SELECT 1 FROM delegated_work_message d WHERE d.work_id=w.id)
                 OR EXISTS (SELECT 1 FROM channel_delivery d WHERE d.work_id=w.id)
