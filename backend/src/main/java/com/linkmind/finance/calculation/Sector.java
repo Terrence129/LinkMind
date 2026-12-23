@@ -140,6 +140,7 @@ final class Sector {
     static void parts(Valuation v) {
         var c=v.c();
         var currency=v.base().currency();
+        var claims=nonnegative(v.money("holdingClaims"));
         var total=ZERO;
         var subjects=new HashSet<String>();
         subjects.add(v.base().subject());
@@ -162,7 +163,7 @@ final class Sector {
         }
         require(!roles.isEmpty(),"missing_segments");
         v.only(roles,"holdingClaims","crossHoldings","intercompany");
-        var nav=total.subtract(nonnegative(v.money("holdingClaims"))).subtract(nonnegative(v.money("crossHoldings")))
+        var nav=total.subtract(claims).subtract(nonnegative(v.money("crossHoldings")))
                 .subtract(nonnegative(v.money("intercompany")));
         c.emit("equityValue",nav,"money",currency);
         c.note("按独立分部股权价值乘有效权益比例，抵销交叉持股和内部往来。流通或上划限制会降低可实现价值。");
@@ -182,7 +183,7 @@ final class Sector {
         var start=c.quantity("openingNav").period();
         require(!period.basis().equals("instant") && start.basis().equals("instant")
                 && period.equals(c.quantity("distributionPerUnit").period())
-                && period.end().equals(v.base().period().end()) && start.end().equals(period.start().minusDays(1)),
+                && period.end().equals(v.base().period().end()) && java.time.temporal.ChronoUnit.DAYS.between(start.end(),period.start())==1,
                 "tracking_period_mismatch");
         var opening=positive(v.read("openingNav","openingNav","price"));
         var distribution=nonnegative(v.read("distributionPerUnit","distributionPerUnit","price"));
