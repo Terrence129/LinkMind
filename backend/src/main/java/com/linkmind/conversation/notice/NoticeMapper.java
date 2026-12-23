@@ -77,19 +77,19 @@ public interface NoticeMapper {
 
     // A correction or a fork earns no new audience. Keep following the recorded sources
     // even when the old body is no longer readable. UNION visits each message only once.
-    @Select("""
+    String USES_RESULT = """
             WITH RECURSIVE assignment AS (
                 SELECT w.origin_message_id,w.accepted_operation FROM delegated_work w
-                JOIN conversation_turn t ON t.conversation_id=w.worker_id AND t.id=#{turn}
-                WHERE w.owner_id=#{owner}
+                JOIN conversation_turn t ON t.conversation_id=w.worker_id AND t.id=n.source_turn
+                WHERE w.owner_id=n.owner_id
             ), inputs AS (
-                SELECT m.id FROM conversation_message m WHERE m.turn_id=#{turn}
+                SELECT m.id FROM conversation_message m WHERE m.turn_id=n.source_turn
                 UNION SELECT origin_message_id FROM assignment
                 UNION
                 SELECT src.id::uuid FROM conversation_tool_call op
                 JOIN conversation_model_call step ON step.turn_id=op.turn_id AND step.sequence=op.step
                 CROSS JOIN LATERAL jsonb_array_elements_text(step.message_ids || step.source_message_ids) src(id)
-                WHERE (op.turn_id=#{turn} AND op.operation_id=#{operation})
+                WHERE (op.turn_id=n.source_turn AND op.operation_id=n.id)
                     OR op.operation_id IN (SELECT accepted_operation FROM assignment)
             ), sources(id) AS (
                 SELECT id FROM inputs WHERE id IS NOT NULL
@@ -119,15 +119,17 @@ public interface NoticeMapper {
                 ) src WHERE src.id IS NOT NULL
             )
             SELECT EXISTS(SELECT FROM conversation_result_command cmd
-                    WHERE cmd.owner_id=#{owner} AND cmd.command_id=#{operation} AND cmd.turn_id=#{turn})
-                OR EXISTS(SELECT FROM sources s JOIN finance_private_binding p ON p.message_id=s.id WHERE p.owner_id=#{owner})
-                OR EXISTS(SELECT FROM sources s JOIN conversation_result_selection r ON r.message_id=s.id WHERE r.owner_id=#{owner})
-                OR EXISTS(SELECT FROM sources s JOIN conversation_result_binding b ON b.message_id=s.id WHERE b.owner_id=#{owner})
+                    WHERE cmd.owner_id=n.owner_id AND cmd.command_id=n.id AND cmd.turn_id=n.source_turn)
+                OR EXISTS(SELECT FROM sources s JOIN finance_private_binding p ON p.message_id=s.id WHERE p.owner_id=n.owner_id)
+                OR EXISTS(SELECT FROM sources s JOIN conversation_result_selection r ON r.message_id=s.id WHERE r.owner_id=n.owner_id)
+                OR EXISTS(SELECT FROM sources s JOIN conversation_result_binding b ON b.message_id=s.id WHERE b.owner_id=n.owner_id)
                 OR EXISTS(SELECT FROM sources s JOIN conversation_message m ON m.id=s.id
                     JOIN conversation_model_call mc ON mc.turn_id=m.turn_id AND mc.assistant_message_id=m.id
-                    JOIN finance_model_dispatch d ON d.owner_id=#{owner} AND d.turn_id=mc.turn_id AND d.step=mc.sequence
+                    JOIN finance_model_dispatch d ON d.owner_id=n.owner_id AND d.turn_id=mc.turn_id AND d.step=mc.sequence
                     WHERE mc.accepted_at IS NOT NULL AND jsonb_array_length(d.fields)>0)
-            """)
+            """;
+
+    @Select("SELECT (" + USES_RESULT + ") FROM (SELECT #{owner} AS owner_id, #{turn} AS source_turn, #{operation} AS id) n")
     boolean usesResult(String owner, UUID turn, UUID operation);
 
     @Select("""
