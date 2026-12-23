@@ -10,7 +10,7 @@ import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
 import java.math.BigDecimal;
-import java.math.MathContext;
+import com.linkmind.finance.calculation.ValuationDcf;
 import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.util.*;
@@ -18,7 +18,6 @@ import java.util.*;
 /** No network or writes. A connector citation resolves only against a delivered receipt in this turn. */
 @Component
 record FinancialAnalysis(ConnectorMapper db,ObjectMapper json) implements LocalReadTool {
-    private static final MathContext MC=MathContext.DECIMAL128;
     private static final List<String> FIELDS=List.of("revenue","netIncome","operatingCash","assets","liabilities",
             "equity","openingCash","netCashChange","closingCash","receivables","inventory");
 
@@ -48,13 +47,14 @@ record FinancialAnalysis(ConnectorMapper db,ObjectMapper json) implements LocalR
                 flows and reconciliation. Prefer this for financial calculations from reports. One entity, scope,
                 currency and scale. Omit missing metrics. Cite source, period, assumptions and evidence gaps.
                 For connector figures pass "<requestId>#/data/rows/0/profit" using the actual JSON Pointer from
-                the receipt data root. This preserves provenance. Literal inputs are unverified. Cite sources and periods, distinguish
+                the receipt data root (use #/rows/0/profit for a direct rows array). This preserves provenance. Literal inputs are unverified. Cite sources and periods, distinguish
                 facts from hypotheses. DCF takes forecast year-end FCFF and decimal rates. One call includes WACC and growth ±100bp sensitivity.
                 """,schema,1,false);
     }
 
     public Optional<JsonNode> read(Scope scope,JsonNode args) {
         try {
+            if (scope!=null && !available(scope)) return Optional.empty();
             var result=json.createObjectNode();
             check(args.isObject() && args.size()<=5 && Set.of("entity","unit","scope","periods","dcf").containsAll(args.propertyNames()));
             for (String key:List.of("entity","unit","scope")) result.put(key,text(args.path(key)));
@@ -198,19 +198,14 @@ record FinancialAnalysis(ConnectorMapper db,ObjectMapper json) implements LocalR
         for (int bp:offsets) {
             var rate=wacc.add(BigDecimal.valueOf(bp,4));
             if (rate.signum()<=0) continue;
-            var factor=BigDecimal.ONE.add(rate);
-            var pv=BigDecimal.ZERO;
-            for (int i=0;i<forecast.size();i++)
-                pv=pv.add(forecast.get(i).divide(factor.pow(i+1,MC),MC),MC);
             for (int shift:offsets) {
                 var growth=g.add(BigDecimal.valueOf(shift,4));
                 if (rate.compareTo(growth)<=0 || growth.compareTo(BigDecimal.ONE.negate())<=0) continue;
-                var terminal=last.multiply(BigDecimal.ONE.add(growth)).divide(rate.subtract(growth),MC)
-                        .divide(factor.pow(forecast.size(),MC),MC);
+                var present=ValuationDcf.discount(forecast,rate,growth,null);
                 scenarios.addObject().put("wacc",rate).put("growth",growth)
-                        .put("pvExplicit",pv.setScale(6,RoundingMode.HALF_EVEN))
-                        .put("pvTerminal",terminal.setScale(6,RoundingMode.HALF_EVEN))
-                        .put("value",pv.add(terminal).setScale(6,RoundingMode.HALF_EVEN));
+                        .put("pvExplicit",present.explicit().setScale(6,RoundingMode.HALF_EVEN))
+                        .put("pvTerminal",present.terminal().setScale(6,RoundingMode.HALF_EVEN))
+                        .put("value",present.total().setScale(6,RoundingMode.HALF_EVEN));
             }
         }
     }

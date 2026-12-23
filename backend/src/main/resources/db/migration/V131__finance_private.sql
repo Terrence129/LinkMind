@@ -103,3 +103,20 @@ CREATE TABLE finance_private_binding (
     FOREIGN KEY(owner_id,input_id,revision) REFERENCES finance_private_input(owner_id,id,revision)
 );
 CREATE INDEX finance_private_slot ON finance_private_binding(owner_id,conversation_id,slot);
+
+-- Business versions only. V moves the visible head and binds the revision in the same transaction.
+-- A revision may be prepared before its binding. Never store temporary input contents here.
+CREATE TABLE finance_result (
+    owner_id text NOT NULL,
+    result_id uuid NOT NULL,
+    revision integer NOT NULL CHECK (revision>0),
+    provider text NOT NULL CHECK (provider<>''),
+    snapshot_id uuid,
+    calc_version text NOT NULL CHECK (calc_version<>''),
+    schema_version integer NOT NULL DEFAULT 1 CHECK (schema_version>0),
+    payload jsonb NOT NULL CHECK (jsonb_typeof(payload)='object'),
+    expires_at timestamptz NOT NULL,
+    PRIMARY KEY(owner_id,result_id,revision)
+);
+CREATE INDEX finance_result_snapshot ON finance_result(owner_id,snapshot_id) WHERE snapshot_id IS NOT NULL;
+CREATE INDEX finance_result_expiry ON finance_result(expires_at);
