@@ -374,6 +374,14 @@
                         AND x.thread_id=h.thread_id AND x.message_id=sent.server_id))
             WHERE m.conversation_id = #{conversationId} AND m.sequence &lt;= #{cutoff}
               AND (t.id=#{turnId} OR NOT (SELECT channel_limited_contact(#{turnId})))
+              <!-- An authenticated inbound DM shares MAIN ownership, never the Web transcript. -->
+              AND (t.id=#{turnId} OR NOT EXISTS (SELECT FROM channel_owner_entry WHERE turn_id=#{turnId})
+                OR EXISTS (SELECT FROM channel_owner_origin WHERE turn_id=#{turnId})
+                OR EXISTS (SELECT FROM channel_event dest JOIN channel_event previous
+                    ON previous.connection_id=dest.connection_id AND previous.thread_id=dest.thread_id
+                    AND previous.sender_id=dest.sender_id AND previous.grant_version=dest.grant_version
+                    JOIN channel_owner_entry src ON src.turn_id=previous.turn_id AND src.allowed
+                    WHERE dest.turn_id=#{turnId} AND dest.owner_turn AND previous.owner_turn AND previous.turn_id=t.id))
               AND (NOT EXISTS (SELECT FROM channel_owner_origin WHERE turn_id=#{turnId})
                 OR t.id IN (SELECT previous.turn_id FROM channel_owner_origin target JOIN channel_event dest ON dest.id=target.event_id
                     JOIN channel_event src ON src.connection_id=dest.connection_id AND src.thread_id=dest.thread_id
@@ -580,7 +588,8 @@
                         FROM conversation_tool_call tc
                         LEFT JOIN connector_operation op ON op.id=tc.operation_id AND op.owner_id=#{owner}
                         LEFT JOIN conversation_notice n ON n.id=tc.operation_id AND n.owner_id=#{owner}
-                        LEFT JOIN delegated_work w ON w.accepted_operation=tc.operation_id AND w.grant_version=#{version}
+                        LEFT JOIN work_visible w ON w.accepted_operation=tc.operation_id
+                            AND w.origin_conversation_id=#{conversationId} AND w.origin_grant_version=#{version}
                         WHERE NOT r.transcript AND tc.turn_id=r.id AND tc.access_version=#{version}
                     ) x
                 ) ranked
