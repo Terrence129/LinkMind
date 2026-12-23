@@ -4,6 +4,7 @@ import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.agent.tool.ToolRegistry;
 import com.linkmind.conversation.context.ConversationContext;
 import com.linkmind.conversation.memory.MemoryActivity;
+import com.linkmind.conversation.result.ResultLink;
 import com.linkmind.conversation.session.Session.Message;
 import com.linkmind.memory.PersonalContext;
 import com.linkmind.model.ModelCatalog.Choice;
@@ -29,7 +30,12 @@ public record Turn(UUID turnId, UUID conversationId, String owner, Choice choice
 
     public enum StepFinish { FOLLOW_UP, STEERED, STOP }
     public enum ProposalAdmission { ADMITTED, STEERED, STOP }
-    public record TurnView(Snapshot turn, List<Message> replies, List<ToolProgress> tools, List<ReasoningPart> reasoning) {}
+    public record TurnView(Snapshot turn, List<Message> replies, List<ToolProgress> tools, List<ReasoningPart> reasoning,
+                           List<ResultLink> results) {
+        public TurnView(Snapshot turn, List<Message> replies, List<ToolProgress> tools, List<ReasoningPart> reasoning) {
+            this(turn, replies, tools, reasoning, List.of());
+        }
+    }
     public record Snapshot(UUID id, UUID conversationId, String provider, String model, String state, String reason, long cursor, long eventsPrunedThrough, UUID resumedFrom, String reasoningEffort, WebSearch webSearch) {
         public boolean terminal() {
             return !state.equals("QUEUED") && !state.equals("RUNNING");

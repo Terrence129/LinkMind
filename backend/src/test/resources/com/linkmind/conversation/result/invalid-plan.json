@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "resultId": "10000000-0000-4000-a000-000000000001",
+  "rev": 2,
+  "root": "body",
+  "nodes": [
+    {
+      "id": "body",
+      "kind": "chart",
+      "dataset": "weights",
+      "x": "market",
+      "y": "hiddenColumn",
+      "mark": "line",
+      "url": "https://invalid.example"
+    }
+  ]
+}

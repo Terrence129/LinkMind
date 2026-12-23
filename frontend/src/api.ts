@@ -61,6 +61,7 @@ export type AvailableModel = Choice & {preferredEffort?: string | null; defaultE
 export type Conversation = {id: string; entry: 'CHAT' | 'MAIN'; title: string; updatedAt?: string};
 export type Delivery = 'STEER' | 'QUEUE' | 'INTERRUPT_AND_SEND';
 export type Submission = Choice & {
+    privateInputRefs?: string[]; resultSelection?: ResultSelection;
     clientMessageId: string; text: string; voiceClip?: string; attachments?: string[]; draftSelection?: {reader: string; start: number; end: number};
     webSearch?: WebSearchMode; requiredToolResult?: string; quote?: Quote;
     delivery?: Delivery; targetTurnId?: string; renderedThrough?: number; reasoningEffort?: string;
@@ -88,8 +89,8 @@ type MemoryCitation = {sourceId: string; quote: string; revision: number | null;
 export type MemoryActivityEntry = {id: string; operationId: string; kind: MemoryActivityKind;
     text: string; sources: MemoryCitation[]};
 export type ReasoningPart = {turnId: string; call: number; block: string; text: string; outcome: string | null};
-export type TurnView = {turn: Turn; replies: Message[]; tools: ToolProgress[]; reasoning?: ReasoningPart[]};
-export type History = {conversation: Conversation; messages: Message[]; turns: Turn[]; tools?: ToolProgress[]; externalRunningTurn?: string | null;
+export type TurnView = {results?: ResultLink[]; turn: Turn; replies: Message[]; tools: ToolProgress[]; reasoning?: ReasoningPart[]};
+export type History = {results?: ResultLink[]; conversation: Conversation; messages: Message[]; turns: Turn[]; tools?: ToolProgress[]; externalRunningTurn?: string | null;
     queue?: QueueItem[]; reasoning?: ReasoningPart[]; archived?: boolean; parent?: {conversationId: string; messageId: string; cutoff: number} | null};
 type Transition = Pick<Turn, 'state' | 'reason'>;
 export type StreamEvent = {sequence: number} & (
@@ -129,3 +130,72 @@ type SearchHit = {
     conversationId: string; title: string; archived: boolean; messageId: string | null; snippet: string; hitAt: string;
 };
 export type SearchPage = {hits: SearchHit[]; next: {before: string; beforeId: string} | null};
+
+export type ResultSelection = {resultId: string; rev: number; cellId?: {dataset: string; row: string; column: string}};
+export type ResultLink = {
+    messageId: string; messageRevision: string; turnId: string; resultId: string;
+    boundRev: number; rev: number; headRev: number; status: 'base' | 'scenario' | 'ended' | 'expired';
+    active: boolean; privacyEpoch: number; rightsEpoch: string; expiresAt: string; validUntil: string;
+};
+export type ResultColumn = {
+    id: string; kind: 'text' | 'decimal' | 'date'; unit?: string; format: 'text' | 'decimal' | 'percent2' | 'date';
+    label?: string; basis?: string;
+};
+export type ResultRow = {
+    id: string; cells: Record<string, string | null>; missing?: Record<string, string>; evidence?: Record<string, string>;
+};
+export type ResultControl = {
+    id: string; kind: 'number' | 'range' | 'select' | 'dateWindow' | 'action'; enabled: boolean;
+    label?: string; unit?: string; value?: string; min?: string; max?: string; step?: string; choices?: string[]; reason?: string;
+};
+export type ResultNode = {id: string} & (
+    | {kind: 'stack' | 'row' | 'disclosure'; children: string[]}
+    | {kind: 'summary' | 'evidence'; bind: string}
+    | {kind: 'table' | 'compare' | 'keyValue'; dataset: string; label: string; columns: string[]}
+    | {kind: 'chart'; dataset: string; mark: 'line' | 'bar' | 'dot' | 'band' | 'rule'; x: string; y: string;
+        group?: string; y2?: string; boundary?: string}
+    | {kind: 'number' | 'range' | 'select' | 'dateWindow'; param: string; onInput: 'preview'; onCommit: 'apply'}
+    | {kind: 'action'; action: 'apply' | 'end'}
+);
+export type ResultPlan = {version: 1; resultId: string; rev: number; root: string; nodes: ResultNode[]};
+export type Projection = {
+    schemaVersion: 1; link: ResultLink; baseRef: string; asOf: string; freshness: string; hidden: boolean;
+    sourceLabels: string[]; summaryMarkdown: string; copyText?: string;
+    datasets: Record<string, {columns: ResultColumn[]; rows: ResultRow[]}>;
+    controls: ResultControl[]; evidence: {id: string; label: string}[]; plan?: ResultPlan;
+};
+export type ResultInputs = {expectedRev: number; baseRef: string; privacyEpoch: number; inputs: Record<string, string>};
+export type Command = ResultInputs & {
+    commandId: string; kind: 'apply' | 'end' | 'refresh' | 'hide' | 'reveal' | 'save' | 'deleteResearch';
+};
+export type CommandReceipt = {
+    commandId: string; state: 'registered' | 'running' | 'succeeded' | 'failed' | 'superseded' | 'unknown'; rev?: number;
+};
+export type ResultCheck = Pick<ResultLink, 'resultId' | 'rev' | 'messageId' | 'messageRevision' | 'privacyEpoch' | 'rightsEpoch'>;
+export type ResultOutput = {
+    revision: number; privacyEpoch: number; purpose: 'copy' | 'print' | 'export' | 'sharePreview' | 'speech';
+    format: 'text' | 'markdown'; destinationRef?: string;
+};
+
+function resultPath(link: ResultLink) {
+    return '/turns/' + encodeURIComponent(link.turnId) + '/results/' + encodeURIComponent(link.resultId);
+}
+
+export const resultApi = {
+    read: (link: ResultLink, signal?: AbortSignal) =>
+        api<Projection>(resultPath(link) + '?revision=' + link.rev, {signal}),
+    evidence: (link: ResultLink, item: string, signal?: AbortSignal) =>
+        api<{id: string; text: string}>(resultPath(link) + '/evidence/' + encodeURIComponent(item) + '?revision=' + link.rev, {signal}),
+    preview: (link: ResultLink, change: ResultInputs & {requestSeq: number}, signal?: AbortSignal) =>
+        post<{projection: Projection; requestSeq: number}>(resultPath(link) + '/preview', change, signal),
+    command: (link: ResultLink, command: Command, signal?: AbortSignal) =>
+        post<CommandReceipt>(resultPath(link) + '/commands', command, signal),
+    status: (link: ResultLink, commandId: string, signal?: AbortSignal) =>
+        api<CommandReceipt>(resultPath(link) + '/commands/' + encodeURIComponent(commandId), {signal}),
+    check: (conversationId: string, links: ResultCheck[], signal?: AbortSignal) =>
+        post<ResultLink[]>('/conversations/' + encodeURIComponent(conversationId) + '/results/check',
+            links.map(({resultId, rev, messageId, messageRevision, privacyEpoch, rightsEpoch}) =>
+                ({resultId, rev, messageId, messageRevision, privacyEpoch, rightsEpoch})), signal),
+    output: (link: ResultLink, request: ResultOutput, signal?: AbortSignal) =>
+        post<{copyText: string}>(resultPath(link) + '/projections', request, signal),
+};

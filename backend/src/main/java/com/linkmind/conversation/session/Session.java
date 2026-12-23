@@ -2,6 +2,7 @@ package com.linkmind.conversation.session;
 
 import com.linkmind.Sha256;
 import com.linkmind.conversation.ConversationMapper.QueueItem;
+import com.linkmind.conversation.result.ResultLink;
 import com.linkmind.conversation.turn.Turn.ReasoningPart;
 import com.linkmind.conversation.turn.Turn.Snapshot;
 import com.linkmind.conversation.turn.Turn.WebSearch;
@@ -34,7 +35,17 @@ public record Session(UUID id, String entry, String title, OffsetDateTime update
                              @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
                              UUID voiceClip,
                              @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
-                             List<UUID> attachments) {
+                             List<UUID> attachments,
+                             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+                             List<UUID> privateInputRefs,
+                             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                             ResultLink.Selection resultSelection) {
+        public Submission(UUID clientMessageId, String text, String provider, String model, UUID requiredToolResult,
+                          Quote quote, Delivery delivery, UUID targetTurnId, Long renderedThrough, String reasoningEffort,
+                          AudienceDraft.Selection draftSelection, WebSearch webSearch, UUID voiceClip, List<UUID> attachments) {
+            this(clientMessageId, text, provider, model, requiredToolResult, quote, delivery, targetTurnId,
+                    renderedThrough, reasoningEffort, draftSelection, webSearch, voiceClip, attachments, null, null);
+        }
         public Submission {
             if (attachments!=null && !attachments.isEmpty() && (text==null || text.isBlank())) text="附件";
         }
@@ -50,7 +61,13 @@ public record Session(UUID id, String entry, String title, OffsetDateTime update
     }
     public record History(Session conversation, List<Message> messages, List<Snapshot> turns, List<ToolProgress> tools,
                           boolean archived, Parent parent, List<QueueItem> queue, List<ReasoningPart> reasoning,
-                          UUID externalRunningTurn) {}
+                          UUID externalRunningTurn, List<ResultLink> results) {
+        public History(Session conversation, List<Message> messages, List<Snapshot> turns, List<ToolProgress> tools,
+                       boolean archived, Parent parent, List<QueueItem> queue, List<ReasoningPart> reasoning,
+                       UUID externalRunningTurn) {
+            this(conversation, messages, turns, tools, archived, parent, queue, reasoning, externalRunningTurn, List.of());
+        }
+    }
     public record Quote(UUID messageId, String revision, int start, int end,
                         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
                         Boolean feedback) {
