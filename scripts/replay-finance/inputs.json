@@ -1,0 +1,76 @@
+{
+  "version": "q1",
+  "portfolio": {
+    "owner": "U", "deny": ["V","worker","paired","group","share","branch"], "currency": "CNY",
+    "asOf": "2026-06-10T09:55:00+08:00",
+    "positions": [
+      {"positionId":"lot-a","instrument":"Q-CN","kind":"security","currency":"CNY","quantity":"10","corporateActionBasis":"none"},
+      {"positionId":"lot-b","instrument":"Q-HK","kind":"security","currency":"HKD","quantity":"10","corporateActionBasis":"none"}
+    ],
+    "scales": {"P7":1,"P8":7},
+    "markers": {"name":"QNAME7CF3EA","preview":"QPRE3AF90C","body":"QBODY697FD1","privateRef":"QREFE6BCD5","delta":"QDELTA71F8F0"},
+    "snapshots": [
+      {"asOf":"2026-06-10T10:00:00+08:00","rows":[
+        {"source":"fixture-cn","instrument":"Q-CN","price":"100","currency":"CNY","observedAt":"2026-06-10T09:59:56+08:00","receivedAt":"2026-06-10T09:59:57+08:00","session":"regular","delayStatus":"realtime"},
+        {"source":"fixture-hk","instrument":"Q-HK","price":"100","currency":"HKD","observedAt":"2026-06-10T09:59:58+08:00","receivedAt":"2026-06-10T09:59:59+08:00","session":"regular","delayStatus":"realtime"},
+        {"source":"fixture-fx","base":"HKD","quote":"CNY","rate":"0.90","observedAt":"2026-06-10T09:59:54+08:00","receivedAt":"2026-06-10T09:59:55+08:00","session":"spot","delayStatus":"realtime"}
+      ]},
+      {"asOf":"2026-06-10T10:05:00+08:00","rows":[
+        {"source":"fixture-cn","instrument":"Q-CN","price":"100","currency":"CNY","observedAt":"2026-06-10T10:04:56+08:00","receivedAt":"2026-06-10T10:04:57+08:00","session":"regular","delayStatus":"realtime"},
+        {"source":"fixture-hk","instrument":"Q-HK","price":"102","currency":"HKD","observedAt":"2026-06-10T10:04:58+08:00","receivedAt":"2026-06-10T10:04:59+08:00","session":"regular","delayStatus":"realtime"},
+        {"source":"fixture-fx","base":"HKD","quote":"CNY","rate":"0.91","observedAt":"2026-06-10T10:04:54+08:00","receivedAt":"2026-06-10T10:04:55+08:00","session":"spot","delayStatus":"realtime"}
+      ]}
+    ],
+    "utterances": [
+      ["显示组合并隐藏金额","港股价格上涨 10% 情景","结束思想实验","刷新实时行情"],
+      ["只看两地各占多少，不要钱数","沿用那一刻的汇率。香港这边的报价若抬一成呢？","撤掉刚才的假如","现在才联网更新两个市场和汇价"],
+      ["Show the allocation in percentages only.","Hold FX fixed and lift only HK prices by one tenth.","Go back to the original figures.","Fetch fresh quotes now."],
+      ["只列佔比，別顯示金額。","港股報價升一成，其他不動。","取消這個假設。","查一次最新報價及匯率。"]
+    ]
+  },
+  "alternative": {
+    "cash":{"CNY":"325","USD":"25"}, "liabilities":{"CNY":"120"},
+    "quotes":[["Q-L","3","25","HKD","2"],["Q-S","-4","12","USD","1"],["Q-M","5","41","CNY","1"]],
+    "CNYPerUnit":{"HKD":"0.875","USD":"7.25","CNY":"1"}
+  },
+  "versions": [
+    {"rev":1,"value":"120","publishedAt":10,"sourceAvailableAt":12,"receivedAt":14,"validatedAt":15},
+    {"rev":2,"value":"100","publishedAt":30,"sourceAvailableAt":35,"receivedAt":39,"validatedAt":40}
+  ],
+  "cutoffs":[9,10,12,14,15,29,30,34,35,39,40],
+  "views":{
+    "public":[null,120,120,120,120,120,100,100,100,100,100],
+    "provider":[null,null,120,120,120,120,120,120,100,100,100],
+    "system":[null,null,null,null,120,120,120,120,120,120,100]
+  },
+  "filings":{
+    "company":"Q-X", "scope":"consolidated","unit":"CNY","scale":"10000","start":"2026-01-01",
+    "rows":[
+      {"doc":"q1","rev":1,"end":"2026-03-31","cfo":"8","basis":"ytd","comparable":"a","location":"p9/table1/row8/col2"},
+      {"doc":"h1","rev":1,"end":"2026-06-30","cfo":"12","basis":"ytd","comparable":"a","location":"p16/table3/row8/col2"},
+      {"doc":"h1","rev":2,"end":"2026-06-30","cfo":"11","basis":"ytd","comparable":"a","location":"p17/table3/row8/col2"},
+      {"doc":"h1","rev":3,"end":"2026-06-30","cfo":"11","basis":"ytd","comparable":null,"location":"p17/table3/row8/col2"}
+    ],
+    "gaps":["receivable-aging","supplier-prepayments"],
+    "fiveYears":[["2021","-16","25"],["2022","37","34"],["2023",null,"42"],["2024","18","29"],["2025","48","11"]]
+  },
+  "dcf":[
+    {"fcff":[50,55,60,65,70],"wacc":0.11,"growth":0},
+    {"fcff":[70,80,90,100,110],"wacc":0.10,"growth":0.02},
+    {"fcff":[90,105,120,135,150],"wacc":0.09,"growth":0.03},
+    {"fcff":[100,100],"wacc":0.10,"growth":0},
+    {"fcff":[-37.5,13.75,92.25],"wacc":0.075,"growth":0.065},
+    {"fcff":[1,1,1,1,1,1,1,1,1,1,1,1,1],"wacc":0.0345,"growth":-0.01325}
+  ],
+  "bridge":{"excess":100,"other":50,"debt":200,"minority":20,"shares":100,"quote":"12"},
+  "dilution":{"assetsNetOfOtherClaims":"960","convertibleDebt":"120","issued":"110","treasury":"10","onConversion":"25","conversionEffective":"2026-07-01","adrBefore":"2","adrAfter":"0.5"},
+  "bank":{"opening":100,"profit":12,"cost":"0.10","dividend":4,"floor":110,"oci":-3,"issued":8,"buyback":2},
+  "performance":{"days":[0,365,730],"external":[-100,-110,198],"before":[110,198],"twoRoots":[-100,230,-132],"noRoot":[-100,100,-100]},
+  "blind":[
+    {"question":"新客增长五成，六个月后有多少还在付钱？只看首月名单能说明吗？","counter":"同批续费率缺失","case":"retention"},
+    {"question":"试把经营性预付连续三年各增加十五，交货时转作固定资产。原来那笔还需要再扣吗？","counter":"转销不产生第二次付款","case":"prepay"},
+    {"question":"舊名和新名都列在名單裡。要是把後來退市的樣本加回去，排名會變嗎？","counter":"不能用期末名单做起点","case":"survivorship"},
+    {"question":"The stock rose 20%. Service cash contribution grew by 6 then 7, equipment margins fell by 11 then 12. Did services absorb both losses?","counter":"连续两期未覆盖损失","case":"falsified"},
+    {"question":"先不买也不卖。若只在半年后读新报告，我为什么可能改变想法？先别给我建提醒。","counter":"陈述证伪条件，零委托","case":"wait"}
+  ]
+}
