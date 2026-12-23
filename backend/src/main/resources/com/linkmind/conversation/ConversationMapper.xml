@@ -3,8 +3,14 @@
 <mapper namespace="com.linkmind.conversation.ConversationMapper">
     <!-- Each projection follows its mapper return record in declaration order. -->
     <select id="listConversations">
-        SELECT id, entry, title, updated_at FROM conversation_available WHERE owner_id = #{owner} AND entry IN ('MAIN', 'CHAT') AND NOT archived
-          AND NOT EXISTS (SELECT 1 FROM channel_thread w WHERE w.owner_conversation_id=conversation_available.id)
+        SELECT c.id, c.entry, c.title, c.updated_at
+        FROM conversation_available c
+        WHERE c.owner_id = #{owner} AND NOT c.archived
+          AND NOT EXISTS (SELECT 1 FROM channel_thread w WHERE w.owner_conversation_id=c.id)
+          AND (c.entry = 'CHAT' OR (c.entry = 'MAIN' AND EXISTS (
+              SELECT 1 FROM conversation_message m JOIN conversation_turn t ON t.id = m.turn_id
+              WHERE m.conversation_id = c.id AND t.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN'
+          )))
         ORDER BY updated_at DESC, id
     </select>
 
