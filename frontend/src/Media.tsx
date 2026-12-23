@@ -23,7 +23,7 @@ function DraftImage({file}: {file:File}) {
     return src ? <PreviewImage src={src} alt={file.name} name={file.name}/> : null;
 }
 
-export function useMedia(conversation:string, revision:string, locked:boolean, report:(value:string)=>void) {
+export function useMedia(conversation:string, revision:string, locked:boolean, report:(value:string)=>void, onRevoked:()=>void) {
     const path = '/conversations/'+conversation+'/media';
     const privatePath = '/conversations/' + conversation + '/private-inputs';
     const visible = usePollingVisible();
@@ -32,6 +32,7 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
     const [privateOpen, open] = useState(false);
     const [dropped, choose] = useState<File[]>([]);
     const [revoking, revoke] = useState(false);
+    const [removing, confirmRemoval] = useState<string>();
     const [saved,setSaved] = useState<Asset[]>([]);
     const [draft,setDraft] = useState<Upload[]>([]);
     const input = useRef<HTMLInputElement>(null);
@@ -43,7 +44,7 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
         return ()=>controller.abort();
     },[path,revision]);
     useEffect(() => {
-        const clear = () => {choose([]); open(false); menu.close();};
+        const clear = () => {choose([]); open(false); confirmRemoval(undefined); menu.close();};
         if (!visible) clear();
         window.addEventListener('pagehide', clear);
         window.addEventListener('offline', clear);
@@ -63,13 +64,19 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
         }, Math.min(2147483647, expires - Date.now()));
         return () => window.clearTimeout(timer);
     }, [local, visible]);
-    async function remove(item: LocalRef) {
+    async function remove(ref: string) {
+        if (revoking || locked) return false;
         revoke(true);
         try {
-            await api(privatePath + '/' + item.ref, {method: 'DELETE'});
-            setLocal(items => items.filter(i => i !== item));
+            const receipt = await api<{privateInputRef: string; state: string}>(privatePath + '/' + encodeURIComponent(ref), {method: 'DELETE'});
+            if (receipt.privateInputRef !== ref || receipt.state !== 'revoked') throw new Error();
+            setLocal(items => items.filter(i => i.ref !== ref));
+            confirmRemoval(undefined);
+            onRevoked();
+            return true;
         } catch {
-            report('未确认撤销，请核对权限后重试。');
+            if (!privateOpen) report('未确认撤销，请核对权限后重试。');
+            return false;
         } finally {revoke(false);}
     }
     async function upload(file:File) {
@@ -110,11 +117,17 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
         </div>}
         {!!local.length && <div className="media-files" aria-live="polite">{local.map(item =>
             <div key={item.ref} className="media-file">
-                <span>本机 · {item.label} · {new Date(item.expires).toLocaleString()} 到期</span>
-                <button type="button" onClick={() => void remove(item)} disabled={locked || revoking}>撤销</button>
+                <span>本机 · {item.label}{item.observe && ' · 已授权观察'} · {new Date(item.expires).toLocaleString()} 到期</span>
+                {item.observe && removing !== item.ref ?
+                    <button type="button" onClick={() => confirmRemoval(item.ref)} disabled={locked || revoking}>撤销授权</button> : <>
+                        {item.observe && <button type="button" onClick={() => confirmRemoval(undefined)} disabled={revoking}>保留</button>}
+                        <button type="button" onClick={() => void remove(item.ref)} disabled={locked || revoking}>
+                            {item.observe ? '确认撤销并删除' : '撤销'}
+                        </button>
+                    </>}
             </div>)}</div>}
         {privateOpen && visible && <Suspense fallback={<span role="status">正在打开本机处理…</span>}>
-            <PrivateInput path={privatePath} dropped={dropped[0]} attach={item => setLocal(items => [...items, item])}
+            <PrivateInput path={privatePath} dropped={dropped[0]} remove={remove} attach={item => setLocal(items => [...items, item])}
                 close={() => {choose([]); open(false); menu.anchor.current?.focus();}}/>
         </Suspense>}
         {draft.length>0 && <div className="media-files" aria-live="polite">{draft.map(({file,id,error},i)=>
@@ -163,5 +176,5 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
     return {picker, uploads, render, add, has: draft.length > 0 || local.length > 0,
         blocked: privateOpen || !!dropped.length || revoking || draft.some(u => !u.id) || local.some(i => i.expires <= Date.now()),
         privateRefs: local.length ? local.map(i => i.ref) : undefined,
-        ids: draft.length ? draft.map(u => u.id!) : undefined, clear: () => {setDraft([]); setLocal([]);}};
+        ids: draft.length ? draft.map(u => u.id!) : undefined, clear: () => {setDraft([]); setLocal([]); confirmRemoval(undefined);}};
 }

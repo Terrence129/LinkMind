@@ -373,7 +373,8 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const mainEntry = history?.conversation.entry === 'MAIN';
     const chatEntry = history?.conversation.entry === 'CHAT';
     const allowed: ChatAccess = access ?? history?.capabilities ?? {send: true, fork: chatEntry, organize: chatEntry, work: mainEntry, notices: mainEntry};
-    const media = useMedia(conversationId, messages.length+':'+(history?.tools?.length??0), !allowed.send || !!pending || recording, setFeedback);
+    const media = useMedia(conversationId, messages.length+':'+(history?.tools?.length??0),
+        !allowed.send || !!pending || recording, setFeedback, results.revoked);
     const chosen = results.selection;
     const selection = chosen && history?.results?.some(link => validLink(link) && link.resultId === chosen.resultId
         && link.rev === chosen.rev && link.status !== 'expired' && Date.parse(link.expiresAt) > Date.now()) ? chosen : undefined;

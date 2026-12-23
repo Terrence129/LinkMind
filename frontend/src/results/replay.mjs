@@ -190,9 +190,17 @@ async function open(browser, width, options = {}) {
             return send({copyText: '本次获准文本 · ' + p.summaryMarkdown});
         }
         if (path === '/api/channel/inbox') return send({threads: [{id: ref, title: '合成目标', kind: 'direct'}]});
-        if (path.startsWith(endpoint + '/private-inputs')) return send({privateInputRef: ref, kind: 'portfolio', inputRev: 1,
-            expiresAt: new Date(Date.now() + 60000).toISOString(), checks: ['核对单位与时点'],
-            state: req.method() === 'DELETE' ? 'revoked' : path.endsWith('confirm') ? 'confirmed' : 'pending'});
+        if (path.startsWith(endpoint + '/private-inputs')) {
+            if (path === endpoint + '/private-inputs') {
+                if (req.method() === 'GET') return send(state.sources ?? []);
+                state.inputKind = body.kind;
+                if (state.failImport) return send({}, 422);
+            }
+            if (state.failRevoke && req.method() === 'DELETE') return send({}, 409);
+            return send({privateInputRef: req.method() === 'DELETE' ? path.split('/').at(-1) : ref,
+                kind: state.inputKind, inputRev: 1, expiresAt: new Date(Date.now() + 60000).toISOString(), checks: ['核对单位与时点'],
+                state: req.method() === 'DELETE' ? 'revoked' : path.endsWith('confirm') ? 'confirmed' : 'pending'});
+        }
         const json = {'/api/session': {owner: 'preview'}, '/api/health': {status: 'up'}, '/api/models': [model],
             '/api/conversations/main': main, '/api/conversations': [conversation, main], '/api/activity/attention': {pending: 0},
             '/api/releases': {versions: [], readings: []}, [endpoint + '/access']: snapshot(p).capabilities,
@@ -458,6 +466,172 @@ async function privateInput(browser) {
         assert.deepEqual(state.errors, []);
         console.log('PASS private file routing, cancellation, confirmation and reference-only submission');
     } finally {await page.close();}
+}
+
+async function filings(browser) {
+    const path = endpoint + '/private-inputs';
+    const source = await browser.newPage();
+    await source.setContent('<p>Operating cash 1234</p><p>' + marker + '</p>');
+    const pdf = await source.pdf();
+    await source.close();
+    const ixbrl = Buffer.from(`<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL"
+        xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:iso4217="http://www.xbrl.org/2003/iso4217"
+        xmlns:synthetic="urn:fixture"><xbrli:context id="c">
+        <xbrli:entity><xbrli:identifier scheme="urn:test">${ref}</xbrli:identifier></xbrli:entity>
+        <xbrli:period><xbrli:instant>2026-01-01</xbrli:instant></xbrli:period></xbrli:context>
+        <xbrli:unit id="u"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>
+        <ix:nonFraction contextRef="c" unitRef="u" name="synthetic:Balance">1234</ix:nonFraction>
+        <p>${marker}</p></html>`);
+    for (const [ext, buffer, width] of [['pdf', pdf, 390], ['ixbrl', ixbrl, 1440]]) {
+        const {page, state, loadPage} = await open(browser, width);
+        const dialog = page.getByRole('dialog');
+        const save = dialog.getByRole('checkbox', {name:/许可期内保存/});
+        const allow = dialog.getByRole('checkbox', {name:/本人导出获准的候选/});
+        const uploads = () => state.calls.filter(c => c.method === 'POST' && c.path === path);
+        const encoded = buffer.toString('base64');
+        try {
+            await loadPage();
+            await button(page,'添加附件').click();
+            await button(page,'仅在本机处理').click();
+            await dialog.getByRole('combobox').selectOption('filing');
+            await dialog.locator('input[type=file]').setInputFiles({name:marker+'.'+ext, mimeType:'application/octet-stream', buffer});
+            assert(!await save.isChecked() && !await allow.isChecked());
+            assert.equal(await dialog.getByRole('checkbox').count(),2);
+            assert.equal(uploads().length,0);
+            state.failImport = true;
+            for (const [saving, exporting] of [[false,false], [false,true], [true,false], [true,true]]) {
+                await save.setChecked(saving);
+                await allow.setChecked(exporting);
+                await button(dialog,'在本机校验').click();
+                await dialog.getByRole('alert').waitFor();
+                const request = uploads().at(-1).body;
+                assert.equal(request.retention, saving ? 'saved' : 'memory');
+                assert.deepEqual(request.purposes, exporting ? ['display','calculate','export'] : ['display','calculate']);
+                assert.deepEqual(request.data, {format:ext,contentBase64:encoded});
+                assert(!await button(dialog,'确认并带入').count());
+            }
+            assert.equal(new Set(uploads().map(r => r.body.operationId)).size,4);
+            await screenshot(page,'private-'+ext+'-'+width);
+            if (artifacts) writeFileSync(join(artifacts,'private-'+ext+'-'+width+'.aria.txt'),await dialog.ariaSnapshot());
+            state.failImport = false;
+            await button(dialog,'在本机校验').click();
+            await dialog.getByText('核对单位与时点').waitFor();
+            assert.deepEqual(uploads().at(-1).body,uploads().at(-2).body);
+            await button(dialog,'取消').click();
+            await dialog.waitFor({state:'detached'});
+            assert(!state.calls.some(c => c.method === 'POST' && c.path !== path && !c.path.endsWith('/check')));
+            const elsewhere = JSON.stringify(state.calls.filter(c => c.path !== path)) +
+                await page.evaluate(() => document.body.innerHTML + JSON.stringify([localStorage, sessionStorage]));
+            for (const token of [marker,encoded]) assert(!elsewhere.includes(token));
+            assert(!JSON.stringify(state.calls).includes(marker));
+            assert.deepEqual(state.errors,[]);
+            assert.deepEqual(state.external,[]);
+        } finally {await page.close();}
+    }
+    console.log('PASS PDF and iXBRL independent retention/export choices, permission denial, byte round-trip and no ordinary upload');
+}
+
+async function grants(browser) {
+    const path = endpoint + '/private-inputs';
+    const sample = JSON.stringify({rows:[{metric:'operatingCash', raw:'11.5', unit:'money', currency:'CNY',
+        scale:'1000', sign:'reported', decimals:1, period:{start:'2026-01-01', end:'2026-03-31', basis:'ytd',
+            fiscalYear:2026, zone:'Asia/Shanghai'}, taxonomy:'local', taxonomyVersion:'1', scope:'consolidated',
+        attribution:'all', comparabilityId:'baseline', dimensions:{}, locator:marker}]});
+    for (const width of [390, 1440]) {
+        const {page, result, state, loadPage} = await open(browser, width);
+        const old = {privateInputRef:'20000000-0000-4000-a000-000000000037', kind:'filing', inputRev:1,
+            state:'confirmed', confirmedAt:'2026-04-03T00:00:00Z', expiresAt:new Date(Date.now()+300000).toISOString(),
+            groupRef:'20000000-0000-4000-a000-000000000039'};
+        state.sources = [old];
+        const dialog = page.getByRole('dialog');
+        const saved = dialog.getByRole('checkbox', {name:/允许在本机保存/});
+        const observe = dialog.getByRole('checkbox', {name:/允许本机在保存期内观察/});
+        const source = dialog.getByRole('combobox', {name:/与先前的表格关联/});
+        const choose = (ext, text) => dialog.locator('input[type=file]').setInputFiles({name:marker+'.'+ext,
+            mimeType:'application/octet-stream', buffer:Buffer.from(text)});
+        const uploads = () => state.calls.filter(c => c.method === 'POST' && c.path === path);
+        async function launch() {
+            await button(page, '添加附件').click();
+            await button(page, '仅在本机处理').click();
+            await dialog.waitFor();
+        }
+        try {
+            await loadPage();
+            await launch();
+            await dialog.getByRole('combobox').selectOption('filing');
+            await choose('json',sample);
+            assert(!await observe.isChecked() && await observe.isDisabled() && !await saved.isChecked());
+            await saved.check();
+            assert(!await observe.isChecked());
+            assert(!state.calls.some(c => c.path === path));
+            await observe.check();
+            await source.selectOption('0');
+            if (width === 390) {
+                await saved.uncheck();
+                assert(!await observe.isChecked() && await observe.isDisabled());
+                state.failImport = true;
+                await saved.check();
+                for (const permitted of [false,true]) {
+                    await observe.setChecked(permitted);
+                    await button(dialog,'在本机校验').click();
+                    await dialog.getByRole('alert').waitFor();
+                    const request = uploads().at(-1).body;
+                    assert.equal(request.retention,'saved');
+                    assert.deepEqual(request.purposes,permitted ? ['display','calculate','observe'] : ['display','calculate']);
+                    assert(!('seriesRef' in request.data));
+                }
+                state.failImport = false;
+                await choose('pdf','%PDF-' + marker);
+                assert(!await observe.count() && !await source.count());
+                assert(!await dialog.getByRole('checkbox',{name:/许可期内保存/}).isChecked());
+                await choose('json',sample);
+                assert(!await saved.isChecked() && !await observe.isChecked());
+                await saved.check();
+                await observe.check();
+                await source.selectOption('0');
+            }
+            await screenshot(page,'observe-' + width);
+            const tree = await dialog.ariaSnapshot();
+            for (const token of [marker, old.groupRef, old.privateInputRef]) assert(!tree.includes(token));
+            if (artifacts) writeFileSync(join(artifacts, 'observe-' + width + '.aria.txt'), tree);
+            await button(dialog,'在本机校验').click();
+            await dialog.getByText(/确认后允许本机观察本表/).waitFor();
+            const request = uploads().at(-1).body;
+            assert.equal(request.kind,'filing');
+            assert.equal(request.retention,'saved');
+            assert.deepEqual(request.purposes,['display','calculate','observe']);
+            assert.deepEqual(request.data,{format:'json', contentBase64:Buffer.from(sample).toString('base64'),
+                seriesRef:old.privateInputRef});
+            await button(dialog,'确认并带入').click();
+            await page.getByText(/已授权观察/).waitFor();
+            await button(page,'撤销授权').click();
+            await button(page,'保留').click();
+            state.sources = [{...old, privateInputRef:ref}];
+            await launch();
+            await button(dialog,'管理已授权的观察表格').click();
+            await button(dialog,'撤销授权').click();
+            await screenshot(page,'observe-revoke-' + width);
+            assert(!state.calls.some(c=>c.method === 'DELETE'));
+            state.failRevoke = true;
+            await button(dialog,'确认撤销并删除').click();
+            await dialog.getByRole('alert').waitFor();
+            assert(await page.getByText(/已授权观察/).count());
+            state.failRevoke = false;
+            state.history = {...snapshot(state.p), results:[]};
+            await button(dialog,'确认撤销并删除').click();
+            await dialog.getByText('当前没有已授权的观察表格。').waitFor();
+            await result.waitFor({state:'detached'});
+            await page.getByText(/已授权观察/).waitFor({state:'detached'});
+            assert.deepEqual(state.calls.filter(c => c.method === 'DELETE').map(c => c.path), [path + '/' + ref, path + '/' + ref]);
+            assert(!state.calls.some(c => c.method === 'POST' && !c.path.startsWith(path) && !c.path.endsWith('/check')));
+            assert(!JSON.stringify(state.calls).includes(marker));
+            const persisted = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
+            for (const token of [marker,ref,old.groupRef,old.privateInputRef]) assert(!persisted.includes(token));
+            assert.deepEqual(state.errors,[]);
+            assert.deepEqual(state.external,[]);
+        } finally {await page.close();}
+    }
+    console.log('PASS H filing contracts, explicit observation, linked series, failed revoke and confirmed withdrawal');
 }
 
 async function fallback(browser) {
@@ -794,6 +968,8 @@ export async function replayResults(browser) {
     await controls(browser);
     await outputs(browser);
     await privateInput(browser);
+    await filings(browser);
+    await grants(browser);
     await fallback(browser);
     await narrative(browser);
     await currentCells(browser);
