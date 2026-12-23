@@ -109,6 +109,20 @@ class SourceDispatchDatabaseTest {
         denied("already_dispatched_or_revoked",()->gate(a,p).exchange(()->fail("recovery")));
     }
 
+    @Test void identifierRevocationBetweenCatalogAndDocumentStopsTheNextExchange() {
+        var p=policy(UUID.randomUUID().toString(),10,0L);
+        var dispatch=gate(grant(p,Protocol.REST),p);
+        var identity=new SourceRights.Policy(Set.of("identity"),
+                Map.of(Purpose.SEND_IDENTIFIER,Map.of("synthetic",Decision.ALLOW)),
+                "test","synthetic",0L,null,0,0,0,-1,0);
+        var allowed=grant(identity,Protocol.LOCAL);
+        dispatch.identifiers(Set.of(allowed.rightsRef()));
+        dispatch.exchange(()->new Response(200,Map.of(),"{}"));
+        assertTrue(rights.revoke(owner,allowed.rightsRef(),1));
+        denied("identifier_denied",()->dispatch.exchange(()->fail("identifier disclosed")));
+        assertEquals(1,dispatch.requests());
+    }
+
     @Test void zeroBudgetBlocksPaidUnknownAndTransactions() {
         var p=policy(UUID.randomUUID().toString(),10,1L);
         var a=grant(p,Protocol.REST);

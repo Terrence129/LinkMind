@@ -184,11 +184,12 @@ public final class SourceReader {
         return List.of(MarketRows.hkma(q.subjects().getFirst(),day,JSON.readTree(response.body()),Instant.now()));
     }
 
-    private String cik(Access a,Subject s,Query query) {
-        var ids=instruments.db().cik(a.owner(),s.issuerId(),s.effectiveOn()).stream()
-                .filter(row -> JSON.readValue(row.time(),InformationTime.class).visible(query.asOf(),query.view()))
-                .map(InstrumentMapper.Cik::id).distinct().toList();
+    private String cik(Access a,Subject s,Query query,SourceDispatch gate) {
+        var rows=instruments.db().cik(a.owner(),s.issuerId(),s.effectiveOn()).stream()
+                .filter(row -> JSON.readValue(row.time(),InformationTime.class).visible(query.asOf(),query.view())).toList();
+        var ids=rows.stream().map(row->SecFilings.padded(row.id())).distinct().toList();
         if (ids.size()!=1) throw new Rejected("ambiguous_issuer");
+        gate.identifiers(rows.stream().map(InstrumentMapper.Cik::rightsRef).toList());
         return ids.getFirst();
     }
 
@@ -201,7 +202,7 @@ public final class SourceReader {
         var sec=new SecFilings(http,client,gate);
         var rows=new ArrayList<Item>();
         for (var s:q.subjects()) {
-            var catalog=sec.catalog(cik(a,s,q),q.period().from(),q.period().end());
+            var catalog=sec.catalog(cik(a,s,q,gate),q.period().from(),q.period().end());
             int before=rows.size();
             var metric=q.fields().getFirst().metric();
             var target=q.fields().getFirst().session().split(":",-1);
@@ -276,7 +277,7 @@ public final class SourceReader {
         for (var s:q.subjects()) {
             if (s.listingId()==null) { missing.put(s,MarketRows.gap(s,Presence.UNKNOWN,"listing_required")); continue; }
             var matches=instruments.resolve(a.owner(),s.listingId().toString(),a.market(),s.effectiveOn(),q.asOf(),q.view(),
-                    Instruments.Level.LISTING,Purpose.SEND_IDENTIFIER,a.sourceFamily());
+                    Instruments.Level.LISTING,Purpose.DISPLAY,Access.OWNER_WEB);
             if (matches.size()!=1 || !s.equals(matches.getFirst().subject())) {
                 missing.put(s,MarketRows.gap(s,Presence.UNKNOWN,"ambiguous_listing"));
                 continue;
@@ -286,6 +287,7 @@ public final class SourceReader {
                 missing.put(s,MarketRows.gap(s,Presence.UNSUPPORTED,"currency_mismatch"));
                 continue;
             }
+            gate.identifiers(m.rightsRefs());
             String symbol=m.symbol();
             if (bridge && "HK".equals(m.market())) symbol=symbol.replaceFirst("^0+","");
             symbols.add(new MarketRows.Symbol(s,symbol+"."+(bridge?m.market():m.venue()),m.currency()));
