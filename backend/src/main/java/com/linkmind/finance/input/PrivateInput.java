@@ -1,0 +1,40 @@
+package com.linkmind.finance.input;
+
+import tools.jackson.databind.JsonNode;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * POST /api/conversations/{id}/private-inputs accepts Upload as application/json, never multipart.
+ * Inspect or revoke with GET / DELETE /{privateInputRef}. POST /{privateInputRef}/confirm takes Confirm.
+ * Only this record, without the request, filename or user-supplied text, is returned to the browser.
+ * The confirmed pair (privateInputRef,inputRev) denotes immutable content. A replacement gets a new id.
+ */
+public record PrivateInput(UUID privateInputRef, int inputRev, Kind kind, State state, Instant expiresAt,
+                           List<String> checks) {
+    public enum Kind { portfolio, quote, fx, action, filing }
+    public enum State { pending, confirmed, revoked }
+    public enum Retention { memory, saved }
+    public enum Purpose { display, calculate, export }
+
+    /**
+     * Request purposes include display and calculate. Export is separately optional.
+     * Times use ISO 8601 with an offset, monetary values, ratios and quantities are plain decimal strings.
+     * portfolio data: {asOf,baseCurrency,positions,quotes?,fx?,actions?}. The server assigns portfolioVersion.
+     * Position: {positionId:UUID,kind:security,market:MIC,instrument:listing UUID,currency,quantity,
+     *            corporateActionBasis,cost?} or {positionId:UUID,kind:cash|liability,currency,cash}.
+     * quote, fx or action data: {asOf,quotes|fx|actions} with exactly the corresponding array.
+     * Quote: {instrument,currency,price,multiplier,corporateActionBasis,tick}.
+     * Fx: {from,to,rate,tick}. One unit of from buys rate units of to.
+     * Action: {instrument,effectiveAt,splitRatio,cashPerShare,currency,tick}.
+     * Tick: {source,observedAt,receivedAt,zone,session,delayStatus}. Local snapshots cannot assert realtime.
+     * filing data: {format:pdf|ixbrl|json,contentBase64}. No path, URL, filename or private preview.
+     */
+    public record Upload(UUID operationId, Kind kind, Retention retention, List<Purpose> purposes, JsonNode data) {
+        @Override public String toString() { return "Upload[redacted]"; }
+    }
+
+    public record Confirm(UUID operationId, int expectedRev) {}
+}

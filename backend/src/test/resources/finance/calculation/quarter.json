@@ -1,0 +1,40 @@
+{
+  "method": "quarter",
+  "version": "2",
+  "operands": [
+    {
+      "role": "current",
+      "factRef": {
+        "documentId": "00000000-0000-4000-a000-000000000001",
+        "rev": 1,
+        "factKey": "consolidated/operatingCash/H1",
+        "mappingVersion": "1"
+      }
+    },
+    {
+      "role": "previous",
+      "literal": {
+        "author": "assistant",
+        "basis": "synthetic opening quarter",
+        "quantity": {
+          "value": "8",
+          "unit": "money",
+          "currency": "CNY",
+          "scale": 10000,
+          "metric": "operatingCash",
+          "subject": "00000000-0000-4000-a000-000000000002",
+          "scope": "consolidated",
+          "comparabilityId": "initial",
+          "period": {
+            "start": "2026-01-01",
+            "end": "2026-03-31",
+            "fiscalYear": 2026,
+            "quarter": 1,
+            "basis": "ytd"
+          }
+        }
+      }
+    }
+  ],
+  "scenario": []
+}
