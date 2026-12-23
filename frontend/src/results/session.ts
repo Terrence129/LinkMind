@@ -1,4 +1,5 @@
 import {useEffect, useLayoutEffect, useMemo, useState} from 'react';
+import {flushSync} from 'react-dom';
 import {ApiError, resultApi, type ResultLink, type ResultSelection} from '../api';
 import {usePollingVisible} from '../usePolling';
 import {sameLink, validLink} from './schema';
@@ -133,13 +134,18 @@ export function useResultSession(owner: string, conversation: string, enabled: b
             reset(n => n + 1);
             reload();
         };
-        const pause = () => suspend(true);
+        // pagehide/freeze can suspend React before the next paint.
+        const pause = () => flushSync(() => suspend(true));
         const resume = () => {
             suspend(!navigator.onLine);
             reset(n => n + 1);
         };
         // A native clipboard operation must not bypass the purpose-specific projection.
-        const copy = (event: ClipboardEvent) => {
+        const copy = (event: Event) => {
+            if (event.target instanceof Element && event.target.closest('[data-protected-result]')) {
+                event.preventDefault();
+                return;
+            }
             const selection = window.getSelection();
             if (!selection?.rangeCount || selection.isCollapsed) return;
             const range = selection.getRangeAt(0);
@@ -159,6 +165,8 @@ export function useResultSession(owner: string, conversation: string, enabled: b
         document.addEventListener('freeze', pause);
         document.addEventListener('resume', resume);
         document.addEventListener('copy', copy);
+        document.addEventListener('cut', copy);
+        document.addEventListener('dragstart', copy);
         return () => {
             signal?.close();
             window.removeEventListener('pagehide', pause);
@@ -170,6 +178,8 @@ export function useResultSession(owner: string, conversation: string, enabled: b
             document.removeEventListener('freeze', pause);
             document.removeEventListener('resume', resume);
             document.removeEventListener('copy', copy);
+            document.removeEventListener('cut', copy);
+            document.removeEventListener('dragstart', copy);
         };
     }, [owner, conversation, enabled]);
 
@@ -182,7 +192,7 @@ export function useResultSession(owner: string, conversation: string, enabled: b
         reload();
     }
     return {active, readers, sealed, selection, select, invalidate, reload,
-        conceal: () => {readers?.clear('正在隐藏…'); select(undefined); seal(true);}};
+        conceal: () => flushSync(() => {readers?.clear('正在隐藏…'); select(undefined); seal(true);})};
 }
 
 export type ResultSession = ReturnType<typeof useResultSession>;

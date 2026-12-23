@@ -88,12 +88,13 @@
 .result-list { margin: 0; }
 .result-list > div { padding-block: 6px; border-top: var(--line); }
 .result-list dt { font-weight: 550; }
-.result-list dd { margin: 0; display: grid; grid-template-columns: minmax(5em, 23%) 1fr; align-items: baseline; gap: 0 12px; }
-.result-list dd > span { color: var(--soft); font-size: max(.9em,13px); }
-.result-list dd .result-cell { text-align: start; padding-block: 6px; }
-.result-list dd:has(> .result-missing) { padding-block: 6px; }
+.result-list dd { margin: 0; display: grid; grid-template-columns: minmax(5em, 23%) 1fr; align-items: start; gap: 0 12px; }
+.result-list dd > span { color: var(--soft); font-size: max(.9em,13px); padding-block: 10px; }
+.result-list dd .result-cell { text-align: start; padding-block: 10px; }
+.result-list dd > div:not(:has(.result-cell)) { padding-block: 10px; }
 .result-page { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 8px; }
-.result-page .result-link { color: var(--soft); font-size: max(.9em,13px); }
+.result-page .result-link { color: var(--soft); font-size: max(.9em,13px); margin-inline-end: auto; }
+.result-page button:not([class]) { min-width: 44px; border-color: var(--muted); font: 22px/1 var(--sans); }
 .result-missing { font-size: .9em; color: var(--soft); }
 .result-table .result-cell:focus-visible { outline-offset: -2px; }
 .result-link:is(:hover, :focus-visible), .result-cell:is(:hover, :focus-visible) {
