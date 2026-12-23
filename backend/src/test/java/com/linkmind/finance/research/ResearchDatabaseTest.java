@@ -1,0 +1,252 @@
+package com.linkmind.finance.research;
+
+import com.linkmind.agent.tool.AgentTool;
+import com.linkmind.conversation.ConversationMapper;
+import com.linkmind.conversation.assistant.OriginMapper;
+import com.linkmind.conversation.session.Session;
+import com.linkmind.conversation.turn.Turn;
+import com.linkmind.finance.calculation.CalcInput;
+import com.linkmind.finance.calculation.Operand;
+import com.linkmind.finance.data.evidence.*;
+import com.linkmind.finance.data.instrument.Subject;
+import com.linkmind.finance.data.source.*;
+import com.linkmind.finance.data.source.Access.Purpose;
+import com.linkmind.finance.research.Research.*;
+import com.linkmind.memory.dreaming.DreamingJobs;
+import com.linkmind.memory.dreaming.DreamingJobsMapper;
+import com.linkmind.model.ModelCatalog;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.databind.ObjectMapper;
+
+import javax.sql.DataSource;
+import java.time.*;
+import java.time.temporal.ChronoUnit;
+import java.util.*;
+import java.util.concurrent.*;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+@EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_DATABASE_TESTS", matches="1")
+@EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_TEST_SCHEMA", matches="memory_test_[a-f0-9]{32}")
+@EnabledIfEnvironmentVariable(named="LINKMIND_DB_PORT", matches="[1-9][0-9]{3,4}")
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class ResearchDatabaseTest {
+    private final ObjectMapper json = new ObjectMapper();
+    private final AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
+    private final Instant asOf = Instant.parse("2024-03-10T00:00:00Z");
+    private final Instant expires = Instant.now().plusSeconds(3600).truncatedTo(ChronoUnit.SECONDS);
+    private final UUID issuer = UUID.randomUUID();
+    private JdbcTemplate db;
+    private ConversationMapper mapper;
+    private ResearchMapper research;
+    private SourceRights rights;
+    private EvidenceStore filings;
+    private ResearchArchive archive;
+    private TransactionTemplate tx;
+    private Session.Message user;
+    private Turn turn;
+    private int proposals;
+
+    @BeforeAll void connect() {
+        var env = System.getenv();
+        var schema = env.get("LINKMIND_MEMORY_TEST_SCHEMA");
+        var ds = new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:" + env.get("LINKMIND_DB_PORT")
+                + "/linkmind_demo?currentSchema=" + schema, env.getOrDefault("LINKMIND_DB_USER", System.getProperty("user.name")), "");
+        Flyway.configure().dataSource(ds).schemas(schema).load().migrate();
+        context.registerBean(DataSource.class, () -> ds);
+        context.scan("com.linkmind.persistence");
+        context.refresh();
+        db = new JdbcTemplate(ds);
+        mapper = context.getBean(ConversationMapper.class);
+        research = context.getBean(ResearchMapper.class);
+        tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
+        rights = new SourceRights(context.getBean(RightsMapper.class), json);
+        filings = new EvidenceStore(context.getBean(EvidenceMapper.class), rights, json, tx);
+        archive = new ResearchArchive(research, context.getBean(OriginMapper.class),
+                new ResearchEvidence(research, rights, json), json, tx);
+    }
+
+    @AfterAll void close() { context.close(); }
+
+    @BeforeEach void start() {
+        proposals = 0;
+        turn = new Turn(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID().toString(),
+                new ModelCatalog.Choice("fixture", "snapshot"),
+                new ModelCatalog.Settings("http://127.0.0.1:1/model", 10,
+                        ModelCatalog.Protocol.DEEPSEEK_CHAT, false, 5, 60), null);
+        db.update("INSERT INTO conversation(id,owner_id,entry,title) VALUES(?,?,'CHAT','test')",
+                turn.conversationId(), turn.owner());
+        db.update("""
+                INSERT INTO conversation_turn(id,conversation_id,entry,first_sequence,provider,model,configuration,state,worker_until)
+                VALUES(?,?,'CHAT',1,'fixture','snapshot','{}','RUNNING',now()+interval '1 hour')
+                """, turn.turnId(), turn.conversationId());
+        user = mapper.insertMessage(UUID.randomUUID(),turn.conversationId(),turn.turnId(),1,"user",UUID.randomUUID(),"我认为仍需核实预付。");
+        db.update("INSERT INTO conversation_web_input(owner_id,conversation_id,message_id,revision,assistant_generation) VALUES(?,?,?,?,1)",
+                turn.owner(),turn.conversationId(),user.id(),user.revision());
+        var reply = mapper.insertMessage(UUID.randomUUID(),turn.conversationId(),turn.turnId(),2,"assistant",null,"");
+        db.update("UPDATE conversation SET last_sequence=2 WHERE id=?",turn.conversationId());
+        mapper.insertModelCall(new ConversationMapper.ModelCall(turn.turnId(),"INITIAL",1,json.writeValueAsString(List.of(user.id())),
+                reply.id(),"[]","[]","[]",null,10,1,null,null));
+        mapper.acceptInput(turn.turnId(),1,1);
+    }
+
+    private UUID proposal(String name) {
+        UUID op = UUID.randomUUID();
+        mapper.insertTools(List.of(new ConversationMapper.ToolRow(turn.conversationId(),op,turn.turnId(),1,
+                proposals++,"call"+proposals,name,1,1,"digest","PROPOSED",null,null)));
+        return op;
+    }
+
+    private Claim missing(String text) {
+        return new Claim(UUID.randomUUID(), Kind.unknown, text, Author.assistant, null, State.insufficient,
+                List.of(new Claim.Evidence(Role.gap,null,null,"缺少账龄明细")),List.of(),null,null,null,null);
+    }
+
+    private ResearchArchive.Edit edit(UUID id, int expected, List<Claim> claims) {
+        return new ResearchArchive.Edit(id,expected,"合成公司",asOf,KnowledgeView.SYSTEM,
+                ResearchMethod.cash,"核对回款",claims);
+    }
+
+    private ResearchArchive.Page read(Change change) {
+        return archive.page(turn.owner(),change.researchId(),change.rev(),null,Purpose.DISPLAY).orElseThrow();
+    }
+
+    @Test void onlyOriginalWebInputsAndExactAuthorship() {
+        UUID op = proposal("save_research");
+        var quote = new Claim.Quotation(user.id(), user.revision());
+        var spoof = new Claim(UUID.randomUUID(),Kind.hypothesis,"模型推测",Author.user,"两年",State.untested,
+                List.of(new Claim.Evidence(Role.gap,null,null,"未披露")),List.of("预付款增加"),null,"预付未变",null,quote);
+        assertThrows(IllegalArgumentException.class, () -> archive.append(turn,op,edit(null,0,List.of(spoof))));
+        db.update("DELETE FROM conversation_web_input WHERE message_id=?", user.id());
+        assertThrows(IllegalArgumentException.class, () -> archive.append(turn,op,edit(null,0,List.of(missing("缺资料")))));
+        assertTrue(research.written(turn.owner(),op).isEmpty());
+    }
+
+    @Test void saveAppendCasConflictReadAtAndDeletion() throws Exception {
+        UUID op = proposal("save_research");
+        var request = edit(null,0,List.of(missing("初次核查")));
+        var first = archive.append(turn,op,request);
+        assertEquals("draft", first.state());
+        assertEquals(first, archive.append(turn,op,request));
+        var revision = new Rev(first.researchId(),1);
+        assertFalse(archive.active(turn.owner(), turn.conversationId(),revision));
+        var then = read(first).edition().capturedAt();
+        assertTrue(archive.page(turn.owner(),first.researchId(),null,then.minusMillis(1),Purpose.DISPLAY).isEmpty());
+        assertTrue(archive.command(turn.owner(),turn.conversationId(),revision,"save"));
+        assertTrue(archive.active(turn.owner(),turn.conversationId(),revision));
+        assertFalse(archive.active("another",turn.conversationId(),revision));
+        assertFalse(archive.active(turn.owner(),UUID.randomUUID(),revision));
+        var secondOp = proposal("save_research");
+        var thirdOp = proposal("save_research");
+        var barrier = new CyclicBarrier(2);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var writes = List.of(secondOp,thirdOp).stream().map(id -> executor.submit(() -> {
+                barrier.await(8,TimeUnit.SECONDS);
+                return archive.append(turn,id,edit(first.researchId(),1,List.of(missing("修订"+id))));
+            })).toList();
+            var a = writes.getFirst().get(12,TimeUnit.SECONDS);
+            var b = writes.getLast().get(12,TimeUnit.SECONDS);
+            assertEquals(Set.of("saved","conflict"),Set.of(a.state(),b.state()));
+            assertEquals(2, a.rev());
+            assertEquals(Set.copyOf(a.changedClaimIds()),Set.copyOf(b.changedClaimIds()));
+        }
+        assertEquals(1,archive.page(turn.owner(),first.researchId(),null,then,Purpose.DISPLAY).orElseThrow().edition().rev());
+        assertFalse(archive.command(turn.owner(),turn.conversationId(),revision,"deleteResearch"));
+        assertTrue(archive.command(turn.owner(),turn.conversationId(),new Rev(first.researchId(),2),"deleteResearch"));
+        assertFalse(archive.active(turn.owner(),turn.conversationId(),revision));
+        assertTrue(research.edition(turn.owner(),first.researchId(),1,null).isEmpty());
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM finance_evidence WHERE owner_id=?",Integer.class,turn.owner()));
+    }
+
+    private UUID issue() {
+        var policy = new EnumMap<Purpose,Map<String, SourceRights.Decision>>(Purpose.class);
+        for (var p : List.of(Purpose.READ,Purpose.DISPLAY,Purpose.RETAIN,Purpose.RETAIN_IDENTIFIER,
+                Purpose.RETAIN_RAW,Purpose.RETAIN_DERIVED,Purpose.REPLAY,Purpose.CALCULATE,Purpose.OBSERVE))
+            policy.put(p,Map.of(Access.OWNER_WEB,SourceRights.Decision.ALLOW));
+        var terms = new SourceRights.Policy(Set.of("operatingCash"),policy,"test","synthetic",0L,
+                "fixture",5,2,10,0,1_000_000_000L);
+        var id = UUID.randomUUID();
+        rights.db().insert(new RightsMapper.Grant(turn.owner(),id,1,"synthetic","REST","CN","filing","local","test",
+                null,null,asOf.minusSeconds(86400),expires,json.writeValueAsString(terms)));
+        return id;
+    }
+
+    private Fact record(UUID grant, int month, String amount, String comparable) {
+        var start = LocalDate.of(2023,1,1);
+        var end = start.plusMonths(month).minusDays(1);
+        var instant = asOf.minusSeconds(60);
+        var fact = new Fact(new FactRef(UUID.randomUUID(),1,"operatingCash","v1"),
+                new Subject(issuer,null,null,null,end),"CN","operatingCash","GAAP","1","consolidated",
+                "group",comparable,Map.of(),new Fact.Period(start,end,"ytd",2023,null,null,null,
+                "Asia/Shanghai",null,null),amount,amount,null,"money","CNY","1","signed",0,List.of(),
+                new InformationTime(instant,null,"Asia/Shanghai",instant,instant,instant,false,null),
+                new Fact.Provenance("synthetic",UUID.randomUUID().toString(),"1","p3/table2/r1",null,null,"1",null),
+                Quality.available(),grant,1,expires,null,List.of(),List.of());
+        assertTrue(filings.record(turn.owner(),List.of(fact)));
+        return fact;
+    }
+
+    private Claim quarter(UUID id, Fact half, Fact first) {
+        var input = new CalcInput("quarter","2",List.of(new Operand("current",half.ref(),null,null),
+                new Operand("previous",first.ref(),null,null)),List.of());
+        return new Claim(id,Kind.derived,null,Author.system,null,State.supported,
+                List.of(new Claim.Evidence(Role.input,half.ref(),null,null),new Claim.Evidence(Role.input,first.ref(),null,null)),
+                List.of(),null,null,new Claim.Formula(input,"singleQuarter"),null);
+    }
+
+    @Test void originalRestatementIncompatibleAndPartialWithdrawal() {
+        var q1 = record(issue(),3,"80000","group1");
+        var half = record(issue(),6,"120000","group1");
+        UUID key = UUID.randomUUID();
+        var inference = new Claim(UUID.randomUUID(),Kind.hypothesis,"回款可能变慢",Author.assistant,
+                "两季",State.untested,List.of(new Claim.Evidence(Role.support,null,key,null),
+                new Claim.Evidence(Role.gap,null,null,"应收账龄")),List.of("供应商预付"),null,"账龄结构未变",null,null);
+        var unrelated = missing("其他业务尚无资料");
+        var first = archive.append(turn,proposal("save_research"),edit(null,0,List.of(quarter(key,half,q1),inference,unrelated)));
+        assertEquals("40000",read(first).checked().nodes().get(key).value());
+        assertEquals(State.untested,read(first).claims().get(1).state());
+        var corrected = record(issue(),6,"110000","group1");
+        var next = archive.append(turn,proposal("save_research"),edit(first.researchId(),1,
+                List.of(quarter(key,corrected,q1),inference,unrelated)));
+        assertEquals("30000",read(next).checked().nodes().get(key).value());
+        assertEquals(Set.of(key,inference.id()),Set.copyOf(next.changedClaimIds()));
+        assertEquals("40000",read(first).checked().nodes().get(key).value());
+        var incompatible = record(issue(),6,"110000","group2");
+        var bad = proposal("save_research");
+        assertThrows(IllegalArgumentException.class, () -> archive.append(turn,bad,edit(first.researchId(),2,
+                List.of(quarter(key,incompatible,q1),inference,unrelated))));
+        assertTrue(rights.revoke(turn.owner(),q1.rightsRef(),1));
+        assertEquals(List.of(unrelated),read(first).visible());
+        assertEquals(List.of(unrelated),read(next).visible());
+        assertTrue(read(next).checked().nodes().isEmpty());
+    }
+
+    @Test void isolationFromHistoryAndAutomaticMemory() {
+        var ledger = context.getBean(ResearchContext.Ledger.class);
+        assertFalse(ledger.guarded(turn.turnId()));
+        proposal("save_research");
+        assertTrue(ledger.guarded(turn.turnId()));
+        var protection = new ResearchContext(ledger,json);
+        for (var entry : List.of("CHAT","MAIN","EXTERNAL","WORKER")) {
+            var scope = new AgentTool.Scope(turn,entry,1,true,true,false);
+            assertTrue(protection.visible(scope,List.of(user)).isEmpty());
+        }
+        var write = proposal("memory_save");
+        try (var session = context.getBean(org.apache.ibatis.session.SqlSessionFactory.class).openSession()) {
+            boolean allowed = session.selectOne("com.linkmind.memory.MemoryMapper.mayRemember",
+                    java.util.Map.of("owner",turn.owner(),"turn",turn.turnId(),"operation",write,
+                            "source",user.id().toString(),"statement","助手的推测","quote",user.text()));
+            assertFalse(allowed);
+        }
+        db.update("UPDATE conversation_turn SET state='COMPLETED' WHERE id=?",turn.turnId());
+        new DreamingJobs(context.getBean(DreamingJobsMapper.class),json,true).enqueue(turn.turnId());
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM memory_job WHERE turn_id=?",Integer.class,turn.turnId()));
+    }
+}

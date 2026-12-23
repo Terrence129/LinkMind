@@ -213,6 +213,10 @@ public class MemoryService {
                 if (rows.size()>50) result.put("nextAfterGrantId",result.path("grants").get(49).path("grantId").asString());
                 return result;
             }
+            if (Set.of("memory_save", "memory_revise", "memory_support").contains(tool)
+                    && !db.mayRemember(owner,turnId,operationId,args.path("sourceId").asString(""),
+                    args.path("statement").asString(""),args.path("quote").asString("")))
+                return status("NOT_AVAILABLE");
             return change(owner,turnId,operationId,tool,args,false);
         } catch (InvalidArgument invalid) {
             return status("INVALID").put("instruction",invalid.getMessage());

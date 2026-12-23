@@ -58,7 +58,8 @@ public record RequestContext(ConversationHistory history, StepContext contexts, 
         var candidates = contexts.recoveryCandidates(turn,step);
         var entries = new ArrayList<Entry>();
         var contentOf = history.content(step.context());
-        var attachments = media.list(turn.conversationId());
+        var attachments = step.audience().protection() == null ? media.list(turn.conversationId())
+                : List.<MediaMapper.Info>of();
         var outputs = attachments.stream().filter(MediaMapper.Info::generated).collect(groupingBy(MediaMapper.Info::turnId));
         var files = attachments.stream().filter(f -> !f.generated()).collect(groupingBy(MediaMapper.Info::messageId));
         boolean vision = turn.choice().vision(turn.settings()) && attachments.stream().anyMatch(file ->

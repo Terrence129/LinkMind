@@ -88,6 +88,25 @@ interface MemoryMapper {
         """)
     String entry(String owner, UUID conversation, UUID turn);
 
+    // Guarded turns never contribute inferred preferences. Only an exact, current Web statement
+    // can support an explicit memory operation. Quotes, tool text and recovered edges cannot.
+    @Select("""
+        SELECT NOT EXISTS(SELECT FROM finance_guarded_turn g WHERE g.turn_id=#{turn})
+          OR EXISTS(SELECT FROM conversation_web_input w JOIN conversation_message m ON m.id=w.message_id
+             JOIN conversation_tool_call op ON op.turn_id=m.turn_id
+             JOIN conversation_model_call mc ON mc.turn_id=op.turn_id AND mc.sequence=op.step
+             JOIN conversation_available c ON c.owner_id=w.owner_id AND c.id=w.conversation_id
+             LEFT JOIN assistant_preferences p ON p.owner_id=w.owner_id
+             WHERE w.owner_id=#{owner} AND m.turn_id=#{turn} AND m.conversation_id=c.id AND m.role='user'
+               AND w.assistant_generation=coalesce(p.generation,1) AND m.id::text=#{source}
+               AND op.operation_id=#{operation} AND op.tool IN ('memory_save','memory_revise')
+               AND op.state='PROPOSED' AND mc.accepted_at IS NOT NULL AND jsonb_exists(mc.message_ids,m.id::text)
+               AND c.fixture_tools_allowed AND c.fixture_tools_version=op.access_version
+               AND w.revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')
+               AND #{statement}=#{quote} AND m.text=#{quote})
+        """)
+    boolean mayRemember(String owner, UUID turn, UUID operation, String source, String statement, String quote);
+
     @Select("""
         SELECT w.id FROM delegated_work w JOIN conversation_available c ON c.id=w.main_id
         WHERE w.worker_id=#{conversation} AND w.state='ACTIVE' AND c.fixture_tools_version=w.grant_version
@@ -124,6 +143,7 @@ interface MemoryMapper {
             ) prior
             WHERE t.id=#{turn} AND c.owner_id=#{owner} AND t.entry IN ('MAIN','CHAT')
               AND prior.provider=t.provider AND prior.model=t.model AND prior.state='COMPLETED'
+              AND NOT EXISTS (SELECT FROM finance_guarded_turn g WHERE g.turn_id=prior.id)
               AND NOT EXISTS (SELECT FROM conversation_tool_call op WHERE op.turn_id=prior.id
                 AND op.tool IN ('get_engineering_notes','memory_import') AND op.state='SUCCEEDED')
         )
