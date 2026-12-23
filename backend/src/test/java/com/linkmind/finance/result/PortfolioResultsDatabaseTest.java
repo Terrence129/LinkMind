@@ -10,6 +10,8 @@ import com.linkmind.conversation.result.*;
 import com.linkmind.conversation.tool.ToolExecution;
 import com.linkmind.conversation.turn.*;
 import com.linkmind.finance.input.PrivateInputFixture;
+import com.linkmind.finance.data.evidence.EvidenceStore;
+import com.linkmind.finance.data.source.SourceRights;
 import com.linkmind.memory.PersonalContext;
 import com.linkmind.memory.dreaming.DreamingJobs;
 import com.linkmind.model.ModelCatalog;
@@ -21,7 +23,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.context.support.AnnotationConfigWebApplicationContext;
 import tools.jackson.databind.ObjectMapper;
 
-import java.net.http.HttpClient;
+import java.net.URI;
+import java.net.http.*;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -208,6 +211,31 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         assertEquals("ended",ended.link().status());
     }
 
+    private Command.Receipt refresh(Projection current,String policy,String expected) throws Exception {
+        var link=current.link();
+        var request=new Command(UUID.randomUUID(),link.rev(),current.baseRef(),link.privacyEpoch(),"refresh",
+                policy==null?Map.of():Map.of("scenarioPolicy",policy));
+        var url=route(link)+"/commands";
+        send(first,"POST",url,json.writeValueAsString(request),202);
+        for (int i=0;i<100;i++) {
+            var poll=HttpRequest.newBuilder(URI.create(host+url+"/"+request.commandId())).header("Origin",ORIGIN).build();
+            var response=first.send(poll,HttpResponse.BodyHandlers.ofString());
+            assertFalse(response.body().contains("probe-secret"));
+            // A simultaneous commit can change the lease during GET. Retry the status read only.
+            if (response.statusCode()==409) continue;
+            assertEquals(200,response.statusCode());
+            var status=json.readValue(response.body(),Command.Receipt.class);
+            if (!Set.of("registered","running").contains(status.state())) {
+                assertEquals(expected,status.state());
+                assertEquals(status,json.readValue(send(first,"POST",url,json.writeValueAsString(request),200),
+                        Command.Receipt.class));
+                return status;
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("refresh_not_settled");
+    }
+
     @Test void fourWebTurnsBindDistinctVersionsAndNeverMutateCustodyRows() throws Exception {
         var ref=material("portfolio",data("portfolio",false));
         var digest="SELECT md5(string_agg(p::text,',' ORDER BY ordinal)) FROM finance_portfolio_position p";
@@ -248,7 +276,6 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         assertEquals(before,sql.queryForObject(digest,String.class));
         assertEquals(2,count(ref,"finance_portfolio_position","portfolio_version"));
         assertFalse(sql.queryForObject("SELECT is_called FROM position_mutations",Boolean.class));
-        sql.execute("DROP TRIGGER immutable_positions ON finance_portfolio_position");
         command(first,v4,"reveal");
         var revealed=read(first,b1);
         assertFalse(revealed.hidden());
@@ -266,6 +293,37 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         command(second,read(second,b0),"hide");
         assertTrue(read(first,b1).hidden());
         send(stranger,"GET",route(b1)+"?revision=4","",404);
+        refresh(read(first,b1),null,"failed"); // A timestamped owner snapshot is never a live quote.
+        var sim=deliver("""
+                {"kind":"apply","changes":[{"targetRef":"XHKG","factor":"price","change":"relative","value":"0.10","unit":"ratio"}]}
+                """,List.of());
+        var head=read(first,sim);
+        var missing=new Command(UUID.randomUUID(),5,head.baseRef(),head.link().privacyEpoch(),"refresh",Map.of());
+        send(first,"POST",route(sim)+"/commands",json.writeValueAsString(missing),409);
+        PortfolioQuotesDatabaseTest.approve(context.getBean(EvidenceStore.class),context.getBean(SourceRights.class),
+                owner,cn,hk);
+        assertEquals(5,refresh(head,"keep","succeeded").rev());
+        var inspected=read(first,sim);
+        assertEquals(head.baseRef(),inspected.baseRef());
+        assertTrue(inspected.summaryMarkdown().contains("另看"));
+        assertEquals(6,refresh(inspected,"reapply","succeeded").rev());
+        var latest=json.readValue(send(first,"GET",route(sim)+"?revision=6","",200),Projection.class);
+        assertNotEquals(head.baseRef(),latest.baseRef());
+        assertTrue(latest.hidden());
+        assertTrue(latest.summaryMarkdown().contains("4.81%"));
+        assertEquals("scenario",latest.link().status());
+        command(first,latest,"reveal");
+        assertTrue(send(first,"GET",route(sim)+"?revision=6","",200).contains("2021.02"));
+        send(first,"POST",route(sim)+"/projections",
+                json.writeValueAsString(Map.of("revision",6,"privacyEpoch",latest.link().privacyEpoch(),
+                        "purpose","export","format","text")),404);
+        assertEquals(before,sql.queryForObject(digest,String.class));
+        assertFalse(sql.queryForObject("SELECT is_called FROM position_mutations",Boolean.class));
+        sql.execute("DROP TRIGGER immutable_positions ON finance_portfolio_position");
+        var newer=material("portfolio",data("portfolio",false));
+        refresh(latest,"end","superseded");
+        assertTrue(send(first,"GET",route(sim)+"?revision=6","",200).contains(latest.baseRef().toString()));
+        send(first,"DELETE",path+"/"+newer,"",200);
         send(first,"DELETE",path+"/"+ref,"",200);
         send(first,"GET",route(b1)+"?revision=4","",404);
         assertEquals(0,sql.queryForObject("SELECT count(*) FROM conversation_tool_call WHERE receipt IS NOT NULL",Integer.class));

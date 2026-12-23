@@ -34,7 +34,15 @@ final class TemporaryResults<K,T> {
         }
     }
 
-    void remove(K key) { entries.remove(key); }
+    void replaceOnCommit(K key,T value,Instant expiry) {
+        if (entries.size()>=4096 && !entries.containsKey(key)) throw new IllegalStateException("temporary_capacity");
+        var item=new Entry<>(value,expiry);
+        if (!TransactionSynchronizationManager.isSynchronizationActive())
+            throw new IllegalStateException("transaction_required");
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCommit() { entries.put(key,item); }
+        });
+    }
 
     void expire() {
         var now=Instant.now();
