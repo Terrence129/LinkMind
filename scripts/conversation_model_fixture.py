@@ -15,8 +15,9 @@ from threading import Condition
 
 
 class Replay:
-    def __init__(self, key):
+    def __init__(self, key, script=None):
         self.key = key
+        self.script = script
         self.condition = Condition()
         self.plans = defaultdict(deque)
         self.rules = defaultdict(list)
@@ -241,6 +242,8 @@ class Handler(BaseHTTPRequestHandler):
                     actions = self.responses_default({"input": [{"role": "user", "content": value}]})
                 else:
                     actions = [{"text": value}, {"finish": "stop"}, {"done": True}]
+            elif self.replay.script is not None:
+                actions = self.replay.script(body)
             else:
                 actions = plans.popleft() if plans else (self.responses_default(body) if self.path == "/v1/responses" else [
                     {"text": "本机回放收到："}, {"delay": 0.9},
