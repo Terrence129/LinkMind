@@ -187,19 +187,37 @@ public interface ConnectorMapper {
 
     record Evidence(String source,String tool,OffsetDateTime received,String data) {}
 
+    record AnalysisRead(String source,String tool,OffsetDateTime received,String data,String paths) {}
+
+    default Optional<Evidence> evidence(String owner,UUID turn,UUID id) {
+        return analysisRead(owner,turn,id).flatMap(AnalysisFields::restrict);
+    }
+
     // Only a result already delivered to this turn. Never reopen hidden, reviewed or stale operation bodies.
     @Select("""
             SELECT tc.receipt->>'source' AS source,tc.receipt->>'tool' AS tool,o.changed_at AS received,
-                   (tc.receipt->'data')::text AS data
+                   (tc.receipt->'data')::text AS data, paths.allowed
             FROM connector_current_operation o
             JOIN conversation_tool_call tc ON tc.operation_id=o.id
             JOIN app_connection a ON a.id=o.connection_id AND a.owner_id=o.owner_id
-            WHERE o.id=#{id} AND o.owner_id=#{owner} AND o.source_turn=#{turn}
+            JOIN conversation_turn t ON t.id=tc.turn_id AND t.id=o.source_turn
+            CROSS JOIN LATERAL (
+                SELECT jsonb_agg(DISTINCT field)::text allowed
+                FROM finance_current_rights r, jsonb_array_elements_text(r.policy->'fields') field
+                WHERE r.owner_id=o.owner_id AND r.connection_id=a.id AND r.connection_version=a.version
+                  AND r.dataset=o.payload::jsonb->>'tool'
+                  AND r.policy#>>'{permissions,CALCULATE,OWNER_WEB}'='ALLOW'
+                  AND r.policy#>>'{permissions,DISPLAY,OWNER_WEB}'='ALLOW'
+                  AND r.policy->'permissions'->'MODEL'->>(t.provider||'/'||t.model)='ALLOW'
+            ) paths
+            WHERE o.id=#{id} AND o.owner_id=#{owner} AND o.source_turn=#{turn} AND paths.allowed IS NOT NULL
               AND o.kind='CALL' AND o.state='RETURNED' AND tc.state='SUCCEEDED'
+              AND tc.receipt->'data'=o.result::jsonb AND tc.receipt->>'tool'=o.payload::jsonb->>'tool'
+              AND tc.receipt->>'source'=o.payload::jsonb->>'name'
               AND a.status='READY' AND a.version=o.revision
               AND tc.receipt->>'requestId'=o.id::text
             """)
-    Optional<Evidence> evidence(String owner,UUID turn,UUID id);
+    Optional<AnalysisRead> analysisRead(String owner,UUID turn,UUID id);
 
     @Select(OPS+" AND id=#{id} FOR UPDATE")
     Optional<Operation> lockOperation(String owner, UUID id);

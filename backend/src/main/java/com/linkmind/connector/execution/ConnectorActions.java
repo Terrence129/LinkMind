@@ -117,6 +117,7 @@ public class ConnectorActions {
                 .orElseThrow(Connections::missing);
         if (op.connection()!=null) {
             var a=db.account(work.owner(),op.connection()).orElseThrow(Connections::missing);
+            check(!com.linkmind.connector.FinancialEndpoints.restricted(a.endpoint()));
             check(a.version()==op.revision() && "READY".equals(a.status()));
             db.read(operation,a.id(),a.version());
         }
