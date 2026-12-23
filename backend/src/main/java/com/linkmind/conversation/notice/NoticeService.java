@@ -3,7 +3,7 @@ package com.linkmind.conversation.notice;
 import com.linkmind.account.AccountAccess;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.DeliveryReceipt;
-import com.linkmind.conversation.ConversationMapper;
+import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.channel.ChannelTurns;
 import com.linkmind.conversation.session.Session;
 import org.springframework.http.HttpStatus;
@@ -18,17 +18,19 @@ import java.util.UUID;
 @Service
 public class NoticeService {
     private final NoticeMapper notices;
-    private final ConversationMapper conversations;
+    private final OriginMapper origins;
+    private final NoticeAuthority authority;
     private final ChannelTurns channels;
     private final ChannelMapper channel;
     private final ObjectMapper json;
     private final AccountAccess accounts;
 
-    NoticeService(NoticeMapper notices, ConversationMapper conversations, ChannelTurns channels,
-                  ChannelMapper channel, ObjectMapper json, AccountAccess accounts) {
+    NoticeService(NoticeMapper notices, OriginMapper origins, ChannelTurns channels,
+                  ChannelMapper channel, ObjectMapper json, AccountAccess accounts, NoticeAuthority authority) {
+        this.authority=authority;
         this.accounts = accounts;
         this.notices = notices;
-        this.conversations = conversations;
+        this.origins = origins;
         this.channels = channels;
         this.channel = channel;
         this.json = json;
@@ -40,6 +42,7 @@ public class NoticeService {
     public NoticeMapper.Notice review(String owner, UUID id, Action action) {
         var n = notices.find(owner,id).orElseThrow(NoticeService::conflict);
         var connection = channel.lockThread(owner,n.target());
+        origins.lock(owner);
         if (n.version()!=action.version()) throw conflict();
         if ("CANCEL".equals(action.action())) {
             if (notices.cancel(id,n.version())!=1) throw conflict();
@@ -47,7 +50,7 @@ public class NoticeService {
             boolean answer = "QUESTION".equals(n.state()) && "ANSWER".equals(action.action());
             if (!answer && !("REVIEW".equals(n.state()) && "APPROVE".equals(action.action()))) throw conflict();
             if (answer && !Session.validText(action.answer(),2000)) throw conflict();
-            if (!valid(n)) {
+            if (!valid(owner,n)) {
                 notices.cancel(id,n.version());
             } else if (n.forDispatch()) {
                 if (notices.approveDispatch(id,n.version())!=1) throw conflict();
@@ -72,6 +75,7 @@ public class NoticeService {
     @Transactional
     public void activate(String owner,NoticeMapper.Notice n) {
         channel.lockThread(owner,n.target());
+        origins.lock(owner);
         if (notices.automatic(n.id(),n.version())) review(owner,n.id(),new Action(n.version(),"APPROVE",null));
     }
 
@@ -79,7 +83,8 @@ public class NoticeService {
     @Transactional
     public void refresh(ChannelMapper.Connection connection, UUID target) {
         notices.affected(target).ifPresent(n -> {
-            if (n.forDispatch() || "QUESTION".equals(n.state()) || n.targetTurn()==null) {
+            if (n.forDispatch() || "QUESTION".equals(n.state()) || n.targetTurn()==null
+                    || !notices.authorized(n.id(),n.version(),false) || !authority.permits(connection.ownerId(),n)) {
                 notices.cancel(n.id(),n.version());
                 return;
             }
@@ -94,10 +99,10 @@ public class NoticeService {
         notices.attempted(queued.turnId(),n.id(),n.version()+1);
     }
 
-    private boolean valid(NoticeMapper.Notice n) {
-        conversations.lockConversation(n.mainId()).orElseThrow();
-        conversations.lockConversation(n.target()).orElseThrow();
-        return notices.current(n.id(),n.version())
+    private boolean valid(String owner, NoticeMapper.Notice n) {
+        if (!authority.permits(owner,n)) return false;
+        var locked=notices.lockDelivery(n.id());
+        return locked.contains(n.mainId()) && locked.contains(n.target()) && notices.current(n.id(),n.version())
                 && (!channel.ownerIngress(n.sourceTurn()) || channel.ownerTurnAllowed(n.sourceTurn()));
     }
 
@@ -107,7 +112,9 @@ public class NoticeService {
         if (routes.stream().noneMatch(c -> c.enabled() && c.id().equals(expected.id()) && c.version()==expected.version()
                 && c.accountId().equals(expected.accountId()))
                 || !channel.outboxHead(expected.id(),n.id())) return false;
-        if (!channel.automatic(expected.id(),n.id()) || !n.forDispatch() || !valid(n)
+        origins.lock(expected.ownerId());
+        if (notices.find(expected.ownerId(),n.id()).filter(n::equals).isEmpty()) return false;
+        if (!channel.automatic(expected.id(),n.id()) || !n.forDispatch() || !valid(expected.ownerId(),n)
                 || !Session.validText(n.output(),2000) || !n.material().equals(n.output())) {
             notices.cancel(n.id(),n.version());
             return false;

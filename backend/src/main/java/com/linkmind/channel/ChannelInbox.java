@@ -3,6 +3,7 @@ package com.linkmind.channel;
 import com.linkmind.account.AccountAccess;
 import com.linkmind.channel.archive.ArchiveMapper;
 import com.linkmind.channel.archive.RecentDiscussion;
+import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.channel.ChannelTurns;
 import com.linkmind.conversation.notice.NoticeMapper;
 import com.linkmind.conversation.notice.NoticeService;
@@ -64,10 +65,12 @@ public class ChannelInbox {
     private final ChannelAudio audio;
     private final com.linkmind.voice.VoiceService voices;
     private final AccountAccess accounts;
+    private final OriginMapper origins;
 
     ChannelInbox(ChannelMapper mapper, SessionService sessions, ChannelTurns channels, ObjectMapper json, NoticeMapper notices, NoticeService instructions,
                 CollaborationSources sources, MemoryService memory, ArchiveMapper archive, ChannelAudio audio,
-                com.linkmind.voice.VoiceService voices, AccountAccess accounts, ChannelReplies replies) {
+                com.linkmind.voice.VoiceService voices, AccountAccess accounts, ChannelReplies replies, OriginMapper origins) {
+        this.origins=origins;
         this.replies=replies;
         this.accounts=accounts;
         this.audio=audio;
@@ -143,6 +146,8 @@ public class ChannelInbox {
 
     private void recoverMessage(Connection current,Incoming message) {
         if (current==null || message==null || message.spoken()) return;
+        origins.lock(current.ownerId());
+        if (!notices.admit(current.ownerId(),message.occurredAt())) return;
         boolean owner=message.verifiedSender() && mapper.ownerLink(current.ownerId(),current.id())
                 .filter(l->l.identifies(message.sender())).isPresent();
         if ("group".equals(message.kind()) || (message.verifiedSender() && !owner)) observe(current,message,true,owner);
@@ -168,6 +173,10 @@ public class ChannelInbox {
             }
             return;
         }
+        // Progress still commits on pause. A replay must never revive an old instruction.
+        origins.lock(current.ownerId());
+        var sent=recorded!=null ? recorded : message.occurredAt();
+        if (!notices.admit(current.ownerId(),sent)) return;
         if (!mapper.received(current,message.thread(),message.id())) {
             var selected = ensureThread(current, new Peer(
                     message.thread(), message.kind(), message.title()));
@@ -188,7 +197,6 @@ public class ChannelInbox {
                 boolean groupOwner=owner && "group".equals(selected.kind());
                 boolean candidate=(privateEntry || groupOwner) && message.share()==null && !message.mentionsOthers()
                         && (message.quote()==null || ownQuote);
-                var sent=recorded!=null ? recorded : message.occurredAt();
                 var prompts=candidate && sent!=null && mapper.hasPrompt(current.ownerId(),current.id(),message.thread(),message.sender())
                         ? mapper.prompts(current.ownerId(),current.id(),message.thread(),
                         message.sender(),message.referenceServerId(),sent) : List.<Prompt>of();
@@ -309,7 +317,7 @@ public class ChannelInbox {
     }
 
     public boolean mayRead(Connection c,ChannelAudio.Arrival a) {
-        if (c.version()!=a.version() || !c.enabled()) return false;
+        if (c.version()!=a.version() || !c.enabled() || !origins.enabled(c.ownerId())) return false;
         var grants=mapper.permissions(c.ownerId(),c.id()).filter(p->p.version()==a.version() && p.connection().equals(a.connection())).orElse(null);
         var thread=mapper.thread(c.ownerId(),c.id(),a.thread()).filter(ChannelMapper.Thread::available).orElse(null);
         if (grants==null || thread==null) return false;
@@ -375,7 +383,8 @@ public class ChannelInbox {
     @Transactional
     public void receipt(UUID id,DeliveryReceipt result,String detail) {
         if (mapper.recordSend(id,result.state(),result.sendId(),result.serverId(),detail)!=1 || !"ACCEPTED".equals(result.state())) return;
-        mapper.acceptedSpeech(id).filter(s->s.speaker().length()<=256 && !s.text().isBlank()).ifPresent(s->
+        mapper.acceptedSpeech(id).filter(s->s.speaker().length()<=256 && !s.text().isBlank()
+                && notices.currentSpeech(s.owner(),id)).ifPresent(s->
             sources.observe(s.owner(),s.feed(),new CollaborationSources.Event(
                     "reply/"+id,s.speaker(),"LinkMind",s.at(),s.text(),null),s.input()));
     }
@@ -533,6 +542,7 @@ public class ChannelInbox {
     @Transactional
     public boolean resolveQuestion(String owner, UUID id, UUID turn, String publicAnswer) {
         var connection = mapper.forEvent(owner,id).flatMap(c -> mapper.lockConnection(owner,c.id())).filter(Connection::enabled);
+        origins.lock(owner);
         var item = mapper.lockInbound(owner, id).orElse(null);
         if (connection.isEmpty() || item==null || !"ASK".equals(item.decision()) || !turn.equals(item.turnId())
                 || item.grantVersion()!=connection.get().version() || !channels.channelReplyAllowed(owner,item)
@@ -556,10 +566,12 @@ public class ChannelInbox {
     public boolean currentReply(Connection observed,UUID id,boolean work) {
         var current=mapper.lockConnection(observed.ownerId(),observed.id()).orElseThrow();
         if (!sameBinding(current,observed) || !current.enabled() || current.version()!=observed.version()) return false;
+        origins.lock(current.ownerId());
         if (!mapper.automatic(current.id(),id)) return false;
         if (work) {
             memory.lockVersion(current.ownerId());
-            return mapper.workNoticeCurrent(id,current.id()) && accounts.active(current.ownerId());
+            return notices.currentWorkDelivery(current.ownerId(),id) && mapper.workNoticeCurrent(id,current.id())
+                    && accounts.active(current.ownerId());
         }
         var item=mapper.lockInbound(current.ownerId(),id).orElse(null);
         return item!=null && item.sendState()!=null && current.id().equals(item.connectionId())
@@ -579,6 +591,7 @@ public class ChannelInbox {
         var current = mapper.lockConnection(observed.ownerId(),observed.id()).orElseThrow();
         if (!sameBinding(current,observed) || current.version()!=observed.version()
                 || !mapper.outboxHead(current.id(),id)) return false;
+        origins.lock(current.ownerId());
         var item = mapper.lockInbound(current.ownerId(), id).orElse(null);
         if (item==null || !current.id().equals(item.connectionId()) || !"QUEUED".equals(item.sendState())) return false;
         if (!mapper.automatic(current.id(),id) || !maySend(current,item)) {
@@ -594,9 +607,10 @@ public class ChannelInbox {
         var current=mapper.lockConnections(observed.ownerId()).stream().filter(c -> c.id().equals(observed.id())).findFirst().orElseThrow();
         if (!sameBinding(current,observed) || !current.enabled() || current.version()!=observed.version()
                 || !mapper.outboxHead(current.id(),id)) return false;
+        origins.lock(current.ownerId());
         memory.lockVersion(current.ownerId());
         if (!accounts.active(current.ownerId())) return false;
-        if (!mapper.automatic(current.id(),id)) {
+        if (!mapper.automatic(current.id(),id) || !notices.currentWorkDelivery(current.ownerId(),id)) {
             mapper.cancelInvalidWorkNotice(id,current.id());
             return false;
         }

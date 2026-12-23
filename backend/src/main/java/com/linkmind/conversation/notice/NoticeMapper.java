@@ -14,7 +14,7 @@ public interface NoticeMapper {
     record Notice(UUID id, UUID mainId, UUID sourceTurn, UUID workId, UUID target, String title,
                   String threadId, String mode, String material, String state, long version, UUID targetTurn,
                   String output, String sendId, String serverId, String kind, String application, String label,
-                  String composition,String failureReason,OffsetDateTime createdAt) {
+                  String composition,String failureReason,OffsetDateTime createdAt,UUID sourceMessage) {
         public boolean forDispatch() {
             return "SEND".equals(mode) || "EXACT".equals(mode);
         }
@@ -28,9 +28,15 @@ public interface NoticeMapper {
             SELECT n.id,n.main_id,n.source_turn,n.work_id,n.target,n.title,h.thread_id,
                    n.mode,n.material,n.state,n.version,n.target_turn,
                    CASE WHEN n.composition->>'kind'='TEXT' THEN coalesce(n.dispatch_payload->>'text',n.output)
+                        WHEN n.mode IN ('DRAFT','ASSESS') AND NOT EXISTS
+                          (SELECT FROM channel_active_turn a WHERE a.id=n.source_turn AND a.owner_id=n.owner_id) THEN NULL
                         ELSE n.output END AS output,n.send_id,n.server_id,h.kind,c.application,c.label,
                    CASE WHEN EXISTS(SELECT FROM channel_stale_read x WHERE x.turn_id=n.source_turn)
-                     THEN (n.composition-'preview'-'sources')::text ELSE n.composition::text END,n.failure_reason,n.created_at
+                     THEN (n.composition-'preview'-'sources')::text ELSE n.composition::text END,n.failure_reason,n.created_at,
+                   (SELECT m.id FROM conversation_message m JOIN conversation_web_input web ON web.message_id=m.id
+                     JOIN conversation_available a ON a.id=m.conversation_id AND a.owner_id=web.owner_id
+                     WHERE web.owner_id=n.owner_id AND a.id=n.main_id AND m.id=coalesce(
+                       (SELECT w.origin_message_id FROM delegated_work w WHERE w.id=n.work_id),n.source_message)) AS source_message
             FROM conversation_notice n JOIN channel_thread h ON h.connection_id=n.connection_id AND h.conversation_id=n.target AND h.owner_id=n.owner_id
             JOIN channel_route c ON c.id=n.connection_id
             """;
@@ -38,14 +44,113 @@ public interface NoticeMapper {
     @Select(ROW + " WHERE n.owner_id=#{owner} AND n.state IN ('REVIEW','QUESTION','RUNNING','READY') ORDER BY n.created_at")
     List<Notice> active(String owner);
 
+    // Lifecycle transitions invalidate pending actions atomically. In-flight receipts still settle.
+    @Update("""
+            WITH events AS (
+                UPDATE channel_event SET decision=coalesce(decision,'IGNORE'),send_state='CANCELLED',
+                    recent_messages=NULL,quoted_text=NULL
+                WHERE owner_id=#{owner} AND (send_state='QUEUED'
+                    OR (send_state IS NULL AND (decision IS NULL OR decision IN ('ASK','PRIVATE','OWNER'))))
+            ), audio AS (
+                UPDATE channel_audio a SET state='CANCELLED'
+                FROM channel_connection c WHERE c.owner_id=#{owner} AND c.id=a.connection_id AND a.state='WAITING'
+            ), work AS (
+                UPDATE channel_work_notice SET state='CANCELLED' WHERE owner_id=#{owner} AND state='QUEUED'
+            )
+            UPDATE conversation_notice SET state='CANCELLED',version=version+1
+            WHERE owner_id=#{owner} AND state IN ('REVIEW','RUNNING','QUESTION','READY')
+            """)
+    void cancelPending(String owner);
+
+    @Select("""
+            SELECT NOT EXISTS(SELECT FROM assistant_preferences p WHERE p.owner_id=#{owner}
+                AND (p.paused OR p.deleted OR (p.generation_started_at IS NOT NULL
+                    AND coalesce(CAST(#{sent} AS timestamptz),'-infinity')<p.generation_started_at)))
+            """)
+    boolean admit(String owner, OffsetDateTime sent);
+
+    @Select("""
+            SELECT EXISTS(SELECT FROM channel_event e JOIN channel_active_turn a ON a.id=e.turn_id AND a.owner_id=e.owner_id
+                WHERE e.id=#{event} AND e.owner_id=#{owner})
+            """)
+    boolean currentSpeech(String owner, UUID event);
+
+    @Select("""
+            SELECT EXISTS(
+                SELECT FROM conversation_tool_call op
+                JOIN conversation_model_call step ON step.turn_id=op.turn_id AND step.sequence=op.step
+                WHERE op.turn_id=#{turn} AND op.operation_id=#{operation}
+                  AND (EXISTS(SELECT FROM finance_private_binding p JOIN conversation_message m ON m.id=p.message_id
+                        WHERE p.owner_id=#{owner} AND m.turn_id=op.turn_id)
+                    OR EXISTS(SELECT FROM conversation_result_selection s JOIN conversation_message m ON m.id=s.message_id
+                        WHERE s.owner_id=#{owner} AND m.turn_id=op.turn_id)
+                    OR EXISTS(SELECT FROM conversation_result_binding b
+                        WHERE b.owner_id=#{owner} AND (b.turn_id=op.turn_id
+                            OR jsonb_exists(step.message_ids,b.message_id::text)
+                            OR jsonb_exists(step.source_message_ids,b.message_id::text)
+                            OR EXISTS(SELECT FROM conversation_quote q JOIN conversation_message m ON m.id=q.message_id
+                                WHERE q.source_id=b.message_id AND m.turn_id=op.turn_id)))))
+            """)
+    boolean usesResult(String owner, UUID turn, UUID operation);
+
+    @Select("""
+            SELECT EXISTS(SELECT FROM channel_work_notice n
+                LEFT JOIN delegated_work_message d ON d.id=n.work_message_id
+                LEFT JOIN work_authorized w ON w.id=d.work_id AND w.owner_id=n.owner_id
+                LEFT JOIN assistant_preferences p ON p.owner_id=n.owner_id
+                WHERE n.id=#{id} AND n.owner_id=#{owner}
+                  AND (p.generation_started_at IS NULL OR n.created_at>=p.generation_started_at)
+                  AND NOT coalesce(p.paused OR p.deleted,false)
+                  AND (n.work_message_id IS NULL OR w.destination_kind<>'OWNER_WEB')
+                  AND (EXISTS(SELECT FROM channel_active_turn a WHERE a.owner_id=n.owner_id AND a.id=n.source_turn_id)
+                    OR EXISTS(SELECT FROM work_schedule_run r WHERE r.id=d.id AND r.work_id=w.id
+                        AND (p.generation_started_at IS NULL OR r.scheduled_for>=p.generation_started_at))))
+            """)
+    boolean currentWorkDelivery(String owner, UUID id);
+
+    @Select("""
+            SELECT EXISTS(SELECT FROM work_authorized w JOIN channel_subscription s ON s.work_id=w.id
+                JOIN channel_thread h ON h.conversation_id=s.conversation_id AND h.owner_id=w.owner_id AND h.available
+                JOIN channel_route r ON r.id=h.connection_id AND r.enabled AND r.account_id=s.account_id
+                WHERE w.worker_id=#{worker} AND w.owner_id=#{owner} AND w.state='ACTIVE'
+                  AND NOT EXISTS(SELECT FROM finance_followup f WHERE f.owner_id=w.owner_id AND f.work_id=w.id)
+                  AND w.scope_grant_id IS NULL AND (NOT #{reply} OR s.reply_scope IS NOT NULL))
+            """)
+    boolean watched(String owner, UUID worker, boolean reply);
+
+    @Select("""
+            SELECT c.id FROM conversation_notice n LEFT JOIN delegated_work w ON w.id=n.work_id
+            JOIN conversation c ON c.owner_id=n.owner_id AND c.id IN (w.main_id,n.main_id,w.worker_id,n.target)
+            WHERE n.id=#{id}
+            ORDER BY CASE c.entry WHEN 'MAIN' THEN 1 WHEN 'CHAT' THEN 2 WHEN 'WORKER' THEN 3 ELSE 4 END,c.id
+            FOR UPDATE OF c
+            """)
+    List<UUID> lockDelivery(UUID id);
+
     @Update("UPDATE conversation_notice SET state='CANCELLED', version=version+1 WHERE work_id=#{work} AND state IN ('REVIEW','QUESTION','RUNNING','READY')")
     void stopWork(UUID work);
 
     @Select(ROW + " WHERE n.owner_id=#{owner} AND n.id=#{id}")
     Optional<Notice> find(String owner, UUID id);
 
-    @Select(ROW + " WHERE n.owner_id=#{owner} AND n.main_id=#{main} ORDER BY (n.state IN ('REVIEW','QUESTION','READY','RUNNING','UNKNOWN')) DESC,n.created_at DESC LIMIT 40")
+    @Select(ROW + """
+            JOIN conversation_available a ON a.id=n.main_id AND a.owner_id=n.owner_id
+            WHERE n.owner_id=#{owner} AND n.main_id=#{main}
+            ORDER BY (n.state IN ('REVIEW','QUESTION','READY','RUNNING','UNKNOWN')) DESC,n.created_at DESC LIMIT 40
+            """)
     List<Notice> list(String owner, UUID main);
+
+    // A channel request has a distinct audience even when its verified speaker owns MAIN.
+    @Select(ROW + """
+            JOIN channel_active_turn live ON live.owner_id=n.owner_id AND live.id=#{turn}
+            WHERE n.owner_id=#{owner} AND n.main_id=#{conversation}
+                AND CASE WHEN CAST(#{work} AS uuid) IS NOT NULL THEN n.work_id=#{work}
+                  WHEN EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=#{turn}) THEN n.source_turn=#{turn}
+                  ELSE n.work_id IS NULL AND NOT EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=n.source_turn)
+                END
+            ORDER BY n.created_at DESC LIMIT 40
+            """)
+    List<Notice> recent(String owner, UUID conversation, UUID turn, UUID work);
 
     @Select(ROW + " WHERE n.target=#{target} AND n.state IN ('READY','RUNNING','QUESTION')")
     Optional<Notice> affected(UUID target);
@@ -142,16 +247,22 @@ public interface NoticeMapper {
     // The owner request view checks pairing, group grants, natural follow-up and source validity.
     // Only the current owner's original words can authorize a send, never a confirmation or a resumed task.
     String DIRECT_INPUT = """
-            AND m.role='user'
-            AND NOT EXISTS(SELECT FROM delegated_work_message d WHERE d.id=m.client_message_id)
-            AND NOT EXISTS(SELECT FROM channel_event e WHERE e.private_turn_id=m.turn_id)
-            AND (NOT EXISTS(SELECT FROM channel_owner_origin o WHERE o.turn_id=m.turn_id)
-                OR EXISTS(SELECT FROM channel_owner_origin o
-                    JOIN channel_owner_request r ON r.id=o.event_id
-                    JOIN channel_event e ON e.id=r.id
-                    WHERE o.turn_id=m.turn_id AND o.initial AND o.event_id=m.client_message_id
-                      AND NOT e.review_only AND e.verified_owner
-                      AND e.trigger_kind IN ('MENTION','QUOTE','FOLLOW_UP')))
+            AND m.role='user' AND EXISTS (
+                SELECT FROM channel_active_turn live
+                JOIN conversation_available a ON a.id=live.conversation_id
+                WHERE live.id=m.turn_id AND a.id=m.conversation_id AND a.entry IN ('MAIN','CHAT')
+                  AND a.fixture_tools_allowed AND (
+                    (EXISTS(SELECT FROM conversation_web_input web WHERE web.message_id=m.id AND web.owner_id=a.owner_id
+                        AND web.assistant_generation=live.assistant_generation
+                        AND web.revision=encode(sha256(convert_to(m.text,'UTF8')),'hex'))
+                        AND NOT EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=m.turn_id))
+                    OR (a.entry='MAIN' AND EXISTS(SELECT FROM channel_owner_entry auth
+                        JOIN channel_event e ON e.owner_id=a.owner_id AND e.id=m.client_message_id
+                        WHERE auth.turn_id=m.turn_id AND auth.allowed AND NOT e.review_only
+                          AND ((e.owner_turn AND e.turn_id=m.turn_id)
+                            OR (e.verified_owner AND e.trigger_kind IN ('MENTION','QUOTE','FOLLOW_UP')
+                              AND EXISTS(SELECT FROM channel_owner_origin o JOIN channel_owner_request r ON r.id=o.event_id
+                                WHERE o.turn_id=m.turn_id AND o.initial AND o.event_id=e.id)))))))
             """;
 
     String INPUT_QUERY = """
@@ -177,8 +288,16 @@ public interface NoticeMapper {
             SELECT #{id},c.owner_id,m.id,#{turn},#{origin},#{work},#{watch},h.conversation_id,h.title,
                 c.account_id,c.version,m.fixture_tools_version,#{mode},#{material},'REVIEW',c.id,CAST(#{composition} AS jsonb)
             FROM channel_route c JOIN channel_thread h ON h.connection_id=c.id AND h.owner_id=c.owner_id
-            JOIN conversation m ON m.owner_id=c.owner_id AND m.entry='MAIN' AND m.deleted_at IS NULL
+            JOIN conversation_available m ON m.owner_id=c.owner_id AND m.entry IN ('MAIN','CHAT') AND m.fixture_tools_allowed
+            JOIN channel_active_turn t ON t.id=#{turn} AND t.owner_id=m.owner_id
+            JOIN conversation_message src ON src.id=#{origin} AND src.turn_id=t.id AND src.role='user'
+            JOIN conversation_tool_call op ON op.operation_id=#{id} AND op.turn_id=t.id AND op.state='PROPOSED'
+            JOIN conversation_model_call step ON step.turn_id=t.id AND step.sequence=op.step
+                AND src.sequence<=step.input_cutoff AND jsonb_exists(step.message_ids,src.id::text)
             WHERE c.owner_id=#{owner} AND c.enabled AND h.available AND c.can_initiate
+              AND ((CAST(#{work} AS uuid) IS NULL AND t.conversation_id=m.id AND op.access_version=m.fixture_tools_version)
+                OR EXISTS (SELECT FROM work_authorized w WHERE w.id=#{work} AND w.owner_id=m.owner_id
+                    AND w.origin_conversation_id=m.id AND w.worker_id=t.conversation_id AND w.state='ACTIVE'))
               AND (NOT EXISTS (SELECT FROM channel_owner_link l WHERE l.connection_id=c.id AND l.thread_id=h.thread_id)
                 OR (CAST(#{work} AS uuid) IS NULL AND CAST(#{composition} AS jsonb)->>'kind'='TEXT'
                     AND h.conversation_id IN (""" + OWNER_TARGET + """
@@ -194,33 +313,40 @@ public interface NoticeMapper {
 
     @Select("""
             SELECT EXISTS(SELECT FROM conversation_notice n
-              JOIN conversation m ON m.id=n.main_id AND m.owner_id=n.owner_id AND m.fixture_tools_version=n.main_version
+              JOIN conversation_available source ON source.id=n.main_id AND source.owner_id=n.owner_id
+                AND source.fixture_tools_allowed AND source.fixture_tools_version=n.main_version
+              JOIN channel_active_turn live ON live.id=n.source_turn AND live.owner_id=n.owner_id
               JOIN channel_route c ON c.id=n.connection_id AND c.can_initiate AND c.enabled AND c.version=n.grant_version AND c.account_id=n.account_id
               JOIN channel_thread h ON h.connection_id=n.connection_id AND h.conversation_id=n.target AND h.owner_id=c.owner_id AND h.available AND h.title=n.title
-              JOIN conversation_message src ON src.id=n.source_message AND src.turn_id=n.source_turn
+              JOIN conversation_message m ON m.id=n.source_message AND m.turn_id=n.source_turn AND m.role='user'
               JOIN conversation_turn t ON t.id=n.source_turn
-              LEFT JOIN delegated_work w ON w.id=n.work_id
+              JOIN conversation_tool_call proposal ON proposal.operation_id=n.id AND proposal.turn_id=t.id
+                AND proposal.state='SUCCEEDED' AND proposal.tool IN ('propose_message','propose_channel_action')
+              LEFT JOIN work_authorized w ON w.id=n.work_id AND w.owner_id=n.owner_id
               LEFT JOIN channel_subscription s ON s.id=n.watch_id
-              WHERE n.id=#{id} AND n.version=#{version} AND t.state NOT IN ('CANCELLED','FAILED')
+              WHERE n.id=#{id} AND n.version=#{version} AND t.state IN ('RUNNING','COMPLETED')
                 AND (n.mode NOT IN ('SEND','EXACT') OR n.target_turn IS NULL)
                 -- Older SEND calls carried instructions, not a final message. Never dispatch them as text.
-                AND (n.mode<>'SEND' OR EXISTS (SELECT FROM conversation_tool_call proposal
-                    WHERE proposal.operation_id=n.id AND proposal.turn_id=n.source_turn
-                      AND proposal.tool='propose_message' AND proposal.definition_version>=3))
+                AND (n.mode<>'SEND' OR (proposal.tool='propose_message' AND proposal.definition_version>=3))
+                AND (n.composition->>'auto' IS DISTINCT FROM 'true' OR c.direct_send)
                 AND (n.composition->>'ownerDm' IS DISTINCT FROM 'true'
                      OR n.target IN (""" + OWNER_TARGET + """
                      n.source_turn))
                 AND channel_reply_memory_current(n.source_turn) AND (n.target_turn IS NULL OR channel_reply_memory_current(n.target_turn))
-                AND (n.work_id IS NULL OR (w.main_id=m.id AND w.grant_version=m.fixture_tools_version
+                AND ((n.work_id IS NULL AND t.conversation_id=source.id AND proposal.access_version=n.main_version
+                   """ + DIRECT_INPUT + """
+                   ) OR (w.origin_conversation_id=source.id AND w.worker_id=t.conversation_id
                     AND w.state IN ('ACTIVE','WAITING') AND s.work_id=w.id AND s.conversation_id=n.target
                     AND s.account_id=n.account_id AND s.reply_scope IS NOT NULL))
-                AND NOT EXISTS (SELECT FROM conversation_message newer WHERE newer.conversation_id=src.conversation_id
-                    AND newer.role='user' AND newer.sequence>src.sequence)
-                AND (n.target_turn IS NULL OR NOT EXISTS (SELECT FROM conversation_message newer
+                AND NOT EXISTS (SELECT FROM conversation_message newer WHERE newer.conversation_id=m.conversation_id
+                    AND newer.role='user' AND newer.sequence>m.sequence)
+                AND (NOT #{checkTarget} OR n.target_turn IS NULL OR NOT EXISTS (SELECT FROM conversation_message newer
                     JOIN conversation_turn active ON active.id=n.target_turn
                     WHERE newer.conversation_id=n.target AND newer.role='user' AND newer.sequence>active.first_sequence)))
             """)
-    boolean current(UUID id, long version);
+    boolean authorized(UUID id, long version, boolean checkTarget);
+
+    default boolean current(UUID id, long version) { return authorized(id,version,true); }
 
     @Update("""
             UPDATE conversation_notice SET state='RUNNING',version=version+1,target_turn=#{turn},output=NULL,reply_id=NULL
@@ -259,7 +385,8 @@ public interface NoticeMapper {
 
     @Select("""
             SELECT EXISTS(SELECT FROM conversation_notice n JOIN channel_route c ON c.id=n.connection_id
-              JOIN conversation_turn t ON t.id=n.source_turn AND t.entry='MAIN' AND t.state='COMPLETED'
+              JOIN conversation_turn t ON t.id=n.source_turn AND t.conversation_id=n.main_id
+                AND t.entry IN ('MAIN','CHAT') AND t.state='COMPLETED'
               JOIN conversation_message m ON m.id=n.source_message AND m.role='user' AND m.turn_id=t.id
               WHERE n.id=#{id} AND n.version=#{version} AND n.state='REVIEW' AND c.enabled AND c.direct_send
                 AND n.grant_version=c.version AND n.work_id IS NULL AND n.composition->>'auto'='true'
@@ -337,7 +464,8 @@ public interface NoticeMapper {
     void recover(String owner);
 
     String RETURNABLE = """
-            (state IS DISTINCT FROM returned_state AND (
+            (source_turn IN (SELECT id FROM channel_active_turn)
+               AND state IS DISTINCT FROM returned_state AND (
                 (work_id IS NOT NULL AND state IN ('ACCEPTED','FAILED','UNKNOWN','CANCELLED','DRAFT','ASSESS','SKIPPED'))
                 OR (work_id IS NULL AND composition->>'reportToOrigin'='true'
                     AND state IN ('ACCEPTED','FAILED','UNKNOWN','CANCELLED','SKIPPED'))))
@@ -351,6 +479,10 @@ public interface NoticeMapper {
     List<Pending> pending(String owner);
     record Pending(UUID id, String ownerId, UUID workId, String state, String label, String detail) {}
 
-    @Update("UPDATE conversation_notice SET returned_state=state WHERE id=#{id} AND state=#{state} AND returned_state IS DISTINCT FROM state")
+    @Update("""
+            UPDATE conversation_notice n SET returned_state=state WHERE id=#{id} AND state=#{state}
+              AND returned_state IS DISTINCT FROM state
+              AND EXISTS(SELECT FROM channel_active_turn a WHERE a.id=n.source_turn AND a.owner_id=n.owner_id)
+            """)
     int returned(UUID id, String state);
 }

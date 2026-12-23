@@ -1,0 +1,304 @@
+package com.linkmind.conversation.notice;
+
+import com.linkmind.LinkMindApplication;
+import com.linkmind.agent.tool.AgentTool;
+import com.linkmind.channel.ChannelInbox;
+import com.linkmind.channel.ChannelMapper;
+import com.linkmind.channel.ChannelText;
+import com.linkmind.channel.ChannelTools;
+import com.linkmind.channel.DeliveryReceipt;
+import com.linkmind.conversation.ConversationMapper;
+import com.linkmind.conversation.ConversationSchema;
+import com.linkmind.conversation.session.Session;
+import com.linkmind.conversation.session.SessionService;
+import com.linkmind.conversation.tool.LocalTool;
+import com.linkmind.conversation.turn.Turn;
+import com.linkmind.model.ModelCatalog;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.databind.ObjectMapper;
+
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.Consumer;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/** Real Web admission, local tools, database grants, approval and receipt processing.
+ * The synthetic transport has no endpoint. No adapter, credential or real recipient is used. */
+@EnabledIfEnvironmentVariable(named="LINKMIND_CONCURRENCY_TESTS",matches="1")
+@EnabledIfEnvironmentVariable(named="LINKMIND_DB_PORT",matches="[0-9]+")
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class NoticeAuthorizationDatabaseTest {
+    static class Transport {
+        @Bean ChannelTools.Features noticeFixture() {
+            return new ChannelTools.Features("notice-fixture",Set.of("TEXT"),Set.of(),ChannelText.PLAIN_TEXT);
+        }
+    }
+
+    private static final String OWNER="replay-a";
+    private static final ModelCatalog.Choice MODEL=new ModelCatalog.Choice("fixture","fixture");
+    private static final ObjectMapper JSON=new ObjectMapper();
+    private final String schema="notice_test_"+UUID.randomUUID().toString().replace("-","");
+    private ConfigurableApplicationContext context;
+    private JdbcTemplate bootstrap, db;
+    private ConversationMapper conversations;
+    private SessionService sessions;
+    private ChannelMapper channels;
+    private NoticeMapper notices;
+    private NoticeService service;
+    private LocalTool proposal;
+    private ChannelMapper.Connection connection;
+    private UUID target;
+
+    @BeforeAll void start() {
+        var env=System.getenv();
+        var url="jdbc:postgresql://127.0.0.1:"+env.get("LINKMIND_DB_PORT")+"/linkmind_demo?currentSchema="+schema;
+        var jdbc=new JdbcTemplate(new DriverManagerDataSource(url,env.getOrDefault("LINKMIND_DB_USER",System.getProperty("user.name")),
+                env.getOrDefault("LINKMIND_DB_PASSWORD","")));
+        jdbc.execute("CREATE SCHEMA "+schema);
+        bootstrap=jdbc;
+        context=new SpringApplicationBuilder(LinkMindApplication.class,Transport.class).profiles("replay").run(
+                "--server.port=0","--spring.datasource.url="+url,
+                "--linkmind.replay.password-a=first","--linkmind.replay.password-b=second",
+                "--linkmind.model.primary.provider=fixture","--linkmind.model.primary.id=fixture",
+                "--linkmind.model.primary.protocol=deepseek-chat","--linkmind.model.primary.key=fixture",
+                "--linkmind.model.primary.url=http://127.0.0.1:1/unused",
+                "--LINKMIND_CUSTOM_CONTEXT_WINDOW=131072","--LINKMIND_CUSTOM_MAX_OUTPUT=16384");
+        context.getBean(ConversationSchema.class).ensureReady();
+        db=context.getBean(JdbcTemplate.class);
+        conversations=context.getBean(ConversationMapper.class);
+        sessions=context.getBean(SessionService.class);
+        channels=context.getBean(ChannelMapper.class);
+        notices=context.getBean(NoticeMapper.class);
+        service=context.getBean(NoticeService.class);
+        proposal=context.getBean("noticeProposal",LocalTool.class);
+    }
+
+    @AfterAll void close() {
+        if (context!=null) context.close();
+        if (bootstrap!=null) bootstrap.execute("DROP SCHEMA "+schema+" CASCADE");
+    }
+
+    private void within(Consumer<ChannelInbox> check) {
+        context.getBean(TransactionTemplate.class).executeWithoutResult(tx -> {
+            tx.setRollbackOnly();
+            connection=new ChannelMapper.Connection(OWNER,"synthetic","local",true,1,0,"fixture","fixture",
+                    "notice-fixture","测试",UUID.randomUUID());
+            assertEquals(1,channels.enable(connection));
+            db.update("UPDATE channel_connection SET direct_send=true WHERE id=?",connection.id());
+            target=peer("recipient");
+            check.accept(context.getBean(ChannelInbox.class));
+        });
+    }
+
+    private UUID peer(String id) {
+        var peer=new ChannelMapper.Thread(OWNER,id,UUID.randomUUID(),id,"direct","",null,true,null,0,connection.id());
+        channels.createConversation(peer);
+        channels.createThread(peer);
+        return peer.conversationId();
+    }
+
+    private record Request(AgentTool.Scope scope, UUID message, UUID operation) {}
+
+    private Request request(Session source,boolean submitted) {
+        var key=UUID.randomUUID();
+        var receipt=submitted ? sessions.submit(OWNER,source.id(),JSON.convertValue(Map.of(
+                "clientMessageId",key,"text","请把确定的正文发给指定联系人","provider","fixture","model","fixture"),
+                Session.Submission.class))
+                : sessions.deliver(new Session.Input(source.id(),source.entry(),OWNER,MODEL,"后台回执",key),
+                        null,Turn.WebSearch.OFF);
+        var turn=new Turn(receipt.turnId(),source.id(),OWNER,MODEL,null,null);
+        db.update("UPDATE conversation_turn SET state='RUNNING',execution_sequence=first_sequence WHERE id=?",turn.turnId());
+        var assistant=conversations.newReply(turn);
+        var ids=JSON.writeValueAsString(List.of(receipt.messageId()));
+        conversations.insertModelCall(new ConversationMapper.ModelCall(turn.turnId(),"INITIAL",assistant.sequence()-1,ids,
+                assistant.id(),"[]","[]","[]",null,100,1,null,null));
+        conversations.acceptInput(turn.turnId(),1,1);
+        var scope=conversations.turnAccess(turn).scope(turn);
+        var operation=UUID.randomUUID();
+        conversations.insertTools(List.of(new ConversationMapper.ToolRow(source.id(),operation,turn.turnId(),1,0,
+                "proposal",NoticeTools.PROPOSE,3,scope.grantVersion(),"fingerprint","PROPOSED",null,null)));
+        return new Request(scope,receipt.messageId(),operation);
+    }
+
+    private NoticeMapper.Notice propose(Request request,boolean review) {
+        var scope=request.scope();
+        assertTrue(proposal.available(scope));
+        var args=JSON.createObjectNode().put("target",target.toString()).put("mode","EXACT").put("material","限定正文")
+                .putNull("replyTo").put("review",review);
+        args.putArray("mentions");
+        proposal.lockResource(OWNER);
+        var result=proposal.execute(scope,scope.turn(),1,request.operation(),args);
+        assertEquals("SUCCEEDED",result.state(),result.reason());
+        assertEquals(review,result.receipt().path("requiresApproval").asBoolean());
+        conversations.settleTool(request.operation(),result.state(),null,result.receipt().toString()).orElseThrow();
+        assertFalse(notices.automatic(request.operation(),1));
+        db.update("UPDATE conversation_turn SET state='COMPLETED' WHERE id=?",scope.turn().turnId());
+        var notice=notices.find(OWNER,request.operation()).orElseThrow();
+        assertEquals(scope.conversationId(),notice.mainId());
+        assertEquals(request.message(),notice.sourceMessage());
+        return notice;
+    }
+
+    @Test void chatUsesItsOwnGrantAndHasOneReceiptEvenAcrossPause() {
+        within(inbox -> {
+            var main=sessions.main(OWNER);
+            var chat=sessions.create(OWNER);
+            db.update("UPDATE conversation SET fixture_tools_version=9 WHERE id=?",chat.id());
+            var request=request(chat,true);
+            var notice=propose(request,false);
+            assertTrue(notices.automatic(notice.id(),1));
+            assertEquals(9,db.queryForObject("SELECT main_version FROM conversation_notice WHERE id=?",Integer.class,notice.id()));
+            assertTrue(notices.find("replay-b",notice.id()).isEmpty());
+            assertTrue(notices.list(OWNER,main.id()).isEmpty());
+            assertEquals(1,notices.webDeliveries(chat.id(),notice.sourceTurn()).size());
+            service.activate(OWNER,notice);
+            var ready=notices.find(OWNER,notice.id()).orElseThrow();
+            assertEquals("READY",ready.state());
+            String body="{\"text\":\"限定正文\"}";
+            assertTrue(service.claim(connection,ready,body));
+            assertFalse(service.claim(connection,ready,body));
+            pause();
+            var accepted=new DeliveryReceipt("ACCEPTED","synthetic-send","synthetic-server",null);
+            service.receipt(ready.id(),accepted);
+            service.receipt(ready.id(),accepted);
+            assertEquals("ACCEPTED",notices.find(OWNER,ready.id()).orElseThrow().state());
+            assertEquals(1,db.queryForObject("SELECT count(*) FROM conversation_message WHERE conversation_id=? AND role='assistant'",
+                    Integer.class,target));
+            assertTrue(notices.pending(OWNER).isEmpty());
+        });
+    }
+
+    @Test void roleAloneDoesNotAuthorizeAndEditingTheOriginalRevokesApproval() {
+        within(inbox -> {
+            var fake=request(sessions.create(OWNER),false);
+            assertFalse(proposal.available(fake.scope()));
+            assertFalse(notices.directInput(fake.scope().turn().turnId(),fake.message()));
+            var request=request(sessions.main(OWNER),true);
+            var notice=propose(request,true);
+            assertFalse(notices.automatic(notice.id(),1));
+            db.update("UPDATE conversation_message SET text='修改' WHERE id=?",request.message());
+            assertFalse(notices.current(notice.id(),notice.version()));
+            var response=service.review(OWNER,notice.id(),new NoticeService.Action(1,"APPROVE",null));
+            assertEquals("CANCELLED",response.state());
+            assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
+        });
+    }
+
+    @Test void laterInputAndConnectionRevocationBlockReadySends() {
+        within(inbox -> {
+            var chat=sessions.create(OWNER);
+            var notice=propose(request(chat,true),false);
+            service.activate(OWNER,notice);
+            var ready=notices.find(OWNER,notice.id()).orElseThrow();
+            assertTrue(notices.current(ready.id(),ready.version()));
+            request(chat,true);
+            assertFalse(notices.current(ready.id(),ready.version()));
+            assertFalse(service.claim(connection,ready,"{\"text\":\"限定正文\"}"));
+            var another=propose(request(sessions.create(OWNER),true),true);
+            channels.disable(connection);
+            assertFalse(notices.current(another.id(),another.version()));
+            assertFalse(notices.automatic(another.id(),another.version()));
+        });
+    }
+
+    @Test void protectedInputsCannotBePassedOffAsFreeFormSends() {
+        within(inbox -> {
+            var chat=sessions.create(OWNER);
+            var request=request(chat,true);
+            var scope=request.scope();
+            var binding="""
+                    INSERT INTO finance_private_binding(owner_id,conversation_id,message_id,message_revision,ordinal,slot)
+                    SELECT owner_id,conversation_id,message_id,revision,0,gen_random_uuid() FROM conversation_web_input
+                    WHERE owner_id=? AND message_id=?
+                    """;
+            assertEquals(1,db.update(binding,OWNER,request.message()));
+            assertTrue(notices.usesResult(OWNER,scope.turn().turnId(),request.operation()));
+            var args=JSON.createObjectNode().put("target",target.toString()).put("mode","SEND").put("material","不可外发")
+                    .putNull("replyTo").put("review",false);
+            args.putArray("mentions");
+            proposal.lockResource(OWNER);
+            var result=proposal.execute(scope,scope.turn(),1,request.operation(),args);
+            assertEquals("SHARE_NOT_AUTHORIZED",result.reason());
+            assertTrue(notices.list(OWNER,chat.id()).isEmpty());
+
+            var next=request(sessions.create(OWNER),true);
+            var notice=propose(next,true);
+            assertEquals(1,db.update(binding,OWNER,next.message()));
+            var reviewed=service.review(OWNER,notice.id(),new NoticeService.Action(1,"APPROVE",null));
+            assertEquals("CANCELLED",reviewed.state());
+            assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
+        });
+    }
+
+    private void pause() {
+        db.update("""
+                INSERT INTO assistant_preferences(owner_id,revision,display_name,avatar,style,instructions,introduced,
+                    paused,generation,generation_started_at) VALUES(?,1,'','','','',true,true,2,clock_timestamp())
+                """,OWNER);
+        notices.cancelPending(OWNER);
+    }
+
+    private record Incoming(String id, OffsetDateTime occurredAt) implements ChannelInbox.Incoming {
+        public String thread() { return "paired"; }
+        public String kind() { return "direct"; }
+        public String title() { return "paired"; }
+        public String sender() { return "owner"; }
+        public boolean verifiedSender() { return true; }
+        public String text() { return "来件"; }
+        public String quote() { return null; }
+        public ChannelMapper.Trigger trigger() { return ChannelMapper.Trigger.DIRECT; }
+    }
+
+    private void paired() {
+        peer("paired");
+        channels.challenge(connection,"paired","fixture",OffsetDateTime.now().plusMinutes(1));
+        channels.link(connection.id(),"paired","owner");
+    }
+
+    @Test void pauseDiscardsBacklogAndOldReviewWithoutRecreatingMain() {
+        within(inbox -> {
+            paired();
+            var notice=propose(request(sessions.create(OWNER),true),true);
+            var before=OffsetDateTime.now().minusMinutes(1);
+            pause();
+            assertEquals("CANCELLED",notices.find(OWNER,notice.id()).orElseThrow().state());
+            inbox.receive(connection,0,1,new Incoming("1",before),null);
+            db.update("UPDATE assistant_preferences SET paused=false,deleted=true,generation=3");
+            inbox.receive(connection,1,2,new Incoming("2",before),null);
+            db.update("UPDATE assistant_preferences SET deleted=false,generation=4,generation_started_at=clock_timestamp()");
+            inbox.receive(connection,2,3,new Incoming("3",before),null);
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM conversation WHERE entry='MAIN'",Integer.class));
+            assertEquals(3,channels.connection(OWNER,connection.id()).orElseThrow().cursor());
+            assertFalse(notices.current(notice.id(),notice.version()));
+            assertTrue(notices.pending(OWNER).isEmpty());
+        });
+    }
+
+    @Test void pairedOwnerCannotBrowseWebReceipts() {
+        within(inbox -> {
+            paired();
+            var main=sessions.main(OWNER);
+            var notice=propose(request(main,true),true);
+            assertEquals(1,notices.recent(OWNER,main.id(),notice.sourceTurn(),null).size());
+            inbox.receive(connection,0,1,new Incoming("owner-event",OffsetDateTime.now()),null);
+            var event=channels.message(OWNER,connection.id(),"paired","owner-event").orElseThrow();
+            assertTrue(channels.ownerTurnAllowed(event.turnId()));
+            assertTrue(notices.directTextInput(event.turnId(),null));
+            assertTrue(notices.recent(OWNER,main.id(),event.turnId(),null).isEmpty());
+            assertFalse(notices.currentWorkDelivery(OWNER,event.id()));
+            pause();
+            assertFalse(channels.ownerTurnAllowed(event.turnId()));
+        });
+    }
+}

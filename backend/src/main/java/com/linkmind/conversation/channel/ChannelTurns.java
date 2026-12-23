@@ -4,6 +4,7 @@ import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.ChannelReplies;
 import com.linkmind.channel.ChannelTools;
 import com.linkmind.conversation.ConversationMapper;
+import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.context.InputGuard;
 import com.linkmind.conversation.notice.NoticeMapper;
 import com.linkmind.conversation.session.Session.Input;
@@ -39,9 +40,12 @@ public class ChannelTurns {
     private final SessionService sessions;
     private final InputGuard guard;
     private final WorkInbox inbox;
+    private final OriginMapper origins;
 
     ChannelTurns(ConversationMapper mapper, ChannelMapper channel, ChannelTools tools, NoticeMapper notices,
-                 TurnJournal journal, SessionService sessions, InputGuard guard, WorkInbox inbox, ChannelReplies replies) {
+                 TurnJournal journal, SessionService sessions, InputGuard guard, WorkInbox inbox, ChannelReplies replies,
+                 OriginMapper origins) {
+        this.origins=origins;
         this.replies = replies;
         this.mapper = mapper;
         this.channel = channel;
@@ -57,6 +61,8 @@ public class ChannelTurns {
     public WorkView saveChannelSource(String owner, UUID id, UUID threadId, long version, String replyScope) {
         if (replyScope != null && !Session.validText(replyScope, 4000)) throw workError("请填写不超过 4000 字的事项回复范围");
         var connection = channel.lockThread(owner,threadId);
+        origins.lock(owner);
+        if (!origins.enabled(owner)) throw workConflict("请先恢复私人助手");
         if (!connection.enabled()) throw workConflict("请先在 Channel 开启外部会话");
         var item = inbox.ownWork(owner, id);
         var thread = channel.ownedThread(owner, threadId).filter(ChannelMapper.Thread::available).orElseThrow(TurnJournal::notFound);
@@ -68,6 +74,7 @@ public class ChannelTurns {
             throw workConflict("这个会话所属账号已变化");
         }
         if (item.closed()) throw workConflict("事项已结束");
+        if (item.scopeGrantId()!=null || item.observation()) throw workConflict("范围观察不能添加渠道授权");
         if (previous != null && java.util.Objects.equals(previous.replyScope(), replyScope)) return inbox.workView(item);
         if (item.version() != version) throw workConflict();
         if (channel.saveWatch(new ChannelMapper.Watch(UUID.randomUUID(), id, threadId, connection.accountId(), replyScope)) != 1) {
@@ -105,12 +112,15 @@ public class ChannelTurns {
 
     /** The caller holds the connection lock until it commits the decision or dispatch claim. */
     public boolean channelReplyAllowed(String owner, ChannelMapper.Inbound inbound) {
-        return (inbound.workId() == null || inbox.lockOwnedWork(owner, inbound.workId()).filter(ChannelTurns::watching).isPresent())
+        return owner.equals(inbound.ownerId()) && origins.current(owner,inbound.turnId())
+                && (inbound.workId() == null || inbox.lockOwnedWork(owner, inbound.workId()).filter(ChannelTurns::watching).isPresent())
                 && channel.mayReply(inbound);
     }
 
     @Transactional
     public Receipt queueChannel(String owner, UUID connection, UUID conversation, String text, UUID operation, boolean ownerChat) {
+        origins.lock(owner);
+        if (!origins.enabled(owner)) throw workConflict("请先恢复私人助手");
         var route = replies.current(owner,connection);
         var search = route.search() && (ownerChat || route.participantSearch()) ? WebSearch.AUTO : WebSearch.OFF;
         if (ownerChat) {
@@ -126,6 +136,7 @@ public class ChannelTurns {
     }
 
     public UUID startOwnerRequest(String owner, UUID connection, UUID groupTurn, UUID event, String text) {
+        if (!origins.current(owner,groupTurn)) throw workConflict("原渠道请求已失效");
         var receipt = queueChannel(owner,connection,sessions.main(owner).id(),text,event,true);
         if (channel.bindOrigin(groupTurn,receipt.turnId()) != 1 || channel.decide(event,"OWNER",null)!=1)
             throw new IllegalStateException("Owner request changed while locked");
@@ -156,6 +167,10 @@ public class ChannelTurns {
     }
 
     public boolean queueChannelReply(Turn work, Step step, ChannelMapper.Connection connection) {
+        if (!origins.current(work.owner(),work.turnId())) {
+            journal.endTurn(work.turnId(),"CANCELLED","EXTERNAL_ACCESS_CHANGED");
+            return false;
+        }
         if (notices.internal(work.turnId())) return finishNotice(work,step);
         var origin = channel.originRoute(work.turnId());
         if (origin.isPresent()) {
