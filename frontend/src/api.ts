@@ -90,7 +90,11 @@ export type MemoryActivityEntry = {id: string; operationId: string; kind: Memory
     text: string; sources: MemoryCitation[]};
 export type ReasoningPart = {turnId: string; call: number; block: string; text: string; outcome: string | null};
 export type TurnView = {results?: ResultLink[]; turn: Turn; replies: Message[]; tools: ToolProgress[]; reasoning?: ReasoningPart[]};
-export type History = {results?: ResultLink[]; conversation: Conversation; messages: Message[]; turns: Turn[]; tools?: ToolProgress[]; externalRunningTurn?: string | null;
+export type EntryCapabilities = {
+    send: boolean; fork: boolean; organize: boolean; delegate: boolean; work: boolean; notices: boolean;
+    running: boolean; reason?: string | null;
+};
+export type History = {capabilities?: EntryCapabilities | null; results?: ResultLink[]; conversation: Conversation; messages: Message[]; turns: Turn[]; tools?: ToolProgress[]; externalRunningTurn?: string | null;
     queue?: QueueItem[]; reasoning?: ReasoningPart[]; archived?: boolean; parent?: {conversationId: string; messageId: string; cutoff: number} | null};
 type Transition = Pick<Turn, 'state' | 'reason'>;
 export type StreamEvent = {sequence: number} & (

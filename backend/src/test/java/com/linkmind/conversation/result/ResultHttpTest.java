@@ -99,7 +99,7 @@ class ResultHttpTest {
 
             // Rotation in another login invalidates the old session, even when its expected owner still matches.
             assertEquals(200, send(other, "session", ORIGIN, null, credentials).statusCode());
-            String change = "{\"currentPassword\":\"" + password + "\",\"password\":\"" + UUID.randomUUID() + "\"}";
+            String change = "{\"currentPassword\":\"" + password + "\",\"newPassword\":\"" + UUID.randomUUID() + "\"}";
             assertEquals(204, send(other, "session/password", ORIGIN, owner, change).statusCode());
             assertEquals(401, send(browser, detail, null, owner, null).statusCode());
             assertEquals(404, send(other, detail, null, owner, null).statusCode());

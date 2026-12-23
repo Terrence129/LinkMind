@@ -2,6 +2,7 @@ package com.linkmind.conversation.session;
 
 import com.linkmind.Sha256;
 import com.linkmind.conversation.ConversationMapper.QueueItem;
+import com.linkmind.conversation.assistant.EntryCapabilities;
 import com.linkmind.conversation.result.ResultLink;
 import com.linkmind.conversation.turn.Turn.ReasoningPart;
 import com.linkmind.conversation.turn.Turn.Snapshot;
@@ -61,11 +62,11 @@ public record Session(UUID id, String entry, String title, OffsetDateTime update
     }
     public record History(Session conversation, List<Message> messages, List<Snapshot> turns, List<ToolProgress> tools,
                           boolean archived, Parent parent, List<QueueItem> queue, List<ReasoningPart> reasoning,
-                          UUID externalRunningTurn, List<ResultLink> results) {
+                          UUID externalRunningTurn, List<ResultLink> results, EntryCapabilities capabilities) {
         public History(Session conversation, List<Message> messages, List<Snapshot> turns, List<ToolProgress> tools,
                        boolean archived, Parent parent, List<QueueItem> queue, List<ReasoningPart> reasoning,
                        UUID externalRunningTurn) {
-            this(conversation, messages, turns, tools, archived, parent, queue, reasoning, externalRunningTurn, List.of());
+            this(conversation, messages, turns, tools, archived, parent, queue, reasoning, externalRunningTurn, List.of(), null);
         }
     }
     public record Quote(UUID messageId, String revision, int start, int end,

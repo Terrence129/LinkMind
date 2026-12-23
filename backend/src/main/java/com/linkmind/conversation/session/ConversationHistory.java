@@ -7,6 +7,7 @@ import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.memory.ConversationMemoryMapper;
 import com.linkmind.conversation.memory.MemoryActivity;
 import com.linkmind.conversation.memory.MemoryTools;
+import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.result.ResultBindings;
 import com.linkmind.conversation.session.Session.History;
 import com.linkmind.conversation.session.Session.Message;
@@ -44,9 +45,12 @@ public class ConversationHistory {
     private final ConversationMemoryMapper dependencies;
     private final TurnJournal journal;
     private final ResultBindings results;
+    private final OriginMapper origins;
 
     ConversationHistory(DreamingJobs dreaming, ConversationMapper mapper, ObjectMapper json, ChatHistoryMapper chats,
-                        MemoryService memory, ConversationMemoryMapper dependencies, TurnJournal journal, ResultBindings results) {
+                        MemoryService memory, ConversationMemoryMapper dependencies, TurnJournal journal, ResultBindings results,
+                        OriginMapper origins) {
+        this.origins = origins;
         this.results = results;
         this.dreaming = dreaming;
         this.mapper = mapper;
@@ -68,7 +72,7 @@ public class ConversationHistory {
                 publicProgress(mapper.listTools(List.of(conversationId))), chats.archived(conversationId), chats.parent(conversationId)
                         .map(fork -> new Parent(fork.parentId(), fork.messageId(), fork.cutoff())).orElse(null),
                 mapper.listQueue(List.of(conversationId)), mapper.listReasoning(List.of(conversationId), null), external,
-                results.links(owner, conversationId, null));
+                results.links(owner, conversationId, null), origins.capabilities(owner, conversationId, null).orElse(null));
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)

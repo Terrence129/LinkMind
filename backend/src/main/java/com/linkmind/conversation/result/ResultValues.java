@@ -31,6 +31,10 @@ final class ResultValues {
 
     private static void input(Control control, String value) {
         require(control.enabled());
+        inputValue(control,value);
+    }
+
+    private static void inputValue(Control control,String value) {
         switch (control.kind()) {
             case "number", "range" -> {
                 var amount = decimal(value);
@@ -80,7 +84,6 @@ final class ResultValues {
     static Projection validate(Projection raw, ResultLink link, ResultProvider.Access access, ObjectMapper json) {
         require(raw.schemaVersion() == 1 && link.equals(raw.link()) && access.baseRef().equals(raw.baseRef())
                 && raw.asOf() != null && raw.hidden() == access.hidden());
-        require(json.writeValueAsBytes(raw).length <= 256 * 1024);
         text(raw.summaryMarkdown());
         text(raw.freshness());
         raw.sourceLabels().forEach(ResultValues::text);
@@ -133,19 +136,44 @@ final class ResultValues {
                 require(ResultRequest.COMMANDS.contains(control.id()) && control.value() == null && control.choices() == null
                         && control.min() == null && control.max() == null && control.step() == null);
             } else {
-                require(Set.of("number","range","select","dateWindow").contains(control.kind()));
-                if (control.choices() != null) control.choices().forEach(ResultValues::text);
-                if (access.hidden() && Set.of("number","range").contains(control.kind()))
-                    require("ratio".equals(control.unit()));
-                if (control.enabled() && control.value() != null) input(control, control.value());
+                require(!ResultRequest.COMMANDS.contains(control.id()));
+                if (Set.of("number","range").contains(control.kind())) {
+                    require(control.choices()==null && control.unit()!=null);
+                    if (access.hidden()) require("ratio".equals(control.unit()));
+                    if (control.enabled() || control.min()!=null || control.max()!=null
+                            || control.step()!=null || control.value()!=null) {
+                        var min = decimal(control.min());
+                        var max = decimal(control.max());
+                        var step = decimal(control.step());
+                        require(min.compareTo(max)<0 && step.signum()>0);
+                        if (access.hidden()) require(min.scale()<=4 && max.scale()<=4 && step.scale()<=4
+                                && (control.value()==null || decimal(control.value()).scale()<=4));
+                        if (control.value()!=null) inputValue(control,control.value());
+                    }
+                } else {
+                    require(Set.of("select","dateWindow").contains(control.kind())
+                            && control.min()==null && control.max()==null && control.step()==null);
+                    if (control.enabled() || control.choices()!=null || control.value()!=null) {
+                        require(control.choices()!=null && !control.choices().isEmpty()
+                                && Set.copyOf(control.choices()).size()==control.choices().size());
+                        control.choices().forEach(ResultValues::text);
+                        if (control.value()!=null) inputValue(control,control.value());
+                    }
+                }
             }
         }
         // History cannot opt back in to a writable control. Rebuild the envelope, dropping any supplier copy.
         var controls = link.active() ? raw.controls() : raw.controls().stream()
                 .filter(c -> c.kind().equals("action") && c.id().equals("hide")).toList();
         var plan = raw.plan() == null ? null : ResultPlan.validate(json.writeValueAsString(raw.plan()), raw);
-        return new Projection(1, link, raw.baseRef(), raw.asOf(), raw.freshness(), raw.hidden(), raw.sourceLabels(),
+        var safe = new Projection(1, link, raw.baseRef(), raw.asOf(), raw.freshness(), raw.hidden(), raw.sourceLabels(),
                 raw.summaryMarkdown(), null, raw.datasets(), controls, raw.evidence(), plan);
+        if (json.writeValueAsBytes(safe).length <= 256 * 1024) return safe;
+        require(plan != null);
+        var fallback = new Projection(1, link, raw.baseRef(), raw.asOf(), raw.freshness(), raw.hidden(), raw.sourceLabels(),
+                raw.summaryMarkdown(), null, raw.datasets(), controls, raw.evidence(), null);
+        require(json.writeValueAsBytes(fallback).length <= 256 * 1024);
+        return fallback;
     }
 
     static String text(String value) {

@@ -1,0 +1,446 @@
+package com.linkmind.conversation.result;
+
+import com.linkmind.agent.tool.AgentTool;
+import com.linkmind.channel.ChannelMapper;
+import com.linkmind.conversation.ConversationMapper;
+import com.linkmind.conversation.assistant.OriginMapper;
+import com.linkmind.conversation.context.ConversationContext;
+import com.linkmind.conversation.session.Session;
+import com.linkmind.conversation.turn.Turn;
+import com.linkmind.conversation.turn.TurnCompletion;
+import com.linkmind.conversation.turn.TurnJournal;
+import com.linkmind.memory.PersonalContext;
+import com.linkmind.memory.dreaming.DreamingJobs;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.databind.ObjectMapper;
+
+import javax.sql.DataSource;
+import java.time.OffsetDateTime;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+@EnabledIfEnvironmentVariable(named = "LINKMIND_MEMORY_DATABASE_TESTS", matches = "1")
+@EnabledIfEnvironmentVariable(named = "LINKMIND_MEMORY_TEST_SCHEMA", matches = "memory_test_[a-f0-9]{32}")
+@EnabledIfEnvironmentVariable(named = "LINKMIND_DB_PORT", matches = "(?!5432$)[1-9][0-9]{0,4}")
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class ResultBindingsDatabaseTest {
+    private final ObjectMapper json = new ObjectMapper();
+    private final String schema = "memory_test_" + UUID.randomUUID().toString().replace("-","");
+    private final AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
+    private JdbcTemplate db;
+    private TransactionTemplate tx;
+    private ResultBindings results;
+    private TurnCompletion completion;
+    private TurnJournal journal;
+    private ConversationMapper mapper;
+    private Source source;
+    private UUID conversation;
+    private UUID result;
+    private UUID policy;
+    private String owner;
+    private ResultBindings.Session session;
+    private int sequence;
+
+    @BeforeAll void start() {
+        var ds = new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:" + System.getenv("LINKMIND_DB_PORT")
+                + "/linkmind_demo?currentSchema=" + schema,
+                System.getenv().getOrDefault("LINKMIND_DB_USER",System.getProperty("user.name")), "");
+        db = new JdbcTemplate(ds);
+        db.execute("CREATE SCHEMA " + schema);
+        Flyway.configure().dataSource(ds).schemas(schema).load().migrate();
+        db.execute("CREATE TABLE fixture_revision(id uuid,rev int,status text,base uuid,PRIMARY KEY(id,rev))");
+        db.execute("CREATE TABLE fixture_policy(id uuid primary key,epoch int,device text,revoked boolean)");
+        tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
+        context.registerBean(DataSource.class, () -> ds);
+        context.registerBean(ResultProvider.class, () -> new Source());
+        context.scan("com.linkmind.persistence");
+        context.refresh();
+        source = (Source)context.getBean(ResultProvider.class);
+        mapper = context.getBean(ConversationMapper.class);
+        journal = new TurnJournal(mapper,json,context.getBean(ChannelMapper.class),null,60,
+                List.of(new TurnJournal.ProtectedTool("private_result")));
+        restart();
+    }
+
+    private void restart() {
+        if (results!=null) results.close();
+        results = new ResultBindings(context.getBean(ResultMapper.class),context.getBean(OriginMapper.class),
+                context.getBeanProvider(ResultProvider.class),tx,json);
+        completion = new TurnCompletion(new DreamingJobs(null,json,false),mapper,null,null,journal.channel(),
+                journal,null,tx,results);
+    }
+
+    @AfterAll void stop() {
+        if (results!=null) results.close();
+        context.close();
+        if (db!=null) db.execute("DROP SCHEMA " + schema + " CASCADE");
+    }
+
+    @BeforeEach void begin() {
+        conversation = UUID.randomUUID();
+        result = UUID.randomUUID();
+        policy = UUID.randomUUID();
+        owner = UUID.randomUUID().toString();
+        session = new ResultBindings.Session(owner,"browser-A",()->true);
+        db.update("INSERT INTO conversation(id,owner_id,entry,title) VALUES(?,?,'CHAT','fixture')",conversation,owner);
+        db.update("INSERT INTO fixture_policy VALUES(?,1,NULL,false)",policy);
+        sequence=0;
+        source.reset();
+    }
+
+    /** Synthetic business data only. The entire host boundary uses the production origin, turn, SQL,
+     * transaction, plan, command, session and binding paths. The provider uses real transactional rows. */
+    private class Source implements ResultProvider {
+        Projection example;
+        final OffsetDateTime expires = OffsetDateTime.now().plusHours(1);
+        final AtomicInteger reads = new AtomicInteger();
+        CountDownLatch dispatched;
+        CountDownLatch release;
+        boolean reject;
+        boolean unknown;
+
+        void reset() {
+            example = json.readValue(getClass().getResourceAsStream("projection.json"),Projection.class);
+            reads.set(0);
+            dispatched = new CountDownLatch(1);
+            release = new CountDownLatch(1);
+            unknown = reject = false;
+        }
+
+        public String name() { return "fixture"; }
+
+        public Optional<Access> access(ResultRef ref, ReaderContext reader) {
+            if ("sharePreview".equals(reader.purpose())) return Optional.empty();
+            return db.query("""
+                    SELECT r.base,r.status,p.epoch,p.device FROM fixture_revision r CROSS JOIN fixture_policy p
+                    WHERE r.id=? AND r.rev=? AND p.id=? AND NOT p.revoked
+                    """ + (reader.write() ? " FOR UPDATE OF p" : ""), (rs,n) ->
+                    new Access(rs.getObject(1,UUID.class),rs.getString(2),rs.getInt(3),"v1",expires,
+                            reader.device()==null || !reader.device().equals(rs.getString(4))),
+                    ref.resultId(),ref.rev(),ref.privacyRef()).stream().findFirst();
+        }
+
+        public Projection project(ResultRef ref, ReaderContext reader, ResultLink link) {
+            var grant = access(ref,reader).orElseThrow();
+            return new Projection(1,link,grant.baseRef(),example.asOf(),example.freshness(),grant.hidden(),
+                    example.sourceLabels(),grant.hidden() ? "合成摘要" : "仅本机可见", "forbidden-copy",
+                    example.datasets(),example.controls(),example.evidence(),example.plan());
+        }
+
+        public Optional<Projection.Detail> evidence(ResultRef ref, ReaderContext reader, String item) {
+            return Optional.of(new Projection.Detail(item,"合成来源"));
+        }
+
+        public Projection preview(ResultRef ref, Map<String,String> inputs, ReaderContext reader, ResultLink link) {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            return project(ref,reader,link);
+        }
+
+        public void refresh(ResultRef ref, Command command, ReaderContext reader) {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            reads.incrementAndGet();
+            dispatched.countDown();
+            if (unknown) throw new IllegalStateException("private-marker");
+            try { assertTrue(release.await(15,TimeUnit.SECONDS)); }
+            catch (InterruptedException e) { throw new IllegalStateException(e); }
+        }
+
+        public void execute(ResultRef ref, Command command, ReaderContext reader) {
+            assertTrue(TransactionSynchronizationManager.isActualTransactionActive());
+            switch (command.kind()) {
+                case "hide" -> db.update("UPDATE fixture_policy SET epoch=epoch+1,device=NULL WHERE id=?",policy);
+                case "reveal" -> db.update("UPDATE fixture_policy SET device=? WHERE id=?",reader.device(),policy);
+                case "apply", "end", "refresh" -> {
+                    if ("keep".equals(command.inputs().get("scenarioPolicy"))) return;
+                    String state = switch (command.kind()) {
+                        case "apply" -> "scenario";
+                        case "end" -> "ended";
+                        default -> "reapply".equals(command.inputs().get("scenarioPolicy")) ? "scenario" : "base";
+                    };
+                    var base = "refresh".equals(command.kind()) ? UUID.randomUUID() : command.baseRef();
+                    db.update("INSERT INTO fixture_revision VALUES(?,?,?,?)",ref.resultId(),ref.rev()+1,state,base);
+                    if (reject) throw new IllegalArgumentException();
+                }
+                default -> fail();
+            }
+        }
+    }
+
+    private record Draft(Turn work, Turn.Step step, UUID operation, Session.Message user) {}
+
+    private Draft draft(boolean web) {
+        var id = UUID.randomUUID();
+        var work = new Turn(id,conversation,owner,null,null,null);
+        db.update("""
+            INSERT INTO conversation_turn(id,conversation_id,entry,first_sequence,provider,model,configuration,state,worker_until)
+            VALUES(?,?,'CHAT',?,'fixture','fixture','{}','RUNNING',now()+interval '1 hour')
+            """,id,conversation,++sequence);
+        var user = mapper.insertMessage(UUID.randomUUID(),conversation,id,sequence,"user",UUID.randomUUID(),"合成输入");
+        if (web) db.update("INSERT INTO conversation_web_input(owner_id,conversation_id,message_id,revision,assistant_generation) VALUES(?,?,?,?,1)",
+                owner,conversation,user.id(),user.revision());
+        var reply = mapper.insertMessage(UUID.randomUUID(),conversation,id,++sequence,"assistant",null,"");
+        db.update("UPDATE conversation SET last_sequence=? WHERE id=?",sequence,conversation);
+        mapper.insertModelCall(new ConversationMapper.ModelCall(id,"INITIAL",user.sequence(),json.writeValueAsString(List.of(user.id())),
+                reply.id(),"[]","[]","[]",null,10,1,null,null));
+        mapper.acceptInput(id,1,1);
+        UUID op = UUID.randomUUID();
+        var tool = new ConversationMapper.ToolRow(conversation,op,id,1,0,"call","private_result",1,1,
+                "digest","PROPOSED",null,null);
+        mapper.insertTools(List.of(tool));
+        var scope = new AgentTool.Scope(work,"CHAT",1,false,true,false);
+        var audience = new ConversationContext.Snapshot(scope,List.of(),PersonalContext.EMPTY,null);
+        var step = new Turn.Step(1,1,user.sequence(),List.of(user),reply,Turn.Inputs.EMPTY,List.of(),List.of(),
+                Map.of(),Map.of(),List.of(),audience);
+        return new Draft(work,step,op,user);
+    }
+
+    private void stage(Draft draft, Command change) {
+        Command command = change==null ? null : new Command(draft.operation(),change.expectedRev(),change.baseRef(),
+                change.privacyEpoch(),change.kind(),change.inputs());
+        var id = draft.work().turnId();
+        results.stage(owner,conversation,id,draft.operation(),"fixture",result,policy,command, change!=null ? null :
+                () -> db.update("INSERT INTO fixture_revision VALUES(?,1,'base',?)",result,source.example.baseRef()));
+        var row = mapper.findTool(id,"call").orElseThrow();
+        journal.settle(row,new AgentTool.Outcome("SUCCEEDED",null,json.createObjectNode().put("secret","private-marker")));
+    }
+
+    private ResultLink deliver(Command command) {
+        var draft = draft(true);
+        stage(draft,command);
+        completion.finish(draft.work(),draft.step(),"STOP");
+        return results.active(owner,conversation).getFirst();
+    }
+
+    private Command command(ResultLink link, String kind, Map<String,String> inputs) {
+        var base = results.read(session,link.turnId(),result,link.rev()).baseRef();
+        return new Command(UUID.randomUUID(),link.rev(),base,link.privacyEpoch(),kind,inputs);
+    }
+
+    private Command change(ResultLink link) {
+        return command(link,"apply",Map.of("hkPriceShock","0.10"));
+    }
+
+    private void denied(int status, Runnable call) {
+        assertEquals(status,assertThrows(ResponseStatusException.class,call::run).getStatusCode().value());
+    }
+
+    private int revisions() {
+        return db.queryForObject("SELECT count(*) FROM fixture_revision WHERE id=?",Integer.class,result);
+    }
+
+    @Test void naturalLanguageCommitsFreezeEachMessageAndDoNotLeakReceipts() {
+        var base = deliver(null);
+        var simulation = deliver(change(base));
+        var ended = deliver(command(simulation,"end",Map.of()));
+        var links = results.links(owner,conversation,null);
+        assertEquals(List.of(3,2,1),links.stream().map(ResultLink::rev).toList());
+        assertEquals(List.of(true,false,false),links.stream().map(ResultLink::active).toList());
+        assertEquals("ended",links.get(1).status());
+        assertEquals(0,source.reads.get());
+        assertEquals(3,revisions());
+        assertTrue(mapper.listReplies(ended.turnId()).stream().noneMatch(m -> m.text().isBlank() || m.text().contains("private-marker")));
+        assertTrue(mapper.listTurnTools(ended.turnId()).stream().allMatch(row -> row.receipt()==null));
+        assertFalse(json.writeValueAsString(mapper.listEvents(ended.turnId(),0)).contains("private-marker"));
+        assertEquals("terminal",mapper.listEvents(ended.turnId(),0).getLast().kind());
+        denied(409,()->results.command(session,simulation.turnId(),result,change(simulation)));
+        assertEquals(3,results.command(session,ended.turnId(),result,command(ended,"end",Map.of())).rev());
+        assertEquals(3,revisions());
+        restart();
+        assertEquals(3,results.active(owner,conversation).getFirst().rev());
+        var history = results.read(session,simulation.turnId(),result,2);
+        assertFalse(history.link().active());
+        assertTrue(history.controls().stream().allMatch(c -> c.id().equals("hide")));
+    }
+
+    @Test void replayAndConcurrentCasUseOneImmutableBusinessVersion() throws Exception {
+        var first = deliver(null);
+        var turn = first.turnId();
+        var change = change(first);
+        var run = new CountDownLatch(1);
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            Callable<Command.Receipt> same = () -> { run.await(); return results.command(session,turn,result,change); };
+            var a = pool.submit(same);
+            var b = pool.submit(same);
+            run.countDown();
+            assertEquals(2,a.get(10,TimeUnit.SECONDS).rev());
+            assertEquals(a.get(),b.get(10,TimeUnit.SECONDS));
+            assertEquals(2,revisions());
+            var mismatch = new Command(change.commandId(),1,change.baseRef(),1,"apply",Map.of("hkPriceShock","0.11"));
+            denied(409,()->results.command(session,turn,result,mismatch));
+            var link = results.active(owner,conversation).getFirst();
+            var end = command(link,"end",Map.of());
+            var apply = change(link);
+            var futures = pool.invokeAll(List.<Callable<Integer>>of(() -> send(turn,end), () -> send(turn,apply)));
+            assertEquals(Set.of(200,409),Set.of(futures.getFirst().get(),futures.getLast().get()));
+        }
+        assertEquals(3,revisions());
+        restart();
+        assertEquals(2,results.command(session,turn,result,change).rev());
+        assertEquals(2,results.status(session,turn,result,change.commandId()).rev());
+        assertEquals(3,revisions());
+    }
+
+    private int send(UUID turn,Command command) {
+        try { results.command(session,turn,result,command); return 200; }
+        catch (ResponseStatusException denied) { return denied.getStatusCode().value(); }
+    }
+
+    @Test void previewUsesDeclaredDomainsAndRollbackIsAtomic() {
+        var initial = deliver(null);
+        var turn = initial.turnId();
+        var change = change(initial);
+        var preview = new Command.Preview(1,change.baseRef(),1,12,change.inputs());
+        assertEquals(12,results.preview(session,turn,result,preview).requestSeq());
+        for (var value : List.of("0.101","0.6","-0.51","1e100","NaN","00.1")) {
+            denied(422,()->results.preview(session,turn,result,new Command.Preview(1,change.baseRef(),1,12,
+                    Map.of("hkPriceShock",value))));
+        }
+        denied(422,()->results.preview(session,turn,result,new Command.Preview(1,change.baseRef(),1,12,Map.of("raw","0.1"))));
+        denied(409,()->results.preview(session,turn,result,new Command.Preview(1,UUID.randomUUID(),1,12,change.inputs())));
+        assertEquals(1,revisions());
+        assertEquals(0,source.reads.get());
+        source.reject=true;
+        assertThrows(IllegalArgumentException.class,()->results.command(session,turn,result,change));
+        assertEquals(1,revisions());
+        assertEquals(1,results.active(owner,conversation).getFirst().rev());
+        denied(404,()->results.status(session,turn,result,change.commandId()));
+        source.reject=false;
+        assertEquals(2,results.command(session,turn,result,change).rev());
+    }
+
+    @Test void lateRefreshCannotOverwriteAnInterveningChange() throws Exception {
+        var initial = deliver(null);
+        var turn = initial.turnId();
+        var request = command(initial,"refresh",Map.of());
+        assertEquals("registered",results.command(session,turn,result,request).state());
+        assertTrue(source.dispatched.await(10,TimeUnit.SECONDS));
+        assertEquals("running",results.command(session,turn,result,request).state());
+        results.command(session,turn,result,change(initial));
+        source.release.countDown();
+        assertEquals("superseded",waitFor(turn,request).state());
+        assertEquals(1,source.reads.get());
+        assertEquals("scenario",results.active(owner,conversation).getFirst().status());
+        assertEquals(2,revisions());
+    }
+
+    private Command.Receipt waitFor(UUID turn, Command request) throws Exception {
+        for (int i=0;i<100;i++) {
+            var receipt = results.status(session,turn,result,request.commandId());
+            if (!Set.of("registered","running").contains(receipt.state())) return receipt;
+            Thread.sleep(30);
+        }
+        throw new AssertionError("command not settled");
+    }
+
+    @Test void refreshRequiresExplicitPolicyAndLostReceiptDoesNotRedispatch() throws Exception {
+        var initial = deliver(null);
+        var scenario = deliver(change(initial));
+        var turn = scenario.turnId();
+        var missing = command(scenario,"refresh",Map.of());
+        denied(409,()->results.command(session,turn,result,missing));
+        source.release.countDown();
+        var refresh = command(scenario,"refresh",Map.of("scenarioPolicy","reapply"));
+        results.command(session,turn,result,refresh);
+        assertEquals(3,waitFor(turn,refresh).rev());
+        var current = results.active(owner,conversation).getFirst();
+        assertEquals("scenario",current.status());
+        assertNotEquals(refresh.baseRef(),results.read(session,turn,result,3).baseRef());
+        var lost = command(current,"refresh",Map.of("scenarioPolicy","end"));
+        source.unknown=true;
+        results.command(session,turn,result,lost);
+        assertEquals("unknown",waitFor(turn,lost).state());
+        restart();
+        assertEquals("unknown",results.command(session,turn,result,lost).state());
+        assertEquals(2,source.reads.get());
+        assertEquals(3,revisions());
+    }
+
+    @Test void originCorrectionsAndFailedStepsNeverActivate() {
+        var forged = draft(false);
+        denied(404,()->stage(forged,null));
+        journal.endTurn(forged.work().turnId(),"CANCELLED","CANCELLED_BY_USER");
+        var stopped = draft(true);
+        stage(stopped,null);
+        completion.finish(stopped.work(),stopped.step(),"MODEL_SERVICE_UNAVAILABLE");
+        var old = draft(true);
+        stage(old,null);
+        mapper.markSteer(old.work().turnId(),++sequence);
+        assertEquals(Turn.StepFinish.STEERED,completion.finish(old.work(),old.step(),"STOP"));
+        journal.endTurn(old.work().turnId(),"CANCELLED","CANCELLED_BY_USER");
+        var changed = draft(true);
+        stage(changed,null);
+        db.update("UPDATE conversation_message SET text='changed' WHERE id=?",changed.user().id());
+        completion.finish(changed.work(),changed.step(),"STOP");
+        assertEquals(0,revisions());
+        assertTrue(results.links(owner,conversation,null).isEmpty());
+    }
+
+    @Test void revokedReadsDoNotRevealObjectsAndSelectionIsConfined() {
+        var link = deliver(null);
+        var turn = link.turnId();
+        var other = new ResultBindings.Session(UUID.randomUUID().toString(),"B",()->true);
+        denied(404,()->results.read(other,turn,result,1));
+        denied(404,()->results.read(session,UUID.randomUUID(),result,1));
+        var detail = results.evidence(session,turn,result,1,"basis");
+        assertEquals("合成来源",detail.text());
+        denied(404,()->results.evidence(session,turn,result,1,"other"));
+        var next = draft(true);
+        var selected = new ResultLink.Selection(result,1,new ResultLink.Cell("weights","row1","baseWeight"));
+        var user = next.user().id();
+        denied(422,()->results.select(owner,conversation,user,
+                new ResultLink.Selection(result,1,new ResultLink.Cell("weights","row1","hidden"))));
+        tx.executeWithoutResult(ignored -> results.select(owner,conversation,user,selected));
+        assertEquals(Optional.of(selected),results.selection(owner,conversation,user));
+        var change = change(link);
+        db.update("UPDATE fixture_policy SET revoked=true WHERE id=?",policy);
+        assertTrue(results.active(owner,conversation).isEmpty());
+        denied(404,()->results.read(session,turn,result,1));
+        denied(404,()->results.read(session,turn,result,77));
+        denied(404,()->results.command(session,turn,result,change));
+        denied(404,()->results.selection(owner,conversation,user));
+    }
+
+    @Test void deviceGrantIsShortLivedAndOldHideWins() {
+        var base = deliver(null);
+        var a = base.turnId();
+        var b = new ResultBindings.Session(owner,"browser-B",()->true);
+        var reveal = command(base,"reveal",Map.of());
+        var hide = command(base,"hide",Map.of());
+        results.command(session,a,result,reveal);
+        assertFalse(results.read(session,a,result,1).hidden());
+        assertTrue(results.read(b,a,result,1).hidden());
+        var live = deliver(change(base));
+        assertTrue(results.read(session,a,result,1).hidden());
+        results.command(b,a,result,hide);
+        var after = results.read(session,live.turnId(),result,live.rev());
+        assertTrue(after.hidden());
+        assertEquals(2,after.link().privacyEpoch());
+        results.command(session,a,result,reveal);
+        assertTrue(results.read(session,live.turnId(),result,live.rev()).hidden());
+        denied(409,()->results.output(session,a,result,new Projection.Output(1,1,"copy","text",null)));
+        denied(404,()->results.output(session,a,result,new Projection.Output(1,2,"sharePreview","text",UUID.randomUUID())));
+        var copy = results.output(session,a,result,new Projection.Output(1,2,"export","markdown",null));
+        assertFalse(copy.copyText().contains("forbidden-copy"));
+        assertFalse(copy.copyText().contains(result.toString()));
+        assertTrue(copy.copyText().contains("47"));
+        var check = new ResultLink.Check(result,1,base.messageId(),base.messageRevision(),1,"v1");
+        assertEquals(2,results.check(session,conversation,List.of(check)).getFirst().privacyEpoch());
+        db.update("UPDATE conversation_message SET text='changed' WHERE id=?",base.messageId());
+        denied(404,()->results.read(session,a,result,1));
+        assertTrue(results.check(session,conversation,List.of(check)).isEmpty());
+        db.update("UPDATE conversation SET fixture_tools_version=2 WHERE id=?",conversation);
+        assertTrue(results.links(owner,conversation,null).isEmpty());
+    }
+}
