@@ -571,7 +571,9 @@ public interface ChannelMapper {
     @Select(OWNER_EXECUTION)
     Optional<UUID> ownerExecution(UUID event);
 
-    @Select("SELECT channel_reply_memory_current(coalesce((" + OWNER_EXECUTION + "),#{privateTurn},#{turn}))")
+    // A routed reply can have a different execution turn from the inbound event.
+    @Select("SELECT EXISTS (SELECT FROM channel_active_turn live WHERE live.id=coalesce(("
+            + OWNER_EXECUTION + "),#{privateTurn},#{turn}) AND channel_reply_memory_current(live.id))")
     boolean eventMemoryCurrent(UUID event, UUID privateTurn, UUID turn);
 
     @Select("SELECT initial FROM channel_owner_origin WHERE turn_id=#{turn}")
