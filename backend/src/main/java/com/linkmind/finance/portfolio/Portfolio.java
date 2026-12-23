@@ -8,6 +8,10 @@ import java.util.*;
 /** Confirmed custody rows. All numbers are in base units, never lots, minor currency units or percentages. */
 public record Portfolio(UUID portfolioVersion, Instant asOf, String baseCurrency, List<Position> positions,
                         List<PortfolioPerformance.Entry> ledger, List<PortfolioExposure.Fund> funds) {
+    /** Public venue labels used for broad scenarios and projections. Preserve other identifiers only in custody. */
+    public static final Map<String,String> VENUES=Map.of("XHKG","港股","XSHG","沪市","XSHE","深市","XBEI","北交所",
+            "XNYS","纽交所","XNAS","纳斯达克","ARCX","NYSE Arca","XASE","NYSE American","BATS","Cboe BZX");
+
     public enum Kind { security, cash, liability }
     public enum Delay { realtime, delayed, unknown, snapshot, stale, suspended, closed }
 

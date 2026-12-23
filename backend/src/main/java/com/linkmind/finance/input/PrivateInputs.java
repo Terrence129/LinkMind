@@ -189,7 +189,14 @@ public class PrivateInputs {
         if (pending.save) {
             require(active,Purpose.RETAIN);
             persist(active,pending.data);
-            release(pending);
+            // Remove the pending view before releasing the conversation lock. A concurrent retry will
+            // see the confirmed database header, or the restored pending input if this transaction fails.
+            memory.remove(id,pending);
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCompletion(int status) {
+                    if (status!=STATUS_COMMITTED) memory.putIfAbsent(id,pending);
+                }
+            });
         } else {
             replace(pending,new Temporary(active,pending.slot,pending.data,session,false,pending.bytes));
         }
@@ -292,9 +299,11 @@ public class PrivateInputs {
 
     /** Only the trusted result provider supplies this context. A browser always has to match the login too. */
     public Material read(String owner, UUID conversationId, UUID ref, String device, String purpose) {
-        if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes)
-            device=device(login(owner));
-        else if (!accounts.active(owner)) throw unavailable();
+        if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes) {
+            var current=device(login(owner));
+            if (device!=null && !device.equals(current)) throw unavailable();
+            device=current;
+        } else if (!accounts.active(owner)) throw unavailable();
         var h=checked(owner,conversationId,ref,device,context(owner,conversationId,false));
         var temp=memory.get(ref);
         if (!db.bound(owner,conversationId,temp==null ? ref : temp.slot)) throw unavailable();
@@ -344,9 +353,13 @@ public class PrivateInputs {
         if (h==null || !owner.equals(h.owner()) || !conversation.equals(h.conversationId())
                 || temp!=null && !device.equals(device(temp.session))) throw unavailable();
         if (temp==null) forget(h);
-        else {
+        else if (h.revokedAt()==null) {
             if (h.rightsRef()!=null) rights.revoke(owner,h.rightsRef(),h.rightsVersion());
-            release(temp);
+            // Keep only operation keys until expiry so a late upload retry cannot revive cancelled input.
+            var tombstone=new Header(owner,ref,conversation,h.grantVersion(),h.kind(),h.importId(),h.confirmId(),
+                    null,null,h.rightsVersion(),h.privacyEpoch()+1,false,null,null,h.receivedAt(),
+                    h.confirmedAt(),h.expiresAt(),now());
+            replace(temp,new Temporary(tombstone,temp.slot,null,temp.session,false,0));
         }
         return new PrivateInput(ref,1,h.kind(),State.revoked,h.expiresAt(),List.of());
     }

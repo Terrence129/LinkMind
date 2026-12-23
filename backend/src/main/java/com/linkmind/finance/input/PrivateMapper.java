@@ -139,7 +139,7 @@ interface PrivateMapper {
               JOIN conversation_turn t ON t.id=m.turn_id
              WHERE b.owner_id=#{owner} AND b.conversation_id=#{conversationId}
                AND m.role='user' AND b.message_revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')
-               AND t.entry IN ('MAIN','CHAT') AND t.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN'
+               AND t.entry IN ('MAIN','CHAT') AND t.state IN ('RUNNING','COMPLETED') AND t.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN'
                AND NOT EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=t.id)
             """;
 
@@ -179,7 +179,11 @@ interface PrivateMapper {
     @Select("""
             SELECT owner_id,id,conversation_id,grant_version,kind,import_id,confirm_id,fingerprint,rights_ref,
                    rights_version,privacy_epoch,allow_export,as_of,base_currency,received_at,confirmed_at,expires_at,revoked_at
-              FROM finance_private_input WHERE revoked_at IS NULL AND expires_at<=clock_timestamp()
+              FROM finance_private_input i
+             WHERE i.revoked_at IS NULL AND (i.expires_at<=statement_timestamp() OR EXISTS(
+                       SELECT FROM finance_rights r WHERE r.owner_id=i.owner_id AND r.id=i.rights_ref
+                         AND r.rights_version=i.rights_version AND r.revoked_at IS NOT NULL)
+                     OR EXISTS(SELECT FROM conversation c WHERE c.id=i.conversation_id AND c.deleted_at IS NOT NULL))
              ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED
             """)
     List<Header> expired();

@@ -123,10 +123,7 @@ final class PortfolioValuation {
 
     // Unrecognized or user-defined venue codes must not become labels on an otherwise safe projection.
     static String marketGroup(String market) {
-        return switch (market) {
-            case "XSHG","XSHE","XBEI","XHKG","XNYS","XNAS","ARCX","XASE","BATS" -> market;
-            default -> "OTHER";
-        };
+        return Portfolio.VENUES.containsKey(market) ? market : "OTHER";
     }
 
     static void requireNewObservations(Portfolio portfolio,Market original,Market replacement) {
