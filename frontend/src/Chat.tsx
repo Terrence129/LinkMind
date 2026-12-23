@@ -373,7 +373,8 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const mainEntry = history?.conversation.entry === 'MAIN';
     const chatEntry = history?.conversation.entry === 'CHAT';
     const allowed: ChatAccess = access ?? history?.capabilities ?? {send: true, fork: chatEntry, organize: chatEntry, work: mainEntry, notices: mainEntry};
-    const media = useMedia(conversationId, messages.length+':'+(history?.tools?.length??0), !allowed.send || !!pending || recording, setFeedback);
+    const media = useMedia(conversationId, messages.length+':'+(history?.tools?.length??0),
+        !allowed.send || !!pending || recording, setFeedback, results.revoked);
     const chosen = results.selection;
     const selection = chosen && history?.results?.some(link => validLink(link) && link.resultId === chosen.resultId
         && link.rev === chosen.rev && link.status !== 'expired' && Date.parse(link.expiresAt) > Date.now()) ? chosen : undefined;
@@ -691,7 +692,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                     ...(allowed.organize ? [
                         {label: history?.archived ? '取消归档' : '归档', icon: 'archive' as const,
                             run: () => organize(history?.archived ? 'unarchive' : 'archive')},
-                        {label: '删除对话', icon: 'trash' as const, danger: true, run: () => organize('delete')},
+                        ...(chatEntry ? [{label: '删除对话', icon: 'trash' as const, danger: true, run: () => organize('delete')}] : []),
                     ] : []),
                     ...(choice ? [{label: '执行设置', icon: 'gear' as const, run: () => openSettings('general')}] : []),
                 ]}/>}

@@ -185,13 +185,13 @@ export function useResultSession(owner: string, conversation: string, enabled: b
 
     function invalidate() {
         readers?.clear('正在重新核对…');
-        seal(false);
         reset(n => n + 1);
         select(undefined);
         channel?.postMessage('changed');
         reload();
     }
-    return {active, readers, sealed, selection, select, invalidate, reload,
+    return {active, readers, sealed, selection, select, reload, revoked: invalidate,
+        invalidate: () => {seal(false); invalidate();},
         conceal: () => flushSync(() => {readers?.clear('正在隐藏…'); select(undefined); seal(true);})};
 }
 

@@ -185,7 +185,12 @@
 .result-dialog header { justify-content: space-between; }
 .result-dialog .result-actions { justify-content: flex-end; }
 .result-dialog p { margin: 0; white-space: pre-wrap; }
-.result-dialog select { flex: 1; }
+.result-dialog select { flex: 1 1 10em; min-width: 0; }
+.result-dialog label:has(select) { flex-wrap: wrap; }
+.result-dialog .result-link { min-height: 44px; color: var(--result-accent); }
+.result-sources { list-style: none; padding: 0; margin: 0; }
+.result-sources li { padding-block: 10px; border-top: var(--line); }
+.result-sources .result-meta { margin-block: 4px 8px; }
 .result-dialog details { font-size: max(13px, .93em); color: var(--soft); }
 .result-dialog summary { cursor: pointer; }
 .result-dialog details p { margin-block: 6px; }
