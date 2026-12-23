@@ -121,6 +121,11 @@ public final class PortfolioResults implements ResultProvider {
         var version=find(key(ref));
         check(version!=null && ref.conversationId().equals(version.conversation())
                 && version.privacyRef().equals(ref.privacyRef()) && version.expires().isAfter(Instant.now()));
+        if (reader.write()) {
+            var grants=new HashSet<>(version.base().snapshot().rightsRef());
+            if (version.previous()!=null) grants.addAll(version.previous().snapshot().rightsRef());
+            inputs.lockForResult(ref.owner(),ref.conversationId(),grants);
+        }
         boolean output=OUTPUT.contains(reader.purpose());
         String purpose=output?"export":"display";
         var loaded=new HashMap<UUID,Material>();
@@ -181,6 +186,7 @@ public final class PortfolioResults implements ResultProvider {
     }
 
     private void append(ResultRef ref,Revision data) {
+        inputs.lockForResult(ref.owner(),ref.conversationId(),data.base().snapshot().rightsRef());
         var dependencies=new HashMap<UUID,Material>();
         java.util.function.Function<UUID,Material> resolve=id->dependencies.computeIfAbsent(id,
                 k->input(ref,null,k,"calculate"));
@@ -277,7 +283,9 @@ public final class PortfolioResults implements ResultProvider {
     }
 
     @Override public void refresh(ResultRef ref,Command command,ReaderContext reader) {
-        observations(ref,command,reader,read(ref,reader),true);
+        // V already committed the registration. This collection phase holds no transaction locks.
+        var outside=new ReaderContext(reader.purpose(),reader.destinationRef(),reader.device(),false);
+        observations(ref,command,outside,read(ref,outside),true);
     }
 
     /** The receipt ID commits to the revision, old base, privacy generation and policy. Resolve only
@@ -330,6 +338,7 @@ public final class PortfolioResults implements ResultProvider {
                 var replacement=refreshes.get(key);
                 if (replacement==null) replacement=observations(ref,command,reader,state,false);
                 else carry(ref,data,reader.device());
+                inputs.lockForResult(ref.owner(),ref.conversationId(),replacement.snapshot().rightsRef());
                 var next=open(ref,replacement,List.of(),id->input(ref,reader.device(),id,"calculate"),
                         Purpose.CALCULATE).scenario();
                 var policy=policy(scenario,command.inputs());

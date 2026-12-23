@@ -32,6 +32,15 @@ interface PrivateMapper {
     @Select("SELECT id FROM conversation WHERE id=#{conversationId} AND owner_id=#{owner} FOR UPDATE")
     UUID lock(String owner, UUID conversationId);
 
+    @Select("""
+            <script>
+            SELECT id FROM finance_rights WHERE owner_id=#{owner} AND id IN
+              <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+              AND revoked_at IS NULL ORDER BY id FOR SHARE
+            </script>
+            """)
+    List<UUID> lockRights(String owner, List<UUID> ids);
+
     @Select(EvidenceMapper.READ + " AND f.document_id=#{id} AND f.revision=1 "
             + EvidenceMapper.VISIBLE + EvidenceMapper.NOT_WITHDRAWN + " ORDER BY f.fact_key LIMIT 4096")
     List<String> filing(String owner, UUID id, Instant asOf, String view, String purpose, String destination);
@@ -224,4 +233,12 @@ interface PrivateMapper {
              ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED
             """)
     List<Header> expired();
+
+    // E drops snapshots as a unit on revocation. Never retain an orphaned basket or scenario.
+    @Delete("""
+            DELETE FROM finance_result r WHERE (CAST(#{owner} AS text) IS NULL OR owner_id=#{owner})
+              AND (expires_at<=statement_timestamp() OR (provider='portfolio' AND NOT EXISTS (
+                  SELECT FROM finance_snapshot s WHERE s.owner_id=r.owner_id AND s.id=r.snapshot_id)))
+            """)
+    void purgeResults(String owner);
 }

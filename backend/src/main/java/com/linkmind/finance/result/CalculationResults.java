@@ -15,6 +15,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.*;
 import java.util.*;
+import java.util.function.Supplier;
 
 /** V owns visibility and the command CAS. Without an explicit archive choice these graphs are short-lived.
  * Each read re-resolves every private input under its current rights, including those of a selected parent. */
@@ -27,6 +28,18 @@ public final class CalculationResults implements ResultProvider {
     }
     private record Read(Revision revision,VerifiedFacts facts,CalcResult result) {}
 
+    private record Legacy(UUID base,Instant asOf,Instant expires,Supplier<Optional<JsonNode>> read) {
+        JsonNode value(ReaderContext reader) {
+            if (reader.destinationRef()!=null || !(OUTPUT.contains(reader.purpose()) || "display".equals(reader.purpose())))
+                throw new IllegalArgumentException("private");
+            var authorized=read.get().orElseThrow(IllegalArgumentException::new);
+            if (OUTPUT.contains(reader.purpose()) && !authorized.path("sources").isEmpty())
+                throw new IllegalArgumentException("export_unavailable");
+            return authorized;
+        }
+    }
+
+    private final TemporaryResults<ResultRef,Legacy> legacy=new TemporaryResults<>();
     private final TemporaryResults<ResultRef,Revision> revisions=new TemporaryResults<>();
     private final ResultBindings bindings;
     private final PrivateInputs inputs;
@@ -41,7 +54,21 @@ public final class CalculationResults implements ResultProvider {
     @Override public String name() { return "calculation"; }
 
     @Scheduled(fixedDelay=60000)
-    public void expire() { revisions.expire(); }
+    public void expire() {
+        revisions.expire();
+        legacy.expire();
+    }
+
+    /** The guarded model path removes v1 receipts when a v2 definition accepted legacy arguments.
+     * Only retain a reference to the validated request, not the source or the computed receipt. */
+    public void stageLegacy(Scope scope,UUID operation,Supplier<Optional<JsonNode>> read) {
+        if (!scope.allowed() || !scope.webOwner()) throw new IllegalArgumentException("not_owner");
+        var now=Instant.now();
+        var data=new Legacy(UUID.randomUUID(),now,now.plus(Duration.ofHours(4)),read);
+        var ref=new ResultRef(scope.owner(),scope.conversationId(),UUID.randomUUID(),1,null);
+        bindings.stage(ref.owner(),ref.conversationId(),scope.turn().turnId(),operation,name(),ref.resultId(),null,null,
+                ()->legacy.add(ref,data,data.expires()));
+    }
 
     public void stage(Scope scope,UUID operation,JsonNode arguments) {
         if (!scope.allowed() || !scope.webOwner()) throw new IllegalArgumentException("not_owner");
@@ -99,6 +126,11 @@ public final class CalculationResults implements ResultProvider {
         var needed=new HashSet<FactRef>();
         for (var o:data.input().operands()) if (o.factRef()!=null) needed.add(o.factRef());
         var facts=new ArrayList<Fact>();
+        if (reader.write() && !data.materials().isEmpty()) {
+            var grants=data.materials().stream().map(id->inputs.read(ref.owner(),ref.conversationId(),id,
+                    reader.device(),"calculate").rightsRef()).toList();
+            inputs.lockForResult(ref.owner(),ref.conversationId(),grants);
+        }
         for (var id:data.materials()) {
             String purpose=OUTPUT.contains(reader.purpose())?"export":
                     Set.of("display","evidence").contains(reader.purpose())?"display":"calculate";
@@ -147,6 +179,12 @@ public final class CalculationResults implements ResultProvider {
 
     @Override public Optional<Access> access(ResultRef ref,ReaderContext reader) {
         try {
+            var old=legacy.get(ref);
+            if (old!=null) {
+                old.value(reader);
+                return Optional.of(new Access(old.base(),"base",0,old.base().toString(),
+                        old.expires().atOffset(ZoneOffset.UTC),false));
+            }
             var data=revision(ref);
             evaluate(ref,data,reader,0);
             return Optional.of(new Access(data.base(),data.status(),0,data.base().toString(),
@@ -155,6 +193,8 @@ public final class CalculationResults implements ResultProvider {
     }
 
     @Override public Projection project(ResultRef ref,ReaderContext reader,ResultLink link) {
+        var old=legacy.get(ref);
+        if (old!=null) return LegacyProjection.project(old.value(reader),link,old.base(),old.asOf());
         var read=evaluate(ref,revision(ref),reader,0);
         var data=read.revision();
         return CalculationProjection.project(data.input(),read.result(),link,data.base(),data.asOf());

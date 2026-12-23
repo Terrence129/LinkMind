@@ -375,6 +375,15 @@ public class PrivateInputs {
         }).toList();
     }
 
+    /** Serialize a result write with confirmation, hiding and revocation. Re-read the actual material
+     * and recheck purpose after obtaining the locks. No upstream work while holding these locks. */
+    @Transactional(propagation=Propagation.MANDATORY)
+    public void lockForResult(String owner, UUID conversationId, Collection<UUID> grants) {
+        context(owner,conversationId,true);
+        var ids=grants.stream().distinct().sorted().toList();
+        if (ids.isEmpty() || db.lockRights(owner,ids).size()!=ids.size()) throw unavailable();
+    }
+
     /** Only the trusted result provider supplies this context. A browser always has to match the login too. */
     public Material read(String owner, UUID conversationId, UUID ref, String device, String purpose) {
         if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes) {
@@ -471,7 +480,10 @@ public class PrivateInputs {
         var h=temp==null ? db.header(owner,conversation,ref) : temp.header;
         if (h==null || !owner.equals(h.owner()) || !conversation.equals(h.conversationId())
                 || temp!=null && !device.equals(device(temp.session))) throw unavailable();
-        if (temp==null) forget(h);
+        if (temp==null) {
+            forget(h);
+            db.purgeResults(owner);
+        }
         else if (h.revokedAt()==null) {
             if (h.rightsRef()!=null && temp.ownGrant()) rights.revoke(owner,h.rightsRef(),h.rightsVersion());
             // Keep only operation keys until expiry so a late upload retry cannot revive cancelled input.
@@ -508,5 +520,6 @@ public class PrivateInputs {
             }
         }
         db.expired().forEach(this::forget);
+        db.purgeResults(null);
     }
 }

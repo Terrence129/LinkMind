@@ -77,9 +77,19 @@ record FinancialAnalysis(ConnectorMapper db,ObjectMapper json,CalculationResults
 
     @Override public Outcome execute(Scope scope,Turn turn,int step,UUID operationId,JsonNode arguments) {
         if (!available(scope)) return new Outcome("SKIPPED","TOOL_ACCESS_CHANGED",null);
-        if (!arguments.has("method") && !arguments.has("version"))
-            return LocalReadTool.super.execute(scope,turn,step,operationId,arguments);
+        if (arguments==null || !arguments.isObject()) return new Outcome("SKIPPED","TOOL_ARGUMENTS",null);
         try {
+            if (!arguments.has("method") && !arguments.has("version")) {
+                var legacy=LocalReadTool.super.execute(scope,turn,step,operationId,arguments);
+                if (results!=null && legacy.receipt()!=null) {
+                    // Re-run the original receipt checks on every read. Capture no Turn, login or provider settings.
+                    var owner=scope.owner();
+                    var origin=scope.turn().turnId();
+                    var args=arguments.deepCopy();
+                    results.stageLegacy(scope,operationId,()->legacy(owner,origin,args));
+                }
+                return legacy;
+            }
             results.stage(scope,operationId,arguments);
             // No private values or source ids in the caller's transient receipt, even on continuation.
             return new Outcome("SUCCEEDED",null,json.createObjectNode().put("delivery","local_result"));
@@ -89,12 +99,17 @@ record FinancialAnalysis(ConnectorMapper db,ObjectMapper json,CalculationResults
     }
 
     public Optional<JsonNode> read(Scope scope,JsonNode args) {
+        if (scope!=null && !available(scope)) return Optional.empty();
+        return scope==null || scope.turn()==null ? legacy(null,null,args)
+                :legacy(scope.owner(),scope.turn().turnId(),args);
+    }
+
+    private Optional<JsonNode> legacy(String owner,UUID origin,JsonNode args) {
         try {
-            if (scope!=null && !available(scope)) return Optional.empty();
             var result=json.createObjectNode();
             check(args.isObject() && args.size()<=5 && Set.of("entity","unit","scope","periods","dcf").containsAll(args.propertyNames()));
             for (String key:List.of("entity","unit","scope")) result.put(key,text(args.path(key)));
-            if (args.has("periods")) statements(scope,args.path("periods"),result);
+            if (args.has("periods")) statements(owner,origin,args.path("periods"),result);
             if (args.has("dcf")) valuation(args.path("dcf"),result);
             check(result.size()>3);
             return Optional.of(result);
@@ -121,7 +136,7 @@ record FinancialAnalysis(ConnectorMapper db,ObjectMapper json,CalculationResults
         return number;
     }
 
-    private void statements(Scope scope,JsonNode periods,ObjectNode out) {
+    private void statements(String owner,UUID origin,JsonNode periods,ObjectNode out) {
         check(periods.isArray() && periods.size()>0 && periods.size()<=8);
         var sources=new HashMap<UUID,JsonNode>();
         var observations=new TreeMap<LocalDate,Map<String,BigDecimal>>();
@@ -153,8 +168,8 @@ record FinancialAnalysis(ConnectorMapper db,ObjectMapper json,CalculationResults
                     check(hash==36 && ref.startsWith("/",hash+1));
                     UUID id=UUID.fromString(ref.substring(0,hash));
                     var data=sources.computeIfAbsent(id,k->{
-                        check(sources.size()<12);
-                        var r=db.evidence(scope.owner(),scope.turn().turnId(),k).orElseThrow(IllegalArgumentException::new);
+                        check(sources.size()<12 && owner!=null && origin!=null);
+                        var r=db.evidence(owner,origin,k).orElseThrow(IllegalArgumentException::new);
                         check(r.data()!=null);
                         provenance.putObject(k.toString()).put("source",r.source()).put("tool",r.tool())
                                 .put("receivedAt",r.received().toString());

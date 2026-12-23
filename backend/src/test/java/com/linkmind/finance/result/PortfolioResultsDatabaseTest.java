@@ -105,7 +105,8 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         var reply=db.insertMessage(UUID.randomUUID(),conversation,id,++sequence,"assistant",null,"");
         sql.update("UPDATE conversation SET last_sequence=? WHERE id=?",sequence,conversation);
         var scope=new AgentTool.Scope(work,"CHAT",1,false,true,false);
-        boolean calculation=json.readTree(args).has("method");
+        boolean legacy=json.readTree(args).has("entity");
+        boolean calculation=legacy || json.readTree(args).has("method");
         String name=calculation?"financial_analysis":"portfolio_scenario";
         var tool=context.getBeansOfType(AgentTool.Provider.class).values().stream()
                 .flatMap(p->p.tools(scope).stream()).filter(t->t.definition().name().equals(name)).findFirst().orElseThrow();
@@ -121,7 +122,8 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         var step=new Turn.Step(1,1,user.sequence(),List.of(user),reply,Turn.Inputs.EMPTY,defs,List.of(),Map.of(),Map.of(),List.of(),audience);
         var progress=tool.handler().execute(new AgentTool.Call(work,step,call,json.readTree(args),new ExecutionBudget(work)));
         assertEquals("SUCCEEDED",progress.state(),progress.reason());
-        if (calculation) assertEquals("{\"delivery\":\"local_result\"}",progress.receipt().toString());
+        if (legacy) assertEquals(1000,progress.receipt().at("/enterpriseValues/0/value").asInt());
+        else if (calculation) assertEquals("{\"delivery\":\"local_result\"}",progress.receipt().toString());
         else assertNull(progress.receipt());
         var journal=context.getBean(TurnJournal.class);
         var finish=new TurnCompletion(new DreamingJobs(null,json,false),db,null,null,journal.channel(),
@@ -151,6 +153,19 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         String reply=send(browser,"POST",url,body,200);
         assertEquals("succeeded",json.readTree(reply).path("state").asString());
         assertEquals(reply,send(browser,"POST",url,body,200));
+    }
+
+    @Test void legacyArgumentsInTheNewDefinitionStillDeliverTheOriginalNumbers() throws Exception {
+        var link=deliver("""
+                {"entity":"anonymous","unit":"CNY","scope":"consolidated",
+                 "dcf":{"fcff":[100,100],"wacc":0.10,"growth":0}}
+                """,List.of());
+        var result=read(first,link);
+        var rows=result.datasets().get("sensitivity").rows();
+        assertEquals("1000.000000",rows.getFirst().cells().get("value"));
+        assertEquals(9,rows.size());
+        assertTrue(result.controls().isEmpty());
+        assertFalse(json.writeValueAsString(result).contains("anonymous"));
     }
 
     @Test void calculateFromBoundFieldsThenRevokeEveryProjection() throws Exception {
@@ -326,6 +341,7 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         send(first,"DELETE",path+"/"+newer,"",200);
         send(first,"DELETE",path+"/"+ref,"",200);
         send(first,"GET",route(b1)+"?revision=4","",404);
+        assertEquals(0,count(b1.resultId(),"finance_result","result_id"));
         assertEquals(0,sql.queryForObject("SELECT count(*) FROM conversation_tool_call WHERE receipt IS NOT NULL",Integer.class));
     }
 }
