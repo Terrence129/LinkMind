@@ -11,7 +11,9 @@ import com.linkmind.finance.data.source.SourceRights;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.web.context.support.AnnotationConfigWebApplicationContext;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
@@ -30,6 +32,46 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_DATABASE_TESTS",matches="1")
 @EnabledIfEnvironmentVariable(named="LINKMIND_DB_PORT",matches="[1-9][0-9]{3,4}")
 class PrivateInputDatabaseTest extends PrivateInputFixture {
+    @Override protected void configure(AnnotationConfigWebApplicationContext web) {
+        web.register(com.linkmind.health.HealthController.class);
+    }
+
+    private void whileDatabaseMissing() throws Exception {
+        var data=(DriverManagerDataSource)context.getBean(javax.sql.DataSource.class);
+        var current=data.getUrl();
+        try {
+            // Keep the isolated test server running. This database does not exist on it.
+            data.setUrl(current.replace("/linkmind_demo?", "/missing_"+namespace+"?"));
+            assertEquals("down",JSON.readTree(send(first,"GET","/api/health","",503)).path("status").asString());
+            assertDoesNotThrow(inputs::expire);
+        } finally {
+            data.setUrl(current);
+        }
+    }
+
+    @Override protected void beforeMigration() throws Exception {
+        var schema=context.getBean(ConversationSchema.class);
+        assertFalse(schema.isReady());
+        whileDatabaseMissing();
+        // The service can accept a connection again, but the schema is still empty.
+        assertDoesNotThrow(inputs::expire);
+        assertFalse(schema.isReady());
+    }
+
+    @Test void cleanupResumesAfterColdStartAndALaterDatabaseOutage() throws Exception {
+        assertTrue(context.getBean(ConversationSchema.class).isReady());
+        var id=upload(upload(true));
+        confirm(id);
+        sql.update("UPDATE finance_rights SET revoked_at=now() WHERE id=(SELECT rights_ref FROM finance_private_input WHERE id=?)",id);
+        whileDatabaseMissing();
+        assertEquals(2,count(id,"finance_portfolio_position","portfolio_version"));
+        assertEquals("up",JSON.readTree(send(first,"GET","/api/health","",200)).path("status").asString());
+        inputs.expire();
+        assertEquals(0,count(id,"finance_portfolio_position","portfolio_version"));
+        inputs.expire();
+        assertEquals(0,count(id,"finance_portfolio_position","portfolio_version"));
+    }
+
     @Test void memoryNeverPersistsContentAndIsScopedToTheOriginalLogin() throws Exception {
         String request=upload(false);
         var id=upload(request);

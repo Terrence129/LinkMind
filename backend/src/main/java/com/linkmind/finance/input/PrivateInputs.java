@@ -20,6 +20,7 @@ import jakarta.servlet.http.HttpSession;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -560,9 +561,18 @@ public class PrivateInputs {
     }
 
     @Scheduled(fixedDelay=60000)
-    @Transactional
     public void expire() {
         if (!schema.isReady()) return;
+        // A transaction interceptor would open the connection before the readiness check.
+        try {
+            tx.executeWithoutResult(status -> expireReady());
+        } catch (CannotCreateTransactionException unavailable) {
+            // A later outage is reported by /api/health. Retry the untouched batch on the next tick.
+            if (!unavailable.contains(java.sql.SQLException.class)) throw unavailable;
+        }
+    }
+
+    private void expireReady() {
         var cutoff=now();
         admissions.values().removeIf(a -> !a.expiresAt.isAfter(cutoff));
         for (var temp:memory.values()) {

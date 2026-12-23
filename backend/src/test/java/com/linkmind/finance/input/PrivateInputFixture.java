@@ -102,6 +102,8 @@ public abstract class PrivateInputFixture {
 
     protected void configure(AnnotationConfigWebApplicationContext context) throws Exception {}
 
+    protected void beforeMigration() throws Exception {}
+
     @BeforeAll protected void start() throws Exception {
         sql=new JdbcTemplate(connection(namespace));
         sql.execute("CREATE SCHEMA "+namespace);
@@ -132,9 +134,10 @@ public abstract class PrivateInputFixture {
         Tomcat.addServlet(app,"dispatcher",new DispatcherServlet(context)).setLoadOnStartup(1);
         app.addServletMappingDecoded("/","dispatcher");
         server.start();
-        context.getBean(ConversationSchema.class).ensureReady();
         inputs=context.getBean(PrivateInputs.class);
         host="http://127.0.0.1:"+server.getConnector().getLocalPort();
+        beforeMigration();
+        context.getBean(ConversationSchema.class).ensureReady();
         owner=JSON.readTree(send(first,"POST","/api/session/register",credentials,201)).get("owner").asString();
         send(second,"POST","/api/session",credentials,200);
         send(stranger,"POST","/api/session/register",credentials.replace("synthetic","stranger"),201);
