@@ -115,6 +115,7 @@ export type WorkCommand = {operationId: string; version: number; action: WorkAct
 export type WorkSource = {application: string; label: string; observeAll: boolean; threadId: string; title: string; kind: 'direct' | 'group';
     available: boolean; replyScope: string | null};
 export type WorkItem = {
+    originConversationId?: string; originMessageId?: string | null; observation?: boolean;
     schedule?: import('./WorkSchedules').Schedule | null;
     wakeAt?: string | null;
     reading?: {from: string; until: string; batches: number; messages: number; finished: boolean; partial: boolean; current: boolean; awaitingReview: boolean} | null;
