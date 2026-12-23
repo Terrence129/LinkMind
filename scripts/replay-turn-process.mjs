@@ -49,7 +49,7 @@ try {
             }
             if (!pathname.startsWith('/api/')) return route.abort();
             const json = {'/api/session': {owner: 'preview'}, '/api/health': {status: 'up'}, '/api/models': [model],
-                '/api/conversations/main': main, '/api/conversations': [chat], '/api/activity/attention': {pending: 0},
+                '/api/conversations/main': main, '/api/conversations': [chat, main], '/api/activity/attention': {pending: 0},
                 '/api/releases': {versions: [], readings: []}, '/api/conversations/main/work': work,
                 [`/api/voice/web/${conversation.id}`]: {messages: [], choice: {enabled: false, mode: 'TEXT'}},
                 [`/api/conversations/${conversation.id}/messages`]: history};
@@ -113,6 +113,7 @@ try {
         await summary.waitFor();
         assert.equal(await page.locator('.turn-process[open]').count(), 0);
         await load(archive, empty, '明确渠道和数据边界\n会话、轮次、记忆、渠道、连接器和事项分别负责各自的数据与权限。\n本人私聊和普通群聊可用的工具不同。\n\n需要分别验证授权范围。');
+        await reply.locator('[data-quote-offset]').first().waitFor();
         await reply.locator('[data-quote-source]').evaluate(el => getSelection().selectAllChildren(el));
         await quote.click();
         const scroll = preview.locator('blockquote');
