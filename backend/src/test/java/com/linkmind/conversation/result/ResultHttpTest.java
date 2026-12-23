@@ -56,7 +56,8 @@ class ResultHttpTest {
         assertTrue(port != 5432 && port <= 65535);
         String schema = "memory_test_" + UUID.randomUUID().toString().replace("-", "");
         var source = new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:" + port + "/linkmind_demo?currentSchema=" + schema,
-                System.getenv().getOrDefault("LINKMIND_DB_USER", System.getProperty("user.name")), "");
+                System.getenv().getOrDefault("LINKMIND_DB_USER", System.getProperty("user.name")),
+                System.getenv().getOrDefault("LINKMIND_DB_PASSWORD", ""));
         var db = new JdbcTemplate(source);
         db.execute("CREATE SCHEMA " + schema);
         try (var context = new AnnotationConfigServletWebServerApplicationContext();

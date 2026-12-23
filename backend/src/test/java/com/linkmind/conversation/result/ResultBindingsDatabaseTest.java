@@ -59,7 +59,8 @@ class ResultBindingsDatabaseTest {
     @BeforeAll void start() {
         var ds = new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:" + System.getenv("LINKMIND_DB_PORT")
                 + "/linkmind_demo?currentSchema=" + schema,
-                System.getenv().getOrDefault("LINKMIND_DB_USER",System.getProperty("user.name")), "");
+                System.getenv().getOrDefault("LINKMIND_DB_USER",System.getProperty("user.name")),
+                System.getenv().getOrDefault("LINKMIND_DB_PASSWORD", ""));
         db = new JdbcTemplate(ds);
         db.execute("CREATE SCHEMA " + schema);
         Flyway.configure().dataSource(ds).schemas(schema).load().migrate();
