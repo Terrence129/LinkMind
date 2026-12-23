@@ -33,7 +33,7 @@ public record ConversationContext(List<Source> sources, MemoryService memory, Me
     /** A provider may supply a local result instead of streaming unverified model output. */
     public interface Protection extends Source {
         boolean guards(AgentTool.Scope scope);
-        boolean available(String tool);
+        boolean available(AgentTool.Scope scope, String tool);
         boolean current(AgentTool.Scope scope, Turn.ToolProgress projection);
         boolean protects(String tool, int version);
         Turn.ToolProgress project(Step step, Turn.ToolProgress progress);
@@ -62,7 +62,7 @@ public record ConversationContext(List<Source> sources, MemoryService memory, Me
         var protection = protections().stream().filter(p -> p.guards(scope)).findFirst().orElse(null);
         if (protection != null) {
             var local = new java.util.LinkedHashMap<>(tools.tools());
-            local.keySet().removeIf(name -> !protection.available(name));
+            local.keySet().removeIf(name -> !protection.available(scope,name));
             tools = new ToolRegistry.Snapshot(java.util.Collections.unmodifiableMap(local));
         }
         var background = protection == null && scope.personal() && worker.isEmpty()
