@@ -3,8 +3,10 @@ package com.linkmind.finance.result;
 import com.linkmind.conversation.result.Projection;
 import com.linkmind.conversation.result.Projection.*;
 import com.linkmind.conversation.result.ResultLink;
+import com.linkmind.conversation.result.ResultPlan;
 import tools.jackson.databind.JsonNode;
 
+import java.math.BigDecimal;
 import java.time.*;
 import java.util.*;
 
@@ -17,6 +19,8 @@ final class LegacyProjection {
     private static final List<String> LABELS=List.of("营业收入","净利润","经营现金流","总资产","负债合计",
             "权益","期初现金","现金净变动","期末现金","应收款","存货");
     private static final List<String> DCF=List.of("wacc","growth","pvExplicit","pvTerminal","value");
+    private static final String DECIMAL="-?[0-9]{1,38}([.][0-9]{1,18})?";
+    private static final String UNKNOWN_UNIT="原输入单位待核";
 
     static Projection project(JsonNode legacy,ResultLink link,UUID base,Instant asOf) {
         if ("expired".equals(link.status()) || !legacy.isObject()) throw new IllegalArgumentException("legacy_result");
@@ -62,9 +66,19 @@ final class LegacyProjection {
                 }
             }
             if (!rows.isEmpty()) {
+                if ("annual".equals(legacy.path("basis").asString("")))
+                    annualGaps(periods,unit).ifPresent(data->datasets.put("gaps",data));
                 datasets.put("statements",new Dataset(List.of(new Column("end","date",null,"date","期末",null),
                         text("metric",basis+"指标"),text("value","数值"),text("unit","单位")),List.copyOf(rows)));
                 summary.append(basis).append("报表复算。现金差额不能单独说明原因。");
+                if (datasets.containsKey("gaps")) {
+                    var largest=datasets.get("gaps").rows().stream().map(Row::cells)
+                            .filter(c->c.containsKey("gap"))
+                            .max(Comparator.comparing(c->new BigDecimal(c.get("gap")).abs())).orElseThrow();
+                    summary.append("全期可比年份中，").append(largest.get("end"),0,4)
+                            .append(" 年净利润减经营现金流为 ").append(largest.get("gap")).append(" ").append(unit)
+                            .append("，差额绝对值最大。");
+                }
             }
         }
         var grid=legacy.path("enterpriseValues");
@@ -89,7 +103,7 @@ final class LegacyProjection {
                 var columns=new ArrayList<Column>();
                 for (int i=0;i<DCF.size();i++) {
                     var key=DCF.get(i);
-                    boolean fits=rows.stream().allMatch(r->r.cells().get(key).matches("-?[0-9]{1,38}([.][0-9]{1,18})?"));
+                    boolean fits=rows.stream().allMatch(r->r.cells().get(key).matches(DECIMAL));
                     var kind=fits?"decimal":"text";
                     columns.add(new Column(key,kind,i<2?"小数率":unit,kind,labels.get(i),null));
                 }
@@ -101,8 +115,49 @@ final class LegacyProjection {
         }
         if (datasets.isEmpty()) throw new IllegalArgumentException("empty_legacy_result");
         summary.append("金额按输入单位列示，币种、倍率、合并范围和重述口径仍需核对。");
-        return new Projection(1,link,base,asOf.atOffset(ZoneOffset.UTC),"第 1 版只读复算",false,List.copyOf(sources),
+        var view=new Projection(1,link,base,asOf.atOffset(ZoneOffset.UTC),"第 1 版只读复算",false,List.copyOf(sources),
                 summary.toString(),null,Collections.unmodifiableMap(datasets),List.of(),List.of(),null);
+        if (!datasets.containsKey("gaps")) return view;
+        var plan=ResultPlan.bind("""
+                {"root":"annual","nodes":[{"id":"annual","kind":"chart","dataset":"gaps","mark":"bar","x":"end","y":"gap"}]}
+                """,view);
+        return new Projection(1,link,base,view.asOf(),view.freshness(),false,view.sourceLabels(),view.summaryMarkdown(),
+                null,view.datasets(),view.controls(),view.evidence(),plan);
+    }
+
+    // The v1 receipt already computed each difference. Never round a value just to make it plottable.
+    private static Optional<Dataset> annualGaps(JsonNode periods,String unit) {
+        if (periods.size()<3 || UNKNOWN_UNIT.equals(unit)) return Optional.empty();
+        var rows=new ArrayList<Row>();
+        int comparable=0;
+        for (var end:new TreeSet<>(periods.propertyNames())) {
+            if (!end.matches("[0-9]{4}-12-31")) return Optional.empty();
+            var period=periods.path(end);
+            var cells=new LinkedHashMap<String,String>();
+            var missing=new LinkedHashMap<String,String>();
+            cells.put("end",end);
+            for (var field:List.of("netIncome","operatingCash","gap")) {
+                var node=field.equals("gap")?period.path("netIncomeMinusOperatingCash")
+                        :period.path("inputs").path(field).path("value");
+                if (node.isMissingNode()) {
+                    missing.put(field,field.equals("gap")?"差额不可得":"未提供");
+                    continue;
+                }
+                var value=number(node,false);
+                if (value==null || !value.matches(DECIMAL)) return Optional.empty();
+                cells.put(field,value);
+            }
+            if (cells.containsKey("gap")) {
+                if (!missing.isEmpty()) return Optional.empty();
+                comparable++;
+            }
+            rows.add(new Row("year"+end.substring(0,4),cells,missing.isEmpty()?null:missing,null));
+        }
+        if (comparable<2) return Optional.empty();
+        return Optional.of(new Dataset(List.of(new Column("end","date",null,"date","年度期末",null),
+                new Column("netIncome","decimal",unit,"decimal","净利润","annual"),
+                new Column("operatingCash","decimal",unit,"decimal","经营现金流","annual"),
+                new Column("gap","decimal",unit,"decimal","净利润减经营现金流","annual")),List.copyOf(rows)));
     }
 
     private static boolean sameRate(JsonNode assumptions,JsonNode cell,String key) {
@@ -134,13 +189,13 @@ final class LegacyProjection {
 
     private static String unit(String input) {
         var tokens=input.strip().toUpperCase(Locale.ROOT).split(" ",-1);
-        if (tokens.length>2 || !Set.of("CNY","USD","HKD").contains(tokens[0])) return "原输入单位待核";
+        if (tokens.length>2 || !Set.of("CNY","USD","HKD").contains(tokens[0])) return UNKNOWN_UNIT;
         return switch (tokens.length==1?"":tokens[1]) {
             case "" -> tokens[0];
             case "THOUSANDS" -> "千 "+tokens[0];
             case "MILLIONS" -> "百万 "+tokens[0];
             case "BILLIONS" -> "十亿 "+tokens[0];
-            default -> "原输入单位待核";
+            default -> UNKNOWN_UNIT;
         };
     }
 }

@@ -154,6 +154,18 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
     }
 
     const nodes = new Map(plan?.nodes.map(node => [node.id, node]));
+    // Narrow the chart and its equivalent table together, preserving original cell IDs and full exports.
+    const [since, setSince] = useState('');
+    const root = plan && nodes.get(plan.root);
+    const timeline = root?.kind === 'chart' && !root.group && !root.boundary &&
+        view.datasets[root.dataset].columns.some(c => c.id === root.x && c.kind === 'date') ? root : undefined;
+    const dates = timeline ? view.datasets[timeline.dataset].rows.map(r => r.cells[timeline.x]!).sort() : [];
+    const start = dates.includes(since) ? since : '';
+    const displayed = {...view.datasets};
+    if (timeline && start) {
+        const data = displayed[timeline.dataset];
+        displayed[timeline.dataset] = {...data, rows: data.rows.filter(r => r.cells[timeline.x]! >= start)};
+    }
     const presented = new Set<string>();
     const rendered = new Set<string>();
     function parameter(id: string) {
@@ -179,8 +191,8 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
                     compare={n.kind === 'compare'} keyValue={n.kind === 'keyValue'} inspect={select}/>;
             }
             case 'chart': {
-                const data = view.datasets[n.dataset];
-                return <ChartBoundary key={n.id}><Suspense fallback={<p className="result-meta">正在绘图，数据表已可用。</p>}>
+                const data = displayed[n.dataset];
+                return <ChartBoundary key={n.id + start}><Suspense fallback={<p className="result-meta">正在绘图，数据表已可用。</p>}>
                     <Chart node={n} name={n.dataset} data={data} inspect={select}/>
                 </Suspense></ChartBoundary>;
             }
@@ -190,7 +202,7 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
         }
     }
     const body = plan && render(nodes.get(plan.root)!);
-    const tables = Object.entries(view.datasets).filter(([id]) => !presented.has(id))
+    const tables = Object.entries(displayed).filter(([id]) => !presented.has(id))
         .map(([id, data]) => <DataTable key={id} name={id} data={data} inspect={select}/>);
     const time = new Date(view.asOf);
     const date = time.toLocaleString('zh-CN', {year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit',
@@ -208,6 +220,15 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
             </div>
         </header>
         {view.plan && !plan && <div className="result-meta">当前图示不可用，已保留原数据。</div>}
+        {dates.length > 2 && <label className="result-meta">图表期间
+            <select value={start} onChange={e => setSince(e.target.value)}>
+                <option value="">全部 {dates.length} 期</option>
+                {dates.slice(1, -1).map((date, i) => <option key={date} value={date}>
+                    近 {dates.length - i - 1} 期 · 自 {date}
+                </option>)}
+            </select>
+            <span>{start || dates[0]} 至 {dates.at(-1)}</span>
+        </label>}
         {body}
         {!!tables.length && (plan && body ? <details><summary>查看数据表</summary>{tables}</details> : tables)}
         {editable && params.filter(c => !rendered.has(c.id)).map(c => parameter(c.id))}

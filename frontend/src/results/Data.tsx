@@ -145,6 +145,10 @@ export function Evidence({loaded, canSelect, onSelect, target, close}: Pick<View
     }, [id, retry, signal]);
     return <ResultDialog title={column ? columnLabel(column) : evidence?.label || '资料依据'} close={close}>
         {row && column && <p className="result-value">{formatCell(row, column)}</p>}
+        {row && column && !p.hidden && !evidence && data?.columns[0].kind === 'date' &&
+            <dl className="result-list">{data.columns.filter(c => c.id !== column.id).map(c =>
+                <div key={c.id}><dt>{columnLabel(c)}</dt><dd className="result-sibling">{formatCell(row, c)}</dd></div>
+            )}</dl>}
         {row && column?.kind === 'decimal' && column.format === 'percent2' && !p.hidden &&
             <p className="result-meta">原值 {row.cells[column.id]}</p>}
         {column && evidence && <strong>{evidence.label}</strong>}
