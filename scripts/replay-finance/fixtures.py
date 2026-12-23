@@ -25,7 +25,7 @@ def local_input(version, snapshot=0, retention='memory'):
                               quantity=str(factor*int(item['quantity'])),instrument=identifier(item['instrument']),
                               corporateActionBasis=p['asOf']))
     for row in base['rows']:
-        tick = dict(source=row['source'],observedAt=row['observedAt'],receivedAt=row['receivedAt'],
+        tick = dict(source=p['markers']['body']+'-'+row['source'],observedAt=row['observedAt'],receivedAt=row['receivedAt'],
                     zone='Asia/Shanghai' if row['source']=='fixture-cn' else 'Asia/Hong_Kong',
                     session='regular' if row['session']=='spot' else row['session'],delayStatus='snapshot')
         if 'price' in row:
@@ -36,6 +36,15 @@ def local_input(version, snapshot=0, retention='memory'):
     return dict(operationId=identifier(f'{version}/{snapshot}/{retention}'),kind='portfolio',retention=retention,
                 purposes=['display','calculate','export'],data=dict(asOf=base['asOf'],baseCurrency=p['currency'],
                 positions=positions,quotes=quotes,fx=fx,actions=[]))
+
+
+def replacement(kind):
+    """Only quote/FX imports can replace the market without replacing P7 or P8."""
+    field={'quote':'quotes','fx':'fx'}[kind]
+    upload=local_input('P7',1)
+    data=upload['data']
+    return dict(upload,operationId=identifier('B1/'+kind),kind=kind,
+                data={'asOf':data['asOf'],field:data[field]})
 
 
 def invalid_inputs():
@@ -106,6 +115,7 @@ def probes(projection,fact):
         result = dcf(source['fcff'],source['wacc'],source['growth'])
         vector['exact'] = dict(zip(('pvExplicit','pvTerminal','enterpriseValue'),[rounded(x,28) for x in result]))
     return dict(portfolios=[local_input(name,i) for name in p['scales'] for i in (0,1)],
+                replacement=[replacement(kind) for kind in ('quote','fx')],
                 dcf=values,
                 invalid=list(invalid_inputs()), projection=projection, badPlans=list(bad_plans(projection['plan'])),
                 rounds=[dict(row,net=rounded(row['net'],2)) for row in rounds()],
@@ -118,10 +128,11 @@ def write_imports(path):
     """For a later isolated browser run only. Never overwrite a prior sample."""
     folder = Path(path)
     folder.mkdir(exist_ok=False,mode=0o700,parents=True)
-    for name in ('P7','P8'):
-        for n in (0,1):
-            data = local_input(name,n)['data']
-            (folder/f'{name}-B{n}.json').write_text(json.dumps(data,ensure_ascii=False,indent=2)+'\n')
+    files={name+'-B0':local_input(name) for name in ('P7','P8')}
+    files.update({'B1-'+kind:replacement(kind) for kind in ('quote','fx')})
+    for name,upload in files.items():
+        filename=name+'-'+DATA['portfolio']['markers']['name']+'.json'
+        (folder/filename).write_text(json.dumps(upload['data'],ensure_ascii=False,indent=2)+'\n')
 
 
 if __name__ == '__main__':
