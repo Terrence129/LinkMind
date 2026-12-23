@@ -15,20 +15,31 @@ public final class ValuationDcf {
     record Root(BigDecimal value,BigDecimal lower,BigDecimal upper,BigDecimal residual) {}
 
     public static Present discount(List<BigDecimal> flows,BigDecimal rate,BigDecimal growth,BigDecimal stableNext) {
+        return periods(flows,rate).discount(growth,stableNext);
+    }
+
+    /** All growth cells in a row share the same explicit period. An invalid terminal need not hide it. */
+    record Periods(BigDecimal explicit,BigDecimal rate,BigDecimal last,BigDecimal denominator) {
+        Present discount(BigDecimal growth,BigDecimal stableNext) {
+            if (growth.compareTo(ONE.negate())<=0 || rate.compareTo(growth)<=0)
+                throw new IllegalArgumentException("require_positive_rate_above_growth");
+            var next=stableNext==null?last.multiply(ONE.add(growth)):stableNext;
+            if (next.signum()<=0) throw new IllegalArgumentException("non_positive_stable_cash_flow");
+            var terminal=next.divide(rate.subtract(growth),DECIMAL128).divide(denominator,DECIMAL128);
+            return new Present(explicit,terminal,explicit.add(terminal));
+        }
+    }
+
+    static Periods periods(List<BigDecimal> flows,BigDecimal rate) {
         if (flows.isEmpty() || flows.size()>20) throw new IllegalArgumentException("forecast_years");
-        if (rate.signum()<=0 || growth.compareTo(ONE.negate())<=0 || rate.compareTo(growth)<=0)
-            throw new IllegalArgumentException("require_positive_rate_above_growth");
-        var next=stableNext==null?flows.getLast().multiply(ONE.add(growth)):stableNext;
-        if (next.signum()<=0) throw new IllegalArgumentException("non_positive_stable_cash_flow");
+        if (rate.signum()<=0) throw new IllegalArgumentException("non_positive_rate");
         var factor=ONE.add(rate);
         var explicit=BigDecimal.ZERO;
         for (int i=0;i<flows.size();i++) {
             var pv=flows.get(i).divide(factor.pow(i+1,DECIMAL128),DECIMAL128);
             explicit=explicit.add(pv,DECIMAL128);
         }
-        var terminal=next.divide(rate.subtract(growth),DECIMAL128)
-                .divide(factor.pow(flows.size(),DECIMAL128),DECIMAL128);
-        return new Present(explicit,terminal,explicit.add(terminal));
+        return new Periods(explicit,rate,flows.getLast(),factor.pow(flows.size(),DECIMAL128));
     }
 
     /** Only solve for one unknown, on an economically valid interval with a proven monotone price. */

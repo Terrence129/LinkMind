@@ -145,7 +145,10 @@ class ValuationTest {
         set("growth","0.1","ratio");
         assertNull(node(result("dcf"),"enterpriseValue").value());
         set("stable","0","number");
-        assertEquals("steady_state_not_supported",node(result("dcf"),"unavailable").reason());
+        r=result("dcf");
+        assertEquals("steady_state_not_supported",node(r,"enterpriseValue").reason());
+        check(r,"pvExplicit","90.91");
+        assertFalse(node(r,"pvExplicit").inputs().contains("input.growth"));
     }
 
     @Test void reverseRequiresAComparableTargetAndReportsBounds() {
@@ -162,6 +165,9 @@ class ValuationTest {
         check(r,"rootLower","0.100000");
         check(r,"rootUpper","0.100000");
         check(r,"residual","0.000000");
+        amounts("targetEnterpriseValue=1000");
+        verify("targetEnterpriseValue",Quality.available().with(Quality.Flag.STALE,"stale"));
+        assertEquals("unverified_comparable_target",node(result("reverseDcf"),"unavailable").reason());
     }
 
     @Test void marketWeightedCostOfCapitalAndSteadyReinvestment() {
@@ -291,6 +297,16 @@ class ValuationTest {
         check(result("sumOfParts"),"equityValue","103");
         segment(2,"A","40","1");
         assertEquals("duplicate_consolidated_or_incompatible_segment",node(result("sumOfParts"),"unavailable").reason());
+    }
+
+    @Test void invalidMeasurementUnitsDoNotCrashOrReturnFalseValues() {
+        segment(1,"A","100","0.8");
+        set("holdingClaims","10","ratio");
+        assertEquals("wrong_metric_or_unit",node(result("sumOfParts"),"unavailable").reason());
+        inputs.clear();
+        forecast("fcff",100);
+        set("fcff1","100","number",YEAR);
+        assertEquals("wrong_metric_or_unit",node(result("dcf"),"unavailable").reason());
     }
 
     private void segment(int id,String subject,String value,String share) {

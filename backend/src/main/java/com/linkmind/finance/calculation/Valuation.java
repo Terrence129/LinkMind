@@ -54,7 +54,7 @@ record Valuation(Calculations c,Operand.Quantity base) {
         BigDecimal rate=c.has(rateRole)?v.ratio(rateRole):null;
         BigDecimal growth=c.has("growth")?v.ratio("growth"):null;
         require(reverse?(rate==null)!=(growth==null):rate!=null && growth!=null,"missing_or_extra_rate");
-        require(v.number("stable").compareTo(ONE)==0,"steady_state_not_supported");
+        boolean stable=c.has("stable") && v.number("stable").compareTo(ONE)==0;
         var roles=new LinkedHashSet<String>();
         if (rate!=null) roles.add(rateRole);
         if (growth!=null) roles.add("growth");
@@ -92,6 +92,7 @@ record Valuation(Calculations c,Operand.Quantity base) {
                 :"等距年末折现，直接采用下一年稳态现金流，敏感性分析固定该笔现金。");
         var currency=first.currency();
         if (reverse) {
+            require(stable,"steady_state_not_supported");
             var target=firm?"targetEnterpriseValue":"targetEquityValue";
             v.only(roles,"lower","upper",target,"stableRoic","reinvestmentRate");
             require(c.verified(target),"unverified_comparable_target");
@@ -111,30 +112,44 @@ record Valuation(Calculations c,Operand.Quantity base) {
         var refs=roles.toArray(String[]::new);
         var valueId=firm?"enterpriseValue":"equityValue";
         var names=List.of("Minus100","Base","Plus100");
-        for (int r=-1;r<=1;r++) for (int g=-1;g<=1;g++) {
-            var id="sensitivity.r"+names.get(r+1)+".g"+names.get(g+1);
+        for (int r=-1;r<=1;r++) {
             var discount=rate.add(STEP.multiply(valueOf(r)));
-            var terminalGrowth=growth.add(STEP.multiply(valueOf(g)));
-            ValuationDcf.Present pv;
-            try {
-                pv=ValuationDcf.discount(flows,discount,terminalGrowth,next);
-            } catch (IllegalArgumentException invalid) {
-                c.gap(id,invalid.getMessage(),refs);
-                if (r==0 && g==0) c.gap(valueId,invalid.getMessage(),refs);
-                continue;
+            var periods=discount.signum()>0?ValuationDcf.periods(flows,discount):null;
+            if (r==0 && periods!=null) {
+                var explicitInputs=new ArrayList<String>();
+                explicitInputs.add(rateRole);
+                for (int i=1;i<=flows.size();i++) explicitInputs.add(kind+i);
+                c.emit("pvExplicit",periods.explicit(),"money",currency,explicitInputs.toArray(String[]::new));
             }
-            if (r==0 && g==0) {
-                c.emit("pvExplicit",pv.explicit(),"money",currency,refs);
-                c.emit("pvTerminal",pv.terminal(),"money",currency,refs);
-                c.emit(valueId,pv.total(),"money",currency,"pvExplicit","pvTerminal");
-                if (pv.total().signum()>0)
-                    c.emit("terminalShare",pv.terminal().divide(pv.total(),DECIMAL128),"ratio",null,"pvTerminal",valueId);
-                else c.gap("terminalShare","non_positive_value",valueId);
-                if (!Collections.disjoint(c.roles(),ShareBridge.BRIDGE))
-                    ShareBridge.fromDiscount(v,pv.total(),currency,firm);
-                else c.gap("perShare",firm?"missing_equity_bridge":"missing_diluted_shares",valueId);
+            for (int g=-1;g<=1;g++) {
+                var id="sensitivity.r"+names.get(r+1)+".g"+names.get(g+1);
+                var terminalGrowth=growth.add(STEP.multiply(valueOf(g)));
+                ValuationDcf.Present pv;
+                try {
+                    require(periods!=null,"non_positive_rate");
+                    require(stable,"steady_state_not_supported");
+                    pv=periods.discount(terminalGrowth,next);
+                } catch (IllegalArgumentException invalid) {
+                    c.gap(id,invalid.getMessage(),refs);
+                    if (r==0 && g==0) {
+                        c.gap("pvTerminal",invalid.getMessage(),refs);
+                        c.gap(valueId,invalid.getMessage(),refs);
+                    }
+                    continue;
+                }
+                if (r==0 && g==0) {
+                    c.emit("pvTerminal",pv.terminal(),"money",currency,
+                            rateRole,"growth","stable",next==null?kind+flows.size():"stableNext");
+                    c.emit(valueId,pv.total(),"money",currency,"pvExplicit","pvTerminal");
+                    if (pv.total().signum()>0)
+                        c.emit("terminalShare",pv.terminal().divide(pv.total(),DECIMAL128),"ratio",null,"pvTerminal",valueId);
+                    else c.gap("terminalShare","non_positive_value",valueId);
+                    if (!Collections.disjoint(c.roles(),ShareBridge.BRIDGE))
+                        ShareBridge.fromDiscount(v,pv.total(),currency,firm);
+                    else c.gap("perShare",firm?"missing_equity_bridge":"missing_diluted_shares",valueId);
+                }
+                c.emit(id,pv.total(),"money",currency,refs);
             }
-            c.emit(id,pv.total(),"money",currency,refs);
         }
         c.note("敏感性按折现率和永续增长率各上下移动 100 个基点。估值依赖稳态假设，区间不代表概率。");
     }
@@ -165,7 +180,8 @@ record Valuation(Calculations c,Operand.Quantity base) {
         var q=c.quantity(role);
         require(q.metric().equals(metric) && q.unit().equals(unit),"wrong_metric_or_unit");
         require(base.scope().equals(q.scope()) && base.subject().equals(q.subject()) &&
-                base.comparabilityId().equals(q.comparabilityId()) && !Set.of("unknown","N/A").contains(q.comparabilityId()),"incompatible_valuation_basis");
+                base.comparabilityId().equals(q.comparabilityId()) && !Set.of("unknown","N/A").contains(q.comparabilityId()),
+                "incompatible_valuation_basis");
         if (q.currency()!=null && base.currency()!=null)
             require(q.currency().equals(base.currency()),"currency_mismatch");
         return c.value(role);
