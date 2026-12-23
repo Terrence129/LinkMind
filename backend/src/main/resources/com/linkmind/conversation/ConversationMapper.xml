@@ -941,7 +941,18 @@
         LEFT JOIN channel_owner_origin target ON target.turn_id=active.id
         LEFT JOIN channel_event a ON a.id=source.event_id
         LEFT JOIN channel_event b ON b.id=target.event_id
+        JOIN conversation_available session ON session.id=active.conversation_id
+        LEFT JOIN assistant_preferences prefs ON prefs.owner_id=session.owner_id
         WHERE active.id=#{turn} AND t.state='INTERRUPTED'
+          AND t.assistant_generation=active.assistant_generation
+          AND active.assistant_generation=coalesce(prefs.generation,1)
+          AND (session.entry='CHAT' OR NOT coalesce(prefs.paused OR prefs.deleted,false))
+          AND (EXISTS(SELECT FROM channel_owner_entry e WHERE e.turn_id=t.id)) =
+              (EXISTS(SELECT FROM channel_owner_entry e WHERE e.turn_id=active.id))
+          AND NOT EXISTS(SELECT FROM finance_guarded_turn g WHERE g.turn_id=t.id)
+          AND NOT EXISTS(SELECT FROM conversation_message m JOIN conversation_web_input w ON w.message_id=m.id
+              WHERE m.turn_id=t.id AND (w.assistant_generation!=t.assistant_generation
+                  OR w.revision!=encode(sha256(convert_to(m.text,'UTF8')),'hex')))
           AND t.first_sequence &lt; active.first_sequence
           AND <include refid="ownerHistory"/>
           AND NOT EXISTS (SELECT FROM (<include refid="recoveryEdges"/>) edge WHERE edge.source=t.id)
