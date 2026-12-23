@@ -75,7 +75,8 @@ interface ObservationMapper {
     String WATCH = """
             SELECT w.id,w.origin_conversation_id,w.worker_id,w.version,w.state,w.title,
                    w.scope_grant_id,w.scope_grant_rev,f.scope::text,f.rights_ref,f.rights_version,
-                   f.started_at,f.next_due,f.watermark,f.condition_state::text,f.transition,f.gap,
+                   greatest(f.started_at,(SELECT p.generation_started_at FROM assistant_preferences p WHERE p.owner_id=w.owner_id)),
+                   f.next_due,f.watermark,f.condition_state::text,f.transition,f.gap,
                    (SELECT e.evidence::text FROM finance_event e
                     WHERE e.owner_id=w.owner_id AND e.work_id=w.id AND e.delivery_id IS NOT NULL
                     ORDER BY e.transition DESC LIMIT 1)
@@ -113,6 +114,15 @@ interface ObservationMapper {
 
     @Select(WATCH + " AND w.state='WAITING' AND f.next_due<=now() ORDER BY f.next_due,w.id LIMIT 100")
     List<Watch> due(String owner);
+
+    @Update("""
+            UPDATE finance_followup f SET started_at=clock_timestamp(),next_due=#{next},watermark=NULL,
+                   gap=false,condition_state=jsonb_build_object('samples','[]'::jsonb,
+                       'triggered',coalesce((condition_state->>'triggered')::boolean,false))
+            FROM work_authorized w WHERE f.owner_id=#{owner} AND f.work_id=#{work} AND w.id=f.work_id
+              AND w.owner_id=f.owner_id AND w.state='PAUSED' AND f.ended_at IS NULL AND f.expires_at>#{next}
+            """)
+    int resume(String owner, UUID work, OffsetDateTime next);
 
     @Update("""
             UPDATE finance_followup f SET watermark=#{watermark},next_due=#{due},condition_state=#{state}::jsonb,

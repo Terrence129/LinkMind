@@ -75,7 +75,7 @@ final class ObservationDelivery {
             var fact = change.fact();
             var known = fact.time().knownAt(KnowledgeView.SYSTEM);
             if (known.isEmpty() || known.get().isAfter(now.toInstant()) || !fact.expiresAt().isAfter(now.toInstant())
-                    || !fact.rightsRef().equals(w.rightsRef()) || fact.rightsVersion()!=w.rightsVersion()) {
+                    || !request.scope.accepts(fact.rightsRef(), fact.rightsVersion())) {
                 gap = true;
                 continue;
             }
@@ -134,6 +134,7 @@ final class ObservationDelivery {
     static String summary(JsonNode detail) {
         String period = detail.has("period") ? detail.path("period").asString() + " · " : "";
         return period + switch (Effect.valueOf(detail.path("effect").asString())) {
+            case CANDIDATE -> "收到新的待核实材料，暂不据此判断";
             case CHANGED -> "新资料有变化，对原判断的影响待核实";
             case CROSSED -> "已达到设定条件，请核对原判断";
             case CORRECTED -> "订正改变了原有依据，请重新核对";

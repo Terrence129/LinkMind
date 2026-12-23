@@ -6,6 +6,9 @@ import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.work.WorkScopeController.Confirmation;
+import com.linkmind.finance.data.evidence.*;
+import com.linkmind.finance.data.source.*;
+import com.linkmind.finance.data.source.Access.Purpose;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -24,6 +27,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.linkmind.conversation.work.ObservationFixtures.IMPORT;
 
 @EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_DATABASE_TESTS",matches="1")
 @EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_TEST_SCHEMA",matches="memory_test_[a-f0-9]{32}")
@@ -74,10 +78,12 @@ class WorkObservationDatabaseTest {
         observations = service();
     }
 
-    private WorkObservations service() {
+    private WorkObservations service() { return service(feed); }
+
+    private WorkObservations service(ObservationSource source) {
         return new WorkObservations(context.getBean(AccountAccess.class), context.getBean(OriginMapper.class),
                 new TurnJournal(context.getBean(ConversationMapper.class), JSON, null, null, 60),
-                works, db, Optional.of(feed), Optional.empty(), JSON);
+                works, db, Optional.of(source), Optional.empty(), JSON);
     }
 
     // Deterministic source pages. The account, generation, grants, Work checks, transactions and receipts are real.
@@ -89,8 +95,10 @@ class WorkObservationDatabaseTest {
         @Override public List<Authorized> catalog(String principal, UUID origin, String provider) {
             if (!owner.equals(principal) || !chat.equals(origin) || provider != null) return List.of();
             return List.of(new Authorized(new Target(REF, "合成字段", "CNY", "合成材料", null),
-                    new UUID(1,2), 1, true));
+                    new UUID(1,2), 1, true, Set.of(new Grant(new UUID(1,2),1))));
         }
+
+        @Override public boolean retained(String principal, UUID work) { return owner.equals(principal); }
 
         @Override public Page changes(String principal, UUID origin, Authorized selected, Instant after, Instant through) {
             assertEquals(owner,principal);
@@ -237,5 +245,93 @@ class WorkObservationDatabaseTest {
         wake();
         assertEquals(2,feed.reads.get());
         assertTrue(db.watch(owner,work.workId()).isEmpty());
+    }
+
+    private Fact record(EvidenceStore store, int day, String value, Set<Purpose> permissions) {
+        var expiry = Instant.now().plus(Duration.ofDays(8)).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var id = UUID.randomUUID();
+        var grant = store.rights().ownedInput(owner,id,1,"filing","fixture",Set.of("earnings"),permissions,expiry);
+        var now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        var time = new InformationTime(null,null,"UTC",null,now,now,true,now);
+        var node = JSON.valueToTree(ObservationSpecTest.fact(day,value)).asObject();
+        node.set("time", JSON.valueToTree(time));
+        node.set("ref", JSON.valueToTree(new FactRef(id,1,"earnings","1")));
+        node.put("rightsRef",grant.toString()).put("expiresAt",expiry.toString());
+        node.get("evidence").asObject().put("sourceFamily","owner").put("externalDocId",id.toString());
+        var fact = JSON.treeToValue(node,Fact.class);
+        assertTrue(store.record(owner,List.of(fact)));
+        return fact;
+    }
+
+    @Test void onlyIndividuallyLicensedImportsEnterTheSelectedFieldAndRevocationHidesItImmediately() {
+        var rights = new SourceRights(context.getBean(RightsMapper.class), JSON);
+        var store = new EvidenceStore(context.getBean(EvidenceMapper.class),rights,JSON,tx);
+        observations = service(new ObservationEvidence(context.getBean(ObservationEvidenceMapper.class),JSON));
+        var unlicensed = EnumSet.copyOf(IMPORT);
+        unlicensed.remove(Purpose.OBSERVE);
+        record(store,1,"100",unlicensed);
+        assertTrue(observations.list(owner,chat).targets().isEmpty());
+        record(store,2,"200",IMPORT);
+        var target = observations.list(owner,chat).targets().getFirst();
+        assertTrue(target.coverage().contains("导入"));
+        assertTrue(observations.targets(owner,chat,"example/model").isEmpty());
+        var command = action();
+        command.spec().asObject().put("targetRef",target.targetRef());
+        var first = confirm(command);
+        record(store,3,"300",unlicensed);
+        jdbc.update("UPDATE finance_followup SET next_due=now() WHERE owner_id=?",owner);
+        wake();
+        assertEquals(0,count("finance_event"));
+        var received = record(store,4,"400",IMPORT);
+        jdbc.update("UPDATE finance_followup SET next_due=now() WHERE owner_id=?",owner);
+        wake();
+        assertEquals(1,count("finance_event"));
+        assertEquals(1,count("finance_delivery"));
+        var active = observations.list(owner,chat).active().getFirst();
+        assertEquals(first.workId(),active.workId());
+        assertTrue(active.latest().contains("变化"));
+        assertFalse(active.latest().contains("400"));
+        assertTrue(rights.revoke(owner,received.rightsRef(),received.rightsVersion()));
+        assertTrue(observations.list(owner,chat).active().isEmpty());
+        jdbc.update("UPDATE finance_followup SET next_due=now() WHERE owner_id=?",owner);
+        wake();
+        assertTrue(works.find(first.workId()).orElseThrow().closed());
+    }
+
+    @Test void oneReviewedModelMayDiscoverTheFieldButNotItsValuesOrAnotherConversationsTarget() {
+        var rights = new SourceRights(context.getBean(RightsMapper.class), JSON);
+        var store = new EvidenceStore(context.getBean(EvidenceMapper.class),rights,JSON,tx);
+        observations = service(new ObservationEvidence(context.getBean(ObservationEvidenceMapper.class),JSON));
+        ObservationFixtures.publish(store, owner);
+        var found = observations.targets(owner,chat,"fixture/fixture");
+        assertEquals(1,found.size());
+        assertTrue(observations.targets(owner,chat,"fixture/other").isEmpty());
+        var spec = ObservationFixtures.spec(found.getFirst().targetRef());
+        assertTrue(observations.available(owner,chat,spec,"fixture/fixture"));
+        assertFalse(observations.available(owner,main,spec,"fixture/fixture"));
+        assertFalse(observations.available(owner,chat,spec,"fixture/other"));
+        spec.asObject().put("researchId",UUID.randomUUID().toString()).put("rev",1);
+        assertFalse(observations.available(owner,chat,spec,"fixture/fixture"));
+        assertEquals(0,count("finance_followup"));
+    }
+
+    @Test void resumingAfterAStaleSlotStartsAFutureWindowAndRechecksEvidence() {
+        var work=confirm(action());
+        var item=works.find(work.workId()).orElseThrow();
+        works.pause(item.id(),item.lastTurnId());
+        due();
+        wake();
+        assertEquals(0,feed.reads.get());
+        tx.executeWithoutResult(status -> {
+            observations.resume(owner,item.id());
+            works.transition(item.id(),"WAITING",null,null,item.lastTurnId());
+        });
+        wake();
+        assertEquals(0,feed.reads.get());
+        assertTrue(db.watch(owner,item.id()).orElseThrow().due().isAfter(OffsetDateTime.now()));
+        assertTrue(works.liveTurns(item.workerId()).isEmpty());
+        works.pause(item.id(),item.lastTurnId());
+        jdbc.update("UPDATE work_scope_grant SET revoked_at=now() WHERE owner_id=?",owner);
+        assertThrows(ResponseStatusException.class,() -> observations.resume(owner,item.id()));
     }
 }

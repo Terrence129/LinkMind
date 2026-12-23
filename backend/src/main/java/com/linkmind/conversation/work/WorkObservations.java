@@ -86,7 +86,8 @@ class WorkObservations {
     }
 
     private boolean current(String owner, Watch w, ObservationSpec spec, Authorized scope) {
-        return scope != null && scope.rightsRef().equals(w.rightsRef()) && scope.rightsVersion() == w.rightsVersion()
+        return scope != null && scope.accepts(w.rightsRef(), w.rightsVersion())
+                && evidence.orElseThrow().retained(owner, w.workId())
                 && (scope.target().expiresAt() == null || !scope.target().expiresAt().isBefore(spec.expiresAt().toInstant()))
                 && researchCurrent(owner, w.origin(), spec);
     }
@@ -117,13 +118,20 @@ class WorkObservations {
     void follow(String owner, UUID id, JsonNode proposal) {
         var item = works.find(id).filter(w -> w.ownerWeb() && w.scopeGrantId() == null).orElseThrow(TurnJournal::notFound);
         var spec = ObservationSpec.parse(proposal);
-        bind(owner, id, spec, require(owner, item.originConversationId(), spec, item.provider()));
+        bind(owner, id, spec, require(owner, item.originConversationId(), spec, item.provider()+"/"+item.model()));
     }
 
     private void bind(String owner, UUID id, ObservationSpec spec, Authorized scope) {
         var next = spec.next(OffsetDateTime.now(), day -> true);
         if (!next.isBefore(spec.expiresAt()) || db.follow(owner, id, json.writeValueAsString(spec), spec,
                 scope.rightsRef(), scope.rightsVersion(), next) != 1) throw workConflict();
+    }
+
+    void resume(String owner, UUID id) {
+        var watch = db.watch(owner,id).filter(w -> "PAUSED".equals(w.state())).orElseThrow(TurnJournal::notFound);
+        var spec = spec(watch);
+        if (!current(owner,watch,spec,require(owner,watch.origin(),spec,null))) throw notFound();
+        if (db.resume(owner,id,spec.next(OffsetDateTime.now(),day -> true)) != 1) throw workConflict();
     }
 
     void stop(String owner, UUID id) {
