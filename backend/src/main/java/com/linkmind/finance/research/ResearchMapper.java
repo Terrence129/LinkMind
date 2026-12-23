@@ -178,14 +178,31 @@ interface ResearchMapper {
     int confirm(String owner, UUID conversation, Research.Rev r, long generation);
 
     @Delete("""
+            DELETE FROM finance_result WHERE owner_id=#{owner} AND provider='research'
+              AND payload#>>'{result,revision,researchId}'=#{id}::text
+            """)
+    int removeResults(String owner, UUID id);
+
+    @Delete("""
+            WITH expired AS (
+               SELECT h.owner_id,h.id FROM finance_research h LEFT JOIN assistant_preferences p ON p.owner_id=h.owner_id
+               WHERE h.saved_rev IS NULL AND (h.draft_until<=clock_timestamp()
+                  OR h.assistant_generation<>coalesce(p.generation,1)
+                  OR NOT EXISTS (SELECT FROM conversation_available c WHERE c.id=h.conversation_id AND c.owner_id=h.owner_id
+                       AND c.fixture_tools_allowed AND c.fixture_tools_version=h.origin_grant_version))
+               ORDER BY h.draft_until LIMIT 100 FOR UPDATE OF h SKIP LOCKED
+            ), removed AS (
+               DELETE FROM finance_research h USING expired e
+                WHERE (h.owner_id,h.id)=(e.owner_id,e.id) RETURNING h.owner_id,h.id
+            ) DELETE FROM finance_result r WHERE r.provider='research' AND
+                (r.expires_at<=clock_timestamp() OR EXISTS(SELECT FROM removed d WHERE d.owner_id=r.owner_id
+                     AND d.id::text=r.payload#>>'{result,revision,researchId}'))
+            """)
+    void purgeExpired();
+
+    @Delete("""
             DELETE FROM finance_research WHERE owner_id=#{owner} AND conversation_id=#{conversation}
               AND id=#{r.researchId} AND head_rev=#{r.rev}
             """)
     int delete(String owner, UUID conversation, Research.Rev r);
-
-    @Delete("""
-            DELETE FROM finance_research h WHERE h.owner_id=#{owner} AND h.saved_rev IS NULL
-              AND (h.draft_until<=clock_timestamp() OR h.assistant_generation<>#{generation})
-            """)
-    int expire(String owner, long generation);
 }

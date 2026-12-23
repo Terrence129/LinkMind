@@ -36,9 +36,7 @@ public final class ModelDisclosure {
         this.projected = projected;
     }
 
-    public UUID operationId() { return operationId; }
-
-    public boolean protectedInput() { return version > 0; }
+    boolean protectedInput() { return version > 0; }
 
     /** Inspect the final bytes, not an estimate, a UI summary or a previous retry. */
     static Manifest inspect(ObjectMapper json, byte[] encoded, ModelCatalog.Protocol protocol,

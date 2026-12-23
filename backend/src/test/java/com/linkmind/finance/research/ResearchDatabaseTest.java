@@ -199,6 +199,7 @@ class ResearchDatabaseTest {
                 new ReaderContext("deleteResearch",null,null,true)));
         assertTrue(bindings.active(turn.owner(),turn.conversationId()).isEmpty());
         assertTrue(results.access(ref,display).isEmpty());
+        assertTrue(context.getBean(FinanceResult.class).read(turn.owner(),link.resultId(),1,results.name()).isEmpty());
     }
 
     @Test void rejectedPlanNeverStoredAndLostResultCannotRevealClaimText() {
@@ -209,6 +210,9 @@ class ResearchDatabaseTest {
         assertFalse(stored.payload().contains("INJECTED"));
         db.update("UPDATE finance_research SET draft_until=now()-interval '1 second' WHERE owner_id=?",turn.owner());
         assertTrue(bindings.active(turn.owner(),turn.conversationId()).isEmpty());
+        archive.purgeExpired();
+        assertTrue(context.getBean(FinanceResult.class).read(turn.owner(),link.resultId(),1,results.name()).isEmpty());
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM finance_revision WHERE owner_id=?",Integer.class,turn.owner()));
     }
 
     @Test void failedGenerationDiscardsProposal() {
@@ -331,20 +335,18 @@ class ResearchDatabaseTest {
         assertTrue(read(next).checked().nodes().isEmpty());
     }
 
-    @Test void legacyGrammarRemainsAvailableOnlyForADeliveredLocalReceipt() {
+    @Test void v2ProtectsEvenLegacyGrammarBecauseCProvidesLocalDelivery() {
         var boundary = context.getBean(ResearchContext.class);
         var operation = proposal("financial_analysis");
+        assertFalse(boundary.guards(scope));
+        assertFalse(boundary.protects("financial_analysis",1));
         db.update("UPDATE conversation_tool_call SET definition_version=2 WHERE operation_id=?",operation);
         var data = json.createObjectNode().put("entity","fixture").put("unit","unit").put("scope","group");
-        data.putObject("statements");
+        data.putObject("statements").put("raw","never-forward-this");
         var legacy = new Turn.ToolProgress(operation,turn.turnId(),1,"financial_analysis","SUCCEEDED",null,data);
-        assertTrue(boundary.ordinary(legacy));
-        assertTrue(boundary.guards(scope,List.of()));
-        assertFalse(boundary.guards(scope,List.of(operation)));
-        data.put("unexpected","not eligible");
-        assertFalse(boundary.ordinary(legacy));
-        proposal("read_research");
-        assertTrue(boundary.guards(scope,List.of(operation)));
+        assertTrue(boundary.guards(scope));
+        assertTrue(boundary.protects("financial_analysis",2));
+        assertNull(boundary.project(step(),legacy).receipt());
         assertFalse(boundary.available("memory_save"));
         assertFalse(boundary.available("send_message"));
     }

@@ -144,7 +144,7 @@ public record StepContext(ConversationMapper mapper, WorkAccess works, SessionAc
             return Optional.empty();
         }
 
-        var audience = conversationContext.capture(scope, worker, tools, nativeReplies.values());
+        var audience = conversationContext.capture(scope, worker, tools);
         return Optional.of(new Step(0, 0, cutoff, context, mapper.newReply(work), Turn.Inputs.EMPTY,
                 audience.tools().definitions(), List.copyOf(facts), Map.copyOf(nativeReplies),
                 Map.copyOf(mapper.listInterruptedTurns(work.conversationId())), List.copyOf(usedOperations), audience));

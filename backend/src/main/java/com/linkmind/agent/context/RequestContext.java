@@ -122,8 +122,7 @@ public record RequestContext(ConversationHistory history, StepContext contexts, 
         var providers = context.protections();
         for (var item : results) {
             int version = step.declared(item.tool()).map(t -> t.definition().version()).orElse(0);
-            var handler = providers.stream().filter(p -> p.protects(item.tool(), version)
-                    && (step.audience().protection() != null || !p.ordinary(item))).findFirst();
+            var handler = providers.stream().filter(p -> p.protects(item.tool(), version)).findFirst();
             var projected = handler.map(p -> p.project(step,item)).orElse(item);
             projections.add(projected);
             checks.add(() -> handler.isEmpty() || handler.get().current(scope,projected));
