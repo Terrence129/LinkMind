@@ -17,14 +17,14 @@ public record WorkSearch(WorkMapper works, ObjectMapper json) implements LocalRe
     public Definition definition() { return SEARCH; }
 
     public boolean available(Scope scope) {
-        return scope.allowed() && (scope.webOwner() || "MAIN".equals(scope.entry()))
-                && works.accepts(scope.owner(),scope.turn().turnId());
+        return scope.allowed() && (scope.webOwner() || "MAIN".equals(scope.entry()));
     }
 
     public boolean retainReceipt() { return false; }
 
     public Optional<JsonNode> read(Scope scope, JsonNode args) {
-        if (!available(scope) || !LocalReadTool.validSearch(args) || args.path("query").asString().indexOf(0) >= 0) return Optional.empty();
+        if (!available(scope) || !LocalReadTool.validSearch(args) || args.path("query").asString().indexOf(0) >= 0
+                || !works.accepts(scope.owner(),scope.turn().turnId())) return Optional.empty();
         int offset = args.path("offset").asInt();
         String query = args.path("query").asString();
         var matches = scope.ownerIngress()
