@@ -139,6 +139,32 @@ interface ObservationMapper {
             """)
     int register(String owner, UUID work, String event, String revision, long transition, String evidence);
 
+    // Hold the referenced rows until the receipt commits. A concurrent delete, grant rotation or
+    // withdrawal (an FK insert on the document) must either precede the final check or wait.
+    @Select("""
+            SELECT id FROM finance_research WHERE owner_id=#{owner} AND id=#{id} FOR KEY SHARE
+            """)
+    Optional<UUID> holdResearch(String owner,UUID id);
+
+    @Select("""
+            WITH refs AS (
+                SELECT (e.evidence#>>'{ref,documentId}')::uuid AS id,(e.evidence#>>'{ref,rev}')::int AS rev
+                FROM finance_event e WHERE e.owner_id=#{owner} AND e.work_id=#{work}
+                UNION
+                SELECT e.document_id,e.document_rev FROM finance_followup f JOIN finance_evidence e
+                  ON e.owner_id=f.owner_id AND e.research_id=f.research_id AND e.revision=f.research_rev
+                WHERE f.owner_id=#{owner} AND f.work_id=#{work}
+            )
+            SELECT count(*) FROM (
+                SELECT d.id FROM refs JOIN finance_document d ON d.id=refs.id AND d.revision=refs.rev
+                JOIN finance_rights p ON p.owner_id=d.owner_id AND p.id=d.rights_ref
+                WHERE d.owner_id=#{owner} ORDER BY p.id,d.id,d.revision
+                FOR SHARE OF p FOR UPDATE OF d
+            ) held
+            """)
+    @Options(flushCache=Options.FlushCachePolicy.TRUE)
+    int holdSources(String owner,UUID work);
+
     @Select(value = """
             INSERT INTO finance_delivery(owner_id,conversation_id,delivery_key,message_id)
             VALUES(#{owner},#{origin},#{key},#{message})

@@ -56,12 +56,14 @@ final class ObservationDelivery {
             var page = source.changes(owner, target.origin, target.scope, after, now.toInstant());
             for (var request : requests) check(request, page, now);
         });
-        notifications.forEach((key, members) -> {
-            for (var member : members) {
-                if (!current.test(member.request.watch, member.request.spec)) throw workConflict();
-            }
-            publish(key, members);
+        // Recheck once per affected scope, even if the page had multiple changes.
+        notifications.values().stream().flatMap(List::stream).map(Member::request).distinct().forEach(request -> {
+            var research = request.spec.researchId();
+            if (research != null && db.holdResearch(owner,research).isEmpty()) throw workConflict();
+            db.holdSources(owner,request.watch.workId());
+            if (!current.test(request.watch, request.spec)) throw workConflict();
         });
+        notifications.forEach(this::publish);
     }
 
     private void check(Request request, Page page, OffsetDateTime now) {

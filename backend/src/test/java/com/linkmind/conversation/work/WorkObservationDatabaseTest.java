@@ -359,6 +359,19 @@ class WorkObservationDatabaseTest {
         return id;
     }
 
+    private void assertPublicationLock(String sql, UUID id) {
+        // This independent connection must not be able to change a dependency while the
+        // private receipt is still uncommitted. NOWAIT also makes a missing lock deterministic.
+        var blocked = assertThrows(java.sql.SQLException.class,()-> {
+            try (var connection=jdbc.getDataSource().getConnection(); var statement=connection.prepareStatement(sql)) {
+                statement.setString(1,owner);
+                statement.setObject(2,id);
+                statement.executeQuery();
+            }
+        });
+        assertEquals("55P03",blocked.getSQLState());
+    }
+
     @EnabledIf("researchInstalled")
     @ParameterizedTest
     @ValueSource(strings={"deleteResearch","deleteChat","revokeEvidence"})
@@ -379,7 +392,12 @@ class WorkObservationDatabaseTest {
         var work = confirm(command);
         record(store,2,"200",IMPORT);
         jdbc.update("UPDATE finance_followup SET next_due=now() WHERE owner_id=?",owner);
-        wake();
+        tx.executeWithoutResult(status -> {
+            observations.poll(owner);
+            assertPublicationLock("SELECT id FROM finance_research WHERE owner_id=? AND id=? FOR UPDATE NOWAIT",revision.researchId());
+            assertPublicationLock("SELECT id FROM finance_rights WHERE owner_id=? AND id=? FOR UPDATE NOWAIT",basis.rightsRef());
+            assertPublicationLock("SELECT id FROM finance_document WHERE owner_id=? AND id=? FOR KEY SHARE NOWAIT",basis.ref().documentId());
+        });
         assertEquals(1,count("finance_delivery"));
         assertEquals(1,observations.list(owner,chat).active().getFirst().spec().rev());
         assertEquals(0,jdbc.queryForObject("""
