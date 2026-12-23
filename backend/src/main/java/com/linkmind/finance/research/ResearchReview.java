@@ -2,6 +2,7 @@ package com.linkmind.finance.research;
 
 import com.linkmind.conversation.result.Projection.*;
 import com.linkmind.finance.data.evidence.Fact;
+import com.linkmind.finance.data.evidence.EvidenceComparison;
 import com.linkmind.finance.data.source.KnowledgeView;
 import com.linkmind.finance.research.Research.*;
 import com.linkmind.finance.research.ResearchArchive.Page;
@@ -124,14 +125,7 @@ final class ResearchReview {
     private static boolean comparable(Fact a, Fact b, LocalDate end) {
         return a != null && b != null && b.period().end().equals(end) && a.period().basis().equals(b.period().basis())
                 && sameWindow(a.period(),b.period()) && a.metric().equals(b.metric())
-                && a.subject().issuerId().equals(b.subject().issuerId())
-                && Objects.equals(a.subject().securityId(),b.subject().securityId())
-                && Objects.equals(a.subject().listingId(),b.subject().listingId())
-                && Objects.equals(a.subject().counter(),b.subject().counter()) && a.market().equals(b.market())
-                && a.unit().equals(b.unit()) && a.currency().equals(b.currency()) && a.scope().equals(b.scope())
-                && a.attribution().equals(b.attribution()) && a.dimensions().equals(b.dimensions())
-                && a.taxonomy().equals(b.taxonomy()) && a.taxonomyVersion().equals(b.taxonomyVersion())
-                && a.comparabilityId() != null && a.comparabilityId().equals(b.comparabilityId());
+                && a.market().equals(b.market()) && EvidenceComparison.comparable(a,b);
     }
 
     private static boolean sameWindow(Fact.Period a, Fact.Period b) {

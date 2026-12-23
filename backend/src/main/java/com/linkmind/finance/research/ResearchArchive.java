@@ -1,5 +1,6 @@
 package com.linkmind.finance.research;
 
+import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.assistant.Origin;
 import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.turn.Turn;
@@ -22,8 +23,14 @@ import static com.linkmind.finance.research.Claim.check;
 @Service
 final class ResearchArchive implements ResearchAccess {
     record Edit(UUID researchId, int expectedHead, String subject, Instant asOf, KnowledgeView view,
-                ResearchMethod method, String change, List<Claim> claims) {
+                ResearchMethod method, String change, List<Claim> claims, Set<UUID> selectedDocuments) {
+        Edit(UUID researchId, int expectedHead, String subject, Instant asOf, KnowledgeView view,
+             ResearchMethod method, String change, List<Claim> claims) {
+            this(researchId,expectedHead,subject,asOf,view,method,change,claims,Set.of());
+        }
+
         Edit {
+            selectedDocuments = Set.copyOf(selectedDocuments);
             check((researchId == null) == (expectedHead == 0) && expectedHead >= 0);
             check(Claim.valid(subject, 160) && Claim.valid(change, 512));
             check(asOf != null && !asOf.isAfter(Instant.now()) && view != null && method != null);
@@ -47,14 +54,16 @@ final class ResearchArchive implements ResearchAccess {
     private final ResearchEvidence evidence;
     private final ObjectMapper json;
     private final TransactionTemplate tx;
+    private final ConversationSchema schema;
 
     ResearchArchive(ResearchMapper db, OriginMapper origins, ResearchEvidence evidence,
-                    ObjectMapper json, TransactionTemplate tx) {
+                    ObjectMapper json, TransactionTemplate tx, ConversationSchema schema) {
         this.db = db;
         this.origins = origins;
         this.evidence = evidence;
         this.json = json;
         this.tx = tx;
+        this.schema = schema;
     }
 
     Origin origin(Turn turn, UUID operation) {
@@ -75,7 +84,7 @@ final class ResearchArchive implements ResearchAccess {
                 .filter(row -> row.rev() <= head.headRev()).map(row -> {
                     var claims = claims(row);
                     var checked = evidence.inspect(owner, claims, row.asOf(),
-                            KnowledgeView.valueOf(row.view().toUpperCase(Locale.ROOT)), purpose, null, new Rev(id, row.rev()));
+                            KnowledgeView.valueOf(row.view().toUpperCase(Locale.ROOT)), purpose, null, Set.of(), new Rev(id, row.rev()));
                     return new Page(head, row, claims, checked);
                 }));
     }
@@ -146,7 +155,7 @@ final class ResearchArchive implements ResearchAccess {
         var changes = Claim.changes(prior, edit.claims());
         check(!changes.isEmpty());
         var verified = evidence.inspect(owner, edit.claims(), edit.asOf(), edit.view(), Purpose.DISPLAY,
-                origin.messageId(), old == null ? null : new Rev(id, old.headRev()));
+                origin.messageId(), edit.selectedDocuments(), old == null ? null : new Rev(id, old.headRev()));
         if (!verified.unavailable().isEmpty()) throw unavailable();
         String body = json.writeValueAsString(edit.claims());
         check(body.length() <= 64_000);
@@ -170,7 +179,9 @@ final class ResearchArchive implements ResearchAccess {
     }
 
     @org.springframework.scheduling.annotation.Scheduled(fixedDelay=60000)
-    public void purgeExpired() { db.purgeExpired(); }
+    public void purgeExpired() {
+        if (schema.isReady()) db.purgeExpired();
+    }
 
     boolean command(String owner, UUID conversation, Rev revision, String kind) {
         return Boolean.TRUE.equals(tx.execute(status -> {

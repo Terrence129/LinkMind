@@ -14,8 +14,11 @@ import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.StandardEnvironment;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper;
+import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.context.ConversationContext;
 import com.linkmind.conversation.result.*;
+import com.linkmind.conversation.notice.NoticeMapper;
+import com.linkmind.conversation.notice.NoticeSharing;
 import com.linkmind.conversation.result.ResultProvider.ReaderContext;
 import com.linkmind.conversation.result.ResultProvider.ResultRef;
 import com.linkmind.conversation.turn.TurnJournal;
@@ -36,7 +39,6 @@ import com.linkmind.memory.dreaming.DreamingJobs;
 import com.linkmind.memory.dreaming.DreamingJobsMapper;
 import com.linkmind.model.ModelCatalog;
 import com.linkmind.model.ModelDisclosure;
-import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
@@ -59,6 +61,7 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIfEnvironmentVariable(named="LINKMIND_DB_PORT", matches="[1-9][0-9]{3,4}")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class ResearchDatabaseTest {
+    private final String namespace = "memory_test_" + UUID.randomUUID().toString().replace("-","");
     private final ObjectMapper json = new ObjectMapper();
     private final AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
     private final Instant asOf = Instant.parse("2024-03-10T00:00:00Z");
@@ -79,21 +82,28 @@ class ResearchDatabaseTest {
     private Turn turn;
     private int proposals;
 
-    @BeforeAll void connect() {
+    @BeforeAll void connect() throws ClassNotFoundException {
         var env = System.getenv();
-        var schema = env.get("LINKMIND_MEMORY_TEST_SCHEMA");
         var ds = new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:" + env.get("LINKMIND_DB_PORT")
-                + "/linkmind_demo?currentSchema=" + schema, env.getOrDefault("LINKMIND_DB_USER", System.getProperty("user.name")), "");
-        Flyway.configure().dataSource(ds).schemas(schema).load().migrate();
+                + "/linkmind_demo?currentSchema=" + namespace, env.getOrDefault("LINKMIND_DB_USER", System.getProperty("user.name")),
+                env.getOrDefault("LINKMIND_DB_PASSWORD",""));
+        db = new JdbcTemplate(ds);
+        db.execute("CREATE SCHEMA " + namespace);
+        context.register(ConversationSchema.class);
         tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
         context.registerBean(DataSource.class, () -> ds);
         context.registerBean(ObjectMapper.class,() -> json);
         context.registerBean(TransactionTemplate.class,() -> tx);
         context.registerBean(SourceRights.class,() -> new SourceRights(context.getBean(RightsMapper.class),json));
-        context.register(ResearchContext.class,ResearchEvidence.class,ResearchArchive.class,ResearchResults.class,ResultBindings.class);
+        context.register(ResearchContext.class,ResearchEvidence.class,ResearchArchive.class,ResearchResults.class,
+                ResearchSharing.class,ResultBindings.class,Class.forName("com.linkmind.conversation.result.ResultSharing"));
         context.scan("com.linkmind.persistence");
         context.refresh();
-        db = new JdbcTemplate(ds);
+        // A premature scheduler invocation must not touch the still-empty schema.
+        context.getBean(ResearchArchive.class).purgeExpired();
+        var schema = context.getBean(ConversationSchema.class);
+        assertFalse(schema.isReady());
+        schema.ensureReady();
         mapper = context.getBean(ConversationMapper.class);
         research = context.getBean(ResearchMapper.class);
         rights = context.getBean(SourceRights.class);
@@ -105,27 +115,34 @@ class ResearchDatabaseTest {
                 context.getBeanProvider(TurnJournal.ProtectedTool.class).stream().toList());
     }
 
-    @AfterAll void close() { context.close(); }
+    @AfterAll void close() {
+        context.close();
+        if (db != null) db.execute("DROP SCHEMA IF EXISTS " + namespace + " CASCADE");
+    }
 
     @BeforeEach void start() {
-        proposals = 0;
         turn = new Turn(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID().toString(),
                 new ModelCatalog.Choice("fixture", "snapshot"),
                 new ModelCatalog.Settings("http://127.0.0.1:1/model", 10,
                         ModelCatalog.Protocol.DEEPSEEK_CHAT, false, 5, 60), null);
         db.update("INSERT INTO conversation(id,owner_id,entry,title) VALUES(?,?,'CHAT','test')",
                 turn.conversationId(), turn.owner());
+        begin(1);
+    }
+
+    private void begin(int first) {
+        proposals = 0;
         db.update("""
                 INSERT INTO conversation_turn(id,conversation_id,entry,first_sequence,provider,model,configuration,state,worker_until)
-                VALUES(?,?,'CHAT',1,'fixture','snapshot','{}','RUNNING',now()+interval '1 hour')
-                """, turn.turnId(), turn.conversationId());
-        user = mapper.insertMessage(UUID.randomUUID(),turn.conversationId(),turn.turnId(),1,"user",UUID.randomUUID(),"我认为仍需核实预付。");
+                VALUES(?,?,'CHAT',?,'fixture','snapshot','{}','RUNNING',now()+interval '1 hour')
+                """, turn.turnId(), turn.conversationId(),first);
+        user = mapper.insertMessage(UUID.randomUUID(),turn.conversationId(),turn.turnId(),first,"user",UUID.randomUUID(),"我认为仍需核实预付。");
         db.update("INSERT INTO conversation_web_input(owner_id,conversation_id,message_id,revision,assistant_generation) VALUES(?,?,?,?,1)",
                 turn.owner(),turn.conversationId(),user.id(),user.revision());
         scope = new AgentTool.Scope(turn,"CHAT",1,false,true,false);
-        reply = mapper.insertMessage(UUID.randomUUID(),turn.conversationId(),turn.turnId(),2,"assistant",null,"");
-        db.update("UPDATE conversation SET last_sequence=2 WHERE id=?",turn.conversationId());
-        mapper.insertModelCall(new ConversationMapper.ModelCall(turn.turnId(),"INITIAL",1,json.writeValueAsString(List.of(user.id())),
+        reply = mapper.insertMessage(UUID.randomUUID(),turn.conversationId(),turn.turnId(),first+1,"assistant",null,"");
+        db.update("UPDATE conversation SET last_sequence=? WHERE id=?",first+1,turn.conversationId());
+        mapper.insertModelCall(new ConversationMapper.ModelCall(turn.turnId(),"INITIAL",first,json.writeValueAsString(List.of(user.id())),
                 reply.id(),"[]","[]","[]",null,10,1,null,null));
         mapper.acceptInput(turn.turnId(),1,1);
     }
@@ -171,7 +188,7 @@ class ResearchDatabaseTest {
                 """).deepCopy();
         if (plan != null) ((tools.jackson.databind.node.ObjectNode)args).put("plan",plan);
         var op = proposal("save_research");
-        new ResearchTools(null,archive,research,results,bindings,null,json).propose(scope,archive.origin(turn,op),args);
+        new ResearchTools(null,archive,research,results,bindings,null,null,null,json).propose(scope,archive.origin(turn,op),args);
         journal.settle(mapper.findTool(turn.turnId(),"call1").orElseThrow(),
                 new AgentTool.Outcome("SUCCEEDED",null,json.createObjectNode().put("probe","must-not-land")));
         assertNull(mapper.findTool(turn.turnId(),"call1").orElseThrow().receipt());
@@ -282,12 +299,19 @@ class ResearchDatabaseTest {
 
     private UUID issue() { return issue(null); }
 
-    private UUID issue(String destination) {
+    private UUID issue(String destination) { return issue(destination,null,Set.of()); }
+
+    private UUID issue(String destination, String audience, Set<Purpose> approval) {
         var policy = new EnumMap<Purpose,Map<String, SourceRights.Decision>>(Purpose.class);
         for (var p : List.of(Purpose.READ,Purpose.DISPLAY,Purpose.RETAIN,Purpose.RETAIN_IDENTIFIER,
                 Purpose.RETAIN_RAW,Purpose.RETAIN_DERIVED,Purpose.REPLAY,Purpose.CALCULATE,Purpose.OBSERVE))
             policy.put(p,Map.of(Access.OWNER_WEB,SourceRights.Decision.ALLOW));
         if (destination != null) policy.put(Purpose.MODEL,Map.of(destination,SourceRights.Decision.ALLOW));
+        for (var purpose : approval) {
+            var grants = new HashMap<>(policy.getOrDefault(purpose,Map.of()));
+            grants.put(audience,SourceRights.Decision.ALLOW);
+            policy.put(purpose,grants);
+        }
         var terms = new SourceRights.Policy(Set.of("operatingCash"),policy,"test","synthetic",0L,
                 "fixture",5,2,10,0,1_000_000_000L);
         var id = UUID.randomUUID();
@@ -309,6 +333,110 @@ class ResearchDatabaseTest {
                 Quality.available(),grant,1,expires,null,List.of(),List.of());
         assertTrue(filings.record(turn.owner(),List.of(fact)));
         return fact;
+    }
+
+    private UUID directory(UUID route) {
+        var target = UUID.randomUUID();
+        db.update("""
+                INSERT INTO channel_connection(id,owner_id,account_id,own_username,enabled,version,cursor,
+                    provider,model,application,label,selected,can_initiate)
+                VALUES(?,?,?,'local',true,1,0,'fixture','test','fixture','fixture',true,true)
+                """,route,turn.owner(),route.toString());
+        db.update("INSERT INTO conversation(id,owner_id,entry,title,fixture_tools_allowed) VALUES(?,?,'EXTERNAL','test',false)",
+                target,turn.owner());
+        db.update("""
+                INSERT INTO channel_resource(owner_id,thread_id,conversation_id,title,kind,connection_id,available)
+                VALUES(?,'test',?,'test','direct',?,true)
+                """,turn.owner(),target,route);
+        return target;
+    }
+
+    private ResultRef bindPublicFact(UUID target, UUID grant) {
+        var fact = record(grant,3,"86123","group1");
+        var claim = new Claim(UUID.randomUUID(),Kind.fact,null,Author.system,null,State.supported,
+                List.of(new Claim.Evidence(Role.support,fact.ref(),null,null)),List.of(),null,null,null,null);
+        var op = proposal("save_research");
+        var origin = archive.origin(turn,op);
+        var result = UUID.randomUUID();
+        var edit = edit(null,0,List.of(claim,missing("private-note-777777")));
+        bindings.stage(turn.owner(),turn.conversationId(),turn.turnId(),op,results.name(),result,null,null,() -> {
+            var change = archive.append(turn,op,edit);
+            var rev = new Rev(change.researchId(),change.rev());
+            results.append(origin,result,new ResearchResults.Target(rev,null,null),null);
+        });
+        journal.settle(mapper.findTool(turn.turnId(),"call1").orElseThrow(),new AgentTool.Outcome("SUCCEEDED",null,null));
+        complete("STOP");
+        var ref = new ResultRef(turn.owner(),turn.conversationId(),result,1,null);
+        assertTrue(results.access(ref,new ReaderContext("sharePreview",target,null,false)).isEmpty());
+        var row = research.written(turn.owner(),op).orElseThrow();
+        assertTrue(archive.command(turn.owner(),turn.conversationId(),new Rev(row.researchId(),row.rev()),"save"));
+        return ref;
+    }
+
+    @Test void namedPreviewDoesNotImplyPermissionToRetainNoticeOrDigest() {
+        var route = UUID.randomUUID();
+        var target = directory(route);
+        var destination = results.sharing().destination(turn.owner(),target).orElseThrow();
+        var grant = issue(null,destination,Set.of(Purpose.SHARE,Purpose.RETAIN,Purpose.RETAIN_RAW));
+        var ref = bindPublicFact(target,grant);
+        var preview = new ReaderContext("sharePreview",target,null,false);
+        var delivery = new ReaderContext("share",target,null,true);
+        assertTrue(results.access(ref,preview).isPresent());
+        tx.executeWithoutResult(s -> assertTrue(results.deliveryAccess(ref,delivery).isEmpty()));
+        db.update("UPDATE channel_resource SET kind='group' WHERE conversation_id=?",target);
+        assertTrue(results.access(ref,preview).isEmpty());
+        db.update("UPDATE channel_resource SET kind='direct' WHERE conversation_id=?",target);
+        assertTrue(results.access(ref,preview).isPresent());
+        db.update("UPDATE channel_connection SET version=version+1 WHERE id=?",route);
+        assertTrue(results.access(ref,preview).isEmpty());
+    }
+
+    @Test void namedProjectionBindsExactReviewedTextAndRevocationStopsDeliveryWithoutSending() {
+        var target = directory(UUID.randomUUID());
+        var owner = turn.owner();
+        var conversation = turn.conversationId();
+        var destination = results.sharing().destination(owner,target).orElseThrow();
+        var grant = issue(null,destination,Set.of(Purpose.SHARE,Purpose.RETAIN,Purpose.RETAIN_RAW,Purpose.RETAIN_DIGEST));
+        var ref = bindPublicFact(target,grant);
+        var preview = new ReaderContext("sharePreview",target,null,false);
+        var link = bindings.active(owner,conversation).getFirst();
+        var view = results.project(ref,preview,link);
+        assertTrue(view.evidence().isEmpty());
+        assertTrue(view.controls().isEmpty());
+        assertNull(view.research());
+        assertNull(view.plan());
+        assertTrue(results.evidence(ref,preview,"basis1").isEmpty());
+        assertFalse(json.writeValueAsString(view).contains("777777"));
+        assertTrue(results.access(ref,new ReaderContext("share",target,null,false)).isEmpty());
+        assertTrue(results.deliveryAccess(ref,new ReaderContext("share",target,null,true)).isEmpty());
+        var text = "公开财务记录\n2024-03-10T00:00Z · 按当时公开资料 · synthetic\n\n"
+                +"指标  期间  口径  数值  单位  \noperatingCash  2023-01-01 至 2023-03-31  consolidated ytd  86123  CNY money";
+        var sharing = context.getBean(NoticeSharing.class);
+        var notices = context.getBean(NoticeMapper.class);
+        var work = UUID.randomUUID();
+        turn = new Turn(work,conversation,owner,turn.choice(),turn.settings(),null);
+        begin(3);
+        var op = proposal("propose_message");
+        var options = "{\"kind\":\"TEXT\",\"auto\":false}";
+        tx.executeWithoutResult(status -> {
+            assertFalse(sharing.permits(owner,work,op,target,"EXACT",text,options));
+            bindings.select(owner,conversation,user.id(),new ResultLink.Selection(link.resultId(),1,null));
+            assertFalse(sharing.permits(owner,work,op,target,"EXACT",text+"私有附言",options));
+            assertFalse(sharing.permits(owner,work,op,target,"SEND",text,options));
+            assertFalse(sharing.permits(owner,work,op,target,"EXACT",text,options.replace("false","true")));
+            assertFalse(sharing.permits(owner,work,op,UUID.randomUUID(),"EXACT",text,options));
+            assertTrue(sharing.permits(owner,work,op,target,"EXACT",text,options));
+            assertEquals(1,notices.propose(op,owner,conversation,work,user.id(),null,null,target,"EXACT",text,options,false));
+            mapper.settleTool(op,"SUCCEEDED",null,null).orElseThrow();
+            complete("STOP");
+        });
+        var review = notices.find(owner,op).orElseThrow();
+        assertEquals("REVIEW",review.state());
+        tx.executeWithoutResult(s -> assertTrue(sharing.permits(owner,work,op,target,"EXACT",text,review.composition())));
+        assertTrue(rights.revoke(owner,grant,1));
+        assertTrue(results.access(ref,preview).isEmpty());
+        tx.executeWithoutResult(s -> assertFalse(sharing.permits(owner,work,op,target,"EXACT",text,review.composition())));
+        assertNull(db.queryForObject("SELECT dispatch_payload FROM conversation_notice WHERE id=?",String.class,op));
     }
 
     private Claim quarter(UUID id, Fact half, Fact first) {
@@ -374,7 +502,7 @@ class ResearchDatabaseTest {
                 List.of(),null,null,null,null)).toList();
         var draft = archive.append(turn,proposal("save_research"),edit(null,0,claims));
         var op = proposal("read_research");
-        var refs = new ResearchTools(null,archive,research,results,bindings,null,json)
+        var refs = new ResearchTools(null,archive,research,results,bindings,null,null,null,json)
                 .find(archive.origin(turn,op),json.createObjectNode().put("display",false));
         assertFalse(refs.toString().contains("86123"));
         var boundary = context.getBean(ResearchContext.class);
@@ -433,7 +561,7 @@ class ResearchDatabaseTest {
                 turn = new Turn(turn.turnId(),turn.conversationId(),turn.owner(),turn.choice(),settings,null);
                 scope = new AgentTool.Scope(turn,"CHAT",1,false,true,false);
                 var change = archive.append(turn,proposal("save_research"),edit(null,0,List.of(missing("private-unshared-text"))));
-                var tool = new ResearchTools(null,archive,research,results,bindings,null,json);
+                var tool = new ResearchTools(null,archive,research,results,bindings,null,null,null,json);
                 var operation = proposal("read_research");
                 var receipt = tool.find(archive.origin(turn,operation),json.createObjectNode().put("display",false));
                 var raw = new Turn.ToolProgress(operation,turn.turnId(),1,"read_research","SUCCEEDED",null,receipt);

@@ -4,6 +4,9 @@ import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.agent.tool.AgentTool.*;
 import com.linkmind.conversation.assistant.Origin;
 import com.linkmind.conversation.result.ResultBindings;
+import com.linkmind.conversation.result.ResultLink;
+import com.linkmind.finance.data.evidence.*;
+import com.linkmind.finance.data.source.Access;
 import com.linkmind.conversation.tool.ToolExecution;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.finance.research.Research.Rev;
@@ -19,7 +22,8 @@ import java.util.*;
 
 @Component
 record ResearchTools(ToolExecution execution, ResearchArchive archive, ResearchMapper db,
-                     ResearchResults results, ResultBindings bindings, PrivateInputs inputs, ObjectMapper json) implements AgentTool.Provider {
+                     ResearchResults results, ResultBindings bindings, PrivateInputs inputs, SourceResults sources,
+                     EvidenceStore evidence, ObjectMapper json) implements AgentTool.Provider {
     public List<AgentTool> tools(Scope scope) {
         if (!scope.allowed() || !scope.webOwner()) return List.of();
         var read = ResearchRequest.read(json);
@@ -41,7 +45,7 @@ record ResearchTools(ToolExecution execution, ResearchArchive archive, ResearchM
             if (write) propose(call.step().audience().scope(),origin,args);
             else identifiers = find(origin,args);
             status = new Outcome("SUCCEEDED",null,null);
-        } catch (IllegalArgumentException | DateTimeException | ResponseStatusException invalid) {
+        } catch (IllegalArgumentException | DateTimeException | ResponseStatusException | SecurityException invalid) {
             var reason = invalid.getMessage();
             status = new Outcome("SKIPPED",reason != null && ResearchContext.REASONS.contains(reason)
                     ? reason : "RESEARCH_INVALID",null);
@@ -51,6 +55,25 @@ record ResearchTools(ToolExecution execution, ResearchArchive archive, ResearchM
         // The journal has only the status. A continuation may refer to the authorized edition by id.
         return new Turn.ToolProgress(settled.operationId(),settled.turnId(),settled.step(),settled.tool(),
                 settled.state(),settled.reason(),identifiers);
+    }
+
+    private List<Fact> source(Origin origin, ResultLink.Selection selection) {
+        var source = sources.selected(origin.owner(),origin.conversationId(),origin.messageId(),selection,
+                new SourceResults.Page(0,60,"",""));
+        var records = new ArrayList<Fact>();
+        if (!source.stored().isEmpty()) {
+            records.addAll(evidence.resolveAll(origin.owner(),source.stored(),source.asOf(),source.view(),
+                    Access.Purpose.REPLAY,Access.OWNER_WEB));
+            if (records.size()!=source.stored().size()) throw unavailable();
+        }
+        for (var input : source.materials()) {
+            if (!inputs.read(origin.owner(),origin.conversationId(),input,null,"display").saved()) throw unavailable();
+            records.addAll(inputs.facts(origin.owner(),origin.conversationId(),input,null,"display"));
+        }
+        if (records.isEmpty() || records.size()>4096) throw unavailable();
+        // V validates the selected cell. Never guess its original record from display text or row order.
+        if (selection.cellId()!=null && records.size()!=1) throw new IllegalArgumentException("RESEARCH_AMBIGUOUS");
+        return records;
     }
 
     private Optional<Rev> selected(Origin origin) {
@@ -65,16 +88,31 @@ record ResearchTools(ToolExecution execution, ResearchArchive archive, ResearchM
     void propose(Scope scope, Origin origin, JsonNode args) {
         var turn = scope.turn();
         var id = ResearchRequest.uuid(args,"researchId");
-        var selected = selected(origin);
+        var choice = bindings.selection(origin.owner(),origin.conversationId(),origin.messageId());
+        var selected = choice.flatMap(selection -> results.resolve(origin,selection));
+        var document = choice.filter(s -> selected.isEmpty());
         if (selected.isPresent() && (!selected.get().researchId().equals(id)
                 || selected.get().rev() != ResearchRequest.integer(args,"expectedHead"))) throw unavailable();
         var prior = id == null ? List.<Claim>of() : archive.open(origin,id,ResearchRequest.integer(args,"expectedHead"),null)
                 .filter(page -> page.head().conversation().equals(origin.conversationId()))
                 .orElseThrow(ResearchTools::unavailable).visible();
-        var edit = ResearchRequest.edit(args,origin,prior,() -> inputs.facts(scope));
+        var records = document.map(s -> source(origin,s)).orElseGet(List::of);
+        var proposal = ResearchRequest.edit(args,origin,prior,() -> document.isEmpty() ? inputs.facts(scope) : records);
+        var references = records.stream().map(Fact::ref).collect(java.util.stream.Collectors.toSet());
+        var documents = records.stream().filter(f -> f.time().privateImport()).map(f -> f.ref().documentId())
+                .collect(java.util.stream.Collectors.toSet());
+        if (document.isPresent()) {
+            var requested = proposal.claims().stream().filter(c -> !prior.contains(c)).flatMap(c -> c.evidence().stream())
+                    .map(Claim.Evidence::fact).filter(Objects::nonNull).toList();
+            if (requested.isEmpty() || !references.containsAll(requested)) throw unavailable();
+        }
+        var edit = new ResearchArchive.Edit(proposal.researchId(),proposal.expectedHead(),proposal.subject(),proposal.asOf(),
+                proposal.view(),proposal.method(),proposal.change(),proposal.claims(),documents);
         archive.preview(turn,origin.operationId(),edit);
         var plan = ResearchRequest.optional(args,"plan");
         stage(origin, plan, () -> {
+            if (document.isPresent() && !source(origin,document.get()).stream().map(Fact::ref)
+                    .collect(java.util.stream.Collectors.toSet()).equals(references)) throw unavailable();
             var change = archive.append(turn,origin.operationId(),edit);
             var revision = new Rev(change.researchId(),change.rev());
             var conflict = "conflict".equals(change.state());

@@ -45,9 +45,10 @@ final class ResearchPresentation {
             cells.put("finding",clean(finding(page,claim),800));
             cells.put("state",state(claim.state()));
             cells.put("author",switch (claim.author()) {
-                case user -> "本人原文";
+                case user -> page.head().saved() ? "本人原文" : "本人原文 · 草稿";
                 case assistant -> "助手拟写";
-                case system -> claim.formula() == null ? "原件" : "程序复算";
+                case system -> claim.state() == State.insufficient ? "本人提交 · 未核实"
+                        : claim.formula() == null ? "原件" : "程序复算";
             });
             var support = new StringJoiner("；");
             var challenge = new StringJoiner("；");
@@ -78,7 +79,7 @@ final class ResearchPresentation {
         var freshness = switch (edition.view()) {
             case "public" -> "公开披露";
             case "provider" -> "服务商可得";
-            default -> "本机已核";
+            default -> "本机可得";
         } + " · " + method.title() + " v" + edition.methodVersion();
         var datasets = new LinkedHashMap<String,Dataset>();
         if (complete) {
