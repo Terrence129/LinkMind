@@ -10,6 +10,7 @@ import com.linkmind.conversation.session.Session;
 import com.linkmind.conversation.session.SessionService;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.TurnJournal;
+import com.linkmind.finance.input.PrivateInputs;
 import com.linkmind.memory.PersonalContext;
 import com.linkmind.model.ModelCatalog;
 import org.junit.jupiter.api.*;
@@ -256,6 +257,45 @@ class WorkEntryDatabaseTest {
             assertTrue(service.workItems(OTHER,null,false,false).isEmpty());
             assertThrows(ResponseStatusException.class,()->service.viewWork(OTHER,id));
         });
+    }
+
+    @Test void privateSubmissionQueuesAloneAndLaterEmptyRefsStillBindTheLogin() throws Exception {
+        var chat=sessions.create(OWNER);
+        var path="/conversations/"+chat.id();
+        // Keep the real queue pending throughout the checks, without contacting a model.
+        var busy=tx.execute(status -> proposal(OWNER,chat,true,WorkTools.ACCEPT));
+        assertNotNull(busy);
+        try {
+            var cash=Map.of("positionId",UUID.randomUUID(),"kind","cash","currency","CNY","cash","17.51");
+            var receipt=request(path+"/private-inputs",Map.of("operationId",UUID.randomUUID(),
+                    "kind","portfolio","retention","memory","purposes",List.of("calculate","display"),
+                    "data",Map.of("asOf","2025-11-08T09:00:00Z","baseCurrency","CNY","positions",List.of(cash))),200);
+            UUID ref=UUID.fromString(receipt.path("privateInputRef").asString());
+            request(path+"/private-inputs/"+ref+"/confirm",Map.of("operationId",UUID.randomUUID(),"expectedRev",1),200);
+            var body=new HashMap<>(input("按这份材料核对"));
+            body.put("privateInputRefs",List.of(ref));
+            var accepted=request(path+"/turns",body,202);
+            assertEquals(accepted,request(path+"/turns",body,202));
+            body.put("privateInputRefs",List.of(UUID.randomUUID()));
+            request(path+"/turns",body,409);
+            var message=UUID.fromString(accepted.path("messageId").asString());
+            var queued=mapper.listQueue(List.of(chat.id())).getFirst();
+            assertEquals(message,queued.messageId());
+            assertNotEquals(busy.turn().turnId(),queued.turnId());
+            assertEquals(1,db.queryForObject("SELECT count(*) FROM finance_private_binding WHERE message_id=?",Integer.class,message));
+            var edit=path+"/queue/"+message;
+            request(edit,Map.of("action","EDIT","version",queued.version(),"text","更改"),409);
+            request(edit,Map.of("action","STEER","version",queued.version(),"targetTurnId",busy.turn().turnId()),409);
+            var next=request(path+"/turns",input("沿用刚才的范围"),202);
+            assertNotEquals(accepted.path("turnId"),next.path("turnId"));
+            var inputs=app.getBean(PrivateInputs.class);
+            inputs.checkOrigin(OWNER,chat.id(),ref,UUID.fromString(next.path("messageId").asString()));
+            assertThrows(ResponseStatusException.class,()->inputs.checkOrigin(OWNER,chat.id(),ref,busy.message()));
+            request(edit,Map.of("action","REMOVE","version",queued.version()),204);
+            assertThrows(ResponseStatusException.class,()->inputs.checkOrigin(OWNER,chat.id(),ref,message));
+        } finally {
+            sessions.changeHistory(OWNER,chat.id(),"delete");
+        }
     }
 
     @Test void rejectedBindingsLeaveNoTurnOrWebAuthority() throws Exception {
