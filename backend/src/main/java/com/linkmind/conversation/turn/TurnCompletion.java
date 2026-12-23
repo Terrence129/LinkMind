@@ -9,6 +9,7 @@ import com.linkmind.conversation.turn.Turn.Proposal;
 import com.linkmind.conversation.turn.Turn.ProposalAdmission;
 import com.linkmind.conversation.turn.Turn.Step;
 import com.linkmind.conversation.turn.Turn.StepFinish;
+import com.linkmind.conversation.result.ResultBindings;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.memory.dreaming.DreamingJobs;
 import com.linkmind.model.ModelClient.Definition;
@@ -25,7 +26,7 @@ import java.util.UUID;
 @Service
 public record TurnCompletion(DreamingJobs dreaming, ConversationMapper mapper, WorkAccess works,
                              ConversationMemoryMapper dependencies, ChannelMapper channel, TurnJournal journal,
-                             ChannelTurns channels, TransactionTemplate tx) {
+                             ChannelTurns channels, TransactionTemplate tx, ResultBindings results) {
     public StepFinish finish(Turn work, Step step, String reason) {
         return tx.execute(status -> finishLocked(work, step, reason));
     }
@@ -43,12 +44,16 @@ public record TurnCompletion(DreamingJobs dreaming, ConversationMapper mapper, W
         else if (live.cursor() > step.cutoff()) reason = "STEERED";
         else if (!scope.entry().equals(live.entry()) || ownerChannel != live.ownerIngress()) reason = "EXTERNAL_ACCESS_CHANGED";
         mapper.finishCall(work.turnId(), step.number(), reason);
+        if (!"STOP".equals(reason)) results.discard(work.turnId());
         if ("STEERED".equals(reason)) return StepFinish.STEERED;
         if (!"STOP".equals(reason)) {
             journal.endTurn(work.turnId(), ModelFault.recoverable(reason) ? "INTERRUPTED" : "FAILED", reason);
             return StepFinish.STOP;
         }
-        if (mapper.hasFollowUp(work.turnId(), step.cutoff())) return StepFinish.FOLLOW_UP;
+        if (mapper.hasFollowUp(work.turnId(), step.cutoff())) {
+            results.discard(work.turnId());
+            return StepFinish.FOLLOW_UP;
+        }
         if ((external || ownerChannel) && !channels.queueChannelReply(work, step, connection.orElse(null)))
             return StepFinish.STOP;
         if ("WORKER".equals(scope.entry())
@@ -64,6 +69,8 @@ public record TurnCompletion(DreamingJobs dreaming, ConversationMapper mapper, W
                     dependencies.markIndependent(work.turnId(), reply.id(), reply.text());
             }
         }
+        results.finish(work, step, scope.webOwner() && live.allowed() && live.available()
+                && !live.queued() && live.version() == step.accessVersion());
         journal.endTurn(work.turnId(), "COMPLETED", reason);
         if (!external) dreaming.enqueue(work.turnId());
         return StepFinish.STOP;
