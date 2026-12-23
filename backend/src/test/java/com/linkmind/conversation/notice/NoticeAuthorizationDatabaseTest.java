@@ -468,6 +468,9 @@ class NoticeAuthorizationDatabaseTest {
             var turn=new Turn(read.turnId(),main.id(),OWNER,MODEL,context.getBean(ModelCatalog.class).settings(MODEL),null);
             var scope=conversations.turnAccess(turn).scope(turn);
             assertTrue(scope.ownerIngress());
+            var contextMessages=conversations.listModelContext(main.id(),read.turnId(),conversations.lastMessageSequence(main.id()));
+            assertTrue(contextMessages.stream().noneMatch(m -> m.id().equals(web.messageId())));
+            assertTrue(contextMessages.stream().anyMatch(m -> m.id().equals(read.messageId())));
             var page=context.getBean(WorkSearch.class).read(scope,JSON.createObjectNode().put("query","").put("offset",0)).orElseThrow();
             assertEquals(1,page.path("items").size());
             assertEquals(visible.toString(),page.path("items").get(0).path("workId").asString());
