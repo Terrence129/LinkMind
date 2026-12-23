@@ -63,7 +63,17 @@ public class ModelRequests {
     }
 
     private void recordUsage(Turn work, Step call, Result result, BigDecimal cost) {
-        mapper.recordAccounting(work.turnId(), call.number(), cost, result.usage() == null ? null : json.writeValueAsString(result.usage()),
+        var usage = result.usage();
+        if (usage != null && call.audience().protection() != null) {
+            var counts = json.createObjectNode();
+            for (var field : List.of("input_tokens", "output_tokens", "prompt_tokens", "completion_tokens",
+                    "total_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens")) {
+                if (usage.path(field).isIntegralNumber() && usage.path(field).canConvertToLong())
+                    counts.put(field, usage.path(field).asLong());
+            }
+            usage = counts;
+        }
+        mapper.recordAccounting(work.turnId(), call.number(), cost, usage == null ? null : json.writeValueAsString(usage),
                 result.fault() == null ? null : json.writeValueAsString(result.fault()));
     }
 
@@ -169,13 +179,23 @@ public class ModelRequests {
     }
 
     @Transactional
+    public boolean localSummary(Turn work, Step step, String text) {
+        if (step.audience().protection() == null || text == null || text.isBlank()) return false;
+        journal.lock(work.conversationId());
+        return guard.modelInputsCurrent(work, step) && (!mapper.replyEmpty(step.assistant().id())
+                || mapper.appendMessageText(work.turnId(), step.cutoff(), step.assistant().id(), text));
+    }
+
+    @Transactional
     public boolean delta(Turn work, Step step, String text) {
+        if (step.audience().protection() != null) return false;
         journal.lock(work.conversationId());
         return mapper.appendMessageText(work.turnId(), step.cutoff(), step.assistant().id(), text);
     }
 
     @Transactional
     public boolean reasoning(Turn work, Step step, String block, String text) {
+        if (step.audience().protection() != null) return false;
         journal.lock(work.conversationId());
         return mapper.appendReasoning(work.turnId(), step.cutoff(), step.number(), block, text);
     }

@@ -9,6 +9,9 @@ import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.memory.MemoryService;
 import com.linkmind.memory.PersonalContext;
 import com.linkmind.model.ModelClient.Input;
+import com.linkmind.model.ModelDisclosure;
+import com.linkmind.conversation.session.Session.Message;
+import java.net.URI;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
 
@@ -27,11 +30,36 @@ public record ConversationContext(List<Source> sources, MemoryService memory, Me
         default Input attach(Step step, Input request) { return request; }
     }
 
+    /** A provider may supply a local result instead of streaming unverified model output. */
+    public interface Protection extends Source {
+        boolean guards(AgentTool.Scope scope);
+        boolean protects(String tool, int version);
+        Turn.ToolProgress project(Step step, Turn.ToolProgress progress);
+        boolean allow(Step call, URI destination, ModelDisclosure.Manifest sent);
+        String summary(Step call);
+        List<Message> visible(AgentTool.Scope scope, List<Message> history);
+    }
+
+    public List<Protection> protections() {
+        return sources.stream().filter(Protection.class::isInstance).map(Protection.class::cast).toList();
+    }
+
+    public boolean reusable(String tool, Integer version) {
+        return protections().stream().noneMatch(p -> p.protects(tool, version == null ? 0 : version));
+    }
+
     public record Assignment(UUID id, String title, String goal) {}
-    public record Snapshot(AgentTool.Scope scope, List<Input> instructions, PersonalContext background, ToolRegistry.Snapshot tools) {}
+    public record Snapshot(AgentTool.Scope scope, List<Input> instructions, PersonalContext background,
+                           ToolRegistry.Snapshot tools, Protection protection) {
+        public Snapshot(AgentTool.Scope scope, List<Input> instructions, PersonalContext background, ToolRegistry.Snapshot tools) {
+            this(scope, instructions, background, tools, null);
+        }
+    }
 
     public Snapshot capture(AgentTool.Scope scope, Optional<WorkAccess.Item> worker, ToolRegistry.Snapshot tools) {
-        var background = scope.personal() && worker.isEmpty() ? memory.background(scope.turn().owner()) : PersonalContext.EMPTY;
+        var protection = protections().stream().filter(p -> p.guards(scope)).findFirst().orElse(null);
+        var background = protection == null && scope.personal() && worker.isEmpty()
+                ? memory.background(scope.turn().owner()) : PersonalContext.EMPTY;
         var assignment = worker.map(item -> new Assignment(item.id(), item.title(), item.goal()));
         var inputs = new ArrayList<Input>();
         if (!background.facts().isEmpty()) inputs.add(new Input("system", background.prompt(json)));
@@ -39,7 +67,10 @@ public record ConversationContext(List<Source> sources, MemoryService memory, Me
             String text = source.instructions(scope, assignment);
             if (!text.isBlank()) inputs.add(new Input("system", text));
         }
-        return new Snapshot(scope, List.copyOf(inputs), background, tools);
+        if (scope.turn() != null && scope.turn().settings() != null
+                && scope.turn().settings().protocol() == com.linkmind.model.ModelCatalog.Protocol.COMPATIBLE_TEXT)
+            inputs.add(new Input("system", "No tools on this route. You cannot verify fresh facts or perform actions. Explain any relevant gap."));
+        return new Snapshot(scope, List.copyOf(inputs), background, tools, protection);
     }
 
     public void contribute(Turn turn, Step step, List<Input> inputs) {

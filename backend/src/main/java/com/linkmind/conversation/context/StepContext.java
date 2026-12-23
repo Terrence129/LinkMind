@@ -76,13 +76,17 @@ public record StepContext(ConversationMapper mapper, WorkAccess works, SessionAc
         }
         var tools = available.after(priorCalls.stream().filter(row -> "SUCCEEDED".equals(row.state()))
                 .map(ToolRow::tool).toList());
-        List<Message> context = mapper.listModelContext(work.conversationId(), work.turnId(), cutoff);
+        var messages = mapper.listModelContext(work.conversationId(), work.turnId(), cutoff);
+        for (var boundary : conversationContext.protections()) messages = boundary.visible(scope, messages);
+        List<Message> context = messages;
         var facts = new java.util.ArrayList<ToolProgress>();
         if (includeHistory) {
             chats.inheritedFacts(work.conversationId()).stream()
+                    .filter(row -> conversationContext.reusable(row.tool(), row.definitionVersion()))
                     .filter(row -> reusable.stream().anyMatch(r -> r.inheritable(work.owner(), row.tool())))
                     .map(journal::progress).forEach(facts::add);
             history.stream()
+                    .filter(row -> conversationContext.reusable(row.tool(), row.definitionVersion()))
                     .filter(row -> (reusable.stream().anyMatch(r -> r.inheritable(work.owner(), row.tool())) || HistorySources.SOURCE_TOOL.equals(row.tool())) && !row.turnId().equals(work.turnId()))
                     .filter(row -> row.accessVersion() == access.version())
                     .filter(row -> row.state().equals("SUCCEEDED") || row.state().equals("UNKNOWN"))
@@ -107,6 +111,7 @@ public record StepContext(ConversationMapper mapper, WorkAccess works, SessionAc
         }
         int remaining = 24_000;
         for (var row : recovered) {
+            if (!conversationContext.reusable(row.tool(), row.definitionVersion())) continue;
             if (row.accessVersion() != access.version() || stale.contains(row.operationId()) || !usedOperations.add(row.operationId())) continue;
             if (row.receipt() != null && row.receipt().length() <= remaining) {
                 facts.add(journal.progress(row));
