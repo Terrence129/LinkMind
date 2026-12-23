@@ -161,11 +161,12 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
         view.datasets[root.dataset].columns.some(c => c.id === root.x && c.kind === 'date') ? root : undefined;
     const dates = timeline ? view.datasets[timeline.dataset].rows.map(r => r.cells[timeline.x]!).sort() : [];
     const start = dates.includes(since) ? since : '';
-    const displayed = {...view.datasets};
-    if (timeline && start) {
-        const data = displayed[timeline.dataset];
-        displayed[timeline.dataset] = {...data, rows: data.rows.filter(r => r.cells[timeline.x]! >= start)};
-    }
+    const displayed = useMemo(() => {
+        if (!timeline || !start) return view.datasets;
+        const data = view.datasets[timeline.dataset];
+        const rows = data.rows.filter(r => r.cells[timeline.x]! >= start);
+        return {...view.datasets, [timeline.dataset]: {...data, rows}};
+    }, [timeline, start, view.datasets]);
     const presented = new Set<string>();
     const rendered = new Set<string>();
     function parameter(id: string) {

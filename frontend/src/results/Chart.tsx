@@ -45,7 +45,7 @@ function seriesOf(node: ChartNode, {columns, rows}: DataProps['data']) {
     return {keys: labels, coordinates, metric, dimension, lines, phases, upper};
 }
 
-function draw(model: ReturnType<typeof seriesOf>, mark: ChartNode['mark'], width: number, fontSize: number) {
+function draw(model: ReturnType<typeof seriesOf>, mark: ChartNode['mark'], width: number, height: number, fontSize: number) {
     const {keys, coordinates, metric, lines, phases} = model;
     const percent = metric.format === 'percent2';
     const format = new Intl.NumberFormat('zh-CN', {style: percent ? 'percent' : 'decimal', maximumSignificantDigits: 4,
@@ -99,7 +99,7 @@ function draw(model: ReturnType<typeof seriesOf>, mark: ChartNode['mark'], width
         const boundaries = new Set(lines.flatMap(l => l.points.filter((p, i, all) => p.row && i && all[i-1].phase !== p.phase).map(p => p.x)));
         marks.push(Plot.ruleX([...boundaries], {stroke: 'var(--muted)', strokeDasharray: '3 4'}));
     }
-    const plot = Plot.plot({width, height: width < 480 ? 220 : 258, marginLeft, marginRight, marginBottom: 36, marginTop: 16,
+    const plot = Plot.plot({width, height, marginLeft, marginRight, marginBottom: 36, marginTop: 16,
         style: {background: 'transparent', color: 'var(--soft)', fontSize: fontSize + 'px', fontFamily: 'inherit'},
         x: {type: 'linear', label: null, domain: [start, end], ticks: ticks.reverse(), tickSize: 0,
             tickFormat: (x: number) => {
@@ -126,13 +126,13 @@ export default function Chart({node, data, name, inspect}: DataProps & {node: Ch
         const element = body.current!;
         let previous = '';
         function render() {
-            const width = element.clientWidth;
+            const width = element.clientWidth, height = element.clientHeight;
             const font = Math.max(12, parseFloat(getComputedStyle(element).fontSize) * 0.84);
-            const dimensions = width + '/' + font;
-            if (!width || previous === dimensions) return;
+            const dimensions = width + '/' + height + '/' + font;
+            if (!width || !height || previous === dimensions) return;
             previous = dimensions;
             try {
-                const {plot, pixel} = draw(model, node.mark, width, font);
+                const {plot, pixel} = draw(model, node.mark, width, height, font);
                 element.replaceChildren(plot);
                 setPositions(pixel);
             } catch {
@@ -181,7 +181,7 @@ export default function Chart({node, data, name, inspect}: DataProps & {node: Ch
                 pin(!reset);
                 setIndex(reset ? undefined : i);
             }}>
-            <div ref={body} aria-hidden="true"/>
+            <div className="result-plot" ref={body} aria-hidden="true"/>
             {index != null && <i aria-hidden="true" style={{left: positions[selected]}}/>}
         </div>
         <div className="result-readings">
