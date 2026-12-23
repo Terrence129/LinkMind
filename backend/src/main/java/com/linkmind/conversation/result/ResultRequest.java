@@ -16,7 +16,7 @@ import java.util.UUID;
 /** Decode before binding. A coercing record deserializer would accept numeric input values and duplicate keys. */
 final class ResultRequest {
     private static final int LIMIT = 32 * 1024;
-    private static final Set<String> COMMANDS = Set.of("apply", "end", "refresh", "hide", "reveal", "save", "deleteResearch");
+    static final Set<String> COMMANDS = Set.of("apply", "end", "refresh", "hide", "reveal", "save", "deleteResearch");
     private static final Set<String> PURPOSES = Set.of("copy", "print", "export", "sharePreview", "speech");
 
     static JsonNode read(InputStream input) throws IOException {

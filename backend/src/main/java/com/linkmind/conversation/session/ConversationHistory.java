@@ -7,6 +7,7 @@ import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.memory.ConversationMemoryMapper;
 import com.linkmind.conversation.memory.MemoryActivity;
 import com.linkmind.conversation.memory.MemoryTools;
+import com.linkmind.conversation.result.ResultBindings;
 import com.linkmind.conversation.session.Session.History;
 import com.linkmind.conversation.session.Session.Message;
 import com.linkmind.conversation.session.Session.Parent;
@@ -42,9 +43,11 @@ public class ConversationHistory {
     private final MemoryService memory;
     private final ConversationMemoryMapper dependencies;
     private final TurnJournal journal;
+    private final ResultBindings results;
 
     ConversationHistory(DreamingJobs dreaming, ConversationMapper mapper, ObjectMapper json, ChatHistoryMapper chats,
-                        MemoryService memory, ConversationMemoryMapper dependencies, TurnJournal journal) {
+                        MemoryService memory, ConversationMemoryMapper dependencies, TurnJournal journal, ResultBindings results) {
+        this.results = results;
         this.dreaming = dreaming;
         this.mapper = mapper;
         this.json = json;
@@ -64,13 +67,15 @@ public class ConversationHistory {
         return new History(conversation, mapper.listMessages(conversationId), turns,
                 publicProgress(mapper.listTools(List.of(conversationId))), chats.archived(conversationId), chats.parent(conversationId)
                         .map(fork -> new Parent(fork.parentId(), fork.messageId(), fork.cutoff())).orElse(null),
-                mapper.listQueue(List.of(conversationId)), mapper.listReasoning(List.of(conversationId), null), external);
+                mapper.listQueue(List.of(conversationId)), mapper.listReasoning(List.of(conversationId), null), external,
+                results.links(owner, conversationId, null));
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public TurnView view(String owner, UUID turnId) {
         Snapshot turn = journal.ownedTurn(owner, turnId);
-        return new TurnView(turn, mapper.listReplies(turnId), publicProgress(mapper.listTurnTools(turnId)), mapper.listReasoning(List.of(turn.conversationId()), turnId));
+        return new TurnView(turn, mapper.listReplies(turnId), publicProgress(mapper.listTurnTools(turnId)),
+                mapper.listReasoning(List.of(turn.conversationId()), turnId), results.links(owner, turn.conversationId(), turnId));
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -196,7 +201,7 @@ public class ConversationHistory {
     }
 
     public List<ToolProgress> projectTools(List<ToolProgress> tools, boolean includeMemoryActivity) {
-        var checked = checkedTools(tools);
+        var checked = checkedTools(tools.stream().map(journal::publicProgress).toList());
         var writes = includeMemoryActivity ? memoryActivity.writes(checked, false) : Map.<UUID, MemoryActivity.Write>of();
         return checked.stream().map(tool -> {
             var summary = includeMemoryActivity ? memoryActivity.summary(tool, writes.get(tool.operationId())) : null;
