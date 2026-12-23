@@ -611,21 +611,22 @@ class ResultBindingsDatabaseTest {
         });
         var record = notices.find(owner,op).orElseThrow();
         assertEquals("REVIEW",record.state());
-        assertTrue(((ResultSharing)sharing).visible(owner,turn,op,target,"EXACT",text,record.composition()));
+        assertTrue(notices.current(op,record.version()));
+        assertTrue(sharing.visible(owner,turn,op,target,"EXACT",text,record.composition()));
         tx.executeWithoutResult(status -> {
             assertTrue(sharing.permits(owner,turn,op,target,"EXACT",text,record.composition()));
             assertEquals(1,notices.approveDispatch(op,record.version()));
             assertTrue(sharing.permits(owner,turn,op,target,"EXACT",text,options));
             source.deliverable=false;
             assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options));
-            assertFalse(((ResultSharing)sharing).visible(owner,turn,op,target,"EXACT",text,record.composition()));
+            assertFalse(sharing.visible(owner,turn,op,target,"EXACT",text,record.composition()));
             source.deliverable=true;
             assertTrue(sharing.permits(owner,turn,op,target,"EXACT",text,options));
             db.update("UPDATE fixture_policy SET epoch=epoch+1 WHERE id=?",policy);
             assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options));
             assertEquals(1,notices.cancel(op,record.version()+1));
         });
-        assertFalse(((ResultSharing)sharing).visible(owner,turn,op,target,"EXACT",text,record.composition()));
+        assertFalse(sharing.visible(owner,turn,op,target,"EXACT",text,record.composition()));
         var fingerprint = db.queryForObject("SELECT fingerprint FROM conversation_result_command WHERE command_id=?",
                 String.class,op);
         assertTrue(fingerprint.matches("[0-9a-f]{64}:[0-9a-f]{64}"));
@@ -650,6 +651,11 @@ class ResultBindingsDatabaseTest {
         assertEquals(List.of(new Projection.Recipient(target,"direct","test")),list);
         assertEquals(Set.of("id","kind","title"),json.valueToTree(list.getFirst()).propertyNames());
         assertFalse(json.writeValueAsString(list).contains("group title"));
+        // A paired owner reply address has a separate ingress policy. A Web proposal cannot use it.
+        db.update("INSERT INTO channel_owner_link(owner_id,connection_id,thread_id,subject_id) VALUES(?,?,'test','owner')",
+                owner,route);
+        assertTrue(results.recipients(session,turn,result,1).isEmpty());
+        denied(404,()->results.output(session,turn,result,new Projection.Output(1,1,"sharePreview","text",target)));
         source.recipient = group;
         assertEquals(List.of(new Projection.Recipient(group,"group","group title")),results.recipients(session,turn,result,1));
         denied(404,()->results.output(session,turn,result,new Projection.Output(1,1,"sharePreview","text",target)));
@@ -680,6 +686,9 @@ class ResultBindingsDatabaseTest {
         var text = results.output(session,link.turnId(),result,output).copyText();
         assertTrue(text.contains("金额已隐藏"));
         assertFalse(text.contains(target.toString()));
+        source.duringPreview = () -> source.recipient = null;
+        denied(404,share);
+        source.recipient = target;
         source.duringPreview = () -> db.update("UPDATE channel_connection SET version=version+1 WHERE id=?",route);
         denied(404,share);
         source.duringPreview = null;

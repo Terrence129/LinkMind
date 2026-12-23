@@ -62,6 +62,8 @@ interface ResultMapper {
     String DIRECTORY = """
             FROM channel_thread h JOIN channel_route c ON c.id=h.connection_id AND c.owner_id=h.owner_id
             WHERE h.owner_id=#{owner} AND c.enabled AND c.can_initiate AND h.available
+              AND NOT EXISTS (SELECT FROM channel_owner_link l
+                  WHERE l.connection_id=c.id AND l.thread_id=h.thread_id)
             """;
 
     @Select("SELECT h.conversation_id " + DIRECTORY + " ORDER BY h.title,h.conversation_id")
