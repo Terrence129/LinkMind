@@ -118,6 +118,8 @@ class ResultBindingsDatabaseTest {
         CountDownLatch release;
         boolean reject;
         boolean unknown;
+        String deniedPurpose;
+        OffsetDateTime previewExpiry;
         UUID recipient;
         Runnable duringPreview;
 
@@ -127,6 +129,8 @@ class ResultBindingsDatabaseTest {
             dispatched = new CountDownLatch(1);
             release = new CountDownLatch(1);
             unknown = reject = false;
+            deniedPurpose = null;
+            previewExpiry = expires;
             recipient = null;
             duringPreview = null;
         }
@@ -134,13 +138,15 @@ class ResultBindingsDatabaseTest {
         public String name() { return "fixture"; }
 
         public Optional<Access> access(ResultRef ref, ReaderContext reader) {
+            if (reader.purpose().equals(deniedPurpose)) return Optional.empty();
+            boolean preview = reader.purpose().equals("preview");
             if ("sharePreview".equals(reader.purpose())
                     && (recipient==null || !recipient.equals(reader.destinationRef()))) return Optional.empty();
             return db.query("""
                     SELECT r.base,r.status,p.epoch,p.device FROM fixture_revision r CROSS JOIN fixture_policy p
                     WHERE r.id=? AND r.rev=? AND p.id=? AND NOT p.revoked
                     """ + (reader.write() ? " FOR UPDATE OF p" : ""), (rs,n) ->
-                    new Access(rs.getObject(1,UUID.class),rs.getString(2),rs.getInt(3),"v1",expires,
+                    new Access(rs.getObject(1,UUID.class),rs.getString(2),rs.getInt(3),preview ? "compute" : "v1",preview ? previewExpiry : expires,
                             reader.device()==null || !reader.device().equals(rs.getString(4))),
                     ref.resultId(),ref.rev(),ref.privacyRef()).stream().findFirst();
         }
@@ -339,6 +345,21 @@ class ResultBindingsDatabaseTest {
     private int send(UUID turn,Command command) {
         try { results.command(session,turn,result,command); return 200; }
         catch (ResponseStatusException denied) { return denied.getStatusCode().value(); }
+    }
+
+    @Test void previewNeedsBothGrantsAndRetainsTheDisplayEpoch() {
+        var initial = deliver(null);
+        var change = change(initial);
+        var request = new Command.Preview(1,change.baseRef(),1,9,change.inputs());
+        source.previewExpiry = OffsetDateTime.now().plusSeconds(10);
+        var view = results.preview(session,initial.turnId(),result,request).projection();
+        assertEquals(initial.rightsEpoch(),view.link().rightsEpoch());
+        assertEquals(source.previewExpiry,view.link().validUntil());
+        for (var purpose : List.of("preview","display")) {
+            source.deniedPurpose = purpose;
+            denied(404,()->results.preview(session,initial.turnId(),result,request));
+        }
+        assertEquals(1,revisions());
     }
 
     @Test void previewUsesDeclaredDomainsAndRollbackIsAtomic() {

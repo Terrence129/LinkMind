@@ -198,12 +198,21 @@ public final class ResultBindings {
     }
 
     Projection.Preview preview(Session s, UUID turn, UUID result, Command.Preview request) {
-        var view = open(binding(s.owner(),turn,result),request.expectedRev(),s.device(),"preview",null,false);
+        var binding = binding(s.owner(),turn,result);
+        var view = open(binding,request.expectedRev(),s.device(),"display",null,false);
         current(view.link().active() && view.access().baseRef().equals(request.baseRef())
                 && view.link().privacyEpoch()==request.privacyEpoch());
+        // Calculation alone does not grant display. A display-only comparison may change the
+        // visible epoch without changing the simulated base or the permitted calculation inputs.
+        var reader = new ReaderContext("preview",null,s.device(),false);
+        var grant = access(view.provider(),view.ref(),reader);
+        current(grant.privacyEpoch()==view.access().privacyEpoch() && grant.hidden()==view.access().hidden()
+                && grant.baseRef().equals(view.access().baseRef()) && grant.status().equals(view.access().status()));
         ResultValues.command(project(view),"apply",request.inputs());
-        var raw = view.provider().preview(view.ref(),request.inputs(),view.reader(),view.link());
-        var projection = ResultValues.validate(raw,view.link(),view.access(),json);
+        var link = view.link().limit(grant.expiresAt());
+        var raw = view.provider().preview(view.ref(),request.inputs(),reader,link);
+        var projection = ResultValues.validate(raw,link,grant,json);
+        current(link.validUntil().isAfter(now()) && grant.equals(access(view.provider(),view.ref(),reader)));
         recheck(s,view);
         return new Projection.Preview(projection,request.requestSeq());
     }
