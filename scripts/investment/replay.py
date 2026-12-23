@@ -41,9 +41,11 @@ def stop(process):
             process.wait()
 
 
-def serve(steps, origin, backend, model, password, alive):
+def serve(steps, origin, backend, model, password, alive, home):
     folder = ROOT/'target/investment-samples'
+    (home/'web-url').write_text(origin+'\n')
     print(f'Web {origin}   /api → http://127.0.0.1:{backend}   synthetic model {model}')
+    print('断线后可在同一浏览器重开此地址。结束这个临时实例可新建空文件', home/'STOP')
     print('仅限合成数据。临时登录 replay-a', password)
     for index, step in enumerate(steps, 1):
         print(index, step.prompt)
@@ -60,7 +62,7 @@ def serve(steps, origin, backend, model, password, alive):
             print('   ', kind, sample)
     print('每次仅发一条。等待结果完成再进入下一轮。Ctrl+C 退出，最多运行 45 分钟。', flush=True)
     deadline = time.monotonic()+45*60
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not (home/'STOP').exists():
         alive()
         time.sleep(1)
 
@@ -181,10 +183,15 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--smoke', action='store_true')
     mode.add_argument('--serve', action='store_true')
+    mode.add_argument('--ui-smoke', action='store_true')
     parser.add_argument('--case', choices=CASES, nargs='+')
     options = parser.parse_args()
+    if options.ui_smoke and options.case:
+        parser.error('--ui-smoke runs only no-file DCF and research steps')
     cases = options.case or (list(CASES) if options.smoke else ['dcf'])
     steps = [step for name in cases for step in CASES[name]]
+    if options.ui_smoke:
+        steps = [CASES['dcf'][0], *CASES['research']]
     if not JAR.is_file() or not (WEB/'dist/index.html').is_file() or any(WEB.glob('.env*')):
         raise SystemExit('Build both projects in a clean checkout without Vite environment files.')
     if not __debug__:
@@ -240,14 +247,19 @@ def main():
         else:
             raise RuntimeError('Temporary app unavailable')
         assert b'<html' in request('/')
-        if options.serve:
-            serve(steps, origin, backend, model, password, alive)
+        if options.ui_smoke:
+            payload = json.dumps(dict(origin=origin, password=password, questions=[s.prompt for s in steps]))
+            subprocess.run(['node', Path(__file__).with_name('web.mjs')], cwd=home, env=env,
+                           input=payload, text=True, check=True, timeout=120)
+        elif options.serve:
+            serve(steps, origin, backend, model, password, alive, home)
         else:
             smoke(cases, origin, password, alive)
 
 
-def shutdown(*_):
-    raise SystemExit(0)
+def shutdown(signum, _frame):
+    # Unwind the temporary services, but never report an interrupted test as passing.
+    raise SystemExit(128 + signum)
 
 
 if __name__ == '__main__':
