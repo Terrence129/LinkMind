@@ -1,7 +1,5 @@
 package com.linkmind.finance.portfolio;
 
-import com.linkmind.finance.portfolio.Portfolio.*;
-
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.*;
@@ -64,18 +62,22 @@ public record PortfolioScenario(Portfolio portfolio, Market base, List<Shock> sh
     public PortfolioScenario apply(List<Shock> changes,boolean compound,boolean hidden) {
         check(!changes.isEmpty(),"missing_shock");
         if (hidden) {
-            check(changes.stream().allMatch(s->s.change==Change.relative),"absolute_hidden");
             requireRelative();
+            for (var change:changes) {
+                check(change.change==Change.relative,"absolute_hidden");
+                check(change.value.stripTrailingZeros().scale()<=4,"excess_hidden_precision");
+            }
         }
         var next=unique(shocks);
         unique(changes).forEach((target,shock)->{
             if (compound && next.containsKey(target)) shock=shock.after(next.get(target));
-            if (shock.value.signum()==0 && next.containsKey(target)) next.remove(target);
-            else next.put(target,shock);
+            next.put(target,shock);
         });
         var scenario=new PortfolioScenario(portfolio,base,List.copyOf(next.values()));
         if (hidden) scenario.requireRelative();
         check(scenario.value().net!=null,"incomplete_market");
+        if (next.values().removeIf(s->s.value.signum()==0))
+            return new PortfolioScenario(portfolio,base,List.copyOf(next.values()));
         return scenario;
     }
 

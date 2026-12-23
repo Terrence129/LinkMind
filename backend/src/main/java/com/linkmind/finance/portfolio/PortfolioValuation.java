@@ -18,7 +18,6 @@ final class PortfolioValuation {
             Delay.closed,Delay.suspended,Delay.unknown,Delay.stale);
 
     private final Portfolio portfolio;
-    private final Market market;
     private final Map<Target,Shock> shocks;
     private final Set<Target> used=new HashSet<>();
     private final Map<UUID,Quote> quotes=new HashMap<>();
@@ -30,7 +29,6 @@ final class PortfolioValuation {
 
     PortfolioValuation(Portfolio portfolio,Market market,Map<Target,Shock> shocks) {
         this.portfolio=portfolio;
-        this.market=market;
         this.shocks=shocks;
         for (var quote:market.quotes()) quotes.put(quote.instrument(),quote);
         for (var fx:market.fx()) {
@@ -93,7 +91,7 @@ final class PortfolioValuation {
             if (!action.effectiveAt().isAfter(portfolio.asOf())) return "inconsistent_action_basis";
             if (!currency.equals(action.currency())) return "action_currency_mismatch";
             cash=cash.add(shares.multiply(action.cashPerShare()));
-            shares=shares.multiply(action.splitRatio(),DECIMAL128);
+            shares=shares.multiply(action.splitRatio());
             basis=action.effectiveAt();
         }
         if (!basis.equals(quote.corporateActionBasis())) return "action_basis_mismatch";
@@ -134,6 +132,16 @@ final class PortfolioValuation {
     static void requireNewObservations(Portfolio portfolio,Market original,Market replacement) {
         var before=new PortfolioValuation(portfolio,original,Map.of());
         var after=new PortfolioValuation(portfolio,replacement,Map.of());
+        // A later quote cannot silently roll back the last split or omit an already accounted-for dividend.
+        for (var entry:before.actions.entrySet()) {
+            var latest=after.actions.getOrDefault(entry.getKey(),List.of());
+            for (var event:entry.getValue()) {
+                if (!event.effectiveAt().isAfter(portfolio.asOf())) continue;
+                check(latest.stream().anyMatch(a->a.effectiveAt().equals(event.effectiveAt())
+                        && a.currency().equals(event.currency()) && a.splitRatio().compareTo(event.splitRatio())==0
+                        && a.cashPerShare().compareTo(event.cashPerShare())==0),"action_regression");
+            }
+        }
         boolean newer=false;
         for (var row:portfolio.positions()) {
             if (row.kind()==Kind.security) {
@@ -142,8 +150,8 @@ final class PortfolioValuation {
                 if (previous==null) newer=true;
                 else {
                     int order=quote.tick().observedAt().compareTo(previous.tick().observedAt());
+                    check(quote.multiplier().compareTo(previous.multiplier())==0,"multiplier_changed");
                     check(order>0 || order==0 && quote.price().compareTo(previous.price())==0
-                            && quote.multiplier().compareTo(previous.multiplier())==0
                             && quote.corporateActionBasis().equals(previous.corporateActionBasis()),"quote_regression");
                     newer|=order>0;
                 }

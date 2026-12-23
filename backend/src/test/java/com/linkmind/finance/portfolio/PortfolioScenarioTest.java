@@ -191,6 +191,29 @@ class PortfolioScenarioTest {
                 new BigDecimal("0.10"),"ratio")),false,true));
     }
 
+    @Test void newerQuotesCannotDiscardKnownActionsOrChangeTheirMultiplier() {
+        var p=new Portfolio(P7,T0,"CNY",List.of(shares(CN,CN,"XSHG",10,"CNY")));
+        var split=new Action(CN,T1,valueOf(2),ZERO,"CNY",tick(T1,Delay.snapshot));
+        var first=new Quote(CN,"CNY",valueOf(50),ONE,T1,tick(T1,Delay.snapshot));
+        var s=new PortfolioScenario(p,new Market(T1,List.of(first),List.of(),List.of(split)),List.of());
+        var later=T1.plusSeconds(100);
+        var quote=new Quote(CN,"CNY",valueOf(51),ONE,ANCHOR,tick(later,Delay.snapshot));
+        var regressed=new Market(later,List.of(quote),List.of(),List.of());
+        assertThrows(IllegalArgumentException.class,()->s.refresh(p,regressed,null,false));
+        var unitChange=new Quote(CN,"CNY",valueOf(51),TEN,T1,tick(later,Delay.snapshot));
+        var newUnit=new Market(later,List.of(unitChange),List.of(),List.of(split));
+        assertThrows(IllegalArgumentException.class,()->s.refresh(p,newUnit,null,false));
+    }
+
+    @Test void zeroReturnsToBaseAndPrecisionIsEnforcedBeforePreview() {
+        var zero=new Shock("XHKG",Factor.price,Change.relative,ZERO,"ratio");
+        var s=scenario(10);
+        assertEquals(s,s.apply(List.of(zero),false,true));
+        assertEquals(s,s.apply(List.of(SHOCK),false,true).apply(List.of(zero),false,true));
+        var tooFine=new Shock("XHKG",Factor.price,Change.relative,new BigDecimal("0.00001"),"ratio");
+        assertThrows(IllegalArgumentException.class,()->s.apply(List.of(tooFine),false,true));
+    }
+
     @Test void unitAndInformationTimeErrorsAreExplicit() {
         assertThrows(IllegalArgumentException.class,()->new Tick("fixture",T1,T0,"Asia/Hong_Kong","regular",
                 Delay.snapshot));

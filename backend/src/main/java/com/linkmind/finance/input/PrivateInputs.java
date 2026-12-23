@@ -1,0 +1,378 @@
+package com.linkmind.finance.input;
+
+import com.linkmind.Sha256;
+import com.linkmind.account.AccountAccess;
+import com.linkmind.agent.tool.AgentTool;
+import com.linkmind.conversation.ConversationSchema;
+import com.linkmind.finance.data.source.Access;
+import com.linkmind.finance.data.source.Access.Purpose;
+import com.linkmind.finance.data.source.SourceRights;
+import com.linkmind.finance.input.PrivateImport.Parsed;
+import com.linkmind.finance.input.PrivateInput.*;
+import com.linkmind.finance.input.PrivateMapper.Context;
+import com.linkmind.finance.input.PrivateMapper.Header;
+import com.linkmind.finance.portfolio.Portfolio;
+import com.linkmind.finance.portfolio.PortfolioExposure;
+import com.linkmind.finance.portfolio.PortfolioPerformance;
+import jakarta.servlet.http.HttpSession;
+import org.springframework.http.HttpStatus;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Stream;
+
+import static com.linkmind.finance.input.PrivateImport.JSON;
+
+/** The sole importer of custody data. Downstream calculations receive only immutable, reauthorized records. */
+@Service
+public class PrivateInputs {
+    public record Material(UUID privateInputRef, String kind, Portfolio portfolio, Portfolio.Market market,
+                           Instant confirmedAt, Instant expiresAt, long privacyEpoch, boolean saved,
+                           boolean exportAllowed, UUID rightsRef) {
+        @Override public String toString() { return "Material[private]"; }
+    }
+
+    private record Temporary(Header header, UUID slot, Parsed data, HttpSession session, boolean save, int bytes) {
+        @Override public String toString() { return "Temporary[private]"; }
+    }
+    private record Supplement(List<PortfolioPerformance.Entry> ledger, List<PortfolioExposure.Fund> funds) {}
+
+    private final Map<UUID,Temporary> memory = new ConcurrentHashMap<>();
+    private final AccountAccess accounts;
+    private final PrivateMapper db;
+    private final SourceRights rights;
+    private final ConversationSchema schema;
+    private final TransactionTemplate tx;
+
+    PrivateInputs(AccountAccess accounts, PrivateMapper db, SourceRights rights, ConversationSchema schema,
+                  PlatformTransactionManager transactions) {
+        this.accounts=accounts;
+        this.db=db;
+        this.rights=rights;
+        this.schema=schema;
+        this.tx=new TransactionTemplate(transactions);
+    }
+
+    private static Instant now() { return Instant.now().truncatedTo(ChronoUnit.MICROS); }
+    private static ResponseStatusException unavailable() {
+        return new ResponseStatusException(HttpStatus.NOT_FOUND,"私密材料不可用");
+    }
+    private static ResponseStatusException conflict() {
+        return new ResponseStatusException(HttpStatus.CONFLICT,"操作或材料版本已变化，请核对后重试");
+    }
+
+    private Context context(String owner, UUID conversation, boolean lock) {
+        if (lock && db.lock(owner,conversation)==null) throw unavailable();
+        Context result=db.context(owner,conversation);
+        if (result==null) throw unavailable();
+        return result;
+    }
+
+    static String device(HttpSession login) {
+        if (login==null) throw unavailable();
+        try { return Sha256.hex(login.getId()); }
+        catch (IllegalStateException expired) { throw unavailable(); }
+    }
+
+    private HttpSession login(String owner) {
+        if (!(RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes attributes))
+            throw unavailable();
+        var request=attributes.getRequest();
+        if (!owner.equals(accounts.requireOwner(request))) throw unavailable();
+        var session=request.getSession(false);
+        if (!owner.equals(accounts.owner(session))) throw unavailable();
+        return session;
+    }
+
+    void preflight(String owner, UUID conversation) {
+        login(owner);
+        context(owner,conversation,false);
+    }
+
+    PrivateInput upload(String owner, UUID conversation, Upload request) {
+        var session=login(owner);
+        var received=now();
+        var id=UUID.randomUUID();
+        var parsed=PrivateImport.positions(request,id,received);
+        var digest=PrivateImport.fingerprint(request);
+        int bytes=JSON.writeValueAsBytes(request).length;
+        return tx.execute(status -> {
+            var current=context(owner,conversation,true);
+            var prior=operation(owner,conversation,request.operationId());
+            if (prior!=null) {
+                if (!request.operationId().equals(prior.importId()) || !digest.equals(prior.fingerprint())) throw conflict();
+                return describe(checked(owner,conversation,prior.id(),device(session),current));
+            }
+            var header=new Header(owner,id,conversation,current.grantVersion(),request.kind(),request.operationId(),
+                    null,digest,null,1,1,request.purposes().contains(PrivateInput.Purpose.export),
+                    parsed.market().asOf(),parsed.portfolio()==null ? null : parsed.portfolio().baseCurrency(),
+                    received,null,received.plus(Duration.ofMinutes(20)),null);
+            remember(new Temporary(header,UUID.randomUUID(),parsed,session,request.retention()==Retention.saved,bytes));
+            return describe(header);
+        });
+    }
+
+    // All pending imports are session-local, even when persistence is requested. Enforce a global and per-owner cap.
+    private synchronized void remember(Temporary value) {
+        var owner=value.header.owner();
+        if (memory.size()>=128 || value.bytes+memory.values().stream().mapToLong(Temporary::bytes).sum()>128L*1024*1024
+                || value.bytes+memory.values().stream().filter(t -> t.header.owner().equals(owner))
+                    .mapToLong(Temporary::bytes).sum()>32L*1024*1024)
+            throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS,"请先释放不用的本机材料");
+        replace(null,value);
+    }
+
+    private void replace(Temporary prior, Temporary value) {
+        UUID id=value.header.id();
+        memory.put(id,value);
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCompletion(int status) {
+                if (status!=STATUS_COMMITTED) {
+                    if (prior==null) memory.remove(id,value);
+                    else memory.replace(id,value,prior);
+                }
+            }
+        });
+    }
+
+    private void release(Temporary value) {
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCommit() { memory.remove(value.header.id(),value); }
+        });
+    }
+
+    private Header operation(String owner, UUID conversation, UUID key) {
+        var persisted=db.operation(owner,conversation,key);
+        if (persisted!=null) return persisted;
+        return memory.values().stream().map(Temporary::header)
+                .filter(h -> h.owner().equals(owner) && h.conversationId().equals(conversation)
+                        && (key.equals(h.importId()) || key.equals(h.confirmId()))).findFirst().orElse(null);
+    }
+
+    @Transactional
+    public PrivateInput confirm(String owner, UUID conversation, UUID id, Confirm request) {
+        var session=login(owner);
+        var h=checked(owner,conversation,id,device(session),context(owner,conversation,true));
+        if (request.expectedRev()!=1) throw conflict();
+        var prior=operation(owner,conversation,request.operationId());
+        if (prior!=null && (!prior.id().equals(id) || !request.operationId().equals(prior.confirmId()))) throw conflict();
+        if (h.confirmedAt()!=null) {
+            if (prior==null) throw conflict();
+            return describe(h);
+        }
+        var pending=memory.get(id);
+        if (pending==null) throw unavailable();
+        var confirmed=now();
+        var expires=confirmed.plus(pending.save ? Duration.ofDays(30) : Duration.ofHours(4));
+        var purposes=EnumSet.of(Purpose.READ,Purpose.DISPLAY,Purpose.CALCULATE);
+        if (pending.save) purposes.addAll(EnumSet.of(Purpose.RETAIN,Purpose.REPLAY,Purpose.RETAIN_IDENTIFIER,
+                Purpose.RETAIN_DERIVED,Purpose.RETAIN_DIGEST));
+        if (h.allowExport()) purposes.add(Purpose.EXPORT);
+        var grant=rights.ownedInput(owner,pending.save ? id : pending.slot,1,h.kind().name(),"local",
+                Set.of(h.kind().name()),purposes,expires);
+        var active=new Header(owner,id,conversation,h.grantVersion(),h.kind(),h.importId(),request.operationId(),
+                h.fingerprint(),grant,1,1,h.allowExport(),h.asOf(),h.baseCurrency(),h.receivedAt(),confirmed,expires,null);
+        if (pending.save) {
+            require(active,Purpose.RETAIN);
+            persist(active,pending.data);
+            release(pending);
+        } else {
+            replace(pending,new Temporary(active,pending.slot,pending.data,session,false,pending.bytes));
+        }
+        return describe(active);
+    }
+
+    private void persist(Header h, Parsed parsed) {
+        db.save(h);
+        var portfolio=parsed.portfolio();
+        if (portfolio!=null) {
+            db.savePositions(h.owner(),h.id(),JSON.writeValueAsString(portfolio.positions()));
+            if (!portfolio.ledger().isEmpty() || !portfolio.funds().isEmpty())
+                db.supplement(h.owner(),h.id(),JSON.writeValueAsString(portfolio.ledger()),JSON.writeValueAsString(portfolio.funds()));
+        }
+        var market=parsed.market();
+        var observations=Stream.of(market.quotes(),market.fx(),market.actions()).flatMap(Collection::stream).toList();
+        if (!observations.isEmpty()) db.saveObservations(h.owner(),h.id(),JSON.writeValueAsString(observations));
+    }
+
+    private Parsed restore(Header h) {
+        require(h,Purpose.REPLAY);
+        Portfolio portfolio=null;
+        if (h.kind()==Kind.portfolio) {
+            String extra=db.supplementJson(h.owner(),h.id());
+            var supplement=extra==null ? new Supplement(List.of(),List.of()) : JSON.readValue(extra,Supplement.class);
+            portfolio=new Portfolio(h.id(),h.asOf(),h.baseCurrency(),db.positions(h.owner(),h.id()),supplement.ledger,supplement.funds);
+        }
+        return new Parsed(portfolio,JSON.readValue(db.market(h),Portfolio.Market.class));
+    }
+
+    PrivateInput inspect(String owner, UUID conversation, UUID id) {
+        return describe(checked(owner,conversation,id,device(login(owner)),context(owner,conversation,false)));
+    }
+
+    private PrivateInput describe(Header h) {
+        var state=h.revokedAt()!=null ? State.revoked : h.confirmedAt()!=null ? State.confirmed : State.pending;
+        String notice=switch (h.kind()) {
+            case portfolio -> "请核对原件中的证券、托管行、数量单位、现金与负债、报价币种、公司行动和时点。";
+            case quote -> "请核对证券、原币、每单位乘数和未复权价格的观察时点。";
+            case fx -> "请核对汇率方向，每一单位来源币兑换的目标币数量和时点。";
+            case action -> "请核对生效时点、每旧股分配和拆合比例。";
+            case filing -> "请核对原件、报告范围、期间和使用许可。";
+        };
+        return new PrivateInput(h.id(),1,h.kind(),state,h.expiresAt(),
+                state==State.pending ? List.of(notice,"仅确认本人有权处理的材料。隐藏金额，不会发给模型。") : List.of());
+    }
+
+    private void require(Header h, Purpose purpose) {
+        if (!rights.permits(h.owner(),h.rightsRef(),h.rightsVersion(),h.kind().name(),purpose,Access.OWNER_WEB))
+            throw unavailable();
+    }
+
+    private Header checked(String owner, UUID conversation, UUID id, String device, Context current) {
+        var temp=memory.get(id);
+        var h=temp==null ? db.header(owner,conversation,id) : temp.header;
+        if (h==null || !owner.equals(h.owner()) || !conversation.equals(h.conversationId())
+                || h.grantVersion()!=current.grantVersion() || h.revokedAt()!=null || !h.expiresAt().isAfter(now()))
+            throw unavailable();
+        if (temp!=null && (device!=null && !device.equals(device(temp.session))
+                || !owner.equals(accounts.owner(temp.session))
+                || current.clearedAt()!=null && !current.clearedAt().isBefore(h.receivedAt()))) throw unavailable();
+        if (h.confirmedAt()!=null) require(h,Purpose.DISPLAY);
+        return h;
+    }
+
+    /** SessionService calls this only after its submission fingerprint check and the new user-message insert. */
+    @Transactional(propagation=Propagation.MANDATORY)
+    public void bind(String owner, UUID conversationId, UUID messageId, List<UUID> refs) {
+        if (refs==null || refs.isEmpty()) return;
+        if (refs.size()>12 || refs.stream().anyMatch(Objects::isNull) || new HashSet<>(refs).size()!=refs.size())
+            throw PrivateImport.invalid();
+        var device=device(login(owner));
+        var current=context(owner,conversationId,true);
+        for (int i=0; i<refs.size(); i++) {
+            var id=refs.get(i);
+            var h=checked(owner,conversationId,id,device,current);
+            if (h.confirmedAt()==null) throw unavailable();
+            require(h,Purpose.CALCULATE);
+            var temp=memory.get(id);
+            if (db.bind(owner,conversationId,messageId,i,temp==null ? id : temp.slot,temp==null ? id : null)!=1)
+                throw unavailable();
+        }
+    }
+
+    /** Only the current Web turn can discover new inputs. A fork, another turn, or a channel cannot inherit them. */
+    public List<Material> bound(AgentTool.Scope scope) {
+        if (!scope.allowed() || !scope.webOwner()) return List.of();
+        var owner=scope.owner();
+        var conversation=scope.conversationId();
+        var slots=db.slots(owner,conversation,scope.turn().turnId());
+        if (slots.isEmpty()) return List.of();
+        var current=context(owner,conversation,false);
+        if (current.grantVersion()!=scope.grantVersion() || !accounts.active(owner)) throw unavailable();
+        return slots.stream().map(slot -> {
+            var id=slot.inputId()!=null ? slot.inputId() : memory.values().stream()
+                    .filter(temp -> temp.slot.equals(slot.id())).map(temp -> temp.header.id()).findFirst().orElseThrow(PrivateInputs::unavailable);
+            return material(checked(owner,conversation,id,null,current),Purpose.CALCULATE);
+        }).toList();
+    }
+
+    /** Only the trusted result provider supplies this context. A browser always has to match the login too. */
+    public Material read(String owner, UUID conversationId, UUID ref, String device, String purpose) {
+        if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes)
+            device=device(login(owner));
+        else if (!accounts.active(owner)) throw unavailable();
+        var h=checked(owner,conversationId,ref,device,context(owner,conversationId,false));
+        var temp=memory.get(ref);
+        if (!db.bound(owner,conversationId,temp==null ? ref : temp.slot)) throw unavailable();
+        return material(h,switch (purpose) {
+            case "display" -> Purpose.DISPLAY;
+            case "calculate" -> Purpose.CALCULATE;
+            case "export" -> Purpose.EXPORT;
+            default -> throw unavailable();
+        });
+    }
+
+    private Material material(Header h, Purpose purpose) {
+        if (h.confirmedAt()==null) throw unavailable();
+        require(h,Purpose.CALCULATE);
+        if (purpose==Purpose.EXPORT) require(h,Purpose.EXPORT);
+        var temporary=memory.get(h.id());
+        var data=temporary==null ? restore(h) : temporary.data;
+        return new Material(h.id(),h.kind().name(),data.portfolio(),data.market(),h.confirmedAt(),h.expiresAt(),
+                h.privacyEpoch(),temporary==null,h.allowExport(),h.rightsRef());
+    }
+
+    @Transactional
+    public long hide(String owner, UUID conversationId, UUID ref, String device) {
+        var current=context(owner,conversationId,true);
+        var h=checked(owner,conversationId,ref,device,current);
+        var temp=memory.get(ref);
+        if (h.kind()!=Kind.portfolio || h.confirmedAt()==null || !db.bound(owner,conversationId,temp==null ? ref : temp.slot))
+            throw unavailable();
+        if (temp==null) {
+            var epoch=db.hide(owner,ref);
+            if (epoch==null) throw unavailable();
+            return epoch;
+        }
+        var hidden=new Header(owner,ref,conversationId,h.grantVersion(),h.kind(),h.importId(),h.confirmId(),h.fingerprint(),
+                h.rightsRef(),h.rightsVersion(),h.privacyEpoch()+1,h.allowExport(),h.asOf(),h.baseCurrency(),
+                h.receivedAt(),h.confirmedAt(),h.expiresAt(),null);
+        replace(temp,new Temporary(hidden,temp.slot,temp.data,temp.session,false,temp.bytes));
+        return hidden.privacyEpoch();
+    }
+
+    @Transactional
+    public PrivateInput revoke(String owner, UUID conversation, UUID ref) {
+        var device=device(login(owner));
+        if (db.lock(owner,conversation)==null) throw unavailable();
+        var temp=memory.get(ref);
+        var h=temp==null ? db.header(owner,conversation,ref) : temp.header;
+        if (h==null || !owner.equals(h.owner()) || !conversation.equals(h.conversationId())
+                || temp!=null && !device.equals(device(temp.session))) throw unavailable();
+        if (temp==null) forget(h);
+        else {
+            if (h.rightsRef()!=null) rights.revoke(owner,h.rightsRef(),h.rightsVersion());
+            release(temp);
+        }
+        return new PrivateInput(ref,1,h.kind(),State.revoked,h.expiresAt(),List.of());
+    }
+
+    private void forget(Header h) {
+        if (db.revoke(h.owner(),h.id())==0) return;
+        rights.revoke(h.owner(),h.rightsRef(),h.rightsVersion());
+        db.forgetPositions(h.owner(),h.id());
+        db.forgetSupplement(h.owner(),h.id());
+        db.forgetMarket(h.owner(),h.id());
+    }
+
+    @Scheduled(fixedDelay=60000)
+    @Transactional
+    public void expire() {
+        if (!schema.isReady()) return;
+        for (var temp:memory.values()) {
+            var h=temp.header;
+            boolean invalid=!h.expiresAt().isAfter(now());
+            try { temp.session.getCreationTime(); }
+            catch (IllegalStateException expired) { invalid=true; }
+            if (invalid) {
+                if (h.rightsRef()!=null) rights.revoke(h.owner(),h.rightsRef(),h.rightsVersion());
+                release(temp);
+            }
+        }
+        db.expired().forEach(this::forget);
+    }
+}
