@@ -117,11 +117,16 @@ public record RequestContext(ConversationHistory history, StepContext contexts, 
     public Exchange continuation(Turn turn, Step step, ModelClient.Result result, List<ToolProgress> results) {
         var projections = new ArrayList<ToolProgress>();
         var versions = new ArrayList<Integer>();
+        var checks = new ArrayList<java.util.function.BooleanSupplier>();
+        var scope = step.audience().scope();
         var providers = context.protections();
         for (var item : results) {
             int version = step.declared(item.tool()).map(t -> t.definition().version()).orElse(0);
-            var handler = providers.stream().filter(p -> p.protects(item.tool(), version)).findFirst();
-            projections.add(handler.map(p -> p.project(step, item)).orElse(item));
+            var handler = providers.stream().filter(p -> p.protects(item.tool(), version)
+                    && (step.audience().protection() != null || !p.ordinary(item))).findFirst();
+            var projected = handler.map(p -> p.project(step,item)).orElse(item);
+            projections.add(projected);
+            checks.add(() -> handler.isEmpty() || handler.get().current(scope,projected));
             versions.add(handler.isPresent() ? Math.max(1, version) : 0);
         }
         var envelopes = projections.stream().map(receipt -> evidence(receipt, false)).toList();
@@ -131,7 +136,7 @@ public record RequestContext(ConversationHistory history, StepContext contexts, 
         var permits = new ArrayList<ModelDisclosure>();
         for (int i = 0; i < results.size(); i++) {
             permits.add(new ModelDisclosure(results.get(i).operationId(), versions.get(i),
-                    result.calls().get(i).id(), json.writeValueAsString(envelopes.get(i))));
+                    result.calls().get(i).id(), json.writeValueAsString(envelopes.get(i)), checks.get(i)));
         }
         input = new Input(input.role(), input.content(), input.nativeItems(), input.images(), List.copyOf(permits));
         return new Exchange(input, step.accessVersion(), results.stream().map(ToolProgress::operationId).toList());

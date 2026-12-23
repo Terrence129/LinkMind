@@ -24,6 +24,7 @@ import com.linkmind.finance.research.Research.*;
 import com.linkmind.memory.dreaming.DreamingJobs;
 import com.linkmind.memory.dreaming.DreamingJobsMapper;
 import com.linkmind.model.ModelCatalog;
+import com.linkmind.model.ModelDisclosure;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -264,11 +265,14 @@ class ResearchDatabaseTest {
         assertEquals(0,db.queryForObject("SELECT count(*) FROM finance_evidence WHERE owner_id=?",Integer.class,turn.owner()));
     }
 
-    private UUID issue() {
+    private UUID issue() { return issue(null); }
+
+    private UUID issue(String destination) {
         var policy = new EnumMap<Purpose,Map<String, SourceRights.Decision>>(Purpose.class);
         for (var p : List.of(Purpose.READ,Purpose.DISPLAY,Purpose.RETAIN,Purpose.RETAIN_IDENTIFIER,
                 Purpose.RETAIN_RAW,Purpose.RETAIN_DERIVED,Purpose.REPLAY,Purpose.CALCULATE,Purpose.OBSERVE))
             policy.put(p,Map.of(Access.OWNER_WEB,SourceRights.Decision.ALLOW));
+        if (destination != null) policy.put(Purpose.MODEL,Map.of(destination,SourceRights.Decision.ALLOW));
         var terms = new SourceRights.Policy(Set.of("operatingCash"),policy,"test","synthetic",0L,
                 "fixture",5,2,10,0,1_000_000_000L);
         var id = UUID.randomUUID();
@@ -327,12 +331,71 @@ class ResearchDatabaseTest {
         assertTrue(read(next).checked().nodes().isEmpty());
     }
 
+    @Test void legacyGrammarRemainsAvailableOnlyForADeliveredLocalReceipt() {
+        var boundary = context.getBean(ResearchContext.class);
+        var operation = proposal("financial_analysis");
+        db.update("UPDATE conversation_tool_call SET definition_version=2 WHERE operation_id=?",operation);
+        var data = json.createObjectNode().put("entity","fixture").put("unit","unit").put("scope","group");
+        data.putObject("statements");
+        var legacy = new Turn.ToolProgress(operation,turn.turnId(),1,"financial_analysis","SUCCEEDED",null,data);
+        assertTrue(boundary.ordinary(legacy));
+        assertTrue(boundary.guards(scope,List.of()));
+        assertFalse(boundary.guards(scope,List.of(operation)));
+        data.put("unexpected","not eligible");
+        assertFalse(boundary.ordinary(legacy));
+        proposal("read_research");
+        assertTrue(boundary.guards(scope,List.of(operation)));
+        assertFalse(boundary.available("memory_save"));
+        assertFalse(boundary.available("send_message"));
+    }
+
+    @Test void rereadUsesSpecificModelDestinationAndRechecksWithdrawal() {
+        var endpoint = "https://model.invalid/v1/chat";
+        turn = new Turn(turn.turnId(),turn.conversationId(),turn.owner(),turn.choice(),
+                new ModelCatalog.Settings(endpoint,10,ModelCatalog.Protocol.DEEPSEEK_CHAT,false,5,60),null);
+        scope = new AgentTool.Scope(turn,"CHAT",1,false,true,false);
+        var permitted = record(issue(endpoint),3,"86123","group1");
+        var another = record(issue(endpoint+"/elsewhere"),6,"777777","group1");
+        var claims = List.of(permitted,another).stream().map(f -> new Claim(UUID.randomUUID(),Kind.fact,null,
+                Author.system,null,State.supported,List.of(new Claim.Evidence(Role.support,f.ref(),null,null)),
+                List.of(),null,null,null,null)).toList();
+        var draft = archive.append(turn,proposal("save_research"),edit(null,0,claims));
+        var op = proposal("read_research");
+        var refs = new ResearchTools(null,archive,research,results,bindings,null,json)
+                .find(archive.origin(turn,op),json.createObjectNode().put("display",false));
+        assertFalse(refs.toString().contains("86123"));
+        var boundary = context.getBean(ResearchContext.class);
+        var raw = new Turn.ToolProgress(op,turn.turnId(),1,"read_research","SUCCEEDED",null,refs);
+        var safe = boundary.project(step(),raw);
+        assertEquals("86123",safe.receipt().at("/revisions/0/observations/0/value").asString());
+        assertFalse(safe.receipt().toString().contains("777777"));
+        assertFalse(safe.receipt().toString().contains("table2"));
+        assertFalse(safe.receipt().toString().contains(permitted.ref().documentId().toString()));
+        assertTrue(boundary.current(scope,safe));
+        var audience = new ConversationContext.Snapshot(scope,List.of(),PersonalContext.EMPTY,null,boundary);
+        var sent = new Turn.Step(1,1,user.sequence(),List.of(user),reply,Turn.Inputs.EMPTY,List.of(),List.of(),
+                Map.of(),Map.of(),List.of(op),audience);
+        var manifest = new ModelDisclosure.Manifest("DEEPSEEK_CHAT",
+                List.of(new ModelDisclosure.FieldSet(op,1,List.of("receipt.revisions[].observations[].value"))),2,0);
+        assertFalse(boundary.allow(sent,java.net.URI.create(endpoint+"/elsewhere"),manifest));
+        assertTrue(boundary.allow(sent,java.net.URI.create(endpoint),manifest));
+        assertFalse(boundary.allow(sent,java.net.URI.create(endpoint),manifest));
+        var audit = db.queryForObject("SELECT fields::text FROM finance_model_dispatch WHERE turn_id=?",String.class,turn.turnId());
+        assertTrue(audit.contains("observations[].value"));
+        assertFalse(audit.contains("86123"));
+        assertTrue(rights.revoke(turn.owner(),permitted.rightsRef(),1));
+        assertFalse(boundary.current(scope,safe));
+        assertFalse(boundary.project(step(),raw).receipt().toString().contains("86123"));
+        assertTrue(archive.command(turn.owner(),turn.conversationId(),new Rev(draft.researchId(),1),"deleteResearch"));
+        assertFalse(boundary.current(scope,safe));
+    }
+
     @Test void isolationFromHistoryAndAutomaticMemory() {
         var ledger = context.getBean(ResearchContext.Ledger.class);
         assertFalse(ledger.guarded(turn.turnId()));
         proposal("save_research");
         assertTrue(ledger.guarded(turn.turnId()));
-        var protection = new ResearchContext(ledger,json);
+        var protection = context.getBean(ResearchContext.class);
         for (var entry : List.of("CHAT","MAIN","EXTERNAL","WORKER")) {
             var scope = new AgentTool.Scope(turn,entry,1,true,true,false);
             assertTrue(protection.visible(scope,List.of(user)).isEmpty());
