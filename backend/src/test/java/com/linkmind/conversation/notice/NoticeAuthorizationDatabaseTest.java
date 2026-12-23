@@ -9,10 +9,16 @@ import com.linkmind.channel.ChannelTools;
 import com.linkmind.channel.DeliveryReceipt;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.ConversationSchema;
+import com.linkmind.conversation.channel.ChannelTurns;
+import com.linkmind.conversation.context.ConversationContext;
 import com.linkmind.conversation.session.Session;
 import com.linkmind.conversation.session.SessionService;
 import com.linkmind.conversation.tool.LocalTool;
 import com.linkmind.conversation.turn.Turn;
+import com.linkmind.conversation.turn.TurnJournal;
+import com.linkmind.conversation.work.WorkAccess;
+import com.linkmind.conversation.work.WorkService;
+import com.linkmind.memory.PersonalContext;
 import com.linkmind.model.ModelCatalog;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -36,7 +42,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Real Web admission, local tools, database grants, approval and receipt processing.
  * The synthetic transport has no endpoint. No adapter, credential or real recipient is used. */
 @EnabledIfEnvironmentVariable(named="LINKMIND_CONCURRENCY_TESTS",matches="1")
-@EnabledIfEnvironmentVariable(named="LINKMIND_DB_PORT",matches="[0-9]+")
+@EnabledIfEnvironmentVariable(named="LINKMIND_DB_PORT",matches="(?!5432$)[1-9][0-9]{3,4}")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class NoticeAuthorizationDatabaseTest {
     static class Transport {
@@ -108,7 +114,7 @@ class NoticeAuthorizationDatabaseTest {
         return peer.conversationId();
     }
 
-    private record Request(AgentTool.Scope scope, UUID message, UUID operation) {}
+    private record Request(AgentTool.Scope scope, UUID message, UUID operation, UUID source) {}
 
     private Request request(Session source,boolean submitted) {
         var key=UUID.randomUUID();
@@ -117,18 +123,30 @@ class NoticeAuthorizationDatabaseTest {
                 Session.Submission.class))
                 : sessions.deliver(new Session.Input(source.id(),source.entry(),OWNER,MODEL,"后台回执",key),
                         null,Turn.WebSearch.OFF);
-        var turn=new Turn(receipt.turnId(),source.id(),OWNER,MODEL,null,null);
-        db.update("UPDATE conversation_turn SET state='RUNNING',execution_sequence=first_sequence WHERE id=?",turn.turnId());
+        return stage(source.id(),receipt,source.id(),receipt.messageId());
+    }
+
+    private Session.Message begin(Turn turn,UUID message) {
+        db.update("""
+                UPDATE conversation_turn SET state='RUNNING',execution_sequence=first_sequence,
+                    worker_until=now()+interval '5 minutes' WHERE id=?
+                """,turn.turnId());
         var assistant=conversations.newReply(turn);
-        var ids=JSON.writeValueAsString(List.of(receipt.messageId()));
+        var ids=JSON.writeValueAsString(List.of(message));
         conversations.insertModelCall(new ConversationMapper.ModelCall(turn.turnId(),"INITIAL",assistant.sequence()-1,ids,
                 assistant.id(),"[]","[]","[]",null,100,1,null,null));
         conversations.acceptInput(turn.turnId(),1,1);
+        return assistant;
+    }
+
+    private Request stage(UUID conversation,Session.Receipt receipt,UUID source,UUID message) {
+        var turn=new Turn(receipt.turnId(),conversation,OWNER,MODEL,null,null);
+        begin(turn,receipt.messageId());
         var scope=conversations.turnAccess(turn).scope(turn);
         var operation=UUID.randomUUID();
-        conversations.insertTools(List.of(new ConversationMapper.ToolRow(source.id(),operation,turn.turnId(),1,0,
+        conversations.insertTools(List.of(new ConversationMapper.ToolRow(conversation,operation,turn.turnId(),1,0,
                 "proposal",NoticeTools.PROPOSE,3,scope.grantVersion(),"fingerprint","PROPOSED",null,null)));
-        return new Request(scope,receipt.messageId(),operation);
+        return new Request(scope,message,operation,source);
     }
 
     private NoticeMapper.Notice propose(Request request,boolean review) {
@@ -145,7 +163,7 @@ class NoticeAuthorizationDatabaseTest {
         assertFalse(notices.automatic(request.operation(),1));
         db.update("UPDATE conversation_turn SET state='COMPLETED' WHERE id=?",scope.turn().turnId());
         var notice=notices.find(OWNER,request.operation()).orElseThrow();
-        assertEquals(scope.conversationId(),notice.mainId());
+        assertEquals(request.source(),notice.mainId());
         assertEquals(request.message(),notice.sourceMessage());
         return notice;
     }
@@ -176,6 +194,53 @@ class NoticeAuthorizationDatabaseTest {
             assertEquals(1,db.queryForObject("SELECT count(*) FROM conversation_message WHERE conversation_id=? AND role='assistant'",
                     Integer.class,target));
             assertTrue(notices.pending(OWNER).isEmpty());
+        });
+    }
+
+    @Test void workerNeedsAnExplicitWatchAndBothWebGrantsThroughReview() {
+        within(inbox -> {
+            paired();
+            var main=sessions.main(OWNER);
+            var chat=sessions.create(OWNER);
+            db.update("UPDATE conversation SET fixture_tools_version=4 WHERE id=?",main.id());
+            db.update("UPDATE conversation SET fixture_tools_version=8 WHERE id=?",chat.id());
+            var submission=sessions.submit(OWNER,chat.id(),JSON.convertValue(Map.of(
+                    "clientMessageId",UUID.randomUUID(),"text","跟进这个联系人的回复，发出前让我检查",
+                    "provider","fixture","model","fixture"),Session.Submission.class));
+            var turn=new Turn(submission.turnId(),chat.id(),OWNER,MODEL,context.getBean(ModelCatalog.class).settings(MODEL),null);
+            var reply=begin(turn,submission.messageId());
+            var scope=conversations.turnAccess(turn).scope(turn);
+            var definitions=context.getBean("workCapabilities",AgentTool.Provider.class).tools(scope)
+                    .stream().map(AgentTool::definition).toList();
+            var version=definitions.stream().filter(d -> "accept_work".equals(d.name())).findFirst().orElseThrow().version();
+            conversations.insertTools(List.of(new ConversationMapper.ToolRow(chat.id(),UUID.randomUUID(),turn.turnId(),
+                    1,0,"work","accept_work",version,scope.grantVersion(),"fixture","PROPOSED",null,null)));
+            var step=new Turn.Step(1,1,reply.sequence()-1,List.of(),reply,Turn.Inputs.EMPTY,definitions,List.of(),
+                    Map.of(),Map.of(),List.of(),new ConversationContext.Snapshot(scope,List.of(),PersonalContext.EMPTY,null));
+            var accepted=context.getBean(WorkService.class).executeWorkTool(turn,step,"accept_work","work",
+                    JSON.createObjectNode().put("title","跟进回复").put("goal","发出前检查"),()->null);
+            assertEquals("SUCCEEDED",accepted.state(),accepted.reason());
+            context.getBean(TurnJournal.class).endTurn(turn.turnId(),"COMPLETED","STOP");
+            var work=UUID.fromString(accepted.receipt().path("workId").asString());
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM channel_work_target WHERE work_id=?",Integer.class,work));
+            var worker=db.queryForObject("SELECT worker_id FROM delegated_work WHERE id=?",UUID.class,work);
+            var item=context.getBean(WorkAccess.class).worker(worker).orElseThrow();
+            var message=db.queryForObject("SELECT id FROM conversation_message WHERE turn_id=? AND role='user'",
+                    UUID.class,item.lastTurnId());
+            var request=stage(worker,new Session.Receipt(message,item.lastTurnId()),chat.id(),submission.messageId());
+            assertFalse(proposal.available(request.scope()));
+            context.getBean(ChannelTurns.class).saveChannelSource(OWNER,work,target,item.version(),"只拟定回复");
+            var notice=propose(request,true);
+            assertEquals(work,notice.workId());
+            assertTrue(notices.current(notice.id(),notice.version()));
+            assertFalse(notices.automatic(notice.id(),notice.version()));
+            assertTrue(notices.list(OWNER,main.id()).isEmpty());
+            assertEquals(List.of(notice),notices.list(OWNER,chat.id()));
+            db.update("UPDATE conversation SET fixture_tools_version=5 WHERE id=?",main.id());
+            assertFalse(notices.current(notice.id(),notice.version()));
+            assertFalse(proposal.available(request.scope()));
+            assertTrue(notices.find(OWNER,notice.id()).isEmpty());
+            assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
         });
     }
 
@@ -225,6 +290,7 @@ class NoticeAuthorizationDatabaseTest {
             sessions.changeHistory(OWNER,chat.id(),"delete");
             assertTrue(notices.list(OWNER,chat.id()).isEmpty());
             assertTrue(notices.find(OWNER,notice.id()).isEmpty());
+            assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
             assertFalse(notices.current(ready.id(),ready.version()));
             assertFalse(service.claim(connection,ready,"{\"text\":\"限定正文\"}"));
             assertTrue(notices.pending(OWNER).isEmpty());
