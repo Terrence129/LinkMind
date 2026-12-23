@@ -145,6 +145,23 @@ class PortfolioProjectionTest {
         assertEquals("时效未知",display(unknown,null,1,"base").freshness());
     }
 
+    @Test void largerAllocationsUseOnlyRoundedRatiosForOrderingAndChartGeometry() {
+        var positions=new ArrayList<>(scenario(10).portfolio().positions());
+        positions.add(new Position(new UUID(0,4),Kind.cash,null,null,null,valueOf(2000),"CNY",null,null));
+        positions.add(new Position(new UUID(0,5),Kind.liability,null,null,null,valueOf(50),"CNY",null,null));
+        var s=new PortfolioScenario(new Portfolio(VERSION,START,"CNY",positions),B0,List.of());
+        var p=display(s,null,1,"base");
+        var chart=p.plan().get("nodes").values().stream().filter(n->"chart".equals(n.path("kind").asString()))
+                .findFirst().orElseThrow();
+        assertEquals("bar",chart.get("mark").asString());
+        assertEquals("baseWeight",chart.get("y").asString());
+        var rows=p.datasets().get("weights").rows();
+        assertEquals("现金",rows.getFirst().cells().get("market"));
+        assertEquals("负债",rows.getLast().cells().get("market"));
+        assertEquals("-0.0130",rows.getLast().cells().get("baseWeight"));
+        assertTrue(p.controls().stream().anyMatch(c->c.id().equals("cash_CNY")));
+    }
+
     @Test void localHistoryAndFundSupplementShowOnlyRatesAndCoverage() {
         var ledger=List.of(new Entry(START.minusSeconds(365*86400L),Flow.opening,valueOf(100),"CNY",null,null),
                 new Entry(START,Flow.closing,valueOf(110),"CNY",null,null));

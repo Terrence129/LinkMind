@@ -18,14 +18,13 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 
+import static com.linkmind.finance.portfolio.Portfolio.VENUES;
 import static java.math.RoundingMode.HALF_EVEN;
 
 /** Build display and export values from the same authorized revision. No raw custody or provider labels. */
 final class PortfolioProjection {
     private static final JsonMapper JSON=JsonMapper.builder().build();
     private static final DateTimeFormatter TIME=DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss XXX");
-    private static final Map<String,String> MARKETS=Map.of("XHKG","港股","XSHG","沪市","XSHE","深市","XBEI","北交所",
-            "XNYS","纽交所","XNAS","纳斯达克","ARCX","NYSE Arca","XASE","NYSE American","BATS","Cboe BZX");
     private static final Map<Factor,String> FACTORS=Map.of(Factor.price,"价格",Factor.quantity,"数量",
             Factor.fx,"汇率",Factor.cash,"现金");
 
@@ -33,10 +32,13 @@ final class PortfolioProjection {
 
     private record Parameter(String ref, Factor factor) {
         String id() { return factor+"_"+ref; }
-        String label() { return MARKETS.getOrDefault(ref,ref)+FACTORS.get(factor); }
+        String label(String base) {
+            return VENUES.getOrDefault(ref,ref)+FACTORS.get(factor)
+                    +(factor==Factor.fx ? "（每 "+ref+" 折 "+base+"）" : "");
+        }
         String min() { return factor==Factor.fx ? "-0.9999" : "-1"; }
-        Control control(BigDecimal value) {
-            return new Control(id(),factor==Factor.price ? "range" : "number",label()+"变化","ratio",
+        Control control(BigDecimal value,String base) {
+            return new Control(id(),factor==Factor.price ? "range" : "number",label(base)+"变化","ratio",
                     value.setScale(4,HALF_EVEN).toPlainString(),min(),"10","0.0001",null,true,null);
         }
     }
@@ -46,7 +48,7 @@ final class PortfolioProjection {
         var params=new LinkedHashMap<Parameter,BigDecimal>();
         for (var shock:scenario.shocks()) params.put(new Parameter(shock.targetRef(),shock.factor()),shock.value());
         for (var row:scenario.portfolio().positions()) {
-            if (row.kind()==Kind.security && MARKETS.containsKey(row.market())) {
+            if (row.kind()==Kind.security && VENUES.containsKey(row.market())) {
                 params.putIfAbsent(new Parameter(row.market(),Factor.price),BigDecimal.ZERO);
                 params.putIfAbsent(new Parameter(row.market(),Factor.quantity),BigDecimal.ZERO);
             }
@@ -64,7 +66,7 @@ final class PortfolioProjection {
     private static List<Control> controls(PortfolioScenario scenario,Hidden value) {
         var controls=new ArrayList<Control>();
         if (value.covered()==value.count()) {
-            parameters(scenario).forEach((p,v)->controls.add(p.control(v)));
+            parameters(scenario).forEach((p,v)->controls.add(p.control(v,scenario.portfolio().baseCurrency())));
             if (!controls.isEmpty()) controls.add(Control.action("apply"));
         }
         if (!scenario.shocks().isEmpty()) controls.add(Control.action("end"));
@@ -83,7 +85,7 @@ final class PortfolioProjection {
             if (text==null || !text.matches("-?(0|[1-9][0-9]?)([.][0-9]{1,4})?"))
                 throw new IllegalArgumentException("invalid_decimal");
             var value=new BigDecimal(text);
-            var control=parameter.control(value);
+            var control=parameter.control(value,scenario.portfolio().baseCurrency());
             if (value.compareTo(new BigDecimal(control.min()))<0 || value.compareTo(new BigDecimal(control.max()))>0)
                 throw new IllegalArgumentException("shock_out_of_range");
             changes.add(new Shock(parameter.ref,parameter.factor,Change.relative,value.stripTrailingZeros(),"ratio"));
@@ -106,11 +108,12 @@ final class PortfolioProjection {
         var summary=new StringBuilder();
         boolean ended="ended".equals(link.status());
         if (simulation) {
-            summary.append(ended ? "历史模拟（已结束）。" : "模拟。");
+            summary.append(ended && !active ? "历史模拟（已结束）。" : "模拟。");
             var changes=new StringJoiner("，");
-            for (var s:scenario.shocks()) changes.add(new Parameter(s.targetRef(),s.factor()).label()
+            for (var s:scenario.shocks()) changes.add(new Parameter(s.targetRef(),s.factor()).label(scenario.portfolio().baseCurrency())
                     +" "+percent(s.value().setScale(4,HALF_EVEN).toPlainString(),true));
             if (scenario.shocks().stream().noneMatch(s->s.factor()==Factor.fx)) changes.add("汇率不变");
+            else if (scenario.shocks().stream().noneMatch(s->s.factor()==Factor.price)) changes.add("本币价格不变");
             summary.append(changes).append("。");
         } else if (ended) summary.append("已结束模拟，恢复 ").append(TIME.format(asOf)).append(" 基准。");
         if (displayed.change()!=null)
@@ -140,7 +143,9 @@ final class PortfolioProjection {
             datasets.put("weights",allocation(displayed,before,simulation,amounts));
         supplements(scenario,zone,summary,datasets);
         var evidence=List.of(new Evidence("basis","基准、来源与计算口径"));
-        var projection=new Projection(1,link,baseRef,asOf,delay(displayed.freshness()),hidden,
+        String freshness=displayed.covered()==displayed.count() ? delay(displayed.freshness())
+                : "部分覆盖 · "+delay(displayed.freshness());
+        var projection=new Projection(1,link,baseRef,asOf,freshness,hidden,
                 sources(displayed),summary.toString(),null,Collections.unmodifiableMap(datasets),controls,evidence,null);
         if (output || datasets.isEmpty()) return projection;
         return new Projection(1,link,baseRef,asOf,projection.freshness(),hidden,projection.sourceLabels(),
@@ -151,7 +156,7 @@ final class PortfolioProjection {
         return switch (group) {
             case "CASH" -> "现金";
             case "LIABILITY" -> "负债";
-            default -> MARKETS.getOrDefault(group,"其他");
+            default -> VENUES.getOrDefault(group,"其他");
         };
     }
 
@@ -172,7 +177,8 @@ final class PortfolioProjection {
         var columns=new ArrayList<Column>();
         columns.add(labelColumn("market","分组"));
         var baseline=new HashMap<String,String>();
-        if (before!=null) before.hidden(null).weights().forEach(w->baseline.put(w.group(),w.weight()));
+        if (before!=null && !displayed.weights().isEmpty())
+            before.hidden(null).weights().forEach(w->baseline.put(w.group(),w.weight()));
         var rates=new LinkedHashMap<String,String>();
         displayed.weights().forEach(w->rates.put(w.group(),w.weight()));
         if (!baseline.isEmpty()) columns.add(rateColumn("baseWeight",simulation ? "基准" : "上次基准"));
@@ -184,7 +190,10 @@ final class PortfolioProjection {
             amounts.groups().forEach(a->money.put(a.group(),a.value()));
         }
         var rows=new ArrayList<Row>();
-        var groups=new TreeSet<>(rates.keySet());
+        // Ordering is itself visible. Sort only by the ratios that the reader can see.
+        var groups=new TreeSet<>(Comparator.<String,BigDecimal>comparing(k->new BigDecimal(rates.getOrDefault(k,"0")))
+                .reversed().thenComparing(String::compareTo));
+        groups.addAll(rates.keySet());
         groups.addAll(money.keySet());
         for (var group:groups) {
             var cells=new LinkedHashMap<String,String>();
@@ -288,8 +297,9 @@ final class PortfolioProjection {
         var view=scenario.hidden(null);
         return "按本人确认的只读持仓和未复权报价计算。按生效日调整拆合股和分红，按报价乘数折算，"
                 +"外币按对应方向换为 "+scenario.portfolio().baseCurrency()+"。现金计入，负债与空头计负。"
-                +"分组金额除以组合净值得到权重，先按原数计算，展示四舍六入五成双。"
-                +"模拟仅覆盖所选因子，结束后恢复原基准。收益重建按外部出入金切段，年收益按实际日数除以 365 求解。"
+                +"分组金额除以组合净值得到权重，按原数计算后保留两位百分数，恰逢中点时取偶数。"
+                +"模拟仅覆盖所选因子，结束后恢复原基准。"
+                +(scenario.portfolio().ledger().isEmpty() ? "" : "收益重建按外部出入金切段，年收益按实际日数除以 365 求解。")
                 +"\n"+String.join("\n",sources(view));
     }
 
@@ -300,6 +310,12 @@ final class PortfolioProjection {
         children.add("summary");
         nodes.addObject().put("id","summary").put("kind","summary").put("bind","impact");
         view.datasets().forEach((name,dataset)->{
+            var ratio=dataset.columns().stream().filter(c->"percent2".equals(c.format())).reduce((a,b)->b);
+            if (dataset.rows().size()>=4 && ratio.isPresent()) {
+                children.add(name+"Chart");
+                nodes.addObject().put("id",name+"Chart").put("kind","chart").put("mark","bar")
+                        .put("dataset",name).put("x",dataset.columns().getFirst().id()).put("y",ratio.get().id());
+            }
             children.add(name);
             var columns=nodes.addObject().put("id",name).put("kind","compare").put("dataset",name)
                     .put("label",dataset.columns().getFirst().id()).putArray("columns");
