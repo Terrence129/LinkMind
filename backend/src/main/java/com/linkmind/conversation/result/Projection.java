@@ -45,7 +45,12 @@ public record Projection(int schemaVersion, ResultLink link, UUID baseRef, Offse
         }
     }
     public record Evidence(String id, String label) {}
-    public record Detail(String id, String text) {}
+    public record DetailRow(String label, String text) {}
+    public record Breakdown(String title, List<DetailRow> rows) {}
+    @JsonInclude(NON_NULL)
+    public record Detail(String id, String text, Breakdown breakdown) {
+        public Detail(String id, String text) { this(id,text,null); }
+    }
     public record Recipient(UUID id, String kind, String title) {}
     public record Output(int revision, long privacyEpoch, String purpose, String format, UUID destinationRef) {}
     public record Text(String copyText) {}

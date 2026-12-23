@@ -186,6 +186,25 @@ final class ResultValues {
         return fallback;
     }
 
+    static void detail(Projection.Detail detail) {
+        int size=text(detail.text()).length();
+        var breakdown=detail.breakdown();
+        if (breakdown==null) return;
+        require(breakdown.rows()!=null && !breakdown.rows().isEmpty() && breakdown.rows().size()<=32);
+        size+=field(breakdown.title());
+        for (var row:breakdown.rows()) {
+            require(row!=null);
+            size+=field(row.label())+field(row.text());
+        }
+        require(size<=16384);
+    }
+
+    private static int field(String value) {
+        int length=text(value).length();
+        require(length<=512);
+        return length;
+    }
+
     static String text(String value) {
         require(value != null && !value.isBlank() && value.length() <= 16384
                 && value.codePoints().noneMatch(c -> Character.isISOControl(c) && c != '\n'));

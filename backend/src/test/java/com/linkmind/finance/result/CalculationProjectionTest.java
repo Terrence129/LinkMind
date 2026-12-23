@@ -71,11 +71,64 @@ class CalculationProjectionTest {
         assertFalse(JSON.writeValueAsString(projection).contains(MARKER));
         for (var e:projection.evidence()) {
             var detail=CalculationProjection.detail(result,e.id()).orElseThrow();
-            assertFalse(detail.text().contains(MARKER));
-            assertFalse(detail.text().contains("<script>"));
+            assertFalse(JSON.writeValueAsString(detail).contains(MARKER));
+            assertFalse(JSON.writeValueAsString(detail).contains("<script>"));
         }
         assertTrue(CalculationProjection.detail(result,"input.fcff1").isEmpty());
         assertTrue(CalculationProjection.detail(result,"../../raw").isEmpty());
+    }
+
+    private static Projection.Detail cell(CalcInput input,VerifiedFacts facts,int r,int g) {
+        var graph=Calculations.evaluate(input,facts);
+        var result=new CalcResult(graph.nodes().reversed(),graph.notes());
+        var projection=CalculationProjection.project(input,result,link(true,"base"),REF,AS_OF);
+        var row=projection.datasets().get("sensitivity").rows().get(r);
+        var key=row.evidence().get("growth"+g);
+        return CalculationProjection.detail(result,key).orElseThrow();
+    }
+
+    @Test void cellUsesItsOwnShiftsAndTheCurrentRevisionWithoutChangingTheBase() {
+        var input=sample();
+        var detail=cell(input,VerifiedFacts.empty(),2,1);
+        var rows=detail.breakdown().rows();
+        assertEquals("逐年现金流与终值 · USD",detail.breakdown().title());
+        assertTrue(rows.getFirst().text().contains("折现率 11.00% · 由 10.00% 调整 · 助手假设"));
+        assertEquals("第 1 年 · 2026-12-31 · 助手假设",rows.get(1).label());
+        assertTrue(rows.get(1).text().contains("企业自由现金流 100.00"));
+        assertTrue(rows.get(1).text().contains("折现因子 0.9009009009 · 现值 90.09"));
+        assertTrue(rows.getLast().text().startsWith("909.09"));
+        var changed=CalculationProjection.change(input,Map.of("wacc","0.12","growth","0.02"));
+        var applied=cell(changed,VerifiedFacts.empty(),0,2).breakdown().rows();
+        assertTrue(applied.getFirst().text().contains("折现率 11.00% · 由 12.00% 调整 · 本人输入"));
+        assertTrue(applied.getFirst().text().contains("永续增长率 3.00%"));
+        assertTrue(applied.get(3).text().startsWith("103.00"));
+        assertTrue(cell(input,VerifiedFacts.empty(),1,1).breakdown().rows().getLast().text().startsWith("1000.00"));
+        var invalid=CalculationProjection.change(input,Map.of("growth","0.10"));
+        assertNull(cell(invalid,VerifiedFacts.empty(),1,1).breakdown());
+    }
+
+    @Test void fixedSteadyFlowEquityForecastPreservesDatesSourcesAndScale() {
+        var ref=new FactRef(UUID.randomUUID(),1,MARKER,"1");
+        var first=new Operand.Quantity("0.125","money","USD",1000,
+                new Operand.Period(DATE.plusDays(1),DATE.plusYears(1),2026,4,"forecast"),
+                "fcfe",MARKER,"consolidated",MARKER);
+        var next=new Operand.Quantity("0.15","money","USD",1000,
+                new Operand.Period(DATE.plusYears(1).plusDays(1),DATE.plusYears(2),2027,4,"forecast"),
+                "fcfe",MARKER,"consolidated",MARKER);
+        var facts=new VerifiedFacts(Map.of(ref,new VerifiedFacts.Entry(first,Quality.available())),Map.of());
+        var input=new CalcInput("dcf","2",List.of(literal("costOfEquity","0.10","ratio"),
+                literal("growth","0","ratio"),literal("stable","1","number"),
+                new Operand("fcfe1",ref,null,null),
+                new Operand("stableNext",null,null,new Operand.Literal(next,Operand.Author.user,MARKER))),List.of());
+        var detail=cell(input,facts,1,2);
+        var rows=detail.breakdown().rows();
+        assertTrue(rows.get(1).label().contains("获准的证据字段"));
+        assertTrue(rows.get(1).text().contains("股东自由现金流 125.00"));
+        assertEquals("150.00 · 2027-12-31 · 本人输入 · 固定输入",rows.get(3).text());
+        assertEquals("1666.67 · 折至估值日 1515.15",rows.get(4).text());
+        assertEquals("股权价值",rows.getLast().label());
+        assertFalse(JSON.writeValueAsString(detail).contains(MARKER));
+        assertFalse(JSON.writeValueAsString(detail).contains(ref.documentId().toString()));
     }
 
     @Test void previewsReplaceAssumptionsDoNotCompoundAndRetainOtherInputs() {

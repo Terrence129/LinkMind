@@ -1,6 +1,7 @@
 package com.linkmind.finance.calculation;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.UnaryOperator;
 
@@ -22,15 +23,25 @@ public final class ValuationDcf {
             this.key=key;
         }
 
-        BigDecimal apply(BigDecimal value) { return value.add(change); }
+        public BigDecimal apply(BigDecimal value) { return value.add(change); }
         public String cell(Shift growth) { return "sensitivity.r"+key+".g"+growth.key; }
     }
 
-    public record Present(BigDecimal explicit,BigDecimal terminal,BigDecimal total) {}
+    public record Present(BigDecimal explicit,BigDecimal terminal,BigDecimal total,
+                          BigDecimal nextCash,BigDecimal terminalValue) {}
+    public record Year(BigDecimal factor,BigDecimal present) {}
+    public record Schedule(List<Year> years,Present valuation) {}
     record Root(BigDecimal value,BigDecimal lower,BigDecimal upper,BigDecimal residual) {}
 
     public static Present discount(List<BigDecimal> flows,BigDecimal rate,BigDecimal growth,BigDecimal stableNext) {
         return periods(flows,rate).discount(growth,stableNext);
+    }
+
+    /** Collect the unrounded terms only when the owner opens a cell's evidence. */
+    public static Schedule schedule(List<BigDecimal> flows,BigDecimal rate,BigDecimal growth,BigDecimal stableNext) {
+        var years=new ArrayList<Year>();
+        var value=periods(flows,rate,years).discount(growth,stableNext);
+        return new Schedule(List.copyOf(years),value);
     }
 
     /** All growth cells in a row share the same explicit period. An invalid terminal need not hide it. */
@@ -40,21 +51,29 @@ public final class ValuationDcf {
             if (rate.compareTo(growth)<=0) throw new IllegalArgumentException("require_positive_rate_above_growth");
             var next=stableNext==null?last.multiply(ONE.add(growth)):stableNext;
             if (next.signum()<=0) throw new IllegalArgumentException("non_positive_stable_cash_flow");
-            var terminal=next.divide(rate.subtract(growth),DECIMAL128).divide(denominator,DECIMAL128);
-            return new Present(explicit,terminal,explicit.add(terminal));
+            var end=next.divide(rate.subtract(growth),DECIMAL128);
+            var terminal=end.divide(denominator,DECIMAL128);
+            return new Present(explicit,terminal,explicit.add(terminal),next,end);
         }
     }
 
     static Periods periods(List<BigDecimal> flows,BigDecimal rate) {
+        return periods(flows,rate,null);
+    }
+
+    private static Periods periods(List<BigDecimal> flows,BigDecimal rate,List<Year> years) {
         if (flows.isEmpty() || flows.size()>20) throw new IllegalArgumentException("forecast_years");
         if (rate.signum()<=0) throw new IllegalArgumentException("non_positive_rate");
         var factor=ONE.add(rate);
         var explicit=BigDecimal.ZERO;
+        var denominator=ONE;
         for (int i=0;i<flows.size();i++) {
-            var pv=flows.get(i).divide(factor.pow(i+1,DECIMAL128),DECIMAL128);
+            denominator=factor.pow(i+1,DECIMAL128);
+            var pv=flows.get(i).divide(denominator,DECIMAL128);
+            if (years!=null) years.add(new Year(ONE.divide(denominator,DECIMAL128),pv));
             explicit=explicit.add(pv,DECIMAL128);
         }
-        return new Periods(explicit,rate,flows.getLast(),factor.pow(flows.size(),DECIMAL128));
+        return new Periods(explicit,rate,flows.getLast(),denominator);
     }
 
     /** Only solve for one unknown, on an economically valid interval with a proven monotone price. */

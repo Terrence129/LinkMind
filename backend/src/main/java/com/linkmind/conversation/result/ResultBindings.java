@@ -176,7 +176,7 @@ public final class ResultBindings {
         if (project(view).evidence().stream().noneMatch(e -> e.id().equals(item))) throw missing();
         var detail = view.provider().evidence(view.ref(),view.reader(),item)
                 .filter(d -> item.equals(d.id())).orElseThrow(ResultBindings::missing);
-        ResultValues.text(detail.text());
+        ResultValues.detail(detail);
         recheck(s,view);
         return detail;
     }

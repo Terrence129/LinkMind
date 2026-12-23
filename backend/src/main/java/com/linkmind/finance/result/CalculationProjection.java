@@ -154,9 +154,7 @@ final class CalculationProjection {
         var assumptions=new LinkedHashSet<String>();
         for (var node:result.nodes()) {
             if (node.source()==null) continue;
-            var source=node.source();
-            if (source.literal()!=null) assumptions.add(source.literal().author()==Operand.Author.user?"本人输入":"助手假设");
-            else assumptions.add(source.factRef()!=null?"获准的证据字段":"已授权计算");
+            assumptions.add(origin(node.source()));
         }
         for (var i:items.values()) {
             evidence.add(new Evidence(i.id(),i.label()));
@@ -345,6 +343,11 @@ final class CalculationProjection {
         };
     }
 
+    static String origin(Operand source) {
+        if (source.literal()!=null) return source.literal().author()==Operand.Author.user?"本人输入":"助手假设";
+        return source.factRef()!=null?"获准的证据字段":"已授权计算";
+    }
+
     static Optional<Detail> detail(CalcResult result,String item) {
         var items=visible(result);
         return items.values().stream().filter(i->i.id().equals(item)).findFirst().map(i->{
@@ -361,7 +364,9 @@ final class CalculationProjection {
             if (n.method().equals("reverseDcf") && n.value()!=null)
                 text+="计算值 "+n.value()+("ratio".equals(n.unit())?"（小数率）":" "+n.currency())+"。";
             if (n.quality().flags().contains(Flag.UNVERIFIED)) text+="含未经核实的输入。";
-            return new Detail(item,text+"按第 2 版公式以十进制计算，展示按最接近值舍入，等距时取偶数。");
+            var breakdown=n.method().equals("dcf") && n.nodeId().startsWith("sensitivity.") && i.value()!=null
+                    ?DcfBreakdown.of(result,n):null;
+            return new Detail(item,text+"按第 2 版公式以十进制计算，展示按最接近值舍入，等距时取偶数。",breakdown);
         });
     }
 
