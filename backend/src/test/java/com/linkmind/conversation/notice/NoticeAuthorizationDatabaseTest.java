@@ -247,11 +247,7 @@ class NoticeAuthorizationDatabaseTest {
             assertTrue(notices.list(OWNER,main.id()).isEmpty());
             assertEquals(List.of(notice),notices.list(OWNER,chat.id()));
             assertFalse(notices.usesResult(OWNER,notice.sourceTurn(),notice.id()));
-            assertEquals(1,db.update("""
-                    INSERT INTO finance_private_binding(owner_id,conversation_id,message_id,message_revision,ordinal,slot)
-                    SELECT owner_id,conversation_id,message_id,revision,0,gen_random_uuid() FROM conversation_web_input
-                    WHERE owner_id=? AND message_id=?
-                    """,OWNER,submission.messageId()));
+            bindPrivate(submission.messageId());
             assertTrue(notices.usesResult(OWNER,notice.sourceTurn(),notice.id()));
             assertFalse(context.getBean(NoticeAuthority.class).permits(OWNER,notice));
             db.update("UPDATE conversation SET fixture_tools_version=5 WHERE id=?",main.id());
@@ -333,6 +329,14 @@ class NoticeAuthorizationDatabaseTest {
         return new Session.Quote(answer.id(),Session.digest(text),0,text.length(),true);
     }
 
+    private void bindPrivate(UUID message) {
+        assertEquals(1,db.update("""
+                INSERT INTO finance_private_binding(owner_id,conversation_id,message_id,message_revision,ordinal,slot)
+                SELECT owner_id,conversation_id,message_id,revision,0,gen_random_uuid() FROM conversation_web_input
+                WHERE owner_id=? AND message_id=?
+                """,OWNER,message));
+    }
+
     private void denied(Request request) {
         var scope=request.scope();
         assertTrue(notices.usesResult(OWNER,scope.turn().turnId(),request.operation()));
@@ -350,11 +354,7 @@ class NoticeAuthorizationDatabaseTest {
         within(inbox -> {
             var chat=sessions.create(OWNER).id();
             var first=submit(chat,"整理受限材料",null);
-            assertEquals(1,db.update("""
-                    INSERT INTO finance_private_binding(owner_id,conversation_id,message_id,message_revision,ordinal,slot)
-                    SELECT owner_id,conversation_id,message_id,revision,0,gen_random_uuid() FROM conversation_web_input
-                    WHERE owner_id=? AND message_id=?
-                    """,OWNER,first.messageId()));
+            bindPrivate(first.messageId());
             var original=answer(chat,first,"初稿");
             var feedback=submit(chat,"按本季度口径订正",original);
             var corrected=answer(chat,feedback,"修订摘要");
@@ -398,17 +398,33 @@ class NoticeAuthorizationDatabaseTest {
         });
     }
 
+    @Test void editingAQueuedCorrectionKeepsTheOriginalSourceAndChangesOnlyTheInputRevision() {
+        within(inbox -> {
+            var chat=sessions.create(OWNER).id();
+            var first=submit(chat,"本机整理",null);
+            bindPrivate(first.messageId());
+            var original=answer(chat,first,"仅本人可见");
+            var queued=sessions.submit(OWNER,chat,new Session.Submission(UUID.randomUUID(),"修订说明","fixture","fixture",
+                    null,original,Session.Delivery.QUEUE,null,null,null,null,null,null,null));
+            var item=conversations.listQueue(List.of(chat)).getFirst();
+            assertEquals(queued.messageId(),item.messageId());
+            var text="修订说明，请我确认后再发送";
+            sessions.changeQueue(OWNER,chat,item.messageId(),
+                    new Session.QueueChange(Session.QueueAction.EDIT,item.version(),text,null,null));
+            assertEquals(original.messageId(),db.queryForObject("""
+                    SELECT f.source_id FROM conversation_feedback f JOIN conversation_web_input w USING(message_id)
+                    WHERE f.message_id=? AND f.revision=? AND w.revision=?
+                    """,UUID.class,item.messageId(),original.revision(),Session.digest(text)));
+            denied(stage(chat,queued,chat,item.messageId()));
+        });
+    }
+
     @Test void protectedInputsCannotBePassedOffAsFreeFormSends() {
         within(inbox -> {
             var chat=sessions.create(OWNER);
             var request=request(chat,true);
             var scope=request.scope();
-            var binding="""
-                    INSERT INTO finance_private_binding(owner_id,conversation_id,message_id,message_revision,ordinal,slot)
-                    SELECT owner_id,conversation_id,message_id,revision,0,gen_random_uuid() FROM conversation_web_input
-                    WHERE owner_id=? AND message_id=?
-                    """;
-            assertEquals(1,db.update(binding,OWNER,request.message()));
+            bindPrivate(request.message());
             assertTrue(notices.usesResult(OWNER,scope.turn().turnId(),request.operation()));
             var args=JSON.createObjectNode().put("target",target.toString()).put("mode","SEND").put("material","不可外发")
                     .putNull("replyTo").put("review",false);
@@ -428,7 +444,7 @@ class NoticeAuthorizationDatabaseTest {
 
             var next=request(sessions.create(OWNER),true);
             var notice=propose(next,true);
-            assertEquals(1,db.update(binding,OWNER,next.message()));
+            bindPrivate(next.message());
             var reviewed=service.review(OWNER,notice.id(),new NoticeService.Action(1,"APPROVE",null));
             assertEquals("CANCELLED",reviewed.state());
             assertFalse(JSON.writeValueAsString(reviewed).contains("限定正文"));
