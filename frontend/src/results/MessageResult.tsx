@@ -133,6 +133,9 @@ export default function MessageResult({link, session, canSelect, onSelect}: Prop
         }
         returnFocus.current = true;
         session.invalidate();
+        if (canSelect && receipt.state === 'succeeded' && receipt.rev && ['apply', 'refresh'].includes(item.kind)) {
+            session.select({resultId: link.resultId, rev: receipt.rev});
+        }
     }
 
     function execute(kind: Command['kind'], baseRef: string, inputs: Command['inputs'] = {}) {
@@ -177,7 +180,9 @@ export default function MessageResult({link, session, canSelect, onSelect}: Prop
         </div> : expired ? <p className="result-meta">资料已过期，请重新提供或获取。</p>
             : !session.active ? <div className="result-meta">恢复连接后重新核对结果。</div>
             : !near ? null
-            : current ? <ResultView key={key} loaded={current} busy={!!pending} execute={execute}
+            : link.rev < minimum ? <div className="result-meta" role="status">正在等待最新版本。
+                <button type="button" onClick={session.reload}>重新核对</button>
+            </div> : current ? <ResultView key={key} loaded={current} busy={!!pending} execute={execute}
                 canSelect={canSelect} onSelect={onSelect}/>
             : failure ? <div className="result-meta" role="status">{failure}
                 <button type="button" onClick={() => {cancel(false); session.reload(); retryRead(n => n + 1);}}>重新核对</button>

@@ -42,8 +42,11 @@ function validControl(c: ResultControl) {
     if (c.kind === 'action') return actions.includes(c.id) &&
         [c.value, c.min, c.max, c.step, c.choices].every(v => v == null);
     if (!['number', 'range', 'select', 'dateWindow'].includes(c.kind) || actions.includes(c.id)) return false;
-    if (!c.enabled) return true;
-    if (c.kind === 'number' || c.kind === 'range') return !!numberDomain(c);
+    if (c.kind === 'number' || c.kind === 'range') {
+        return !!c.unit && c.choices == null && (!c.enabled || !!numberDomain(c));
+    }
+    if (c.min != null || c.max != null || c.step != null) return false;
+    if (!c.enabled && !c.choices) return true;
     return Array.isArray(c.choices) && !!c.choices.length && c.choices.every(s => text(s)) &&
         new Set(c.choices).size === c.choices.length && (c.value == null || c.choices.includes(c.value));
 }
@@ -51,13 +54,15 @@ function validControl(c: ResultControl) {
 // Data is validated independently. A bad presentation proposal must not take away
 // the trusted summary, tables, or the host's way to end a scenario.
 export function validProjection(p: Projection, link: ResultLink) {
-    if (!p || !validLink(p.link) || !sameLink(p.link, link) || !uuid(p.baseRef) || !instant(p.asOf) ||
+    if (!p || !Number.isSafeInteger(p.schemaVersion) || !validLink(p.link) || !sameLink(p.link, link) || !uuid(p.baseRef) || !instant(p.asOf) ||
         typeof p.hidden !== 'boolean' || !text(p.summaryMarkdown, 65536) || !text(p.freshness) ||
         !Array.isArray(p.sourceLabels) || !p.sourceLabels.every(label => text(label))
         || !Array.isArray(p.controls) || !unique(p.controls.map(c => c.id))
         || !Array.isArray(p.evidence) || !unique(p.evidence.map(e => e.id)) || !p.evidence.every(e => text(e.label))
         || !plain(p.datasets) || size(p) > 256 * 1024) return false;
-    if (p.hidden && p.controls.some(c => ['number', 'range'].includes(c.kind) && c.unit !== 'ratio')) return false;
+    if (p.hidden && p.controls.some(c => ['number', 'range'].includes(c.kind) &&
+        (c.unit !== 'ratio' || [c.min, c.max, c.step, c.value].some(v => v != null &&
+            (!decimal(v) || (v.split('.')[1]?.length ?? 0) > 4))))) return false;
     const evidence = new Set(p.evidence.map(e => e.id));
     return Object.entries(p.datasets).every(([key, d]) => id(key) && only(d, ['columns', 'rows'])
         && Array.isArray(d.columns) && d.columns.length > 0 && unique(d.columns.map(c => c.id)) && d.columns.every(validColumn)

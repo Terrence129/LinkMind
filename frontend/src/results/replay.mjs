@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
+import {readFileSync, writeFileSync} from 'node:fs';
+import {cpus, platform, release} from 'node:os';
+import {gzipSync} from 'node:zlib';
 import {fileURLToPath} from 'node:url';
 import {join} from 'node:path';
 
@@ -97,6 +99,23 @@ async function open(browser, width, options = {}) {
         Object.defineProperty(navigator, 'clipboard', {value: {writeText: async text => {window.copied = text;}}});
         window.print = () => {window.printed = document.querySelector('.result-print')?.textContent;};
     });
+    if (options.measure) await page.addInitScript(() => {
+        // Track only observers on result elements, not unrelated workspace observers.
+        const watched = new Set();
+        window.resultObservers = () => watched.size;
+        for (const name of ['IntersectionObserver', 'ResizeObserver']) {
+            window[name] = class extends window[name] {
+                observe(element, options) {
+                    if (element.closest('.message-result')) watched.add(this);
+                    super.observe(element, options);
+                }
+                disconnect() {
+                    watched.delete(this);
+                    super.disconnect();
+                }
+            };
+        }
+    });
     await page.route('**/*', async route => {
         const req = route.request();
         const {origin, pathname: path} = new URL(req.url());
@@ -115,7 +134,9 @@ async function open(browser, width, options = {}) {
         if (path === root) {
             if (state.delay) await state.delay.promise;
             if (state.rejectRead) return send({}, state.rejectRead);
-            return send({...p, link: fresh(p)});
+            const link = fresh(p);
+            if (state.leaseMs) link.validUntil = new Date(Date.now() + state.leaseMs).toISOString();
+            return send({...p, link});
         }
         if (path === endpoint + '/results/check') return send(state.revoked ? [] : [fresh(p)]);
         if (path === root + '/evidence/basis') return send({id: 'basis', text: '合成年报 · 第 9 页 · 第 2 行'});
@@ -145,7 +166,8 @@ async function open(browser, width, options = {}) {
                 state.p = next;
             } else if (body.kind === 'hide' || body.kind === 'reveal') {
                 state.p = version();
-                state.p.link.privacyEpoch = p.link.privacyEpoch + 1;
+                state.p.link.privacyEpoch = p.link.privacyEpoch + (body.kind === 'hide' ? 1 : 0);
+                state.p.link.rightsEpoch = body.kind === 'hide' ? 'rights1' : 'revealed';
                 state.p.hidden = body.kind === 'hide';
                 state.p.summaryMarkdown = state.p.hidden ? '已隐藏。' : '临时显示 · 仅合成样本';
             }
@@ -205,7 +227,14 @@ async function widths(browser) {
             await loadPage(chart());
             await result.locator('.result-chart svg').waitFor();
             await layout();
+            await result.locator('.result-summary').evaluate(el => el.scrollIntoView({block: 'start'}));
             await screenshot(page, 'plot-' + width);
+            if (width === 760) {
+                await page.evaluate(() => {document.documentElement.style.zoom = '200%';});
+                await layout();
+                await screenshot(page, 'zoom-' + width);
+                await page.evaluate(() => {document.documentElement.style.zoom = '';});
+            }
             const scrubber = result.getByRole('slider');
             await scrubber.focus();
             await page.keyboard.press('Home');
@@ -216,6 +245,8 @@ async function widths(browser) {
             await page.keyboard.press('Enter');
             await page.getByText('合成年报 · 第 9 页 · 第 2 行', {exact: true}).waitFor();
             await page.keyboard.press('Escape');
+            await page.getByRole('dialog').waitFor({state: 'detached'});
+            assert(await scrubber.evaluate(el => document.activeElement === el));
             await result.locator('select').selectOption('最近三年');
             await result.getByText(/已按新参数试算/).waitFor();
             assert(!(await result.locator('svg').allTextContents()).join(' ').includes('2021'));
@@ -248,6 +279,8 @@ async function controls(browser) {
         await spin.fill('11');
         await result.getByText(/此组合无法计算/).waitFor();
         await screenshot(page, 'invalid-preview');
+        await spin.press('Enter');
+        assert(!requests('/commands').length);
         state.rejectPreview = false;
         await button(result, '重试预览').click();
         await result.getByText('已按新参数试算 · 0.11', {exact: true}).waitFor();
@@ -274,6 +307,7 @@ async function controls(browser) {
         await spin.fill('15');
         await spin.press('Enter');
         await result.getByText('本次假设已更新。').waitFor();
+        await page.getByText('引用第 3 版结果').waitFor();
         const applied = requests('/commands');
         assert.equal(applied.length, 1);
         assert.equal(applied[0].body.inputs.hkPriceShock, '0.15');
@@ -374,6 +408,7 @@ async function privateInput(browser) {
         await upload();
         await button(page, '确认并带入').click();
         await page.getByText(/本机 · 组合快照/).waitFor();
+        assert(state.calls.some(c => c.path.endsWith('/private-inputs/' + ref) && c.method === 'GET'));
         await button(result, '47.37%').click();
         await button(page, '在对话中引用此项').click();
         await page.locator('#message').fill('核对这里的变化');
@@ -431,10 +466,155 @@ async function fallback(browser) {
     } finally {await page.close();}
 }
 
+async function changes(browser) {
+    const {page, result, state, loadPage, layout} = await open(browser, 390);
+    try {
+        const p = version();
+        p.research = {researchId: ref, expectedHead: 7};
+        p.controls.push(...['save', 'deleteResearch'].map(id => ({kind: 'action', id, enabled: true})));
+        p.controls[0].step = '0.0001';
+        await loadPage(p);
+        const spin = result.getByRole('spinbutton');
+        await spin.press('ArrowUp');
+        assert.equal(await spin.inputValue(), '10.01');
+        await result.getByText('每步 1 基点').waitFor();
+        await result.getByText('已按新参数试算 · 0.1001').waitFor();
+        await spin.press('Escape');
+        for (const [label, kind] of [['保存', 'save'], ['删除', 'deleteResearch']]) {
+            await button(result, label + '研究').click();
+            const confirm = button(page, '确认' + label);
+            await confirm.waitFor();
+            assert(!state.calls.some(c => c.body?.kind === kind));
+            await confirm.click();
+            await result.getByText('已' + label + '研究').waitFor();
+            assert.deepEqual(state.calls.find(c => c.body?.kind === kind).body.inputs,
+                {researchId: ref, expectedHead: '7'});
+        }
+        const revealed = version();
+        revealed.hidden = false;
+        revealed.link.rightsEpoch = 'temporary';
+        revealed.summaryMarkdown = '仅本设备临时可见';
+        state.leaseMs = 1800;
+        await loadPage(revealed);
+        await result.getByText('仅本设备临时可见').waitFor();
+        state.p = version();
+        await result.getByText(fixture.summaryMarkdown).waitFor();
+        const check = state.calls.find(c => c.path.endsWith('/results/check') && c.body[0]?.rightsEpoch === 'temporary');
+        assert(check && check.body.length === 1);
+        assert(!(await result.innerText()).includes('仅本设备临时可见'));
+        await layout();
+        state.revoked = true;
+        state.history = {...snapshot(state.p), results: []};
+        await result.waitFor({state: 'detached'});
+        await button(page, '复制回复').waitFor();
+        console.log('PASS basis point step, archive confirmations, expired device reveal, revoked empty history');
+    } finally {await page.close();}
+}
+
+async function marks(browser) {
+    const {page, result, state, loadPage, layout} = await open(browser, 761);
+    try {
+        for (const mark of ['bar','rule','band','dot']) {
+            await loadPage(chart(mark));
+            await result.locator('.result-chart svg').waitFor();
+            await layout();
+            await screenshot(page, 'plot-' + mark);
+        }
+        for (const change of [
+            p => p.plan.nodes[0].children.push('body'),
+            p => p.plan.nodes[0].children.push('summary'),
+            p => p.plan.nodes[2].x = 'constructor',
+            p => p.datasets.annual.columns.at(-1).unit = 'USD',
+            p => p.plan.version = 9,
+            p => p.plan.nodes[2].href = 'https://invalid.example',
+        ]) {
+            const p = chart('band');
+            change(p);
+            await loadPage(p);
+            await result.getByText(/当前图示不可用/).waitFor();
+            assert(!await result.locator('.result-chart').count());
+            await result.locator('table').waitFor();
+            await button(result, '结束模拟').waitFor();
+        }
+        assert.deepEqual(state.errors, []);
+        assert.deepEqual(state.external, []);
+        console.log('PASS additional four chart marks, cycles, shared nodes, prototype, mixed units, unknown version and href');
+    } finally {await page.close();}
+}
+
+async function timing(browser) {
+    const {page, result, loadPage, state} = await open(browser, 1440, {measure: true});
+    try {
+        await loadPage(chart());
+        await result.locator('.result-chart svg').waitFor();
+        const coldMs = await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(performance.now()))));
+        const asset = state.assetNames.find(a => a.includes('/Chart-'));
+        const chartGzipBytes = gzipSync(readFileSync(new URL('../../dist' + asset, import.meta.url))).length;
+        assert(await page.evaluate(() => window.resultObservers() >= 2));
+        // Make the binding disappear on a live page, then verify cleanup before navigating.
+        state.history = {...snapshot(state.p), results: []};
+        await page.evaluate(() => {
+            const broadcast = new BroadcastChannel('linkmind.results.preview');
+            broadcast.postMessage('changed');
+            broadcast.close();
+        });
+        await result.waitFor({state: 'detached'});
+        const observersAfterRemoval = await page.evaluate(() => window.resultObservers());
+        assert.equal(observersAfterRemoval, 0);
+        state.history = undefined;
+        await loadPage();
+        await result.getByRole('spinbutton').waitFor();
+        const before = state.calls.length;
+        const samples = await page.evaluate(async () => {
+            const root = document.querySelector('.message-result');
+            const input = root.querySelector('[role=spinbutton]');
+            const range = root.querySelector('input[type=range]');
+            const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+            const frame = () => new Promise(r => requestAnimationFrame(r));
+            const samples = [];
+            for (let i = 11; i <= 40; i++) {
+                const index = Number(range.value);
+                const start = performance.now();
+                set.call(input, String(i));
+                input.dispatchEvent(new Event('input', {bubbles:true}));
+                await frame();
+                if (Number(range.value) !== index + 1) throw Error('slider out of sync');
+                const feedbackMs = performance.now() - start;
+                while (!root.querySelector('.result-summary')?.textContent.includes('0.' + i)) {
+                    if (performance.now() - start > 4000) throw Error('preview stalled');
+                    await frame();
+                }
+                await frame();
+                samples.push({feedbackMs, paintMs: performance.now() - start});
+            }
+            return samples;
+        });
+        const calls = state.calls.slice(before).filter(r => r.method === 'POST');
+        assert(calls.every(c => c.path === root + '/preview' || c.path === endpoint + '/results/check'));
+        const requests = calls.filter(c => c.path.endsWith('/preview'));
+        assert.equal(requests.length, 30);
+        assert.equal(new Set(requests.map(r => r.body.requestSeq)).size, 30);
+        assert.equal(state.peak, 1);
+        assert.deepEqual(state.external, []);
+        const stats = key => {
+            const sorted = samples.map(s => s[key]).sort((a,b) => a-b);
+            return [0.5,0.95].map(p => +sorted[Math.ceil(p * sorted.length) - 1].toFixed(1));
+        };
+        const metrics = {device: [platform(), release(), cpus()[0].model].join(' '), browser: browser.version(),
+            coldChartRows: 10, coldMs, chartGzipBytes, observersAfterRemoval, warmTableRows: 2,
+            previewRequests: requests.length, peak: state.peak, feedbackMs: stats('feedbackMs'), paintMs: stats('paintMs')};
+        console.log('PASS synthetic UI timing (p50/p95, no backend)', JSON.stringify(metrics));
+        if (artifacts) writeFileSync(join(artifacts, 'synthetic-timing.json'), JSON.stringify({...metrics, samples}, null, 2));
+    } finally {await page.close();}
+}
+
 export async function replayResults(browser) {
     await controls(browser);
     await outputs(browser);
     await privateInput(browser);
     await fallback(browser);
+    await changes(browser);
+    await marks(browser);
     await widths(browser);
+    await timing(browser);
 }
