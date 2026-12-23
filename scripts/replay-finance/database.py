@@ -11,6 +11,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 import uuid
+from xml.etree import ElementTree
 
 from matrix import ROOT
 from oracle import v1_vectors
@@ -20,6 +21,10 @@ TARGET = BACKEND / 'target'
 # WechatHostTest uses a hard-coded port. Never enable the concurrency flag for the entire suite.
 REGRESSION = ('InputGuardDatabaseTest','AccountDatabaseTest','ChannelConcurrencyDatabaseTest',
               'MemoryStoreTest','FinancialAnalysisTest','WorkScheduleTest','ReadReceiptBatchTest')
+MODULES = ('SourceDatabaseTest','FinancialAnalysisDatabaseTest','PrivateInputDatabaseTest',
+           'PortfolioResultsDatabaseTest','PortfolioQuotesDatabaseTest','ResearchDatabaseTest',
+           'ResultBindingsDatabaseTest','ResultHttpTest','WorkObservationDatabaseTest',
+           'WorkEntryDatabaseTest','WorkMigrationDatabaseTest')
 
 
 def clean_env():
@@ -82,22 +87,47 @@ def cluster():
                         db.wait()
 
 
-def run_tests(regression):
-    with cluster() as env:
-        if regression:
+def verify_reports(tests,started):
+    # Surefire accepts partial -Dtest lists. Missing and conditionally disabled classes must be visible.
+    reports = TARGET/'surefire-reports'
+    for test in tests:
+        paths = [p for p in reports.glob('TEST-*.'+test+'.xml') if p.stat().st_mtime_ns>=started]
+        if len(paths)!=1:
+            raise SystemExit('Missing or ambiguous fresh Surefire report for '+test)
+        report = ElementTree.parse(paths[0]).getroot()
+        skipped = int(report.get('skipped'))
+        if int(report.get('tests'))<=skipped or (skipped and test!='MemoryStoreTest'):
+            raise SystemExit('Unverified tests in '+test)
+
+
+def run_tests(options):
+    if options.modules and (BACKEND/'.env.local').exists():
+        raise SystemExit('WorkEntryDatabaseTest imports .env.local. Run --modules in a clean checkout.')
+    with cluster() as env, TemporaryDirectory(prefix='qa-home-',dir=TARGET) as home:
+        if options.regression:
             env.update(LINKMIND_MEMORY_DATABASE_TESTS='1',LINKMIND_ACCOUNT_TESTS='1',LINKMIND_CONCURRENCY_TESTS='1')
+        if options.modules:
+            env.update(LINKMIND_MEMORY_DATABASE_TESTS='1',LINKMIND_CONCURRENCY_TESTS='1')
         vectors = TARGET / ('qa-'+env['LINKMIND_FINANCE_QA_RUN']+'.json')
         # Only independent DCF vectors. Never write private inputs or transport traces to reports.
         with vectors.open('x') as file:
             json.dump(list(v1_vectors()), file)
-        tests = REGRESSION if regression else ('FinanceReplayTest',)
+        tests = REGRESSION if options.regression else MODULES if options.modules else ('FinanceReplayTest',)
         try:
-            subprocess.run(['mvn','-o','-B','-ntp','-Dtest='+','.join(tests),'test'],cwd=BACKEND,env=env,check=True)
+            started = time.time_ns()
+            subprocess.run(['mvn','-o','-B','-ntp','-Dtest='+','.join(tests),
+                            f'-DargLine="-Duser.home={home}"','test'],cwd=BACKEND,env=env,check=True)
+            verify_reports(tests,started)
         finally:
             vectors.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--regression',action='store_true',help='Run the existing DB/finance regression whitelist only')
-    run_tests(parser.parse_args().regression)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--regression',action='store_true',help='Run the existing DB/finance regression whitelist only')
+    group.add_argument('--modules',action='store_true',help='Run the integrated modules’ separate SQL and HTTP tests')
+    try:
+        run_tests(parser.parse_args())
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(f'{error.cmd[0]} exited {error.returncode}') from None
