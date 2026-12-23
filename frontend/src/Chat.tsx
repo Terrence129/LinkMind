@@ -242,9 +242,15 @@ function messageStatus(message: Message, turn?: Turn) {
 
 export type ChatModelContext = {conversationId: string; choice?: AvailableModel; locked: boolean};
 
-export function Chat({composerPreferences, assistant, releaseIntro, releasePrompt, clearPrompt, conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, sidebarButton,
+// The workspace supplies capabilities for the selected conversation. Only legacy
+// histories rely on the old entry defaults; the server rechecks every action.
+export type ChatAccess = {
+    send: boolean; fork: boolean; organize: boolean; work: boolean; notices: boolean; reason?: string;
+};
+
+export function Chat({composerPreferences, access, assistant, releaseIntro, releasePrompt, clearPrompt, conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, sidebarButton,
     openSettings, selectedModel, onSelectModel, onModelContext, organize, organizationVersion, openWorkActivity, openReceipt}: {
-    composerPreferences: ComposerPreferences;
+    composerPreferences: ComposerPreferences; access?: ChatAccess;
     assistant: AssistantState;
     releaseIntro: ReactNode; releasePrompt?: string; clearPrompt: () => void;
     conversationId: string; owner: string; models: AvailableModel[]; onActivity: () => void;
@@ -336,7 +342,10 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
     const empty = !messages.length && !active.length && !notices.length;
     const steerChoice = models.find(model => model.provider === running?.provider && model.model === running.model);
     const externalRunning = running && history?.externalRunningTurn === running.id;
-    const media = useMedia(conversationId, messages.length+':'+(history?.tools?.length??0), !!pending || recording, setFeedback);
+    const mainEntry = history?.conversation.entry === 'MAIN';
+    const chatEntry = history?.conversation.entry === 'CHAT';
+    const allowed = access ?? {send: true, fork: chatEntry, organize: chatEntry, work: mainEntry, notices: mainEntry};
+    const media = useMedia(conversationId, messages.length+':'+(history?.tools?.length??0), !allowed.send || !!pending || recording, setFeedback);
     const hasInput = draft.trim() || media.has;
     const canChooseDelivery = Boolean(hasInput && choice && !pending && !pendingStop && !sending);
     const {followUp, enter} = composerPreferences;
@@ -349,12 +358,10 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
     const sendLabel = stoppingToSend ? (sending ? '正在确认停止并发送…' : '重试打断后发送')
         : sending ? '发送中…' : pending ? '重试发送' : primary ? followUpLabels[primary] : '发送';
     const stopMode = Boolean(running && !hasInput && !pending && !pendingStop);
-    const canSend = !media.blocked && !sending && !pendingStop && Boolean(pending || (choice && hasInput));
+    const canSend = allowed.send && !media.blocked && !sending && !pendingStop && Boolean(pending || (choice && hasInput));
     const isChoiceLocked = pending !== null;
-    const mainEntry = history?.conversation.entry === 'MAIN';
-    const outbound = useNotices(conversationId, mainEntry, openReceipt);
+    const outbound = useNotices(conversationId, allowed.notices, openReceipt);
     const displayTitle = (mainEntry && assistant.profile?.displayName) || history?.conversation.title;
-    const ordinaryChat = history?.conversation.entry === 'CHAT';
 
     useLayoutEffect(() => {
         onModelContext({conversationId, choice: sendingChoice ?? choice, locked: isChoiceLocked});
@@ -433,7 +440,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
     }
 
     async function branch(message: Message, text?: string) {
-        if (!choice || !message.revision || forking) return;
+        if (!allowed.fork || !choice || !message.revision || forking) return;
         const input = {messageId: message.id, revision: message.revision,
             provider: choice.provider, model: choice.model, text, reasoningEffort: effort || undefined, webSearch: webMode};
         const signature = JSON.stringify(input);
@@ -476,7 +483,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
 
     async function send(delivery?: Delivery,note?: Transcript) {
         const model = delivery === 'STEER' ? steerChoice : choice;
-        if (media.blocked || submitLock.current || pendingStop || (recording && !note) || (!pending && (!(note?.text || hasInput) || !model))) return;
+        if (!allowed.send || media.blocked || submitLock.current || pendingStop || (recording && !note) || (!pending && (!(note?.text || hasInput) || !model))) return;
         if ((delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND') && !running) return;
         const targetTurnId = delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND' ? running?.id : undefined;
         const snapshot = rendered.current;
@@ -628,7 +635,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
         return <div key={turn.id} className="active-turn">
             <span role="status">{resumed.has(turn.id)
                 ? '已创建恢复轮次' : reasons[turn.reason ?? 'WORKER_INTERRUPTED']}</span>
-            {!resumed.has(turn.id) &&
+            {allowed.send && !resumed.has(turn.id) &&
                 <button type="button" disabled={resuming !== null} onClick={() => void resume(turn)}>
                     {resuming === turn.id ? '正在恢复…' : '恢复本轮'}
                 </button>}
@@ -640,13 +647,12 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
             <header className="thread-heading">
                 {sidebarButton}
                 <div className="thread-context">
-                    {history && <span>{mainEntry ? '持续助手' : '普通聊天'}</span>}
                     <h1 id="chat-title" tabIndex={-1} title={displayTitle}>
                         {displayTitle ?? '对话'}{history?.archived && <small>已归档</small>}
                     </h1>
                 </div>
-                {(ordinaryChat || choice) && <ActionMenu label="当前对话操作" vertical actions={[
-                    ...(ordinaryChat ? [
+                {(allowed.organize || choice) && <ActionMenu label="当前对话操作" vertical actions={[
+                    ...(allowed.organize ? [
                         {label: history?.archived ? '取消归档' : '归档', icon: 'archive' as const,
                             run: () => organize(history?.archived ? 'unarchive' : 'archive')},
                         {label: '删除对话', icon: 'trash' as const, danger: true, run: () => organize('delete')},
@@ -667,7 +673,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
                     {!history && !error && <p className="empty" role="status">正在打开对话…</p>}
                     {history && empty && <div className="welcome-brand"><Brand writing/></div>}
                     {history && empty &&
-                        (mainEntry && assistant.profile && !assistant.profile.introduced
+                        (allowed.send && mainEntry && assistant.profile && !assistant.profile.introduced
                             ? <Welcome assistant={assistant} disabled={!!pending || !!draft.trim() || !!quote}
                                 compose={text => {setDraft(text); focusComposer();}} configure={() => openSettings('assistant')}/>
                             : <p className="empty">发条消息，开始对话。</p>)}
@@ -713,10 +719,10 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
                                     {message.role==='assistant' && turn.state==='COMPLETED' && message.revision &&
                                         <ReadAloud message={message} conversation={conversationId} enabled={voice.enabled}
                                             settings={()=>openSettings('voice')}/>}
-                                    {ordinaryChat && message.revision && message.role === 'user' && <button type="button" className="icon-button" disabled={forking}
+                                    {allowed.fork && message.revision && message.role === 'user' && <button type="button" className="icon-button" disabled={forking}
                                         aria-label="修改消息" title="修改消息"
                                         onClick={() => setEditing({message, text: message.text})}><Icon name="pencil"/></button>}
-                                    {ordinaryChat && message.revision && message.role === 'assistant' && turn.reason !== 'FORK_SEED' &&
+                                    {allowed.fork && message.revision && message.role === 'assistant' && turn.reason !== 'FORK_SEED' &&
                                         <button type="button" className="icon-button" disabled={forking || !choice}
                                             aria-label="重新生成" title="在新对话中重新生成" onClick={() => void branch(message)}><Icon name="rewind"/></button>}
                                     {closesTurn && message.role === 'assistant' && <WebActivity tools={tools}/>}
@@ -734,7 +740,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
                             {message.role === 'user' && process}
                             {closesTurn && !(settled && message.role === 'assistant')
                                 && <WebActivity tools={tools}/>}
-                            {mainEntry && closesTurn && outbound.receipts(message.turnId)}
+                            {allowed.notices && closesTurn && outbound.receipts(message.turnId)}
                             {closesTurn && turn?.state === 'INTERRUPTED' && recovery(turn)}
                             {closesTurn && turn?.reason && turn.state !== 'COMPLETED' && turn.state !== 'INTERRUPTED' &&
                                 <p className="turn-notice" role="status">{reasons[turn.reason] ?? '回复未完成'}</p>}
@@ -754,13 +760,13 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
                         <button type="button" disabled={stopping} onClick={() => void confirmStop(pendingStop)}>重试停止</button>
                     </div>}
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
-                    {mainEntry && !active.length && !draft && releaseIntro}
-                    {mainEntry && <WorkItems conversationId={conversationId} models={models} openActivity={openWorkActivity}/>}
-                    {mainEntry && outbound.prompts}
-                    {(mainEntry || ordinaryChat) && <ConnectorRequests conversationId={conversationId} changed={changed}/>}
+                    {allowed.send && !active.length && !draft && releaseIntro}
+                    {allowed.work && <WorkItems conversationId={conversationId} models={models} openActivity={openWorkActivity}/>}
+                    {allowed.notices && outbound.prompts}
+                    {history && allowed.send && <ConnectorRequests conversationId={conversationId} changed={changed}/>}
                 </section>
             </div>
-            {!pending && <QuoteSelection thread={thread} onQuote={chooseQuote}/>}
+            {allowed.send && !pending && <QuoteSelection thread={thread} onQuote={chooseQuote}/>}
             <div className="chat-dock">
                 {showLatest && <button className="return-latest" type="button" onClick={event => {
                     const element = scroller.current;
@@ -786,6 +792,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
                         </button>}
                     </div>)}
                 </div>
+                {!allowed.send ? <p className="composer-notice" role="status">{allowed.reason || '此对话暂时只可查阅。'}</p> : <>
                 <PendingQueue queue={queue} busy={queueBusy} request={updateQueue} turns={turns}
                     running={externalRunning ? undefined : running}/>
                 {feedback && <p className="composer-notice form-error" role="alert">{feedback}</p>}
@@ -858,6 +865,7 @@ export function Chat({composerPreferences, assistant, releaseIntro, releasePromp
                     <span>{!models.length ? '请在后端配置至少一个文本模型。' : sendingChoice?.cloud
                         ? <span id="model-disclosure">本轮会将允许使用的对话内容发送给所选云模型。</span> : null}</span>
                 </div>
+                </>}
             </div>
         </>
     );
