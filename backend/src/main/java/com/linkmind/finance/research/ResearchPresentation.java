@@ -92,6 +92,12 @@ final class ResearchPresentation {
             summary += "\n\n原始观察取第 " + prior.edition().rev() + " 版。按原定条件复核，价格与经营结果分列。";
             if (!prior.checked().unavailable().isEmpty()) summary += "部分原始资料已不可用。";
             if (!review.rows().isEmpty()) datasets.put("review",review);
+            var calibration = ResearchReview.calibration(prior,page);
+            if (calibration.isPresent()) {
+                summary += "\n\n仅对到期且可核的前瞻记录，比较失效概率与实际结果的平均平方误差，越低越好。"
+                        + "对照组假设原指标不变。多条论点可能相关，样本量按论点计。";
+                datasets.put("calibration",calibration.get());
+            }
         }
         if (!rows.isEmpty()) datasets.put("claims",new Dataset(COLUMNS,List.copyOf(rows)));
         return new Projection(1,link,link.resultId(),edition.asOf().atOffset(ZoneOffset.UTC),freshness,false,

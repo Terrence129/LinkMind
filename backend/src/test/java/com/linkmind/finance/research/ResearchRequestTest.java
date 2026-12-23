@@ -82,6 +82,27 @@ class ResearchRequestTest {
         assertThrows(IllegalArgumentException.class,()->parse(args));
     }
 
+    @Test void freezeAnExplicitProbabilityAndReadPriorRecordsWithoutInventingOne() {
+        var args = draft();
+        var metric = UUID.randomUUID().toString();
+        var observations = args.withArray("claims");
+        var hypothesis = (ObjectNode)observations.get(0);
+        hypothesis.withArray("evidence").addObject().put("role","support").put("claim",metric);
+        var assumption = hypothesis.putObject("test").put("metric",metric).put("invalidIf","below")
+                .put("threshold","80").put("end","2024-05-31").put("invalidProbability","0.25");
+        observations.addObject().put("kind","fact").put("id",metric).putArray("evidence")
+                .addObject().put("role","support").putObject("fact")
+                .put("documentId",UUID.randomUUID().toString()).put("rev",1).put("factKey","cash").put("mappingVersion","v1");
+        var claim = parse(args).claims().getFirst();
+        assertEquals("0.25",claim.test().invalidProbability());
+        assertEquals(claim,json.readValue(json.writeValueAsString(claim),Claim.class));
+        var old = (ObjectNode)json.valueToTree(claim);
+        ((ObjectNode)old.get("test")).remove("invalidProbability");
+        assertNull(json.readValue(json.writeValueAsString(old),Claim.class).test().invalidProbability());
+        assumption.put("invalidProbability",0.25);
+        assertThrows(IllegalArgumentException.class,()->parse(args));
+    }
+
     @Test void patchRetainsUnaffectedCounterexamples() {
         var prior = parse(draft()).claims();
         var append = draft().put("expectedHead",2).put("researchId",UUID.randomUUID().toString());

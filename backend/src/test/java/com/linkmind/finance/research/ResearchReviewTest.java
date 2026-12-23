@@ -41,14 +41,19 @@ class ResearchReviewTest {
     }
 
     private Page page(int version, String cash, String closing, String basis, Decision choice) {
+        return page(version,cash,closing,basis,choice,null,null);
+    }
+
+    private Page page(int version, String cash, String closing, String basis, Decision choice, String probability,
+                      Instant captured) {
         int year = 2022+version;
         var asOf = Instant.parse((year+1)+"-04-01T00:00:00Z");
         var h = new Head(archive,UUID.randomUUID(),"合成",2,2,null);
         var record = new Edition(archive,version,UUID.randomUUID(),"x","assistant",asOf,"public","review",1,
-                "fixture","anonymous","更新","[]","[]",asOf);
+                "fixture","anonymous","更新","[]","[]",captured==null ? asOf : captured);
         var cashFact = fact(false,cash,basis,year);
         var quote = fact(true,closing,"listing",year);
-        var watch = new ResearchReview.Test(metric,Relation.below,version == 1 ? "80" : "1",end,price,choice);
+        var watch = new ResearchReview.Test(metric,Relation.below,version == 1 ? "80" : "1",end,price,choice,probability);
         var claim = new Claim(hypothesis,Kind.hypothesis,"收现能力稳定",Author.assistant,"一年",State.untested,
                 List.of(new Claim.Evidence(Role.support,null,metric,null),new Claim.Evidence(Role.challenge,null,price,null)),
                 List.of("提前收款"),end.plusMonths(4),"经营现金低于原定下限",null,null,watch);
@@ -76,6 +81,38 @@ class ResearchReviewTest {
             assertTrue(row.get("outcome").contains("未触发失效条件"));
             assertTrue(row.get("market").contains("保留现金"));
         }
+    }
+
+    @Test void calibrateAgainstTheFrozenBinaryForecastAndNoChangeWithNoSurvivorFilter() {
+        var original = page(1,"100","10","same",Decision.wait,"0.25",null);
+        var later = page(2,"60","12","same",Decision.hold,"1",null);
+        var row = ResearchReview.calibration(original,later).orElseThrow().rows().getFirst().cells();
+        assertEquals("0.25",row.get("probability"));
+        assertEquals("1 / 1",row.get("coverage"));
+        assertEquals("1.000000",row.get("frequency"));
+        assertEquals("0.562500",row.get("brier"));
+        assertEquals("1.000000",row.get("baseline"));
+        var unchanged = page(2,"100","8","same",Decision.noAction);
+        var stable = ResearchReview.calibration(original,unchanged).orElseThrow().rows().getFirst().cells();
+        assertEquals("0.062500",stable.get("brier"));
+        assertEquals("0.000000",stable.get("baseline"));
+        assertTrue(ResearchReview.calibration(page(1,"100","10","same",Decision.wait),later).isEmpty());
+    }
+
+    @Test void reconstructionAndUnresolvedOutcomesHaveSeparateDenominatorsAndNoInventedScores() {
+        var later = page(2,"60","12","same",Decision.hold);
+        var original = page(1,"100","10","same",Decision.hold,"0.25",Instant.parse("2025-07-01T00:00:00Z"));
+        var row = ResearchReview.calibration(original,later).orElseThrow().rows().getFirst();
+        assertEquals("1",row.cells().get("retrospective"));
+        assertEquals("0 / 1",row.cells().get("coverage"));
+        assertFalse(row.cells().containsKey("brier"));
+        assertTrue(row.missing().containsKey("brier"));
+        var changed = page(2,"60","12","acquisition",Decision.wait);
+        var skipped = ResearchReview.calibration(original,changed).orElseThrow().rows().getFirst();
+        assertEquals("1",skipped.cells().get("unresolved"));
+        assertFalse(skipped.cells().containsKey("frequency"));
+        for (var invalid : List.of("-0.01","1.1","25%","NaN"))
+            assertThrows(IllegalArgumentException.class,()->page(1,"10","10","same",Decision.wait,invalid,null));
     }
 
     @Test void rejectHindsightChangedScopeAndLostComputationRights() {

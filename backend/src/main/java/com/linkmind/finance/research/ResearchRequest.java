@@ -50,6 +50,7 @@ final class ResearchRequest {
                 inferences need alternatives, invalidation, and a challenge or concrete gap. Unknowns need a gap.
                 A hypothesis may freeze a test. Its metric and optional price are fact claim ids in evidence.
                 Record the threshold as an assumption. Keep those ids when appending later observations.
+                Only if supplied, invalidProbability is the original binary probability of that failure, 0 to 1.
                 quoteOwner requires the exact whole current owner message as a hypothesis. Never invent a ref.
                 """ + LAYOUT, json.readTree("""
                 {"type":"object","additionalProperties":false,"required":["expectedHead","subject","asOf","view","method","change","claims"],
@@ -66,7 +67,7 @@ final class ResearchRequest {
                     "test":{"type":"object","additionalProperties":false,"required":["metric","invalidIf","threshold","end"],
                      "properties":{"metric":{"type":"string"},"price":{"type":"string"},"end":{"type":"string"},
                       "invalidIf":{"type":"string","enum":["below","atMost","above","atLeast"]},"threshold":{"type":"string"},
-                      "scenario":{"type":"string","enum":["hold","wait","noAction"]}}},
+                      "invalidProbability":{"type":"string"},"scenario":{"type":"string","enum":["hold","wait","noAction"]}}},
                     "evidence":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,
                      "required":["role"],"properties":{"role":{"type":"string","enum":["support","challenge","gap","input"]},
                       "claim":{"type":"string"},"gap":{"type":"string"},"operand":{"type":"string"},
@@ -165,10 +166,11 @@ final class ResearchRequest {
     }
 
     private static ResearchReview.Test test(JsonNode item) {
-        only(item,"metric","invalidIf","threshold","end","price","scenario");
+        only(item,"metric","invalidIf","threshold","end","price","scenario","invalidProbability");
         return new ResearchReview.Test(uuid(item,"metric"),ResearchReview.Relation.valueOf(string(item,"invalidIf")),
                 string(item,"threshold"),LocalDate.parse(string(item,"end")),uuid(item,"price"),
-                item.has("scenario") ? ResearchReview.Decision.valueOf(string(item,"scenario")) : null);
+                item.has("scenario") ? ResearchReview.Decision.valueOf(string(item,"scenario")) : null,
+                optional(item,"invalidProbability"));
     }
 
     private static FactRef fact(JsonNode f) {
