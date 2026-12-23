@@ -21,10 +21,13 @@ public final class SourceResults implements ResultProvider {
     private final SourceRights rights;
     private final PrivateInputs inputs;
     private final EvidenceStore store;
-    private final Map<ResultRef,Receipt> live=new ConcurrentHashMap<>();
+    private final ResultBindings bindings;
+    private record Published(Receipt receipt,Map<String,FactRef> anchors) {}
+    private final Map<ResultRef,Published> live=new ConcurrentHashMap<>();
     private static final Set<String> OUTPUT=Set.of("copy","print","export","speech");
 
-    public SourceResults(SourceRights rights,PrivateInputs inputs,EvidenceStore store) {
+    public SourceResults(SourceRights rights,PrivateInputs inputs,EvidenceStore store,ResultBindings bindings) {
+        this.bindings=bindings;
         this.rights=rights;
         this.inputs=inputs;
         this.store=store;
@@ -32,7 +35,8 @@ public final class SourceResults implements ResultProvider {
 
     @Override public String name() { return "financialSources"; }
 
-    public record Page(int offset,int limit,String metric,String location) {
+    public record Page(int offset,int limit,String metric,String location,FactRef focus) {
+        public Page(int offset,int limit,String metric,String location) { this(offset,limit,metric,location,null); }
         public Page {
             if (offset<0 || offset>50_000 || limit<1 || limit>60 || metric==null || metric.length()>128
                     || location==null || location.length()>160) throw new IllegalArgumentException("invalid_page");
@@ -78,32 +82,70 @@ public final class SourceResults implements ResultProvider {
         }
     }
 
-    public Receipt selected(String owner,UUID conversation,UUID message,ResultLink.Selection selected,Page page) {
-        var ref=new ResultRef(owner,conversation,selected.resultId(),selected.rev(),null);
-        var reader=new ReaderContext("evidence",null,null,false);
-        var receipt=admit(ref,reader);
+    private static final ReaderContext REVIEW=new ReaderContext("evidence",null,null,false);
+    private record Selection(Receipt receipt,Visible row) {}
+
+    private Selection resolveSelection(String owner,UUID conversation,UUID message,ResultLink.Selection selection) {
+        if (selection==null || message==null || bindings.selection(owner,conversation,message).filter(selection::equals).isEmpty())
+            throw denied();
+        var ref=new ResultRef(owner,conversation,selection.resultId(),selection.rev(),null);
+        var receipt=admit(ref,REVIEW);
         for (var id:receipt.materials) inputs.checkOrigin(owner,conversation,id,message);
         if (!receipt.grants.isEmpty() && !rights.allows(owner,receipt.grants,Purpose.REPLAY,OWNER_WEB)) throw denied();
-        if (selected.cellId()!=null && page.offset()==0 && page.metric().isEmpty() && page.location().isEmpty()) {
-            var row=selected.cellId().row();
-            if (!row.matches("r[0-9]{1,5}")) throw denied();
-            page=new Page(receipt.page.offset+Integer.parseInt(row),1,receipt.page.metric,receipt.page.location);
+        var cell=selection.cellId();
+        if (cell==null) return new Selection(receipt,null);
+        if (!"sources".equals(cell.dataset())) throw denied();
+        for (var row:slice(ref,REVIEW,receipt).rows) {
+            var projected=row.project();
+            if (projected.id().equals(cell.row()) && projected.cells().containsKey(cell.column()))
+                return new Selection(receipt,row);
         }
-        return receipt.page(page);
+        throw denied();
+    }
+
+    public Receipt selected(String owner,UUID conversation,UUID message,ResultLink.Selection selection,Page page) {
+        var selected=resolveSelection(owner,conversation,message,selection);
+        var r=selected.receipt;
+        if (selected.row==null) return r.page(page);
+        var row=selected.row;
+        if (page.offset()!=0 || !page.includes(row.line)) throw denied();
+        return r.page(new Page(r.page.offset+row.index,1,r.page.metric,r.page.location,row.ref()));
+    }
+
+    /** For a selected cell only. An unbacked cell, an extraction candidate or an unsaved input
+     * never becomes archival evidence. Preserve the original quality, including conflicts. */
+    public List<Fact> selectedFacts(String owner,UUID conversation,UUID message,ResultLink.Selection selection) {
+        var selected=resolveSelection(owner,conversation,message,selection);
+        var row=selected.row;
+        if (row==null || row.fact==null || !row.project().evidence().containsKey(selection.cellId().column())
+                || row.fact.quality().presence()!=Quality.Presence.AVAILABLE) return List.of();
+        var r=selected.receipt;
+        var f=row.fact;
+        if (!r.grants.contains(f.rightsRef())) throw denied();
+        if (!r.materials.isEmpty()) {
+            var id=f.ref().documentId();
+            if (!r.materials.contains(id) || !inputs.read(owner,conversation,id,null,"display").saved()) return List.of();
+        }
+        var original=store.resolve(owner,f.ref(),r.asOf,r.view,Purpose.REPLAY,OWNER_WEB).orElseThrow(SourceResults::denied);
+        if (!original.rightsRef().equals(f.rightsRef()) || original.rightsVersion()!=f.rightsVersion()) throw denied();
+        return List.of(f);
     }
 
     public Runnable opening(ResultRef ref,Receipt receipt) {
         return ()->{
             if (!receipt.expires.isAfter(Instant.now())) throw denied();
             if (!receipt.grants.isEmpty()) inputs.lockForResult(ref.owner(),ref.conversationId(),receipt.grants);
+            // Only keep opaque references. A later withdrawal must not move another fact into a selected cell.
+            var anchors=receipt.materials.isEmpty()?Map.<String,FactRef>of():render(ref,REVIEW,receipt).anchors();
+            var published=new Published(receipt,anchors);
             synchronized (live) {
-                if (live.size()>=512 || live.values().stream().mapToLong(SourceResults::weight).sum()+weight(receipt)>16_000_000L)
+                if (live.size()>=512 || live.values().stream().mapToLong(p->weight(p.receipt)).sum()+weight(receipt)>16_000_000L)
                     throw denied();
-                if (live.putIfAbsent(ref,receipt)!=null) throw denied();
+                if (live.putIfAbsent(ref,published)!=null) throw denied();
             }
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override public void afterCompletion(int status) {
-                    if (status!=STATUS_COMMITTED) live.remove(ref,receipt);
+                    if (status!=STATUS_COMMITTED) live.remove(ref,published);
                 }
             });
         };
@@ -116,12 +158,14 @@ public final class SourceResults implements ResultProvider {
     @Scheduled(fixedDelay=30000)
     void cleanup() {
         Instant now=Instant.now();
-        live.values().removeIf(r->!r.expires.isAfter(now));
+        live.values().removeIf(p->!p.receipt.expires.isAfter(now));
     }
 
     private Receipt admit(ResultRef ref,ReaderContext reader) {
-        var receipt=live.get(ref);
-        if (receipt==null || !receipt.expires.isAfter(Instant.now()) || reader.destinationRef()!=null) throw denied();
+        var published=live.get(ref);
+        if (published==null) throw denied();
+        var receipt=published.receipt;
+        if (!receipt.expires.isAfter(Instant.now()) || reader.destinationRef()!=null) throw denied();
         boolean exporting=OUTPUT.contains(reader.purpose());
         if (!exporting && !Set.of("display","evidence").contains(reader.purpose())) throw denied();
         if (!receipt.grants.isEmpty() && (!rights.allows(ref.owner(),receipt.grants,Purpose.DISPLAY,OWNER_WEB)
@@ -152,33 +196,64 @@ public final class SourceResults implements ResultProvider {
         }
     }
 
-    private record Slice(List<Line> rows,boolean more) {}
+    private record Visible(int index,Line line,Fact fact) {
+        String id() { return "r"+index; }
+        String evidenceId() { return "e"+index; }
+        FactRef ref() { return fact==null?null:fact.ref(); }
+        Projection.Row project() {
+            var cells=new LinkedHashMap<>(Map.of("subject",line.subject,"field",line.caption,"period",line.period,
+                    "unit",line.unit,"status",line.quality));
+            if (line.value!=null) cells.put("value",line.value);
+            var missing=line.value==null?Map.of("value",line.quality):Map.<String,String>of();
+            var refs=line.value==null?Map.of("field",evidenceId()):Map.of("field",evidenceId(),"value",evidenceId());
+            return new Projection.Row(id(),cells,missing,refs);
+        }
+    }
+
+    private record Slice(List<Visible> rows,boolean more) {
+        Map<String,FactRef> anchors() {
+            var refs=new HashMap<String,FactRef>();
+            for (var row:rows) if (row.ref()!=null) refs.put(row.id(),row.ref());
+            return Map.copyOf(refs);
+        }
+    }
+
     private Slice slice(ResultRef ref,ReaderContext reader,Receipt r) {
-        var lines=new ArrayList<Line>();
+        var page=render(ref,reader,r);
+        var published=live.get(ref);
+        if (published==null || published.receipt!=r ||
+                !r.materials.isEmpty() && !page.anchors().equals(published.anchors)) throw denied();
+        return page;
+    }
+
+    private Slice render(ResultRef ref,ReaderContext reader,Receipt r) {
+        var rows=new ArrayList<Visible>();
         var page=r.page;
         int skip=page.offset;
-        if (!r.materials.isEmpty()) {
-            int n=0;
-            for (var id:r.materials) {
-                String label="材料 "+(++n);
-                var purpose=OUTPUT.contains(reader.purpose())?"export":"display";
+        var purpose=OUTPUT.contains(reader.purpose())?"export":"display";
+        for (int i=0;i<Math.max(1,r.materials.size());i++) {
+            java.util.stream.Stream<Visible> content;
+            if (!r.materials.isEmpty()) {
+                var id=r.materials.get(i);
+                String label="材料 "+(i+1);
                 var parsed=inputs.review(ref.owner(),ref.conversationId(),id,reader.device(),purpose);
-                var content=parsed.isPresent()?parsed.get().candidates().stream().map(c->candidate(label,c)):
+                content=parsed.isPresent()?parsed.get().candidates().stream().map(c->new Visible(rows.size(),candidate(label,c),null)):
                         inputs.facts(ref.owner(),ref.conversationId(),id,reader.device(),purpose)
-                                .stream().map(f->fact(label,f));
-                for (var it=content.filter(page::includes).iterator();it.hasNext();) {
-                    var line=it.next();
-                    if (skip>0) { skip--; continue; }
-                    if (lines.size()==page.limit) return new Slice(lines,true);
-                    lines.add(line);
-                }
+                                .stream().map(f->new Visible(rows.size(),fact(label,f),f));
+            } else if (!r.stored.isEmpty()) {
+                content=stored(ref,r,reader).stream().map(f->new Visible(rows.size(),fact(f.evidence().sourceFamily(),f),f));
+            } else content=r.rows.stream().map(line->new Visible(rows.size(),line,null));
+            for (var it=content.iterator();it.hasNext();) {
+                var row=it.next();
+                if (!page.includes(row.line)) continue;
+                if (skip>0) { skip--; continue; }
+                if (rows.size()==page.limit) return new Slice(rows,true);
+                if (page.focus!=null && !page.focus.equals(row.ref())) throw denied();
+                rows.add(row);
             }
-        } else {
-            var content=r.stored.isEmpty()?r.rows.stream():stored(ref,r,reader).stream().map(f->fact(f.evidence().sourceFamily(),f));
-            var pageRows=content.filter(page::includes).skip(skip).limit(page.limit+1L).toList();
-            return new Slice(pageRows.subList(0,Math.min(page.limit,pageRows.size())),pageRows.size()>page.limit);
         }
-        return new Slice(lines,false);
+        if (page.focus!=null && rows.isEmpty()) throw denied();
+        return new Slice(rows,false);
     }
 
     @Override public Projection project(ResultRef ref,ReaderContext reader,ResultLink link) {
@@ -186,15 +261,9 @@ public final class SourceResults implements ResultProvider {
         var part=slice(ref,reader,r);
         var rows=new ArrayList<Projection.Row>();
         var evidence=new ArrayList<Projection.Evidence>();
-        for (var line:part.rows) {
-            var local="e"+rows.size();
-            var cells=new LinkedHashMap<>(Map.of("subject",line.subject,"field",line.caption,"period",line.period,
-                    "unit",line.unit,"status",line.quality));
-            if (line.value!=null) cells.put("value",line.value);
-            var missing=line.value==null?Map.of("value",line.quality):Map.<String,String>of();
-            var refs=line.value==null?Map.of("field",local):Map.of("field",local,"value",local);
-            rows.add(new Projection.Row("r"+rows.size(),cells,missing,refs));
-            evidence.add(new Projection.Evidence(local,line.locator));
+        for (var row:part.rows) {
+            rows.add(row.project());
+            evidence.add(new Projection.Evidence(row.evidenceId(),row.line.locator));
         }
         var columns=List.of(column("subject","标的或材料"),column("field","字段"),column("period","期间或时点"),
                 column("value","数值或原文"),column("unit","单位与币种"),column("status","核验状态"));
@@ -210,13 +279,10 @@ public final class SourceResults implements ResultProvider {
     }
 
     @Override public Optional<Projection.Detail> evidence(ResultRef ref,ReaderContext reader,String item) {
-        if (!item.matches("e[0-9]{1,2}")) return Optional.empty();
         var r=admit(ref,reader);
-        var rows=slice(ref,reader,r).rows;
-        int index=Integer.parseInt(item.substring(1));
-        if (index>=rows.size()) return Optional.empty();
-        var line=rows.get(index);
-        return Optional.of(new Projection.Detail(item,line.locator+"\n"+line.detail+"\n"+line.quality));
+        return slice(ref,reader,r).rows.stream().filter(row->row.evidenceId().equals(item))
+                .map(Visible::line).map(line->new Projection.Detail(item,line.locator+"\n"+line.detail+"\n"+line.quality))
+                .findFirst();
     }
 
     private static Projection.Column column(String id,String label) {

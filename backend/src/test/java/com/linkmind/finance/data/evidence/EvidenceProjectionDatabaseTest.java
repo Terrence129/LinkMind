@@ -1,6 +1,8 @@
 package com.linkmind.finance.data.evidence;
 
 import com.linkmind.Sha256;
+import com.linkmind.conversation.ConversationMapper;
+import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.result.*;
 import com.linkmind.conversation.result.ResultProvider.*;
 import com.linkmind.finance.data.source.*;
@@ -23,7 +25,137 @@ class EvidenceProjectionDatabaseTest extends PrivateInputFixture {
     private final ObjectMapper json=new ObjectMapper();
 
     @Override protected void configure(AnnotationConfigWebApplicationContext context) {
-        context.register(SourceResults.class);
+        context.register(SourceResults.class,ResultBindings.class);
+    }
+
+    private record Display(UUID file,ResultRef ref,Projection projection,List<Fact> facts) {}
+
+    private Display display(SourceResults.Page page) throws Exception {
+        var rows=json.createObjectNode();
+        var table=rows.putArray("rows");
+        for (int i=0;i<5;i++) {
+            // Same amounts and captions on different source lines. Display text cannot identify the evidence.
+            var row=table.addObject().put("metric",i<3?"revenue":i==3?"other":"absent")
+                    .put("raw",i==4?"--":"13").put("unit","money").put("currency","CNY").put("scale","1000")
+                    .put("sign","reported").put("decimals",0).put("taxonomy","supplied").put("taxonomyVersion","1")
+                    .put("scope","consolidated").put("attribution","all").put("locator","sheet/row"+i);
+            row.putObject("period").put("basis","ytd").put("start","2024-01-01").put("end","2024-03-31")
+                    .put("zone","Asia/Shanghai");
+            row.putObject("dimensions");
+        }
+        var body=json.writeValueAsString(Map.of("operationId",UUID.randomUUID(),"kind","filing","retention","saved",
+                "purposes",List.of("display","calculate"),"data",Map.of("format","json","contentBase64",
+                Base64.getEncoder().encodeToString(json.writeValueAsBytes(rows)))));
+        UUID file=upload(body);
+        confirm(file);
+        var scope=bind(file);
+        var facts=inputs.facts(scope);
+        assertEquals(5,facts.size());
+        var turn=scope.turn();
+        var db=context.getBean(ConversationMapper.class);
+        var bindings=context.getBean(ResultBindings.class);
+        var views=context.getBean(SourceResults.class);
+        var message=sql.queryForObject("SELECT id FROM conversation_message WHERE turn_id=?",UUID.class,turn.turnId());
+        var seq=nextSequence();
+        var reply=db.insertMessage(UUID.randomUUID(),conversation,turn.turnId(),seq,"assistant",null,"");
+        sql.update("UPDATE conversation_turn SET worker_until=now()+interval '1 hour' WHERE id=?",turn.turnId());
+        db.insertModelCall(new ConversationMapper.ModelCall(turn.turnId(),"INITIAL",seq-1,json.writeValueAsString(List.of(message)),
+                reply.id(),"[]","[]","[]",null,10,1,null,null));
+        db.acceptInput(turn.turnId(),1,1);
+        var op=UUID.randomUUID();
+        db.insertTools(List.of(new ConversationMapper.ToolRow(conversation,op,turn.turnId(),1,0,
+                "call","read_financial_evidence",1,1,"test","PROPOSED",null,null)));
+        assertTrue(db.dispatchTool(op).isPresent());
+        var ref=new ResultRef(owner,conversation,UUID.randomUUID(),1,null);
+        var receipt=new SourceResults.Receipt(Instant.now(),KnowledgeView.SYSTEM,Instant.now().plusSeconds(300),"核对",
+                "本人提供",Set.of(facts.getFirst().rightsRef()),List.of(),List.of(file),List.of(),page);
+        bindings.stage(owner,conversation,turn.turnId(),op,views.name(),ref.resultId(),null,null,views.opening(ref,receipt));
+        assertTrue(db.settleTool(op,"SUCCEEDED",null,null).isPresent());
+        db.finishCall(turn.turnId(),1,"STOP");
+        var step=new Turn.Step(1,1,seq-1,List.of(),reply,Turn.Inputs.EMPTY,List.of(),List.of(),Map.of(),Map.of(),List.of(op),null);
+        context.getBean(TransactionTemplate.class).executeWithoutResult(status->{
+            bindings.finish(turn,step,true);
+            sql.update("UPDATE conversation_turn SET state='COMPLETED' WHERE id=?",turn.turnId());
+        });
+        var link=bindings.links(owner,conversation,turn.turnId()).getFirst();
+        return new Display(file,ref,views.project(ref,new ReaderContext("display",null,null,false),link),facts);
+    }
+
+    private long nextSequence() {
+        return sql.queryForObject("UPDATE conversation SET last_sequence=last_sequence+1 WHERE id=? RETURNING last_sequence",
+                Long.class,conversation);
+    }
+
+    private UUID select(ResultLink.Selection selection) {
+        var id=UUID.randomUUID();
+        var seq=nextSequence();
+        sql.update("""
+                INSERT INTO conversation_turn(id,conversation_id,entry,first_sequence,provider,model,configuration,state)
+                VALUES(?,?,'CHAT',?,'fixture','snapshot','{}','COMPLETED')
+                """,id,conversation,seq);
+        var message=context.getBean(ConversationMapper.class).insertMessage(UUID.randomUUID(),conversation,id,seq,
+                "user",UUID.randomUUID(),"查看这一格");
+        sql.update("INSERT INTO conversation_web_input(owner_id,conversation_id,message_id,revision,assistant_generation) VALUES(?,?,?,?,1)",
+                owner,conversation,message.id(),message.revision());
+        context.getBean(ResultBindings.class).select(owner,conversation,message.id(),selection);
+        return message.id();
+    }
+
+    private ResultLink.Selection selection(Display display,String row,String column) {
+        return new ResultLink.Selection(display.ref.resultId(),1,new ResultLink.Cell("sources",row,column));
+    }
+
+    @Test void filteredPageCellsResolveExactlyOneOriginalAndNeverAnAdjacentOrWithdrawnRow() throws Exception {
+        var d=display(new SourceResults.Page(1,2,"revenue","sheet/"));
+        var views=context.getBean(SourceResults.class);
+        var rows=d.projection.datasets().get("sources").rows();
+        assertEquals(2,rows.size());
+        var expected=d.facts.stream().filter(f->f.metric().equals("revenue")).toList();
+        var ids=new ArrayList<UUID>();
+        for (int i=0;i<rows.size();i++) {
+            var row=rows.get(i);
+            assertEquals("r"+i,row.id());
+            var cell=selection(d,row.id(),i==0?"value":"field");
+            var message=select(cell);
+            ids.add(message);
+            var original=expected.get(i+1);
+            var selected=views.selectedFacts(owner,conversation,message,cell);
+            assertEquals(List.of(original),selected);
+            assertFalse(selected.getFirst().quality().verified());
+            var detail=views.evidence(d.ref,new ReaderContext("evidence",null,null,false),row.evidence().get("value")).orElseThrow();
+            assertTrue(detail.text().contains(original.evidence().locator()));
+            var next=views.selected(owner,conversation,message,cell,new SourceResults.Page(0,60,"",""));
+            assertEquals(original.ref(),next.page().focus());
+            assertEquals(1,next.page().limit());
+            assertEquals(i+1,next.page().offset());
+            assertThrows(RuntimeException.class,()->views.selectedFacts(owner,UUID.randomUUID(),message,cell));
+            assertThrows(RuntimeException.class,()->views.selectedFacts("other",conversation,message,cell));
+            assertThrows(RuntimeException.class,()->views.selectedFacts(owner,conversation,message,selection(d,"r00","value")));
+        }
+        var firstCell=selection(d,rows.getFirst().id(),"value");
+        assertThrows(RuntimeException.class,()->views.selectedFacts(owner,conversation,ids.getLast(),firstCell));
+        for (var invalid:List.of(selection(d,"r2","value"),selection(d,"r0","bogus"),
+                new ResultLink.Selection(d.ref.resultId(),1,new ResultLink.Cell("other","r0","value"))))
+            assertThrows(RuntimeException.class,()->select(invalid));
+        var now=Instant.now();
+        context.getBean(EvidenceStore.class).event(owner,expected.get(1).ref(),false,UUID.randomUUID(),
+                EvidenceStore.Event.WITHDRAW,null,new InformationTime(null,null,"UTC",null,now,now,true,now));
+        assertThrows(RuntimeException.class,()->views.selectedFacts(owner,conversation,ids.getFirst(),firstCell));
+        send(first,"DELETE",path+"/"+d.file,"",200);
+    }
+
+    @Test void noFactForAMissingValueAStatusCellOrAWholeResult() throws Exception {
+        var d=display(new SourceResults.Page(0,60,"",""));
+        var views=context.getBean(SourceResults.class);
+        var rows=d.projection.datasets().get("sources").rows();
+        var absent=rows.stream().filter(r->r.missing().containsKey("value")).findFirst().orElseThrow();
+        assertThrows(RuntimeException.class,()->select(selection(d,absent.id(),"value")));
+        for (var item:List.of(selection(d,absent.id(),"field"),selection(d,rows.getFirst().id(),"status"),
+                new ResultLink.Selection(d.ref.resultId(),1,null))) {
+            var message=select(item);
+            assertTrue(views.selectedFacts(owner,conversation,message,item).isEmpty());
+        }
+        send(first,"DELETE",path+"/"+d.file,"",200);
     }
 
     @Test void licensedCandidatesStayInTheAdmittedSessionAndCannotBecomeFacts() throws Exception {
