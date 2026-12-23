@@ -180,6 +180,7 @@ export type CommandReceipt = {
     commandId: string; state: 'registered' | 'running' | 'succeeded' | 'failed' | 'superseded' | 'unknown'; rev?: number;
 };
 export type ResultCheck = Pick<ResultLink, 'resultId' | 'rev' | 'messageId' | 'messageRevision' | 'privacyEpoch' | 'rightsEpoch'>;
+export type ResultRecipient = {id: string; kind: 'direct' | 'group'; title: string};
 export type ResultOutput = {
     revision: number; privacyEpoch: number; purpose: 'copy' | 'print' | 'export' | 'sharePreview' | 'speech';
     format: 'text' | 'markdown'; destinationRef?: string;
@@ -192,6 +193,8 @@ function resultPath(link: ResultLink) {
 export const resultApi = {
     read: (link: ResultLink, signal?: AbortSignal) =>
         api<Projection>(resultPath(link) + '?revision=' + link.rev, {signal}),
+    recipients: (link: ResultLink, signal?: AbortSignal) =>
+        api<ResultRecipient[]>(resultPath(link) + '/recipients?revision=' + link.rev, {signal}),
     evidence: (link: ResultLink, item: string, signal?: AbortSignal) =>
         api<{id: string; text: string}>(resultPath(link) + '/evidence/' + encodeURIComponent(item) + '?revision=' + link.rev, {signal}),
     preview: (link: ResultLink, change: ResultInputs & {requestSeq: number}, signal?: AbortSignal) =>

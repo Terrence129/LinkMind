@@ -59,7 +59,8 @@ class ResultBindingsDatabaseTest {
     @BeforeAll void start() {
         var ds = new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:" + System.getenv("LINKMIND_DB_PORT")
                 + "/linkmind_demo?currentSchema=" + schema,
-                System.getenv().getOrDefault("LINKMIND_DB_USER",System.getProperty("user.name")), "");
+                System.getenv().getOrDefault("LINKMIND_DB_USER",System.getProperty("user.name")),
+                System.getenv().getOrDefault("LINKMIND_DB_PASSWORD", ""));
         db = new JdbcTemplate(ds);
         db.execute("CREATE SCHEMA " + schema);
         Flyway.configure().dataSource(ds).schemas(schema).load().migrate();
@@ -617,10 +618,10 @@ class ResultBindingsDatabaseTest {
             assertTrue(sharing.permits(owner,turn,op,target,"EXACT",text,options));
             source.deliverable=false;
             assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options));
+            assertFalse(((ResultSharing)sharing).visible(owner,turn,op,target,"EXACT",text,record.composition()));
             source.deliverable=true;
+            assertTrue(sharing.permits(owner,turn,op,target,"EXACT",text,options));
             db.update("UPDATE fixture_policy SET epoch=epoch+1 WHERE id=?",policy);
-            assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options));
-            db.update("UPDATE channel_connection SET version=version+1 WHERE id=?",route);
             assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options));
             assertEquals(1,notices.cancel(op,record.version()+1));
         });
@@ -629,6 +630,39 @@ class ResultBindingsDatabaseTest {
                 String.class,op);
         assertTrue(fingerprint.matches("[0-9a-f]{64}:[0-9a-f]{64}"));
         assertNull(db.queryForObject("SELECT dispatch_payload FROM conversation_notice WHERE id=?",String.class,op));
+    }
+
+    @Test void directoryReturnsOnlyAuthorizedTargetsForTheExactOwnerAndRevision() {
+        var turn = deliver(null).turnId();
+        var route = UUID.randomUUID();
+        var target = UUID.randomUUID();
+        var group = UUID.randomUUID();
+        directory(route,target);
+        db.update("INSERT INTO conversation(id,owner_id,entry,title,fixture_tools_allowed) VALUES(?,?,'EXTERNAL','other',false)",
+                group,owner);
+        db.update("""
+                INSERT INTO channel_resource(owner_id,thread_id,conversation_id,title,kind,connection_id,available)
+                VALUES(?,'private-route',?,'group title','group',?,true)
+                """,owner,group,route);
+        assertTrue(results.recipients(session,turn,result,1).isEmpty());
+        source.recipient = target;
+        var list = results.recipients(session,turn,result,1);
+        assertEquals(List.of(new Projection.Recipient(target,"direct","test")),list);
+        assertEquals(Set.of("id","kind","title"),json.valueToTree(list.getFirst()).propertyNames());
+        assertFalse(json.writeValueAsString(list).contains("group title"));
+        source.recipient = group;
+        assertEquals(List.of(new Projection.Recipient(group,"group","group title")),results.recipients(session,turn,result,1));
+        denied(404,()->results.output(session,turn,result,new Projection.Output(1,1,"sharePreview","text",target)));
+        denied(409,()->results.recipients(session,turn,result,2));
+        denied(404,()->results.recipients(new ResultBindings.Session("other","B",()->true),turn,result,1));
+        denied(401,()->results.recipients(new ResultBindings.Session(owner,"B",()->false),turn,result,1));
+        source.deniedPurpose = "display";
+        denied(404,()->results.recipients(session,turn,result,1));
+        denied(404,()->results.output(session,turn,result,new Projection.Output(1,1,"sharePreview","text",group)));
+        source.deniedPurpose = null;
+        db.update("UPDATE channel_connection SET can_initiate=false WHERE id=?",route);
+        assertTrue(results.recipients(session,turn,result,1).isEmpty());
+        denied(404,()->results.output(session,turn,result,new Projection.Output(1,1,"sharePreview","text",group)));
     }
 
     @Test void sharingRequiresBothCurrentDirectoryAndSpecificSourcePermission() {
@@ -668,6 +702,32 @@ class ResultBindingsDatabaseTest {
         assertEquals(open.privacyEpoch(),closed.privacyEpoch());
         assertEquals(base.rightsEpoch(),closed.rightsEpoch());
         assertTrue(results.read(session,turn,result,1).hidden());
+    }
+
+    @Test void alreadyHiddenDeviceCanRevokeAnotherDevicesActiveGrantWithoutSeeingItsContents() {
+        var link = deliver(null);
+        var turn = link.turnId();
+        var other = new ResultBindings.Session(owner,"browser-B",()->true);
+        var reveal = command(link,"reveal",Map.of());
+        results.command(session,turn,result,reveal);
+        assertFalse(results.read(session,turn,result,1).hidden());
+        var hidden = results.read(other,turn,result,1);
+        assertTrue(hidden.hidden());
+        assertTrue(hidden.controls().stream().anyMatch(c -> c.id().equals("hide") && c.enabled()));
+        var hide = new Command(UUID.randomUUID(),1,hidden.baseRef(),hidden.link().privacyEpoch(),"hide",Map.of());
+        var receipt = results.command(other,turn,result,hide);
+        assertEquals("succeeded",receipt.state());
+        assertEquals(receipt,results.command(other,turn,result,hide));
+        results.command(session,turn,result,reveal);
+        for (var device : List.of(session,other)) {
+            var view = results.read(device,turn,result,1);
+            assertTrue(view.hidden());
+            assertEquals(2,view.link().privacyEpoch());
+            assertFalse(json.writeValueAsString(view).contains("仅本机可见"));
+            var copy = results.output(device,turn,result,new Projection.Output(1,2,"copy","text",null));
+            assertTrue(copy.copyText().contains("金额已隐藏"));
+            assertFalse(copy.copyText().contains("仅本机可见"));
+        }
     }
 
     @Test void deviceGrantIsShortLivedAndOldHideWins() {

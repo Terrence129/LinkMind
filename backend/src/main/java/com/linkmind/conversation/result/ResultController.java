@@ -28,6 +28,13 @@ record ResultController(AccountAccess accounts, ResultBindings bindings) {
                 ResultRequest.revision(request.getQueryString())));
     }
 
+    @GetMapping(RESULT + "/recipients")
+    ResponseEntity<List<Projection.Recipient>> recipients(HttpServletRequest request, @PathVariable String turn,
+                                                          @PathVariable String result) {
+        return response(200, bindings.recipients(session(request), uuid(turn), uuid(result),
+                ResultRequest.revision(request.getQueryString())));
+    }
+
     @GetMapping(RESULT + "/evidence/{item}")
     ResponseEntity<Projection.Detail> evidence(HttpServletRequest request, @PathVariable String turn,
                                                 @PathVariable String result, @PathVariable String item) {
