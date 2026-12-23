@@ -23,22 +23,31 @@ public record Portfolio(UUID portfolioVersion, Instant asOf, String baseCurrency
         ledger=ledger==null ? List.of() : List.copyOf(ledger);
         funds=funds==null ? List.of() : List.copyOf(funds);
         check(ledger.size()<=10000 && funds.size()<=positions.size(),"portfolio_size");
-        var ledgerTimes=new HashSet<Instant>();
+        var flows=new HashSet<PortfolioPerformance.Entry>();
         for (var flow:ledger) {
             check(!flow.at().isAfter(asOf) && (flow.fx()==null || !flow.fx().tick().receivedAt().isAfter(asOf)),
                     "future_flow");
-            check(ledgerTimes.add(flow.at()),"duplicate_flow");
+            check(flows.add(flow),"duplicate_flow");
+            if (flow.fx()!=null) {
+                var fx=flow.fx();
+                check(!flow.currency().equals(baseCurrency)
+                        && Set.of(fx.from(),fx.to()).equals(Set.of(flow.currency(),baseCurrency)),"flow_fx_mismatch");
+            }
         }
         var seen=new HashSet<UUID>();
-        var held=new HashSet<UUID>();
+        var held=new HashMap<UUID,Position>();
         for (var row:positions) {
             check(seen.add(row.positionId),"duplicate_position");
-            if (row.instrument!=null) held.add(row.instrument);
+            if (row.instrument!=null) {
+                var prior=held.putIfAbsent(row.instrument,row);
+                check(prior==null || prior.market.equals(row.market) && prior.currency.equals(row.currency)
+                        && prior.corporateActionBasis.equals(row.corporateActionBasis),"inconsistent_listing");
+            }
             check(row.corporateActionBasis==null || !row.corporateActionBasis.isAfter(asOf),"future_basis");
         }
         int partCount=0;
         for (var fund:funds) {
-            check(!fund.asOf().isAfter(asOf) && held.remove(fund.instrument()),"invalid_fund");
+            check(!fund.asOf().isAfter(asOf) && held.remove(fund.instrument())!=null,"invalid_fund");
             partCount+=fund.parts().size();
             check(partCount<=50000,"fund_size");
         }
