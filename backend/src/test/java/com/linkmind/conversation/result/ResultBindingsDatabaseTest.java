@@ -467,6 +467,19 @@ class ResultBindingsDatabaseTest {
         });
         denied(409,()->results.status(polling,turn,result,first.commandId()));
         assertEquals(first,results.status(session,turn,result,first.commandId()));
+
+        var change = change(results.active(owner,conversation).getFirst());
+        var revoked = new ResultBindings.Session(owner,session.device(),()->{
+            var competing = CompletableFuture.supplyAsync(()->{
+                var receipt = results.command(session,turn,result,change);
+                db.update("UPDATE fixture_policy SET revoked=true WHERE id=?",policy);
+                return receipt;
+            });
+            assertEquals(4,competing.orTimeout(10,TimeUnit.SECONDS).join().rev());
+            return true;
+        });
+        denied(404,()->results.status(revoked,turn,result,first.commandId()));
+        denied(404,()->results.status(session,turn,result,first.commandId()));
     }
 
     @Test void refreshRequiresExplicitPolicyAndLostReceiptDoesNotRedispatch() throws Exception {

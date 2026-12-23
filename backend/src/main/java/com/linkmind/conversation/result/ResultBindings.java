@@ -123,8 +123,9 @@ public final class ResultBindings {
     private void recheck(Session session, Read read) {
         session.verify();
         var b = binding(session.owner(),read.link().turnId(),read.ref().resultId());
-        current(b.equals(read.binding()) && read.link().validUntil().isAfter(now())
-                && access(read.provider(),read.ref(),read.reader()).equals(read.access()));
+        // A concurrent revision change must not mask revocation of the original read.
+        var grant = access(read.provider(),read.ref(),read.reader());
+        current(b.equals(read.binding()) && read.link().validUntil().isAfter(now()) && grant.equals(read.access()));
     }
 
     public List<ResultLink> links(String owner, UUID conversation, UUID turn) {
