@@ -214,7 +214,7 @@ public final class NoticeTools implements LocalReadTool {
                 scope.turn().turnId(),worker.map(WorkAccess.Item::id).orElse(null)).stream()
                 .filter(n -> n.title().toLowerCase(Locale.ROOT).contains(query))
                 .filter(n -> worker.isEmpty() || (worker.get().id().equals(n.workId()) && grant(worker.get(),n.target()).isPresent()))
-                .limit(6).forEach(n -> {
+                .limit(6).map(n -> authority.forReader(scope.owner(),n,false)).forEach(n -> {
                     var details=json.readTree(n.composition());
                     String state=NoticeMapper.deliveryState(n.state(),details.path("auto").asBoolean(false));
                     String reason=n.failureReason();

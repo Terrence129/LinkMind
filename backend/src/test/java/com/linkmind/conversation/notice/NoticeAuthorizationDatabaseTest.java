@@ -319,6 +319,84 @@ class NoticeAuthorizationDatabaseTest {
         });
     }
 
+    private Session.Receipt submit(UUID chat,String text,Session.Quote reference) {
+        return sessions.submit(OWNER,chat,new Session.Submission(UUID.randomUUID(),text,"fixture","fixture",
+                null,reference,null,null,null,null,null,null,null,null));
+    }
+
+    private Session.Quote answer(UUID chat,Session.Receipt request,String text) {
+        var turn=new Turn(request.turnId(),chat,OWNER,MODEL,null,null);
+        var answer=begin(turn,request.messageId());
+        assertEquals(1,db.update("UPDATE conversation_message SET text=? WHERE id=?",text,answer.id()));
+        conversations.finishCall(turn.turnId(),1,"STOP",true);
+        context.getBean(TurnJournal.class).endTurn(turn.turnId(),"COMPLETED","STOP");
+        return new Session.Quote(answer.id(),Session.digest(text),0,text.length(),true);
+    }
+
+    private void denied(Request request) {
+        var scope=request.scope();
+        assertTrue(notices.usesResult(OWNER,scope.turn().turnId(),request.operation()));
+        var args=JSON.createObjectNode().put("target",target.toString()).put("mode","EXACT")
+                .put("material","修订摘要").putNull("replyTo").put("review",true);
+        args.putArray("mentions");
+        proposal.lockResource(OWNER);
+        var result=proposal.execute(scope,scope.turn(),1,request.operation(),args);
+        assertEquals("SHARE_NOT_AUTHORIZED",result.reason());
+        assertTrue(notices.find(OWNER,request.operation()).isEmpty());
+        assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
+    }
+
+    @Test void correctedAnswerAndEditedFeedbackKeepOriginalAudience() {
+        within(inbox -> {
+            var chat=sessions.create(OWNER).id();
+            var first=submit(chat,"整理受限材料",null);
+            assertEquals(1,db.update("""
+                    INSERT INTO finance_private_binding(owner_id,conversation_id,message_id,message_revision,ordinal,slot)
+                    SELECT owner_id,conversation_id,message_id,revision,0,gen_random_uuid() FROM conversation_web_input
+                    WHERE owner_id=? AND message_id=?
+                    """,OWNER,first.messageId()));
+            var original=answer(chat,first,"初稿");
+            var feedback=submit(chat,"按本季度口径订正",original);
+            var corrected=answer(chat,feedback,"修订摘要");
+
+            var change=new Session.ForkRequest(UUID.randomUUID(),feedback.messageId(),Session.digest("按本季度口径订正"),
+                    "fixture","fixture","按全年口径订正",null,null);
+            var edited=sessions.fork(OWNER,chat,change);
+            assertEquals(edited,sessions.fork(OWNER,chat,change));
+            var revised=db.queryForObject("SELECT id FROM conversation_message WHERE turn_id=? AND role='user'",
+                    UUID.class,edited.turnId());
+            denied(stage(edited.conversationId(),new Session.Receipt(revised,edited.turnId()),edited.conversationId(),revised));
+
+            var next=submit(chat,"将订正的摘要发给指定联系人，先让我审核",corrected);
+            denied(stage(chat,next,chat,next.messageId()));
+            assertEquals(original.messageId(),db.queryForObject(
+                    "SELECT source_id FROM conversation_feedback WHERE message_id=?",UUID.class,feedback.messageId()));
+            assertEquals(1,db.queryForObject(
+                    "SELECT count(*) FROM finance_private_binding WHERE message_id=?",Integer.class,first.messageId()));
+        });
+    }
+
+    @Test void anOrdinaryCorrectionStillAllowsTheOwnersReviewedMessage() {
+        within(inbox -> {
+            var chat=sessions.create(OWNER).id();
+            var original=submit(chat,"拟一条普通通知",null);
+            var draft=answer(chat,original,"通知初稿");
+            // A prior attempt without a result or any disclosed field carries no protected material.
+            db.update("""
+                    INSERT INTO finance_model_dispatch(owner_id,turn_id,step,protocol,message_count,image_count,fields)
+                    VALUES(?,?,1,'fixture',1,0,'[]')
+                    """,OWNER,original.turnId());
+            var instruction=submit(chat,"改成限定正文，发给指定联系人，先让我审核",draft);
+            var request=stage(chat,instruction,chat,instruction.messageId());
+            assertFalse(notices.usesResult(OWNER,instruction.turnId(),request.operation()));
+            var notice=propose(request,true);
+            var ready=service.review(OWNER,notice.id(),new NoticeService.Action(notice.version(),"APPROVE",null));
+            assertEquals("READY",ready.state());
+            assertEquals("限定正文",ready.output());
+            assertNull(db.queryForObject("SELECT dispatch_payload FROM conversation_notice WHERE id=?",String.class,notice.id()));
+        });
+    }
+
     @Test void protectedInputsCannotBePassedOffAsFreeFormSends() {
         within(inbox -> {
             var chat=sessions.create(OWNER);
@@ -352,6 +430,9 @@ class NoticeAuthorizationDatabaseTest {
             assertEquals(1,db.update(binding,OWNER,next.message()));
             var reviewed=service.review(OWNER,notice.id(),new NoticeService.Action(1,"APPROVE",null));
             assertEquals("CANCELLED",reviewed.state());
+            assertFalse(JSON.writeValueAsString(reviewed).contains("限定正文"));
+            assertEquals(reviewed,service.find(OWNER,notice.id()).orElseThrow());
+            assertEquals(List.of(reviewed),service.list(OWNER,notice.mainId()));
             assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
         });
     }
@@ -395,6 +476,12 @@ class NoticeAuthorizationDatabaseTest {
             assertFalse(service.claim(connection,ready,"{\"text\":\"限定正文\"}"));
             assertEquals("CANCELLED",notices.find(OWNER,notice.id()).orElseThrow().state());
             assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
+
+            var feedback=new Session.Quote(assistant,Session.digest("受限分析"),0,"受限分析".length(),true);
+            var revision=submit(notice.mainId(),"修订原摘要",feedback);
+            var revised=answer(notice.mainId(),revision,"修订摘要");
+            var send=submit(notice.mainId(),"请审核这份修订稿再发送",revised);
+            denied(stage(notice.mainId(),send,notice.mainId(),send.messageId()));
 
             var next=request(sessions.create(OWNER),true);
             assertEquals(1,db.update("""
