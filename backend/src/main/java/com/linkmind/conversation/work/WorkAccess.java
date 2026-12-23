@@ -15,7 +15,10 @@ public interface WorkAccess {
     record Item(UUID id, UUID mainId, UUID workerId, String title, String goal, long grantVersion, long version,
                 String state, String question, String eventKey, UUID lastTurnId, String pausedFrom, String provider, String model,
                 String turnState, String reason, UUID activeTurnId, String reasoningEffort, OffsetDateTime wakeAt,
-                Long scheduleRevision, Integer dayMask, String localTime, String zone, OffsetDateTime nextAt) {
+                Long scheduleRevision, Integer dayMask, String localTime, String zone, OffsetDateTime nextAt,
+                UUID originConversationId, long originGrantVersion, String originRevision, long assistantGeneration,
+                String destinationKind, UUID scopeGrantId, Long scopeGrantRevision) {
+        public boolean ownerWeb() { return "OWNER_WEB".equals(destinationKind); }
         boolean recurring() { return scheduleRevision != null; }
         Optional<WorkSchedule.Saved> schedule() {
             return recurring() ? Optional.of(new WorkSchedule.Saved(scheduleRevision, dayMask, localTime, zone, nextAt))
