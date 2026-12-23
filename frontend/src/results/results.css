@@ -99,6 +99,7 @@
     border: 0;
     accent-color: var(--result-accent);
 }
+.result-parameter small { display: block; color: var(--soft); font-size: max(.83em, 13px); font-weight: 400; }
 .result-parameter select, .result-dialog select { padding: 6px 8px; }
 .result-number {
     display: inline-flex;

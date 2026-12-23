@@ -73,7 +73,7 @@ class Readers {
             }
             if (this.checking || !this.leases.size) this.schedule();
             else void this.check();
-        }, this.checking ? left : left * 0.72);
+        }, this.checking || left < 500 ? Math.ceil(left) : left * 0.72);
     }
 
     private async check() {
@@ -87,14 +87,14 @@ class Readers {
             let changed = false;
             for (const lease of batch) {
                 if (!this.leases.has(lease)) continue;
+                // rightsEpoch also changes when a temporary device reveal ends.
                 const link = links.find(l => validLink(l) && sameLink(l, lease.link));
-                if (!link || performance.now() >= lease.until) {
+                const until = link ? this.deadline(link, start) : 0;
+                if (performance.now() >= Math.min(until, lease.until)) {
                     this.leases.delete(lease);
                     lease.stop('结果或权限已更新。');
                     changed = true;
-                } else {
-                    lease.until = this.deadline(link, start);
-                }
+                } else lease.until = until;
             }
             if (changed) this.reload();
         } catch (error) {
@@ -126,9 +126,9 @@ export function useResultSession(owner: string, conversation: string, enabled: b
 
     useEffect(() => {
         if (!enabled) return;
-        const signal = new BroadcastChannel('linkmind.results.' + owner);
+        const signal = typeof BroadcastChannel === 'function' ? new BroadcastChannel('linkmind.results.' + owner) : undefined;
         setChannel(signal);
-        signal.onmessage = () => {
+        if (signal) signal.onmessage = () => {
             select(undefined);
             reset(n => n + 1);
             reload();
@@ -160,7 +160,7 @@ export function useResultSession(owner: string, conversation: string, enabled: b
         document.addEventListener('resume', resume);
         document.addEventListener('copy', copy);
         return () => {
-            signal.close();
+            signal?.close();
             window.removeEventListener('pagehide', pause);
             window.removeEventListener('offline', pause);
             window.removeEventListener('linkmind-session-expired', pause);

@@ -73,7 +73,15 @@ export default function PrivateInput({path, dropped, attach, close}: {
                     close();
                     return;
                 }
-                const entry = await post<Input>(endpoint + '/confirm', {operationId, expectedRev: pending.inputRev}, signal);
+                // Recover a lost confirmation response without creating a replacement import.
+                const current = await api<Input>(endpoint, {signal});
+                if (signal.aborted) return;
+                if (current.kind !== pending.kind || current.privateInputRef !== pending.privateInputRef ||
+                    current.inputRev !== pending.inputRev || !(valid(current, 'pending') || valid(current, 'confirmed'))) {
+                    throw new Error();
+                }
+                const entry = current.state === 'confirmed' ? current :
+                    await post<Input>(endpoint + '/confirm', {operationId, expectedRev: pending.inputRev}, signal);
                 if (!signal.aborted && valid(entry, 'confirmed') && entry.privateInputRef === pending.privateInputRef && entry.kind === kind) {
                     attach({ref: entry.privateInputRef, label: kinds[kind], expires: Date.parse(entry.expiresAt)});
                     close();

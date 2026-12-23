@@ -22,24 +22,26 @@ export function Parameter({control, draft, change, locked}: {
         if (!domain) return;
         if (!['Home', 'End', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
         e.preventDefault();
-        const current = index ?? domain.read(domain.initial)!.index;
+        const current = index ?? domain.read(domain.initial)?.index ?? 0;
         change(domain.at(e.key === 'Home' ? 0 : e.key === 'End' ? domain.count : current + (e.key === 'ArrowUp' ? 1 : -1)));
     }
     return <div className="result-parameter">
-        <label htmlFor={id}>{label}{domain && domain.unit ? '（' + domain.unit + '）' : ''}</label>
+        <label htmlFor={id}>{label}{domain && domain.unit ? '（' + domain.unit + '）' : ''}
+            {domain && domain.basisPoints && <small>每步 {domain.basisPoints} 基点</small>}
+        </label>
         {domain ? <>
-            <input type="range" min={0} max={domain.count} step={1} aria-label={label + '滑杆'} disabled={locked}
+            {(domain.initial || index != null) && <input type="range" min={0} max={domain.count} step={1} aria-label={label + '滑杆'} disabled={locked}
                 aria-valuetext={(index == null ? '待输入' : text + domain.unit)}
-                value={index ?? domain.read(domain.initial)!.index} onChange={event => change(domain.at(+event.target.value))}/>
+                value={index ?? domain.read(domain.initial)?.index ?? 0} onChange={event => change(domain.at(+event.target.value))}/>}
             <div className="result-number">
-                <button type="button" aria-label={'减小' + label} disabled={locked || index === 0}
+                <button type="button" aria-label={'减小' + label} disabled={locked || index == null || index === 0}
                     onClick={() => change(domain.at((index ?? 0) - 1))}>−</button>
                 <input type="text" id={id} inputMode="decimal" role="spinbutton" autoComplete="off" maxLength={72}
                     aria-valuemin={+domain.min} aria-valuemax={+domain.max} aria-valuenow={index == null ? undefined : +text}
-                    aria-valuetext={index == null ? '输入无效' : text + domain.unit}
+                    aria-valuetext={index == null ? invalid ? '输入无效' : '待输入' : text + domain.unit}
                     aria-invalid={invalid} aria-describedby={description} disabled={locked}
                     value={text} onKeyDown={move} onChange={event => change(event.target.value)}/>
-                <button type="button" aria-label={'增大' + label} disabled={locked || index === domain.count}
+                <button type="button" aria-label={'增大' + label} disabled={locked || index == null || index === domain.count}
                     onClick={() => change(domain.at((index ?? 0) + 1))}>+</button>
             </div>
         </> : <select id={id} value={text} onChange={e => change(e.target.value)} disabled={locked}>

@@ -47,8 +47,8 @@ export function columnLabel(column: ResultColumn) {
 }
 
 export function numberDomain({value, min, max, step, unit}: ResultControl) {
-    if (!decimal(value) || !decimal(min) || !decimal(max) || !decimal(step)) return;
-    const precision = Math.max(places(min), places(max), places(step), places(value));
+    if (value != null && !decimal(value) || !decimal(min) || !decimal(max) || !decimal(step)) return;
+    const precision = Math.max(places(min), places(max), places(step), places(value ?? ''));
     const low = scaled(min, precision), high = scaled(max, precision), by = scaled(step, precision);
     if (by <= 0n || high <= low || (high - low) / by > BigInt(Number.MAX_SAFE_INTEGER)) return;
     const shift = unit === 'ratio' || unit === 'percent' || unit === '%' ? 2 : unit === 'bp' ? 4 : 0;
@@ -63,8 +63,9 @@ export function numberDomain({value, min, max, step, unit}: ResultControl) {
         if (n % factor || n / factor < low || n / factor > high || (n / factor - low) % by) return;
         return {index: Number((n / factor - low) / by), value: display(n / factor, precision, true)};
     }
-    const initial = format(value);
-    if (!read(initial)) return;
-    return {count, initial, read, unit: shift === 2 ? '%' : unit || '', min: format(min), max: format(max), step: format(step),
+    const initial = value == null ? '' : format(value);
+    if (initial && !read(initial)) return;
+    const basisPoints = shift === 2 && by * 100n < 10n ** BigInt(precision) ? display(by * 10000n, precision) : undefined;
+    return {count, initial, read, basisPoints, unit: shift === 2 ? '%' : unit || '', min: format(min), max: format(max), step: format(step),
         at: (i: number) => format(display(low + by * BigInt(Math.max(0, Math.min(i, count))), precision))};
 }

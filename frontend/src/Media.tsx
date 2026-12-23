@@ -43,14 +43,24 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
         return ()=>controller.abort();
     },[path,revision]);
     useEffect(() => {
-        if (!visible) {choose([]); open(false); menu.close();}
+        const clear = () => {choose([]); open(false); menu.close();};
+        if (!visible) clear();
+        window.addEventListener('pagehide', clear);
+        window.addEventListener('offline', clear);
+        window.addEventListener('linkmind-session-expired', clear);
+        return () => {
+            window.removeEventListener('pagehide', clear);
+            window.removeEventListener('offline', clear);
+            window.removeEventListener('linkmind-session-expired', clear);
+        };
     }, [visible]);
     useEffect(() => {
         if (!local.length || !visible) return;
+        const expires = Math.min(...local.map(i => i.expires));
         const timer = window.setTimeout(() => {
             setLocal(items => items.filter(i => i.expires > Date.now()));
-            report('有本机材料已过期，请重新提供。');
-        }, Math.min(2147483647, Math.min(...local.map(i => i.expires)) - Date.now()));
+            if (expires <= Date.now()) report('有本机材料已过期，请重新提供。');
+        }, Math.min(2147483647, expires - Date.now()));
         return () => window.clearTimeout(timer);
     }, [local, visible]);
     async function remove(item: LocalRef) {
@@ -91,7 +101,7 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
         {!!dropped.length && !privateOpen && <div className="media-files" role="group" aria-label="选择附件用途">
             <span>{dropped.length} 份待处理</span>
             <button type="button" onClick={() => ordinary(dropped)}>作为普通附件上传</button>
-            {dropped.length === 1 && <button type="button" onClick={() => open(true)}>仅在本机处理</button>}
+            {dropped.length === 1 && <button type="button" disabled={local.length >= 12} onClick={() => open(true)}>仅在本机处理</button>}
             <button type="button" onClick={() => choose([])}>取消</button>
         </div>}
         {!!local.length && <div className="media-files" aria-live="polite">{local.map(item =>

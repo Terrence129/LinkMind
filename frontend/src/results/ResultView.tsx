@@ -55,6 +55,10 @@ function usePreview({projection, signal, current, stop}: ViewProps['loaded']) {
                 AbortSignal.any([signal, controller.signal]));
             if (controller.signal.aborted || !current() || requestSeq !== sequence.current) return;
             const next = result.projection;
+            if (next.hidden && !projection.hidden) {
+                stop('显示权限已变化，请重新核对。');
+                return;
+            }
             if (result.requestSeq !== requestSeq || !validProjection(next, link) || next.baseRef !== projection.baseRef
                 || next.hidden !== projection.hidden || next.asOf !== projection.asOf) {
                 fail('预览与当前版本不一致，仍显示已确认值。');
@@ -89,9 +93,8 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
     const base = loaded.projection;
     const {link} = base;
     // An archive has its own identity and CAS revision. Neither comes from link.headRev.
-    const archive = 'research' in base ? base.research : undefined;
-    const research = archive && typeof archive === 'object' && 'researchId' in archive &&
-        'expectedHead' in archive && uuid(archive.researchId) && Number.isSafeInteger(archive.expectedHead) ?
+    const archive = base.research;
+    const research = archive && uuid(archive.researchId) && Number.isSafeInteger(archive.expectedHead) && archive.expectedHead >= 0 ?
         {researchId: archive.researchId, expectedHead: String(archive.expectedHead)} : undefined;
     const [draft, setDraft] = useState<Changes>({});
     const [target, inspect] = useState<Cell | string>();
@@ -101,7 +104,8 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
     const plan = useMemo(() => view !== base && base.plan ?
         checkedPlan({...view, plan: base.plan}) ?? checkedPlan(view) : checkedPlan(view), [base, view]);
     const controls = useMemo(() => controlsOf(base), [base]);
-    const actions = controls.filter(c => c.kind === 'action' && c.enabled && (c.id === 'hide' || link.active));
+    const actions = controls.filter(c => c.kind === 'action' && c.enabled &&
+        (c.id === 'hide' || link.active && (base.schemaVersion === 1 || c.id === 'end')));
     const allows = (id: Command['kind']) => actions.some(c => c.id === id);
     const params = controls.filter(c => c.kind !== 'action');
     const editable = base.schemaVersion === 1 && link.active && allows('apply');

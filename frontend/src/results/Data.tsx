@@ -1,4 +1,4 @@
-import {useEffect, useId, useRef, useState, type ReactNode} from 'react';
+import {useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode} from 'react';
 import {resultApi, type Projection, type ResultRow, type ResultSelection} from '../api';
 import {Icon} from '../WorkspaceControls';
 import {denied, resultProblem} from './session';
@@ -15,7 +15,7 @@ export function DataTable({name, data, inspect, columns = data.columns.map(c => 
     const bars = compare && rest.every(c => c.format === 'percent2') &&
         data.rows.every(r => rest.every(c => r.cells[c.id] == null || (Number(r.cells[c.id]) >= 0 && Number(r.cells[c.id]) <= 1)));
     function value(row: ResultRow, id: string, formatted: string) {
-        if (!inspect || row.cells[id] == null) return formatted;
+        if (!inspect || row.cells[id] == null && !row.evidence?.[id]) return formatted;
         return <button type="button" className="result-cell"
             title={row.evidence?.[id] ? '查看依据或引用' : '查看或引用'}
             onClick={() => inspect({dataset: name, row: row.id, column: id})}>{formatted}</button>;
@@ -43,7 +43,7 @@ export function DataTable({name, data, inspect, columns = data.columns.map(c => 
 export function ResultDialog({title, close, children}: {title: string; close: () => void; children: ReactNode}) {
     const ref = useRef<HTMLDialogElement>(null);
     const id = useId();
-    useEffect(() => {
+    useLayoutEffect(() => {
         const dialog = ref.current!;
         dialog.showModal();
         return () => dialog.close();
@@ -95,7 +95,7 @@ export function Evidence({loaded, canSelect, onSelect, target, close}: Pick<View
         {column && evidence && <strong>{evidence.label}</strong>}
         {evidence && (failure ? <p role="status">{failure} <button type="button" onClick={() => increment(n => n + 1)}>重试</button></p>
             : <p className="result-detail">{body || '正在核对依据…'}</p>)}
-        {cell && canSelect && <button type="button" className="result-primary" onClick={() => {
+        {cell && canSelect && row?.cells[cell.column] != null && <button type="button" className="result-primary" onClick={() => {
             if (!current()) return;
             close();
             onSelect({resultId: p.link.resultId, rev: p.link.rev, cellId: cell});
