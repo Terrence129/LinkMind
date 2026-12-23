@@ -69,7 +69,7 @@ record ChannelContext(ChannelMapper channel, ChannelTools tools, ArchiveTools ar
                     """ + json.writeValueAsString(pending);
         }
         if (audience.isEmpty()) {
-            if ("MAIN".equals(scope.entry()) && !scope.ownerIngress() && worker.isEmpty()) {
+            if (scope.webOwner() && worker.isEmpty()) {
                 var receipts=notices.webDeliveries(scope.conversationId(),scope.turn().turnId());
                 if (!receipts.isEmpty()) questions+="\nCurrent outbound receipts supersede pending results. "
                         + SEND_STATUS + json.writeValueAsString(receipts);

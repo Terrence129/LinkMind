@@ -41,7 +41,9 @@ class LocalToolTest {
         assertEquals(List.of(original), snapshot.definitions());
         assertTrue(snapshot.declared(original.name(), snapshot.definitions()).isPresent());
         assertThrows(IllegalStateException.class, () -> new ToolRegistry(List.of(provider, provider)).snapshot(owner));
-        for (String entry : List.of("CHAT", "WORKER", "EXTERNAL")) {
+        assertEquals(List.of(original), registry.snapshot(scope("CHAT", false)).definitions());
+        assertTrue(registry.snapshot(scope("CHAT", true)).definitions().isEmpty());
+        for (String entry : List.of("WORKER", "EXTERNAL")) {
             var other = registry.snapshot(scope(entry, false));
             assertTrue(other.definitions().isEmpty());
             assertTrue(other.declared(original.name(), List.of(original)).isEmpty());
