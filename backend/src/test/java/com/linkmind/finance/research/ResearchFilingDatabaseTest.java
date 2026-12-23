@@ -21,7 +21,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_DATABASE_TESTS",matches="1")
 @EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_TEST_SCHEMA",matches="memory_test_[a-f0-9]{32}")
-@EnabledIfEnvironmentVariable(named="LINKMIND_DB_PORT", matches="[1-9][0-9]{3,4}")
+@EnabledIfEnvironmentVariable(named="LINKMIND_DB_PORT", matches="(?!5432$)[1-9][0-9]{3,4}")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class ResearchFilingDatabaseTest extends PrivateInputFixture {
     private final ObjectMapper json = new ObjectMapper();

@@ -197,7 +197,7 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json, Researc
                     JOIN conversation_result r ON r.owner_id=s.owner_id AND r.result_id=s.result_id
                     WHERE s.owner_id=#{owner} AND m.turn_id=#{turn} AND m.conversation_id=#{conversation}
                       AND m.role='user' AND s.dataset IS NULL AND r.conversation_id=m.conversation_id
-                      AND r.provider='research' AND r.privacy_ref IS NULL AND s.rev=r.head_rev
+                      AND r.privacy_ref IS NULL AND s.rev=r.head_rev
                       AND r.expires_at>statement_timestamp()
                       AND NOT EXISTS(SELECT FROM finance_private_binding b JOIN conversation_message x ON x.id=b.message_id
                           WHERE x.turn_id=m.turn_id))

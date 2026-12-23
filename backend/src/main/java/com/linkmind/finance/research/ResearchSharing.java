@@ -8,6 +8,7 @@ import com.linkmind.finance.data.evidence.Fact;
 import com.linkmind.finance.data.source.Access.Purpose;
 import com.linkmind.finance.data.source.KnowledgeView;
 import com.linkmind.finance.data.source.SourceRights;
+import com.linkmind.finance.result.FinanceAudience;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
 
@@ -20,15 +21,7 @@ import java.util.*;
 public record ResearchSharing(ChannelMapper channels, SourceRights rights, ObjectMapper json) {
     /** The reviewed policy names this exact route generation. No fallback to an owner or channel-wide grant. */
     public Optional<String> destination(String owner, UUID target) {
-        if (target == null) return Optional.empty();
-        var thread = channels.ownedThread(owner,target).filter(t -> t.available()
-                && Set.of("direct","group").contains(t.kind())).orElse(null);
-        if (thread == null) return Optional.empty();
-        return channels.connection(owner,thread.connectionId()).filter(ChannelMapper.Connection::enabled)
-                .filter(c -> channels.permissions(owner,c.id()).filter(p -> p.canInitiate()
-                        && p.version()==c.version()).isPresent())
-                .map(c -> thread.kind()+":"+Sha256.hex(json.writeValueAsString(List.of("research",target,c.id(),
-                        c.version(),c.accountId(),thread.threadId(),thread.kind()))));
+        return FinanceAudience.destination(channels,json,owner,target,Research.Result.PROVIDER);
     }
 
     record Disclosure(String generation, Instant expires, List<Projection.Row> rows, List<String> labels) {
@@ -62,8 +55,11 @@ public record ResearchSharing(ChannelMapper channels, SourceRights rights, Objec
         var expires = Instant.MAX;
         for (var grant : rights.db().currentBatch(owner,ids)) {
             var policy = rights.policy(grant);
-            if (!policy.permits(Purpose.SHARE,destination) || delivery
-                    && (!policy.permits(Purpose.RETAIN,destination) || !policy.permits(Purpose.RETAIN_RAW,destination)
+            if (!Set.of("REST","MCP").contains(grant.protocol()) || !Claim.valid(policy.attribution(),180)
+                    || !policy.permits(Purpose.SHARE,destination)) return Optional.empty();
+            // The owner's approval queue retains the exact content and the pin. The recipient
+            // receives normalized source values, so a derived-only grant cannot authorize this view.
+            if (delivery && (!policy.permits(Purpose.RETAIN,destination) || !policy.permits(Purpose.RETAIN_RAW,destination)
                     || !policy.permits(Purpose.RETAIN_DIGEST,destination))) return Optional.empty();
             policies.put(grant.id(),policy);
             versions.put(grant.id(),grant.version());
