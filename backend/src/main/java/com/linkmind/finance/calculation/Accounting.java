@@ -159,7 +159,6 @@ final class Accounting {
     private static void statements(Calculations c) {
         check(Set.of("revenue","netIncome","operatingCash","assets","liabilities","equity","openingCash","netCashChange",
                 "closingCash","capex").containsAll(c.roles()),"unsupported_statement_item");
-        if (c.has("netIncome")) check(c.quantity("netIncome").scope().equals("consolidated"),"require_consolidated_income");
         for (var item:List.of(
                 List.of("cashConversion","operatingCash","netIncome"),
                 List.of("netMargin","netIncome","revenue"),
@@ -174,7 +173,13 @@ final class Accounting {
             }
             try {
                 if (output.equals("cashResidual")) cashDates(c);
-                else money(c,roles);
+                else {
+                    money(c,roles);
+                    if (item.contains("netIncome"))
+                        check(c.quantity("netIncome").scope().equals("consolidated"),"require_consolidated_income");
+                    boolean instant=c.quantity(roles[0]).period().basis().equals("instant");
+                    check(output.equals("balanceResidual")==instant,"wrong_period_basis");
+                }
                 var a=c.value(roles[0]);
                 var b=c.value(roles[1]);
                 var currency=c.quantity(roles[0]).currency();
@@ -184,7 +189,8 @@ final class Accounting {
                     else c.gap(output,"non_positive_denominator",roles);
                 } else {
                     if (output.equals("simpleCashGap")) check(b.signum()>=0,"negative_spending");
-                    c.emit(output,roles.length==2?a.subtract(b):a.subtract(b).subtract(c.value(roles[2])),"money",currency,roles);
+                    c.emitPeriod(output,roles.length==2?a.subtract(b):a.subtract(b).subtract(c.value(roles[2])),"money",currency,
+                            c.quantity(output.equals("cashResidual")?"netCashChange":roles[0]).period(),roles);
                 }
             } catch (IllegalArgumentException invalid) { c.gap(output,invalid.getMessage(),roles); }
         }

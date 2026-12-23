@@ -9,15 +9,23 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
+import com.linkmind.agent.tool.AgentTool.Outcome;
+import com.linkmind.conversation.turn.Turn;
+import com.linkmind.finance.calculation.*;
+import com.linkmind.finance.result.CalculationResults;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.web.server.ResponseStatusException;
+
 import java.math.BigDecimal;
-import com.linkmind.finance.calculation.ValuationDcf;
 import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.util.*;
 
 /** No network or writes. A connector citation resolves only against a delivered receipt in this turn. */
 @Component
-record FinancialAnalysis(ConnectorMapper db,ObjectMapper json) implements LocalReadTool {
+record FinancialAnalysis(ConnectorMapper db,ObjectMapper json,CalculationResults results) implements LocalReadTool {
+    @Autowired FinancialAnalysis {}
+    FinancialAnalysis(ConnectorMapper db,ObjectMapper json) { this(db,json,null); }
     private static final List<String> FIELDS=List.of("revenue","netIncome","operatingCash","assets","liabilities",
             "equity","openingCash","netCashChange","closingCash","receivables","inventory");
 
@@ -50,6 +58,34 @@ record FinancialAnalysis(ConnectorMapper db,ObjectMapper json) implements LocalR
                 the receipt data root (use #/rows/0/profit for a direct rows array). This preserves provenance. Literal inputs are unverified. Cite sources and periods, distinguish
                 facts from hypotheses. DCF takes forecast year-end FCFF and decimal rates. One call includes WACC and growth ±100bp sensitivity.
                 """,schema,1,false);
+    }
+
+    @Override public Definition definition(Scope scope) {
+        var legacy=definition();
+        var schema=(ObjectNode)legacy.parameters();
+        CalculationRequest.extend(json,schema);
+        return new Definition(legacy.name(),legacy.description()+"""
+                Alternatively use version "2", method, operands and optional scenario replacements without legacy fields.
+                Each unique role takes exactly one factRef, field (metric and actual end in the current authorized filings),
+                selected result nodeId, or literal (author assistant and explicit basis). Literals are unverified assumptions.
+                Plain decimal strings only. Scale is a multiplier. Use ratio 0.10 for 10%, money or price with currency,
+                otherwise currency null. Period dates are inclusive. Fiscal quarter 1..4; basis instant (same date),
+                quarter, ytd, annual, ttm or forecast. Same subject, scope and restatement comparabilityId for like measures.
+                The verified result is presented locally. Never retype restricted inputs or claim an estimate is a fact.
+                """+Calculations.methods(),schema,2,false);
+    }
+
+    @Override public Outcome execute(Scope scope,Turn turn,int step,UUID operationId,JsonNode arguments) {
+        if (!available(scope)) return new Outcome("SKIPPED","TOOL_ACCESS_CHANGED",null);
+        if (!arguments.has("method") && !arguments.has("version"))
+            return LocalReadTool.super.execute(scope,turn,step,operationId,arguments);
+        try {
+            results.stage(scope,operationId,arguments);
+            // No private values or source ids in the caller's transient receipt, even on continuation.
+            return new Outcome("SUCCEEDED",null,json.createObjectNode().put("delivery","local_result"));
+        } catch (IllegalArgumentException | ArithmeticException | java.time.DateTimeException | ResponseStatusException invalid) {
+            return new Outcome("SKIPPED","TOOL_ARGUMENTS",null);
+        }
     }
 
     public Optional<JsonNode> read(Scope scope,JsonNode args) {

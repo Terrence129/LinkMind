@@ -145,6 +145,30 @@ class PortfolioProjectionTest {
         assertEquals("时效未知",display(unknown,null,1,"base").freshness());
     }
 
+    @Test void keepShowsAnIndependentComparisonWithoutChangingCurrentSimulationOrOwnership() {
+        var inputs=Map.of("price_XHKG","0.10");
+        var small=PortfolioProjection.apply(scenario(10),inputs);
+        var large=PortfolioProjection.apply(scenario(70),inputs);
+        var head=display(small,null,2,"scenario");
+        var keep=PortfolioProjection.inspected(head,small,B1);
+        assertEquals(head.link(),keep.link());
+        assertEquals(head.baseRef(),keep.baseRef());
+        assertEquals(head.asOf(),keep.asOf());
+        assertEquals(head.controls(),keep.controls());
+        assertEquals(head.datasets(),keep.datasets());
+        assertEquals(head.plan(),keep.plan());
+        assertTrue(keep.summaryMarkdown().contains("+4.74%"));
+        assertTrue(keep.summaryMarkdown().contains("10:05:00"));
+        assertTrue(keep.summaryMarkdown().contains("未套用模拟，较原基准约 +1.48%"));
+        assertFalse(keep.summaryMarkdown().contains("1928"));
+        assertFalse(JSON.writeValueAsString(keep).contains(MARKER));
+        var magnified=PortfolioProjection.inspected(display(large,null,2,"scenario"),large,B1);
+        assertEquals(JSON.writeValueAsString(keep),JSON.writeValueAsString(magnified));
+        assertThrows(IllegalArgumentException.class,()->PortfolioProjection.inspected(head,small,B0));
+        assertThrows(IllegalArgumentException.class,()->PortfolioProjection.inspected(head,small,
+                new Market(B1.asOf(),B1.quotes(),List.of(),List.of())));
+    }
+
     @Test void largerAllocationsUseOnlyRoundedRatiosForOrderingAndChartGeometry() {
         var positions=new ArrayList<>(scenario(10).portfolio().positions());
         positions.add(new Position(new UUID(0,4),Kind.cash,null,null,null,valueOf(2000),"CNY",null,null));

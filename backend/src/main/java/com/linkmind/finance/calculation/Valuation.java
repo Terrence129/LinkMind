@@ -18,6 +18,7 @@ record Valuation(Calculations c,Operand.Quantity base) {
     static boolean evaluate(String method,Calculations c) {
         switch (method) {
             case "dcf","reverseDcf" -> forecast(c,method.equals("reverseDcf"));
+            case "transition" -> Sector.transition(new Valuation(c,"openingCapital"));
             case "wacc" -> new Valuation(c,"marketEquity").wacc();
             case "equityBridge" -> ShareBridge.equity(new Valuation(c,"enterpriseValue"));
             case "shareCount" -> ShareBridge.count(new Valuation(c,"issuedShares"));
@@ -41,7 +42,8 @@ record Valuation(Calculations c,Operand.Quantity base) {
                 with wacc OR fcfe1..N with costOfEquity, growth, stable=1 (number: sustainable leverage, tax, margin and
                 reinvestment converged), optional stableNext (next forecast, metric fcff or fcfe), stableRoic+reinvestmentRate.
                 Rates are ratios. reverseDcf: omit one rate, give lower,upper and verified targetEnterpriseValue or
-                targetEquityValue. wacc: marketEquity,marketDebt,riskFree,beta,equityPremium,debtCost,taxShieldRate.
+                targetEquityValue, or verified marketPrice+dilutedShares (also supply the full equity bridge for FCFF).
+                wacc: marketEquity,marketDebt,riskFree,beta,equityPremium,debtCost,taxShieldRate.
                 """+ShareBridge.METHODS+Sector.METHODS;
     }
 
@@ -78,6 +80,14 @@ record Valuation(Calculations c,Operand.Quantity base) {
             require(Objects.equals(q.currency(),first.currency()) && q.scale()==first.scale(),"forecast_currency_or_scale");
             roles.add("stableNext");
         }
+        var target=firm?"targetEnterpriseValue":"targetEquityValue";
+        var allowed=new HashSet<>(roles);
+        if (reverse) Collections.addAll(allowed,"lower","upper",c.has("marketPrice")?"marketPrice":target);
+        if (!reverse || c.has("marketPrice")) {
+            if (firm) allowed.addAll(ShareBridge.BRIDGE);
+            else allowed.add("dilutedShares");
+        }
+        v.only(allowed,"stableRoic","reinvestmentRate");
         if (c.has("stableRoic") || c.has("reinvestmentRate")) {
             require(firm && growth!=null,"stable_growth_basis");
             var incremental=v.ratio("stableRoic");
@@ -93,25 +103,27 @@ record Valuation(Calculations c,Operand.Quantity base) {
         var currency=first.currency();
         if (reverse) {
             require(stable,"steady_state_not_supported");
-            var target=firm?"targetEnterpriseValue":"targetEquityValue";
-            v.only(roles,"lower","upper",target,"stableRoic","reinvestmentRate");
-            require(c.verified(target),"unverified_comparable_target");
-            require(currency.equals(c.quantity(target).currency()),"target_currency_mismatch");
-            var root=ValuationDcf.reverse(flows,rate,growth,next,v.money(target),v.ratio("lower"),v.ratio("upper"));
-            c.emit(rate==null?"impliedRate":"impliedGrowth",root.value(),"ratio",null);
-            c.emit("rootLower",root.lower(),"ratio",null);
-            c.emit("rootUpper",root.upper(),"ratio",null);
-            c.emit("residual",root.residual(),"money",currency);
+            BigDecimal amount;
+            if (c.has("marketPrice")) amount=ShareBridge.target(v,currency,firm);
+            else {
+                require(c.verified(target),"unverified_comparable_target");
+                require(currency.equals(c.quantity(target).currency()),"target_currency_mismatch");
+                amount=v.money(target);
+            }
+            var root=ValuationDcf.reverse(flows,rate,growth,next,amount,v.ratio("lower"),v.ratio("upper"));
+            Collections.addAll(roles,target,"lower","upper");
+            var refs=roles.toArray(String[]::new);
+            c.emit(rate==null?"impliedRate":"impliedGrowth",root.value(),"ratio",null,refs);
+            c.emit("rootLower",root.lower(),"ratio",null,refs);
+            c.emit("rootUpper",root.upper(),"ratio",null,refs);
+            c.emit("residual",root.residual(),"money",currency,refs);
             c.note("隐含参数只解释给定价格与现金流路径，区间为二分法收敛区间。");
             return;
         }
-        var allowed=new HashSet<>(roles);
-        if (firm) allowed.addAll(ShareBridge.BRIDGE);
-        else allowed.add("dilutedShares");
-        v.only(allowed,"stableRoic","reinvestmentRate");
         var refs=roles.toArray(String[]::new);
         var valueId=firm?"enterpriseValue":"equityValue";
         var names=List.of("Minus100","Base","Plus100");
+        var grid=new LinkedHashMap<String,BigDecimal>();
         for (int r=-1;r<=1;r++) {
             var discount=rate.add(STEP.multiply(valueOf(r)));
             var periods=discount.signum()>0?ValuationDcf.periods(flows,discount):null;
@@ -149,9 +161,22 @@ record Valuation(Calculations c,Operand.Quantity base) {
                     else c.gap("perShare",firm?"missing_equity_bridge":"missing_diluted_shares",valueId);
                 }
                 c.emit(id,pv.total(),"money",currency,refs);
+                grid.put(id,pv.total());
             }
         }
+        if (grid.containsKey("sensitivity.rBase.gBase") && grid.size()>1) {
+            var cells=grid.keySet().toArray(String[]::new);
+            c.emit("gridLow",Collections.min(grid.values()),"money",currency,cells);
+            c.emit("gridHigh",Collections.max(grid.values()),"money",currency,cells);
+            span(c,grid,currency,"rateSpan","sensitivity.rMinus100.gBase","sensitivity.rPlus100.gBase");
+            span(c,grid,currency,"growthSpan","sensitivity.rBase.gMinus100","sensitivity.rBase.gPlus100");
+        }
         c.note("敏感性按折现率和永续增长率各上下移动 100 个基点。估值依赖稳态假设，区间不代表概率。");
+    }
+
+    private static void span(Calculations c,Map<String,BigDecimal> grid,String currency,String id,String low,String high) {
+        if (grid.containsKey(low) && grid.containsKey(high))
+            c.emit(id,grid.get(high).subtract(grid.get(low)).abs(),"money",currency,low,high);
     }
 
     private void wacc() {

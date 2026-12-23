@@ -1,5 +1,6 @@
 package com.linkmind.finance.input;
 
+import com.linkmind.finance.data.evidence.EvidenceMapper;
 import com.linkmind.finance.portfolio.Portfolio;
 import org.apache.ibatis.annotations.*;
 
@@ -21,14 +22,19 @@ interface PrivateMapper {
     @Select("""
             SELECT c.fixture_tools_version,o.cleared_at
               FROM conversation_available c LEFT JOIN memory_owner o ON o.owner_id=c.owner_id
+              LEFT JOIN assistant_preferences p ON p.owner_id=c.owner_id
              WHERE c.id=#{conversationId} AND c.owner_id=#{owner} AND c.entry IN ('CHAT','MAIN')
-               AND c.fixture_tools_allowed
+               AND c.fixture_tools_allowed AND (c.entry='CHAT' OR NOT coalesce(p.paused OR p.deleted,false))
                AND NOT EXISTS(SELECT FROM channel_thread WHERE owner_conversation_id=c.id)
             """)
     Context context(String owner, UUID conversationId);
 
     @Select("SELECT id FROM conversation WHERE id=#{conversationId} AND owner_id=#{owner} FOR UPDATE")
     UUID lock(String owner, UUID conversationId);
+
+    @Select(EvidenceMapper.READ + " AND f.document_id=#{id} AND f.revision=1 "
+            + EvidenceMapper.VISIBLE + EvidenceMapper.NOT_WITHDRAWN + " ORDER BY f.fact_key LIMIT 4096")
+    List<String> filing(String owner, UUID id, Instant asOf, String view, String purpose, String destination);
 
     String HEADER = """
             SELECT owner_id,id,conversation_id,grant_version,kind,import_id,confirm_id,fingerprint,rights_ref,
@@ -42,6 +48,19 @@ interface PrivateMapper {
 
     @Select(HEADER + " AND (import_id=#{key} OR confirm_id=#{key})")
     Header operation(String owner, UUID conversationId, UUID key);
+
+    @Select("""
+            SELECT EXISTS(
+               SELECT FROM finance_private_input i
+               JOIN finance_current_rights r ON r.owner_id=i.owner_id AND r.id=i.rights_ref AND r.rights_version=i.rights_version
+                WHERE i.owner_id=#{owner} AND i.conversation_id=#{conversationId} AND i.grant_version=#{grantVersion}
+                  AND i.kind='portfolio' AND i.confirmed_at>#{after} AND i.revoked_at IS NULL AND i.expires_at>statement_timestamp()
+                  AND jsonb_exists(r.policy->'fields','portfolio')
+                  AND r.policy#>>'{permissions,DISPLAY,OWNER_WEB}'='ALLOW'
+                  AND r.policy#>>'{permissions,CALCULATE,OWNER_WEB}'='ALLOW'
+                  AND r.policy#>>'{permissions,REPLAY,OWNER_WEB}'='ALLOW')
+            """)
+    boolean newerPortfolio(String owner, UUID conversationId, long grantVersion, Instant after);
 
     @Insert("""
             INSERT INTO finance_private_input(owner_id,id,revision,conversation_id,grant_version,kind,import_id,
@@ -122,11 +141,26 @@ interface PrivateMapper {
             """)
     String market(Header header);
 
+    @Select("""
+            SELECT w.revision
+              FROM conversation_web_input w JOIN conversation_message m ON m.id=w.message_id
+              JOIN conversation_turn t ON t.id=m.turn_id
+              LEFT JOIN assistant_preferences p ON p.owner_id=w.owner_id
+             WHERE w.message_id=#{messageId} AND w.conversation_id=#{conversationId} AND w.owner_id=#{owner}
+               AND t.state IN ('QUEUED','RUNNING','COMPLETED') AND m.role='user'
+               AND w.revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')
+               AND w.assistant_generation=coalesce(p.generation,1)
+               AND NOT EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=t.id)
+            """)
+    String webRevision(String owner, UUID conversationId, UUID messageId);
+
     @Insert("""
             INSERT INTO finance_private_binding(owner_id,conversation_id,message_id,message_revision,ordinal,slot,input_id,revision)
             SELECT #{owner},#{conversationId},m.id,encode(sha256(convert_to(m.text,'UTF8')),'hex'),#{ordinal},#{slot},
                    #{inputId},CASE WHEN #{inputId}::uuid IS NOT NULL THEN 1 END
               FROM conversation_message m JOIN conversation_turn t ON t.id=m.turn_id
+              JOIN conversation_web_input w ON w.message_id=m.id AND w.owner_id=#{owner}
+                   AND w.conversation_id=m.conversation_id AND w.revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')
              WHERE m.id=#{messageId} AND m.conversation_id=#{conversationId} AND m.role='user'
                AND t.entry IN ('MAIN','CHAT') AND t.state='QUEUED'
                AND NOT EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=t.id)
@@ -137,7 +171,10 @@ interface PrivateMapper {
               FROM finance_private_binding b
               JOIN conversation_message m ON m.id=b.message_id AND m.conversation_id=b.conversation_id
               JOIN conversation_turn t ON t.id=m.turn_id
-             WHERE b.owner_id=#{owner} AND b.conversation_id=#{conversationId}
+              JOIN conversation_web_input w ON w.message_id=b.message_id AND w.owner_id=b.owner_id
+                   AND w.conversation_id=b.conversation_id AND w.revision=b.message_revision
+              LEFT JOIN assistant_preferences p ON p.owner_id=b.owner_id
+             WHERE w.assistant_generation=coalesce(p.generation,1) AND b.owner_id=#{owner} AND b.conversation_id=#{conversationId}
                AND m.role='user' AND b.message_revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')
                AND t.entry IN ('MAIN','CHAT') AND t.state IN ('RUNNING','COMPLETED') AND t.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN'
                AND NOT EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=t.id)

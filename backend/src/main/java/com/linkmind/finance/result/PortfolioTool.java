@@ -96,6 +96,7 @@ record PortfolioTool(ToolExecution tools,PrivateInputs inputs,PortfolioResults p
                 .map(link->portfolio.resolve(owner,conversation,link)).flatMap(Optional::stream).toList();
         if (candidates.size()!=1) throw new IllegalArgumentException("PORTFOLIO_SELECTION_REQUIRED");
         var ref=candidates.getFirst();
+        portfolio.checkOrigin(ref,origin.messageId());
         var reader=new ReaderContext(kind,null,null,false);
         var access=portfolio.access(ref,reader).orElseThrow(IllegalArgumentException::new);
         Map<String,String> values=Map.of();

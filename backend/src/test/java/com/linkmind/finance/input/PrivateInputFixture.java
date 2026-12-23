@@ -5,6 +5,8 @@ import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.finance.data.source.SourceRights;
+import com.linkmind.finance.data.evidence.FilingImport;
+import com.linkmind.finance.data.evidence.EvidenceStore;
 import jakarta.servlet.http.HttpServletRequest;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.tomcat.util.descriptor.web.FilterDef;
@@ -107,7 +109,7 @@ public abstract class PrivateInputFixture {
         context.getEnvironment().setActiveProfiles("private-input-fixture");
         context.scan("com.linkmind.persistence");
         context.register(Web.class,Bind.class,AccountAccess.class,ConversationSchema.class,SourceRights.class,
-                PrivateInputs.class,PrivateInputController.class);
+                EvidenceStore.class,FilingImport.class,PrivateFilings.class,PrivateInputs.class,PrivateInputController.class);
         for (var name:List.of("AccountController","AccountLimits","AccountWebConfiguration","Passwords"))
             context.register(Class.forName("com.linkmind.account."+name));
         configure(context);
@@ -187,6 +189,11 @@ public abstract class PrivateInputFixture {
                 INSERT INTO conversation_message(id,conversation_id,turn_id,sequence,role,client_message_id,text)
                 VALUES(?,?,?,?,'user',?,'synthetic')
                 """,message,conversation,turn,seq,UUID.randomUUID());
+        sql.update("""
+                INSERT INTO conversation_web_input(owner_id,conversation_id,message_id,revision,assistant_generation)
+                SELECT ?,conversation_id,id,encode(sha256(convert_to(text,'UTF8')),'hex'),1
+                  FROM conversation_message WHERE id=? ON CONFLICT DO NOTHING
+                """,owner,message);
         String target="/api/test/"+conversation+"/"+message;
         send(first,"POST",target,JSON.writeValueAsString(List.of(id,UUID.randomUUID())),404);
         assertEquals(0,sql.queryForObject("SELECT count(*) FROM finance_private_binding WHERE message_id=?",Integer.class,message));

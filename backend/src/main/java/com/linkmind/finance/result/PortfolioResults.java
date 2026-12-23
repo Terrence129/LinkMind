@@ -89,6 +89,14 @@ public final class PortfolioResults implements ResultProvider {
         return Optional.of(new ResultRef(owner,conversation,link.resultId(),link.rev(),data.privacyRef()));
     }
 
+    void checkOrigin(ResultRef ref,UUID messageId) {
+        var version=find(key(ref));
+        check(version!=null && ref.conversationId().equals(version.conversation()));
+        var refs=new LinkedHashSet<>(version.base().inputs());
+        if (version.previous()!=null) refs.addAll(version.previous().inputs());
+        for (var id:refs) inputs.checkOrigin(ref.owner(),ref.conversationId(),id,messageId);
+    }
+
     private Material input(ResultRef ref,String device,UUID id,String purpose) {
         return inputs.read(ref.owner(),ref.conversationId(),id,device,purpose);
     }

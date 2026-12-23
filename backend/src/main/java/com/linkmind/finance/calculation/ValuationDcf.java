@@ -21,8 +21,8 @@ public final class ValuationDcf {
     /** All growth cells in a row share the same explicit period. An invalid terminal need not hide it. */
     record Periods(BigDecimal explicit,BigDecimal rate,BigDecimal last,BigDecimal denominator) {
         Present discount(BigDecimal growth,BigDecimal stableNext) {
-            if (growth.compareTo(ONE.negate())<=0 || rate.compareTo(growth)<=0)
-                throw new IllegalArgumentException("require_positive_rate_above_growth");
+            if (growth.compareTo(ONE.negate())<=0) throw new IllegalArgumentException("growth_below_floor");
+            if (rate.compareTo(growth)<=0) throw new IllegalArgumentException("require_positive_rate_above_growth");
             var next=stableNext==null?last.multiply(ONE.add(growth)):stableNext;
             if (next.signum()<=0) throw new IllegalArgumentException("non_positive_stable_cash_flow");
             var terminal=next.divide(rate.subtract(growth),DECIMAL128).divide(denominator,DECIMAL128);

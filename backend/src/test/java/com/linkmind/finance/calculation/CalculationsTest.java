@@ -103,6 +103,20 @@ class CalculationsTest {
         assertEquals("-15686064",fcf.get("simpleCashGap").value());
     }
 
+    @Test void statementGapsAreLocalAndStockFlowTimingIsNotInterchangeable() {
+        var instant=new Period(year.end(),year.end(),2025,4,"instant");
+        var wrong=new Quantity("3","money","CNY",1,year,"netIncome","X","parent","original");
+        var parent=new Operand("netIncome",null,null,new Literal(wrong,Author.assistant,"assumption"));
+        var nodes=calc("statements",parent,item("operatingCash","9"),item("capex","6"),
+                literal("assets","18","assets",instant,"original"),literal("liabilities","10","liabilities",instant,"original"),
+                literal("equity","8","equity",instant,"original"));
+        assertNull(nodes.get("cashConversion").value());
+        assertEquals("3",nodes.get("simpleCashGap").value());
+        assertEquals("0",nodes.get("balanceResidual").value());
+        assertNull(calc("statements",item("assets","18"),item("liabilities","10"),item("equity","8"))
+                .get("balanceResidual").value());
+    }
+
     @Test void ownerEarningsPrepaymentsIssuerAndResearchBridgesStaySeparate() {
         assertEquals("80",calc("ownerEarnings",item("normalizedIncome","100"),item("nonCash","20"),
                 item("maintenance","30"),item("workingCapitalChange","10")).get("ownerEarnings").value());

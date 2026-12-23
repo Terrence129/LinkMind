@@ -55,6 +55,8 @@ class CalculationProjectionTest {
         assertTrue(projection.summaryMarkdown().contains("1000.00 USD"));
         assertTrue(projection.summaryMarkdown().contains("90.91%"));
         assertTrue(projection.summaryMarkdown().contains("10.00%"));
+        assertTrue(projection.summaryMarkdown().contains("833.33 USD 至 1250.00 USD"));
+        assertTrue(projection.summaryMarkdown().contains("两项影响相当"));
         var grid=projection.datasets().get("sensitivity");
         assertEquals(3,grid.rows().size());
         assertEquals(4,grid.columns().size());

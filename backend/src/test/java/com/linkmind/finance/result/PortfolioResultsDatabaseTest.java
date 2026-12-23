@@ -9,7 +9,6 @@ import com.linkmind.conversation.context.InputGuard;
 import com.linkmind.conversation.result.*;
 import com.linkmind.conversation.tool.ToolExecution;
 import com.linkmind.conversation.turn.*;
-import com.linkmind.finance.data.evidence.EvidenceStore;
 import com.linkmind.finance.input.PrivateInputFixture;
 import com.linkmind.memory.PersonalContext;
 import com.linkmind.memory.dreaming.DreamingJobs;
@@ -43,7 +42,8 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
 
     @Override protected void configure(AnnotationConfigWebApplicationContext web) throws Exception {
         web.register(Journal.class,InputGuard.class,ToolExecution.class,PortfolioTool.class,PortfolioResults.class,
-                ResultBindings.class,EvidenceStore.class,Class.forName("com.linkmind.conversation.result.ResultController"));
+                ResultBindings.class,CalculationResults.class,PortfolioQuotes.class,
+                Class.forName("com.linkmind.finance.FinancialAnalysis"),Class.forName("com.linkmind.conversation.result.ResultController"));
     }
 
     private final ObjectMapper json=new ObjectMapper();
@@ -102,20 +102,24 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         var reply=db.insertMessage(UUID.randomUUID(),conversation,id,++sequence,"assistant",null,"");
         sql.update("UPDATE conversation SET last_sequence=? WHERE id=?",sequence,conversation);
         var scope=new AgentTool.Scope(work,"CHAT",1,false,true,false);
-        var tool=context.getBean(PortfolioTool.class).tools(scope).getFirst();
+        boolean calculation=json.readTree(args).has("method");
+        String name=calculation?"financial_analysis":"portfolio_scenario";
+        var tool=context.getBeansOfType(AgentTool.Provider.class).values().stream()
+                .flatMap(p->p.tools(scope).stream()).filter(t->t.definition().name().equals(name)).findFirst().orElseThrow();
         var defs=List.of(tool.definition());
         db.insertModelCall(new ConversationMapper.ModelCall(id,"INITIAL",user.sequence(),json.writeValueAsString(List.of(user.id())),
                 reply.id(),json.writeValueAsString(defs),"[]","[]",null,10,1,null,null));
         db.acceptInput(id,1,1);
         var op=UUID.randomUUID();
         var call=new Turn.Proposal("call",tool.definition().name(),"digest");
-        db.insertTools(List.of(new ConversationMapper.ToolRow(conversation,op,id,1,0,call.id(),call.name(),1,1,
+        db.insertTools(List.of(new ConversationMapper.ToolRow(conversation,op,id,1,0,call.id(),call.name(),tool.definition().version(),1,
                 call.fingerprint(),"PROPOSED",null,null)));
         var audience=new ConversationContext.Snapshot(scope,List.of(),PersonalContext.EMPTY,null);
         var step=new Turn.Step(1,1,user.sequence(),List.of(user),reply,Turn.Inputs.EMPTY,defs,List.of(),Map.of(),Map.of(),List.of(),audience);
         var progress=tool.handler().execute(new AgentTool.Call(work,step,call,json.readTree(args),new ExecutionBudget(work)));
         assertEquals("SUCCEEDED",progress.state(),progress.reason());
-        assertNull(progress.receipt());
+        if (calculation) assertEquals("{\"delivery\":\"local_result\"}",progress.receipt().toString());
+        else assertNull(progress.receipt());
         var journal=context.getBean(TurnJournal.class);
         var finish=new TurnCompletion(new DreamingJobs(null,json,false),db,null,null,journal.channel(),
                 journal,null,context.getBean(TransactionTemplate.class),results);
@@ -144,6 +148,64 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         String reply=send(browser,"POST",url,body,200);
         assertEquals("succeeded",json.readTree(reply).path("state").asString());
         assertEquals(reply,send(browser,"POST",url,body,200));
+    }
+
+    @Test void calculateFromBoundFieldsThenRevokeEveryProjection() throws Exception {
+        String table="""
+                {"rows":[{"metric":"operatingCash","raw":"11.5","unit":"money","currency":"CNY","scale":"1000",
+                  "sign":"reported","decimals":1,"period":{"start":"2026-01-01","end":"2026-03-31","basis":"ytd",
+                  "fiscalYear":2026,"zone":"Asia/Shanghai"},"taxonomy":"local","taxonomyVersion":"1","scope":"consolidated",
+                  "attribution":"all","comparabilityId":"baseline","dimensions":{},"locator":"probe-secret"}]}
+                """;
+        for (var retention:List.of("memory","saved")) {
+            var ref=upload(json.writeValueAsString(Map.of("operationId",UUID.randomUUID(),"kind","filing",
+                    "retention",retention,"purposes",List.of("display","calculate"),
+                    "data",Map.of("format","json","contentBase64",Base64.getEncoder().encodeToString(
+                            table.getBytes(java.nio.charset.StandardCharsets.UTF_8))))));
+            confirm(ref);
+            var link=deliver("""
+                    {"method":"quarter","version":"2","operands":[{"role":"current",
+                      "field":{"metric":"operatingCash","end":"2026-03-31"}}]}
+                    """,List.of(ref));
+            var view=read(first,link);
+            assertTrue(view.summaryMarkdown().contains("11500.00 CNY"),view.summaryMarkdown());
+            assertFalse(json.writeValueAsString(view).contains("probe-secret"));
+            send(first,"POST",route(link)+"/projections",
+                    json.writeValueAsString(Map.of("revision",1,"privacyEpoch",0,"purpose","export","format","text")),404);
+            send(first,"DELETE",path+"/"+ref,"",200);
+            send(first,"GET",route(link)+"?revision=1","",404);
+        }
+    }
+
+    private Map<String,Object> assumption(String role,String value,String unit) {
+        boolean forecast=role.equals("fcff1");
+        var period=Map.of("start",forecast?"2026-01-01":"2025-12-31","end",forecast?"2026-12-31":"2025-12-31",
+                "fiscalYear",forecast?2026:2025,"quarter",4,"basis",forecast?"forecast":"instant");
+        var quantity=new LinkedHashMap<String,Object>(Map.of("value",value,"unit",unit,"scale",1,"period",period,
+                "metric",forecast?"fcff":role,"subject","example","scope","consolidated","comparabilityId","synthetic"));
+        quantity.put("currency",forecast?"USD":null);
+        return Map.of("role",role,"literal",Map.of("author","assistant","basis","model assumption","quantity",quantity));
+    }
+
+    @Test void versionTwoDispatchPreviewApplyAndEndAreLocalAndReversible() throws Exception {
+        var link=deliver(json.writeValueAsString(Map.of("method","dcf","version","2","operands",List.of(
+                assumption("wacc","0.10","ratio"),assumption("growth","0","ratio"),assumption("stable","1","number"),
+                assumption("fcff1","100","money")))),List.of());
+        var base=read(first,link);
+        assertTrue(base.summaryMarkdown().contains("1000.00 USD"));
+        var preview=new Command.Preview(1,base.baseRef(),0,1,Map.of("growth","0.1000"));
+        String body=send(first,"POST",route(link)+"/preview",json.writeValueAsString(preview),200);
+        assertTrue(body.contains("折现率"));
+        assertEquals(base.baseRef(),read(first,link).baseRef());
+        var request=new Command(UUID.randomUUID(),1,base.baseRef(),0,"apply",Map.of("wacc","0.1200"));
+        send(first,"POST",route(link)+"/commands",json.writeValueAsString(request),200);
+        var next=json.readValue(send(first,"GET",route(link)+"?revision=2","",200),Projection.class);
+        assertTrue(next.summaryMarkdown().contains("833.33 USD"));
+        assertEquals("scenario",next.link().status());
+        command(first,next,"end");
+        var ended=json.readValue(send(first,"GET",route(link)+"?revision=3","",200),Projection.class);
+        assertTrue(ended.summaryMarkdown().contains("1000.00 USD"));
+        assertEquals("ended",ended.link().status());
     }
 
     @Test void fourWebTurnsBindDistinctVersionsAndNeverMutateCustodyRows() throws Exception {

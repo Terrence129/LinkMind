@@ -11,7 +11,8 @@ import java.util.UUID;
  * Inspect or revoke with GET / DELETE /{privateInputRef}. POST /{privateInputRef}/confirm takes Confirm.
  * Only this record, without the request, filename or user-supplied text, is returned to the browser.
  * SessionService.submit calls PrivateInputs.bind(owner, conversationId, messageId, List&lt;UUID&gt; refs)
- * while the new queued user message is locked. Empty references require no private input I/O.
+ * after stamping conversation_web_input, even for empty references. Ordinary conversations with no
+ * temporary materials do no private input I/O. This associates continuations with the original login.
  * The confirmed pair (privateInputRef,inputRev) denotes immutable content. A replacement gets a new id.
  */
 public record PrivateInput(UUID privateInputRef, int inputRev, Kind kind, State state, Instant expiresAt,

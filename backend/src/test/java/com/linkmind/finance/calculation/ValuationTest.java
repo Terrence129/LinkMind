@@ -170,6 +170,24 @@ class ValuationTest {
         assertEquals("unverified_comparable_target",node(result("reverseDcf"),"unavailable").reason());
     }
 
+    @Test void reverseFromVerifiedQuoteInvertsTheSameBridgeBeforeSolving() {
+        forecast("fcff",100,100);
+        bridge();
+        inputs.remove("growth");
+        set("lower","-0.02","ratio");
+        set("upper","0.06","ratio");
+        set("marketPrice","9.30","price");
+        verify("marketPrice",Quality.available());
+        assertEquals("unverified_comparable_target",node(result("reverseDcf"),"unavailable").reason());
+        verify("dilutedShares",Quality.available());
+        var r=result("reverseDcf");
+        check(r,"targetEnterpriseValue","1000.00");
+        check(r,"impliedGrowth","0.000000");
+        assertTrue(node(r,"impliedGrowth").inputs().contains("targetEnterpriseValue"));
+        set("investmentIncluded","1","number");
+        assertEquals("investment_already_in_cash_flow",node(result("reverseDcf"),"unavailable").reason());
+    }
+
     @Test void marketWeightedCostOfCapitalAndSteadyReinvestment() {
         amounts("marketEquity=80 marketDebt=20");
         set("riskFree","0.03","ratio");
@@ -183,6 +201,50 @@ class ValuationTest {
         set("stableRoic","0.10","ratio");
         set("reinvestmentRate","0.15","ratio");
         check(result("dcf"),"reinvestmentGap","-0.05");
+    }
+
+    @Test void transitionTracksGrowthCapitalAndFreeCashAcrossYears() {
+        amounts("openingCapital=100 capitalFloor=0");
+        var prior=new Operand.Period(LocalDate.of(2025,1,1),DATE.end(),2025,4,"annual");
+        put("priorRevenue",new Operand.Quantity("100","money","USD",1,prior,"revenue","X","consolidated","nominal"));
+        var second=new Operand.Period(YEAR.start().plusYears(1),YEAR.end().plusYears(1),2027,4,"forecast");
+        for (int i=1;i<=2;i++) {
+            var period=i==1?YEAR:second;
+            set("revenue"+i,i==1?"120":"132","money",period);
+            set("operatingMargin"+i,i==1?"0.25":"0.20","ratio",period);
+            set("cashTaxRate"+i,"0.20","ratio",period);
+            set("reinvestment"+i,i==1?"20":"10","money",period);
+        }
+        var r=result("transition");
+        check(r,"salesGrowth1","0.20");
+        check(r,"salesGrowth2","0.10");
+        check(r,"closingCapital2","130");
+        check(r,"nopatMargin2","0.16");
+        check(r,"roic2","0.16896");
+        check(r,"fcff2","11.12");
+        assertEquals(second,node(r,"fcff2").period());
+        set("operatingMargin2","-0.10","ratio",second);
+        r=result("transition");
+        assertNull(node(r,"netReinvestmentRate2").value());
+        check(r,"fcff2","-23.20");
+        set("nopat1","99","money",YEAR);
+        var invalid=result("transition");
+        assertEquals("unexpected_or_non_contiguous_roles",node(invalid,"unavailable").reason());
+        assertTrue(invalid.nodes().stream().noneMatch(n->n.nodeId().equals("fcff1")));
+    }
+
+    @Test void nineCellRangeAndIsolatedVariableSpansExcludeInvalidCombinations() {
+        forecast("fcff",100);
+        set("growth","0","ratio");
+        var r=result("dcf");
+        // One year with a converged 100 cash flow gives 100 / (r - g).
+        check(r,"gridLow","833.33");
+        check(r,"gridHigh","1250.00");
+        check(r,"rateSpan","202.02");
+        check(r,"growthSpan","202.02");
+        set("growth","0.09","ratio");
+        r=result("dcf");
+        assertFalse(node(r,"gridLow").inputs().contains("sensitivity.rMinus100.gBase"));
     }
 
     @Test void treasurySharesOutstandingAwardsAndConversionsAreDistinct() {
@@ -248,6 +310,8 @@ class ValuationTest {
         r=result("bankEquity");
         check(r,"closingBook1","113");
         check(r,"equityValue","110.00");
+        check(r,"impliedPriceToBook","1.10");
+        check(r,"adjustedRoe1","0.13");
     }
 
     @Test void dilutionAndFailureAreExplicitAndInsufficientRunwayBlocksSuccess() {
@@ -255,8 +319,11 @@ class ValuationTest {
         set("monthsToBreakEven","4","number");
         set("issuePrice","2","price");
         set("dilutedShares","10","shares");
+        amounts("monthlyFixedCosts=50");
+        set("unitContribution","2","price");
         var r=result("growthFunding");
         check(r,"runwayMonths","2");
+        check(r,"breakEvenVolume","25");
         check(r,"postFundingShares","15");
         check(r,"successPerShare","2");
         check(r,"failurePerShare","0.2");
@@ -277,7 +344,9 @@ class ValuationTest {
         set("nonCash","2","money",YEAR);
         set("capex","10","money",YEAR);
         set("workingCapitalChange","1","money",YEAR);
+        set("replacementCost","100","money",instant(2026));
         check(result("midCycle"),"midCycleFcff","6");
+        check(result("midCycle"),"replacementReturn","0.15");
         inputs.clear();
         set("grossRent","100","money",YEAR);
         set("occupancy","0.9","ratio",YEAR);
