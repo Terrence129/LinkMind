@@ -201,12 +201,12 @@ final class ResultValues {
                     var value = row.cells().get(c.id());
                     if (value == null) value = row.missing().get(c.id());
                     else if ("percent2".equals(c.format())) value = decimal(value).movePointRight(2)
-                            .setScale(2, java.math.RoundingMode.HALF_UP).toPlainString() + "%";
+                            .setScale(2, java.math.RoundingMode.HALF_EVEN).toPlainString() + "%";
                     out.append(value).append("  ");
                 }
             }
         }
         String text = out.toString().strip();
-        return markdown ? text.replaceAll("([!-/:-@\\[-\u0060{-~])", "\\\\$1") : text;
+        return markdown ? text.replaceAll("(\\p{Punct})", "\\\\$1") : text;
     }
 }

@@ -5,6 +5,7 @@ import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.context.ConversationContext;
+import com.linkmind.conversation.session.ConversationHistory;
 import com.linkmind.conversation.session.Session;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.TurnCompletion;
@@ -62,15 +63,22 @@ class ResultBindingsDatabaseTest {
         Flyway.configure().dataSource(ds).schemas(schema).load().migrate();
         db.execute("CREATE TABLE fixture_revision(id uuid,rev int,status text,base uuid,PRIMARY KEY(id,rev))");
         db.execute("CREATE TABLE fixture_policy(id uuid primary key,epoch int,device text,revoked boolean)");
+        db.execute("CREATE TABLE fixture_receipt(operation uuid primary key, confirmed boolean)");
+        db.execute("CREATE TABLE fixture_comparison(result uuid, rev int, primary key(result,rev))");
         tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
         context.registerBean(DataSource.class, () -> ds);
         context.registerBean(ResultProvider.class, () -> new Source());
+        context.registerBean(ObjectMapper.class, () -> json);
+        context.registerBean(TransactionTemplate.class, () -> tx);
+        context.registerBean(DreamingJobs.class, () -> new DreamingJobs(null,json,false));
+        context.registerBean(TurnJournal.class, () -> new TurnJournal(context.getBean(ConversationMapper.class),json,
+                context.getBean(ChannelMapper.class),null,60,List.of(new TurnJournal.ProtectedTool("private_result"))));
+        context.register(ResultBindings.class,com.linkmind.memory.MemoryService.class,ConversationHistory.class);
         context.scan("com.linkmind.persistence");
         context.refresh();
         source = (Source)context.getBean(ResultProvider.class);
         mapper = context.getBean(ConversationMapper.class);
-        journal = new TurnJournal(mapper,json,context.getBean(ChannelMapper.class),null,60,
-                List.of(new TurnJournal.ProtectedTool("private_result")));
+        journal = context.getBean(TurnJournal.class);
         restart();
     }
 
@@ -134,8 +142,10 @@ class ResultBindingsDatabaseTest {
 
         public Projection project(ResultRef ref, ReaderContext reader, ResultLink link) {
             var grant = access(ref,reader).orElseThrow();
+            boolean comparison = db.queryForObject("SELECT EXISTS(SELECT FROM fixture_comparison WHERE result=? AND rev=?)",
+                    Boolean.class,ref.resultId(),ref.rev());
             return new Projection(1,link,grant.baseRef(),example.asOf(),example.freshness(),grant.hidden(),
-                    example.sourceLabels(),grant.hidden() ? "合成摘要" : "仅本机可见", "forbidden-copy",
+                    example.sourceLabels(),comparison ? "已取得新快照，仍以原基准模拟" : grant.hidden() ? "合成摘要" : "仅本机可见", "forbidden-copy",
                     example.datasets(),example.controls(),example.evidence(),example.plan());
         }
 
@@ -146,6 +156,11 @@ class ResultBindingsDatabaseTest {
         public Projection preview(ResultRef ref, Map<String,String> inputs, ReaderContext reader, ResultLink link) {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
             return project(ref,reader,link);
+        }
+
+        public boolean confirmedRefresh(ResultRef ref, Command command, ReaderContext reader) {
+            return db.queryForObject("SELECT EXISTS(SELECT FROM fixture_receipt WHERE operation=? AND confirmed)",
+                    Boolean.class,command.commandId());
         }
 
         public void refresh(ResultRef ref, Command command, ReaderContext reader) {
@@ -163,7 +178,10 @@ class ResultBindingsDatabaseTest {
                 case "hide" -> db.update("UPDATE fixture_policy SET epoch=epoch+1,device=NULL WHERE id=?",policy);
                 case "reveal" -> db.update("UPDATE fixture_policy SET device=? WHERE id=?",reader.device(),policy);
                 case "apply", "end", "refresh" -> {
-                    if ("keep".equals(command.inputs().get("scenarioPolicy"))) return;
+                    if ("keep".equals(command.inputs().get("scenarioPolicy"))) {
+                        db.update("INSERT INTO fixture_comparison VALUES(?,?) ON CONFLICT DO NOTHING",ref.resultId(),ref.rev());
+                        return;
+                    }
                     String state = switch (command.kind()) {
                         case "apply" -> "scenario";
                         case "end" -> "ended";
@@ -238,6 +256,26 @@ class ResultBindingsDatabaseTest {
 
     private int revisions() {
         return db.queryForObject("SELECT count(*) FROM fixture_revision WHERE id=?",Integer.class,result);
+    }
+
+    @Test void historyAndTurnReloadBindOnlyFinalRevisionsAndLeaveSseUnchanged() {
+        var history = context.getBean(ConversationHistory.class);
+        assertTrue(history.history(owner,conversation).results().isEmpty());
+        var link = deliver(null);
+        var snapshot = history.history(owner,conversation);
+        assertTrue(snapshot.capabilities().send());
+        assertEquals(link.messageId(),snapshot.results().getFirst().messageId());
+        assertEquals(link.resultId(),history.view(owner,link.turnId()).results().getFirst().resultId());
+        assertTrue(snapshot.tools().stream().allMatch(t -> t.receipt()==null));
+        assertFalse(json.writeValueAsString(snapshot).contains("private-marker"));
+        var events = history.events(owner,link.turnId(),0);
+        assertEquals(List.of("tool","terminal"),events.stream().map(Turn.Event::kind).toList());
+        assertFalse(json.writeValueAsString(events).contains(link.resultId().toString()));
+        assertEquals(List.of("terminal"),history.events(owner,link.turnId(),events.getFirst().sequence())
+                .stream().map(Turn.Event::kind).toList());
+        db.update("UPDATE conversation_message SET text='changed' WHERE id=?",link.messageId());
+        assertTrue(history.history(owner,conversation).results().isEmpty());
+        assertTrue(history.view(owner,link.turnId()).results().isEmpty());
     }
 
     @Test void naturalLanguageCommitsFreezeEachMessageAndDoNotLeakReceipts() {
@@ -365,6 +403,40 @@ class ResultBindingsDatabaseTest {
         assertEquals("unknown",results.command(session,turn,result,lost).state());
         assertEquals(2,source.reads.get());
         assertEquals(3,revisions());
+    }
+
+    @Test void confirmedReceiptCanRecoverAfterRestartWithoutAnotherDispatch() throws Exception {
+        var initial = deliver(null);
+        var turn = initial.turnId();
+        var refresh = command(initial,"refresh",Map.of());
+        source.unknown=true;
+        results.command(session,turn,result,refresh);
+        assertEquals("unknown",waitFor(turn,refresh).state());
+        db.update("INSERT INTO fixture_receipt VALUES(?,true)",refresh.commandId());
+        restart();
+        assertEquals(2,results.command(session,turn,result,refresh).rev());
+        assertEquals(2,results.command(session,turn,result,refresh).rev());
+        assertEquals(1,source.reads.get());
+        assertEquals(2,revisions());
+    }
+
+    @Test void keepShowsComparisonWithoutMovingTheScenarioBase() throws Exception {
+        var initial = deliver(null);
+        var active = deliver(change(initial));
+        var request = command(active,"refresh",Map.of("scenarioPolicy","keep"));
+        var turn = active.turnId();
+        source.release.countDown();
+        results.command(session,turn,result,request);
+        assertEquals(2,waitFor(turn,request).rev());
+        var view = results.read(session,turn,result,2);
+        assertEquals(request.baseRef(),view.baseRef());
+        assertEquals("scenario",view.link().status());
+        assertTrue(view.summaryMarkdown().contains("已取得新快照"));
+        assertEquals(2,revisions());
+        var again = deliver(request);
+        assertEquals(2,again.rev());
+        assertEquals("scenario",again.status());
+        assertEquals(2,revisions());
     }
 
     @Test void originCorrectionsAndFailedStepsNeverActivate() {

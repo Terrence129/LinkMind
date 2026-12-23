@@ -10,6 +10,8 @@ import com.linkmind.conversation.turn.Turn;
 import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
@@ -216,6 +218,11 @@ public final class ResultBindings {
                 command.privacyEpoch(),command.kind(),new TreeMap<>(command.inputs()))));
     }
 
+    private String contextHash(Read read) {
+        return Sha256.hex(json.writeValueAsString(List.of(read.binding().messageId(),read.binding().inputSequence(),
+                read.access().rightsEpoch(),read.access().privacyEpoch(),read.access().baseRef(),read.ref().rev())));
+    }
+
     private Read locked(Session s, UUID turn, UUID result, Command command) {
         s.verify();
         var b = binding(s.owner(),turn,result);
@@ -249,13 +256,21 @@ public final class ResultBindings {
             if (previous.isPresent()) {
                 var entry = previous.get();
                 current(entry.turnId().equals(turn) && entry.fingerprint().equals(hash));
+                if (entry.state().equals("unknown") && command.kind().equals("refresh")
+                        && entry.contextHash().equals(contextHash(view))
+                        && view.provider().confirmedRefresh(view.ref(),command,view.reader())) {
+                    validate(view,command);
+                    var recovered = apply(view,command,b.messageId(),"unknown");
+                    s.verify();
+                    return recovered;
+                }
                 return new Command.Receipt(command.commandId(),entry.state(),entry.rev());
             }
             validate(view,command);
-            mapper.register(b,command.commandId(),turn,hash);
+            mapper.register(b,command.commandId(),turn,hash,contextHash(view));
             if (command.kind().equals("refresh")) {
-                org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
-                        new org.springframework.transaction.support.TransactionSynchronization() {
+                TransactionSynchronizationManager.registerSynchronization(
+                        new TransactionSynchronization() {
                             @Override public void afterCommit() {
                                 refreshes.submit(() -> refresh(s,view,command));
                             }
@@ -280,7 +295,7 @@ public final class ResultBindings {
         var b = view.binding();
         String kind = command.kind();
         boolean scenario = view.access().status().equals("scenario");
-        boolean keep = "keep".equals(command.inputs().get("scenarioPolicy"));
+        boolean keep = kind.equals("refresh") && "keep".equals(command.inputs().get("scenarioPolicy"));
         boolean advance = switch (kind) {
             case "apply" -> true;
             case "end" -> scenario;
@@ -293,9 +308,15 @@ public final class ResultBindings {
             var next = access(view.provider(),b.ref(revision),new ReaderContext("display",null,null,false));
             if (kind.equals("apply") || kind.equals("end")) current(next.baseRef().equals(view.access().baseRef()));
             if (kind.equals("end")) current(!next.status().equals("scenario"));
+            if (kind.equals("refresh") && advance)
+                current("reapply".equals(command.inputs().get("scenarioPolicy")) == next.status().equals("scenario"));
             boolean end = scenario && advance && (!next.status().equals("scenario") || kind.equals("refresh"));
             current(mapper.advance(b,message,revision,next.expiresAt(),end)==1);
             if (message.equals(b.messageId())) current(mapper.display(b,revision)==1);
+        }
+        if (keep) {
+            var after = access(view.provider(),view.ref(),new ReaderContext("display",null,null,false));
+            current(after.baseRef().equals(view.access().baseRef()) && after.status().equals("scenario"));
         }
         if (kind.equals("hide")) {
             var after = access(view.provider(),view.ref(),new ReaderContext("display",null,null,false));
@@ -391,8 +412,8 @@ public final class ResultBindings {
     public void finish(Turn work, Turn.Step step, boolean currentScope) {
         var staged = pending.get(work.turnId());
         if (staged == null) return;
-        org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
-                new org.springframework.transaction.support.TransactionSynchronization() {
+        TransactionSynchronizationManager.registerSynchronization(
+                new TransactionSynchronization() {
                     @Override public void afterCommit() { pending.remove(work.turnId(),staged); }
                 });
         var turn = work.turnId();
@@ -419,7 +440,7 @@ public final class ResultBindings {
             var view = open(b,b.rev(),null,command.kind(),null,true);
             validate(view,command);
             current(mapper.entry(b,command.commandId()).isEmpty());
-            mapper.register(b,command.commandId(),turn,fingerprint(turn,command));
+            mapper.register(b,command.commandId(),turn,fingerprint(turn,command),contextHash(view));
             var receipt = apply(view,command,message,"registered");
             ref = b.ref(receipt.rev());
             summary = switch (command.kind()) {

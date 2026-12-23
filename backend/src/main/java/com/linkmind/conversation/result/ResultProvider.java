@@ -32,9 +32,16 @@ public interface ResultProvider {
 
     /** Persist a new immutable revision in this transaction for apply/end/refresh. Hide and reveal
      * change only shared policy and a short-lived login grant. Research actions do not move the base.
-     * For refresh the provider resolves its independently recorded receipt by commandId. */
+     * For refresh the provider resolves its independently recorded receipt by commandId. With keep,
+     * expose the authorized comparison on the next project() without moving the scenario base. */
     default void execute(ResultRef ref, Command command, ReaderContext reader) {
         throw new UnsupportedOperationException();
+    }
+
+    /** Local evidence only. A recovered POST may finish a refresh only after a durable receipt
+     * proves dispatch succeeded for this exact command. Never retry the network request here. */
+    default boolean confirmedRefresh(ResultRef ref, Command command, ReaderContext reader) {
+        return false;
     }
 
     /** Called once outside the transaction after registration and final preflight. Record the actual
