@@ -124,7 +124,7 @@ interface ResearchMapper {
             AND (f.document_id,f.revision,f.fact_key,f.mapping_version) IN (
                 SELECT "documentId",rev,"factKey","mappingVersion" FROM jsonb_to_recordset(#{refs}::jsonb)
                 AS keys("documentId" uuid, rev integer, "factKey" text, "mappingVersion" text))
-            AND p.rights_version=d.rights_version
+            AND p.rights_version=d.rights_version AND p.policy_version=d.policy_version
             AND p.policy->'permissions'->'READ'->>'OWNER_WEB'='ALLOW'
             AND p.policy->'permissions'->'REPLAY'->>'OWNER_WEB'='ALLOW'
             AND p.policy->'permissions'->'RETAIN'->>'OWNER_WEB'='ALLOW'

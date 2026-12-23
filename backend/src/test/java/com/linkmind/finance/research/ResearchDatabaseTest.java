@@ -58,7 +58,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_DATABASE_TESTS", matches="1")
 @EnabledIfEnvironmentVariable(named="LINKMIND_MEMORY_TEST_SCHEMA", matches="memory_test_[a-f0-9]{32}")
-@EnabledIfEnvironmentVariable(named="LINKMIND_DB_PORT", matches="[1-9][0-9]{3,4}")
+@EnabledIfEnvironmentVariable(named="LINKMIND_DB_PORT", matches="(?!5432$)[1-9][0-9]{3,4}")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class ResearchDatabaseTest {
     private final String namespace = "memory_test_" + UUID.randomUUID().toString().replace("-","");
@@ -206,6 +206,8 @@ class ResearchDatabaseTest {
         var ref = new ResultRef(turn.owner(),turn.conversationId(),link.resultId(),1,null);
         var display = new ReaderContext("display",null,null,false);
         var view = results.project(ref,display,link);
+        var draft = research.head(turn.owner(),view.research().researchId()).orElseThrow();
+        assertEquals(draft.draftUntil(),link.expiresAt().toInstant());
         assertEquals(research.written(turn.owner(),op).orElseThrow().researchId(),view.research().researchId());
         assertEquals(1,view.research().expectedHead());
         assertNotNull(ResultPlan.validate(json.writeValueAsString(view.plan()),view));
@@ -222,6 +224,7 @@ class ResearchDatabaseTest {
                 new ReaderContext("save",null,null,true)));
         var fresh = bindings.active(turn.owner(),turn.conversationId()).getFirst();
         assertNotEquals(before,fresh.rightsEpoch());
+        assertTrue(fresh.expiresAt().isAfter(link.expiresAt()));
         assertEquals(List.of("deleteResearch"),results.project(ref,display,fresh).controls().stream().map(Projection.Control::id).toList());
         tx.executeWithoutResult(s -> results.execute(ref,new Command(UUID.randomUUID(),1,link.resultId(),0,"deleteResearch",command),
                 new ReaderContext("deleteResearch",null,null,true)));
@@ -377,11 +380,16 @@ class ResearchDatabaseTest {
         var route = UUID.randomUUID();
         var target = directory(route);
         var destination = results.sharing().destination(turn.owner(),target).orElseThrow();
+        var identity = json.writeValueAsString(List.of("research",target,route,1,route.toString(),"test","direct"));
+        assertEquals("direct:"+com.linkmind.Sha256.hex(identity),destination);
         var grant = issue(null,destination,Set.of(Purpose.SHARE,Purpose.RETAIN,Purpose.RETAIN_RAW));
         var ref = bindPublicFact(target,grant);
         var preview = new ReaderContext("sharePreview",target,null,false);
         var delivery = new ReaderContext("share",target,null,true);
         assertTrue(results.access(ref,preview).isPresent());
+        var display = new ReaderContext("display",null,null,false);
+        assertEquals(expires,results.access(ref,display).orElseThrow().expiresAt().toInstant());
+        assertEquals(expires,bindings.active(turn.owner(),turn.conversationId()).getFirst().expiresAt().toInstant());
         tx.executeWithoutResult(s -> assertTrue(results.deliveryAccess(ref,delivery).isEmpty()));
         db.update("UPDATE channel_resource SET kind='group' WHERE conversation_id=?",target);
         assertTrue(results.access(ref,preview).isEmpty());
@@ -389,6 +397,15 @@ class ResearchDatabaseTest {
         assertTrue(results.access(ref,preview).isPresent());
         db.update("UPDATE channel_connection SET version=version+1 WHERE id=?",route);
         assertTrue(results.access(ref,preview).isEmpty());
+    }
+
+    @Test void derivedOnlyRecipientCannotRetainDirectValues() {
+        var target = directory(UUID.randomUUID());
+        var destination = results.sharing().destination(turn.owner(),target).orElseThrow();
+        var grant = issue(null,destination,Set.of(Purpose.SHARE,Purpose.RETAIN,Purpose.RETAIN_DERIVED,Purpose.RETAIN_DIGEST));
+        var ref = bindPublicFact(target,grant);
+        var delivery = new ReaderContext("share",target,null,true);
+        tx.executeWithoutResult(s -> assertTrue(results.deliveryAccess(ref,delivery).isEmpty()));
     }
 
     @Test void namedProjectionBindsExactReviewedTextAndRevocationStopsDeliveryWithoutSending() {
@@ -400,6 +417,8 @@ class ResearchDatabaseTest {
         var ref = bindPublicFact(target,grant);
         var preview = new ReaderContext("sharePreview",target,null,false);
         var link = bindings.active(owner,conversation).getFirst();
+        assertTrue(results.access(ref,new ReaderContext("sharePreview",target,"device",false)).isEmpty());
+        assertTrue(results.access(ref,new ReaderContext("sharePreview",target,null,true)).isEmpty());
         var view = results.project(ref,preview,link);
         assertTrue(view.evidence().isEmpty());
         assertTrue(view.controls().isEmpty());
@@ -423,6 +442,7 @@ class ResearchDatabaseTest {
         tx.executeWithoutResult(status -> {
             assertFalse(sharing.permits(owner,work,op,target,"EXACT",text,options));
             bindings.select(owner,conversation,user.id(),new ResultLink.Selection(link.resultId(),1,null));
+            assertTrue(notices.usesResult(owner,work,op));
             assertTrue(boundary.available(scope,"propose_message"));
             assertTrue(boundary.available(scope,"find_conversations"));
             assertFalse(boundary.available(scope,"propose_channel_action"));
@@ -439,10 +459,17 @@ class ResearchDatabaseTest {
         var review = notices.find(owner,op).orElseThrow();
         assertEquals("REVIEW",review.state());
         assertEquals("分享草稿已提交本人审核，尚未发送。",boundary.summary(step()));
-        tx.executeWithoutResult(s -> assertTrue(sharing.permits(owner,work,op,target,"EXACT",text,review.composition())));
+        assertTrue(sharing.visible(owner,work,op,target,"EXACT",text,review.composition()));
+        tx.executeWithoutResult(s -> {
+            assertTrue(sharing.permits(owner,work,op,target,"EXACT",text,review.composition()));
+            assertEquals(1,notices.approveDispatch(op,review.version()));
+            assertTrue(sharing.permits(owner,work,op,target,"EXACT",text,review.composition()));
+        });
         assertTrue(rights.revoke(owner,grant,1));
         assertTrue(results.access(ref,preview).isEmpty());
         tx.executeWithoutResult(s -> assertFalse(sharing.permits(owner,work,op,target,"EXACT",text,review.composition())));
+        assertFalse(sharing.visible(owner,work,op,target,"EXACT",text,review.composition()));
+        assertEquals(1,notices.cancel(op,review.version()+1));
         assertNull(db.queryForObject("SELECT dispatch_payload FROM conversation_notice WHERE id=?",String.class,op));
     }
 
@@ -620,6 +647,12 @@ class ResearchDatabaseTest {
                     java.util.Map.of("owner",turn.owner(),"turn",turn.turnId(),"operation",write,
                             "source",user.id().toString(),"statement","助手的推测","quote",user.text()));
             assertFalse(allowed);
+            assertTrue(session.<Boolean>selectOne("com.linkmind.memory.MemoryMapper.mayRemember",
+                    Map.of("owner",turn.owner(),"turn",turn.turnId(),"operation",write,
+                            "source",user.id().toString(),"statement",user.text(),"quote",user.text())));
+            assertFalse(session.<Boolean>selectOne("com.linkmind.memory.MemoryMapper.mayRemember",
+                    Map.of("owner",turn.owner(),"turn",turn.turnId(),"operation",write,
+                            "source",reply.id().toString(),"statement",user.text(),"quote",user.text())));
         }
         db.update("UPDATE conversation_turn SET state='COMPLETED' WHERE id=?",turn.turnId());
         new DreamingJobs(context.getBean(DreamingJobsMapper.class),json,true).enqueue(turn.turnId());

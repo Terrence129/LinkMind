@@ -59,10 +59,23 @@ record ResearchResults(ResearchArchive archive, ResearchMapper db, FinanceResult
                 json.writeValueAsString(payload),expires));
     }
 
+    // V persists the creation grant as the lifetime of the reference. A read lease must also end
+    // with the first document or draft currently being displayed. Later reads rebuild the visible subset.
+    private static OffsetDateTime limit(OffsetDateTime until, Page page) {
+        if (page==null) return until;
+        var expiry = until.toInstant();
+        if (page.head().draftUntil()!=null && page.head().draftUntil().isBefore(expiry))
+            expiry = page.head().draftUntil();
+        for (var fact : page.checked().facts().values())
+            if (fact.expiresAt().isBefore(expiry)) expiry = fact.expiresAt();
+        return expiry.atOffset(ZoneOffset.UTC);
+    }
+
     private Optional<Read> read(ResultRef ref, ReaderContext reader) {
         boolean delivery = reader.purpose().equals("share");
         boolean recipient = delivery || reader.purpose().equals("sharePreview");
-        if (ref.privacyRef() != null || recipient != (reader.destinationRef() != null)) return Optional.empty();
+        if (ref.privacyRef() != null || recipient != (reader.destinationRef() != null)
+                || recipient && (reader.device()!=null || !delivery && reader.write())) return Optional.empty();
         var purpose = OUTPUT.contains(reader.purpose()) ? Purpose.EXPORT : Purpose.DISPLAY;
         if (!recipient && purpose == Purpose.DISPLAY && !Set.of("display","evidence","save","deleteResearch").contains(reader.purpose()))
             return Optional.empty();
@@ -87,6 +100,8 @@ record ResearchResults(ResearchArchive archive, ResearchMapper db, FinanceResult
                 .filter(p -> purpose != Purpose.EXPORT || p.checked().unavailable().isEmpty()).flatMap(page -> {
                     ResearchSharing.Disclosure disclosure = null;
                     var expires = data.get().expiresAt();
+                    if (!reader.write() || !"display".equals(reader.purpose()))
+                        expires = limit(limit(expires,page),prior);
                     if (recipient) {
                         if (!page.head().conversation().equals(ref.conversationId())) return Optional.empty();
                         disclosure = sharing.authorize(ref.owner(),reader.destinationRef(),page,delivery).orElse(null);
