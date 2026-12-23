@@ -416,11 +416,17 @@ class ResearchDatabaseTest {
         var work = UUID.randomUUID();
         turn = new Turn(work,conversation,owner,turn.choice(),turn.settings(),null);
         begin(3);
+        var boundary = context.getBean(ResearchContext.class);
+        assertFalse(boundary.available(scope,"propose_message"));
         var op = proposal("propose_message");
         var options = "{\"kind\":\"TEXT\",\"auto\":false}";
         tx.executeWithoutResult(status -> {
             assertFalse(sharing.permits(owner,work,op,target,"EXACT",text,options));
             bindings.select(owner,conversation,user.id(),new ResultLink.Selection(link.resultId(),1,null));
+            assertTrue(boundary.available(scope,"propose_message"));
+            assertTrue(boundary.available(scope,"find_conversations"));
+            assertFalse(boundary.available(scope,"propose_channel_action"));
+            assertFalse(boundary.available(new AgentTool.Scope(turn,"CHAT",1,true,true,false),"propose_message"));
             assertFalse(sharing.permits(owner,work,op,target,"EXACT",text+"私有附言",options));
             assertFalse(sharing.permits(owner,work,op,target,"SEND",text,options));
             assertFalse(sharing.permits(owner,work,op,target,"EXACT",text,options.replace("false","true")));
@@ -432,6 +438,7 @@ class ResearchDatabaseTest {
         });
         var review = notices.find(owner,op).orElseThrow();
         assertEquals("REVIEW",review.state());
+        assertEquals("分享草稿已提交本人审核，尚未发送。",boundary.summary(step()));
         tx.executeWithoutResult(s -> assertTrue(sharing.permits(owner,work,op,target,"EXACT",text,review.composition())));
         assertTrue(rights.revoke(owner,grant,1));
         assertTrue(results.access(ref,preview).isEmpty());
@@ -486,8 +493,8 @@ class ResearchDatabaseTest {
         assertTrue(boundary.guards(scope));
         assertTrue(boundary.protects("financial_analysis",2));
         assertNull(boundary.project(step(),legacy).receipt());
-        assertFalse(boundary.available("memory_save"));
-        assertFalse(boundary.available("send_message"));
+        assertFalse(boundary.available(scope,"memory_save"));
+        assertFalse(boundary.available(scope,"send_message"));
     }
 
     @Test void rereadUsesSpecificModelDestinationAndRechecksWithdrawal() {

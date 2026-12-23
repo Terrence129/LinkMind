@@ -31,13 +31,26 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json, Researc
         return new TurnJournal.ProtectedTool("save_research", REASONS);
     }
 
-    public String instructions(Scope scope, Optional<ConversationContext.Assignment> worker) { return ""; }
+    public String instructions(Scope scope, Optional<ConversationContext.Assignment> worker) {
+        if (worker.isPresent() || !scope.webOwner() || !scope.allowed() || !guards(scope)) return "";
+        return """
+                Local research and figures remain on the owner's device-facing view. Use only the fields actually
+                returned for this request. Never reconstruct hidden rows, infer consent, or transcribe projections
+                into another tool. Share only on a separate explicit owner request for a selected result. Use
+                the named destination and exact reviewed proposal. Never ask for a private table to be pasted.
+                """;
+    }
 
     public boolean guards(Scope scope) {
         return scope.webOwner() && ledger.guarded(scope.turn().turnId());
     }
 
-    public boolean available(String tool) {
+    public boolean available(Scope scope, String tool) {
+        if (!scope.webOwner() || !scope.allowed()) return false;
+        // Directory discovery and proposal only. NoticeAuthority still requires the exact projection,
+        // destination, independent delivery grant and owner review for the selected message.
+        if ("find_conversations".equals(tool) || "propose_message".equals(tool))
+            return ledger.selected(scope.owner(),scope.conversationId(),scope.turn().turnId());
         // These operations consume only local references. Web search, generic connectors, command
         // execution, delegation and memory writes cannot become a second destination for a receipt.
         return Set.of("read_research","save_research","research_method","financial_analysis","portfolio_scenario",
@@ -163,7 +176,10 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json, Researc
 
     public String summary(Step call) {
         // The final binding, if any, replaces this neutral fallback under the same conversation lock.
-        return switch (ledger.lastReason(call.audience().scope().turn().turnId()).orElse("")) {
+        var turn = call.audience().scope().turn();
+        if (ledger.pendingReview(turn.owner(),turn.turnId())) return "分享草稿已提交本人审核，尚未发送。";
+        return switch (ledger.lastReason(turn.turnId()).orElse("")) {
+            case "SHARE_NOT_AUTHORIZED" -> "当前版本或目标未获分享许可，未发送。";
             case "RESEARCH_AMBIGUOUS" -> "找到多份研究，请用主题或选中的原结果指定一份。";
             case "RESEARCH_CONFLICT" -> "档案已有新版本，请核对变更后再提交。";
             case "RESEARCH_INVALID", "TOOL_ARGUMENTS" -> "这次没有保存。请核对论点、依据及复查条件。";
@@ -174,6 +190,28 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json, Researc
 
     @Mapper
     interface Ledger {
+        @Select("""
+                SELECT EXISTS(SELECT FROM conversation_result_selection s
+                    JOIN conversation_web_input w ON w.owner_id=s.owner_id AND w.message_id=s.message_id
+                    JOIN conversation_message m ON m.id=w.message_id AND m.conversation_id=w.conversation_id
+                    JOIN conversation_result r ON r.owner_id=s.owner_id AND r.result_id=s.result_id
+                    WHERE s.owner_id=#{owner} AND m.turn_id=#{turn} AND m.conversation_id=#{conversation}
+                      AND m.role='user' AND s.dataset IS NULL AND r.conversation_id=m.conversation_id
+                      AND r.provider='research' AND r.privacy_ref IS NULL AND s.rev=r.head_rev
+                      AND r.expires_at>statement_timestamp()
+                      AND NOT EXISTS(SELECT FROM finance_private_binding b JOIN conversation_message x ON x.id=b.message_id
+                          WHERE x.turn_id=m.turn_id))
+                """)
+        boolean selected(String owner, UUID conversation, UUID turn);
+
+        @Select("""
+                SELECT EXISTS(SELECT FROM conversation_notice n
+                    JOIN conversation_tool_call op ON op.operation_id=n.id AND op.turn_id=n.source_turn
+                    WHERE n.owner_id=#{owner} AND n.source_turn=#{turn} AND n.state='REVIEW'
+                      AND n.mode='EXACT' AND op.tool='propose_message' AND op.state='SUCCEEDED')
+                """)
+        boolean pendingReview(String owner, UUID turn);
+
         @Select("SELECT EXISTS(SELECT FROM finance_guarded_turn WHERE turn_id=#{turn})")
         boolean guarded(UUID turn);
 
