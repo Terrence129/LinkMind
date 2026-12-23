@@ -147,6 +147,54 @@ class SourceDatabaseTest {
         assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM finance_fact WHERE owner_id=?",Integer.class,owner));
     }
 
+    @Test void retainedTickRequiresCompleteCurrentInputsAndAllOriginalLicenses() {
+        var now=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        var tick=now.minusSeconds(1);
+        var day=tick.atZone(ZoneId.of("America/New_York")).toLocalDate();
+        var subject=new Subject(UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID(),"USD",day);
+        var source=UUID.randomUUID();
+        var policy=new SourceRights.Policy(Set.of("price","unadjustedPerShare"),
+                rights.policy(rights.db().current(owner,grant).orElseThrow()).permissions(),
+                "test","synthetic",0L,"quotes",5,2,10,0,600);
+        rights.db().insert(new RightsMapper.Grant(owner,source,1,"longbridge","REST","US","quote","local","test",
+                null,null,t,expires,json.writeValueAsString(policy)));
+        var fields=Map.of("observedAt",tick.toString(),"zone","America/New_York","session","regular","price","12.3400",
+                "currency","USD","tradeStatus","0","adjustment","none","delayStatus","realtime");
+        var time=new InformationTime(tick,null,fields.get("zone"),null,now,now,false,null);
+        var item=new ReadResult.Item(subject,tick.toString(),"SYN.US/regular",time,fields,Quality.available());
+        var read=new ReadResult(UUID.randomUUID(),source,1,"longbridge",List.of(item),1,0L,List.of());
+        var grants=Set.of(grant,source);
+        var partial=new ReadResult(UUID.randomUUID(),source,1,"longbridge",List.of(item),1,0L,List.of("missing_group"));
+        store.retainQuotes(owner,partial,grants);
+        store.retainQuotes(owner,read,Set.of(source));
+        var delayed=new HashMap<>(fields);
+        delayed.put("delayStatus","delayed");
+        var stale=new ReadResult.Item(subject,tick.toString(),"SYN.US/regular",time,delayed,Quality.available());
+        store.retainQuotes(owner,new ReadResult(UUID.randomUUID(),source,1,"longbridge",List.of(stale),1,0L,List.of()),grants);
+        assertTrue(store.history(owner,subject,"price",day,day,now,SYSTEM,Purpose.CALCULATE,OWNER_WEB).isEmpty());
+
+        store.retainQuotes(owner,read,grants);
+        store.retainQuotes(owner,read,grants);
+        var rows=store.history(owner,subject,"price",day,day,now,SYSTEM,Purpose.CALCULATE,OWNER_WEB);
+        assertEquals(1,rows.size());
+        var price=rows.getFirst();
+        assertEquals("12.3400",price.value());
+        assertEquals(now.plusSeconds(600),price.expiresAt());
+        assertEquals(tick.toString(),price.dimensions().get("corporateActionBasis"));
+        assertTrue(store.resolve(owner,price.ref(),now,SYSTEM,Purpose.EXPORT,OWNER_WEB).isEmpty());
+        var snapshot=new Snapshot(UUID.randomUUID(),null,now,SYSTEM,List.of(price.ref()),List.of(source),price.expiresAt());
+        store.freeze(owner,snapshot);
+        assertTrue(store.snapshot(owner,snapshot.id(),Purpose.DISPLAY,OWNER_WEB).isPresent());
+        assertTrue(rights.revoke(owner,grant,1));
+        assertTrue(store.snapshot(owner,snapshot.id(),Purpose.DISPLAY,OWNER_WEB).isEmpty());
+        assertTrue(store.db().changes(owner,subject.issuerId(),0,10).isEmpty());
+        assertTrue(store.resolve(owner,price.ref(),now,SYSTEM,Purpose.CALCULATE,OWNER_WEB).isEmpty());
+        assertTrue(store.db().expiredOwners().contains(owner));
+        store.expire(owner);
+        assertTrue(store.db().load(owner,snapshot.id()).isEmpty());
+        assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM finance_fact WHERE owner_id=?",Integer.class,owner));
+    }
+
     @Test void sameNameDifferentCountersAndDatedDepositaryRatios() {
         UUID issuer=UUID.randomUUID(),security=UUID.randomUUID(),underlying=UUID.randomUUID();
         var day=LocalDate.of(2024,2,1);

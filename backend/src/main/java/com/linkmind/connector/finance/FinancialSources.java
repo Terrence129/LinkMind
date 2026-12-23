@@ -4,6 +4,7 @@ import com.linkmind.Sha256;
 import com.linkmind.account.AccountAccess;
 import com.linkmind.connector.*;
 import com.linkmind.finance.data.instrument.Instruments;
+import com.linkmind.finance.data.evidence.EvidenceStore;
 import com.linkmind.finance.data.source.*;
 import com.linkmind.finance.data.source.Access.*;
 import com.linkmind.finance.data.source.RightsMapper.Grant;
@@ -75,9 +76,12 @@ public final class FinancialSources {
     private final TransactionTemplate tx;
     private final Instruments instruments;
     private final ConversationSchema schema;
+    private final EvidenceStore evidence;
 
     public FinancialSources(Environment env,SourceRights rights,AccountAccess accounts,ConnectorMapper db,
-                            Connections connections,TransactionTemplate tx,Instruments instruments,ConversationSchema schema) {
+                            Connections connections,TransactionTemplate tx,Instruments instruments,
+                            ConversationSchema schema,EvidenceStore evidence) {
+        this.evidence=evidence;
         this.schema=schema;
         this.rights=rights;
         this.accounts=accounts;
@@ -110,6 +114,7 @@ public final class FinancialSources {
         if (!schema.isReady()) return;
         reconcile();
         rights.db().expireOffers();
+        for (var owner:evidence.db().expiredOwners()) evidence.expire(owner);
     }
 
     private synchronized void reconcile() {
@@ -186,6 +191,7 @@ public final class FinancialSources {
             var g=rights.db().current(owner,input.rightsRef()).filter(row->row.policyVersion().startsWith("offer/")
                     && row.policyVersion().equals(input.version())).orElseThrow(FinancialSources::denied);
             if (!rights.revoke(owner,g.id(),g.version())) throw denied();
+            evidence.expire(owner);
         });
     }
 

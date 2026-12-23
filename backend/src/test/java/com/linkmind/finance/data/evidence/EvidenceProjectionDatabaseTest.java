@@ -27,20 +27,31 @@ class EvidenceProjectionDatabaseTest extends PrivateInputFixture {
     }
 
     @Test void licensedCandidatesStayInTheAdmittedSessionAndCannotBecomeFacts() throws Exception {
+        verify(false);
+    }
+
+    @Test void savedReviewReadsOnlyTheGrantedInputRevisionAndAllowsApprovedExport() throws Exception {
+        verify(true);
+    }
+
+    private void verify(boolean saved) throws Exception {
         var rights=context.getBean(SourceRights.class);
         var views=context.getBean(SourceResults.class);
         var tx=context.getBean(TransactionTemplate.class);
-        String xml=FilingImportTest.SOURCE;
+        String xml=FilingImportTest.SOURCE+"<!--"+UUID.randomUUID()+"-->";
         UUID grant=UUID.randomUUID();
         var allow=Map.of(com.linkmind.finance.data.source.Access.OWNER_WEB,SourceRights.Decision.ALLOW);
-        var p=new SourceRights.Policy(Set.of("filing","sha256:"+Sha256.hex(xml)),
-                Map.of(Purpose.READ,allow,Purpose.CALCULATE,allow,Purpose.DISPLAY,allow),"test","synthetic",0L,
-                null,0,0,0,-1,0);
+        var uses=new EnumMap<Purpose,Map<String,SourceRights.Decision>>(Purpose.class);
+        for (var use:List.of(Purpose.READ,Purpose.DISPLAY,Purpose.CALCULATE)) uses.put(use,allow);
+        if (saved) for (var use:List.of(Purpose.RETAIN,Purpose.RETAIN_DIGEST,Purpose.RETAIN_RAW,
+                Purpose.RETAIN_DERIVED,Purpose.RETAIN_IDENTIFIER,Purpose.REPLAY,Purpose.EXPORT)) uses.put(use,allow);
+        var p=new SourceRights.Policy(Set.of("filing","sha256:"+Sha256.hex(xml)),uses,"test","synthetic",0L,
+                null,0,0,0,-1,saved?600:0);
         Instant now=Instant.now();
         rights.db().insert(new RightsMapper.Grant(owner,grant,1,"licensed","LOCAL","US","filing","local","test",
                 null,null,now.minusSeconds(10),now.plusSeconds(3600),json.writeValueAsString(p)));
-        var data=json.writeValueAsString(Map.of("operationId",UUID.randomUUID(),"kind","filing","retention","memory",
-                "purposes",List.of("display","calculate"),"data",Map.of("format","ixbrl","contentBase64",
+        var data=json.writeValueAsString(Map.of("operationId",UUID.randomUUID(),"kind","filing","retention",saved?"saved":"memory",
+                "purposes",saved?List.of("display","calculate","export"):List.of("display","calculate"),"data",Map.of("format","ixbrl","contentBase64",
                         Base64.getEncoder().encodeToString(xml.getBytes(StandardCharsets.UTF_8)))));
         UUID id=upload(data);
         confirm(id);
@@ -54,8 +65,10 @@ class EvidenceProjectionDatabaseTest extends PrivateInputFixture {
         assertTrue(views.access(ref,reader).isEmpty());
         tx.executeWithoutResult(status->views.opening(ref,receipt).run());
         assertTrue(views.access(ref,reader).isPresent());
-        assertTrue(views.access(ref,new ReaderContext("display",null,"other",false)).isEmpty());
-        assertTrue(views.access(ref,new ReaderContext("export",null,null,false)).isEmpty());
+        if (!saved) assertTrue(views.access(ref,new ReaderContext("display",null,"other",false)).isEmpty());
+        var export=new ReaderContext("export",null,null,false);
+        assertEquals(saved,views.access(ref,export).isPresent());
+        if (saved) assertEquals(1,views.project(ref,export,null).datasets().get("sources").rows().size());
         assertTrue(views.access(ref,new ReaderContext("display",UUID.randomUUID(),null,false)).isEmpty());
         assertTrue(views.access(new ResultRef(owner,UUID.randomUUID(),ref.resultId(),1,null),reader).isEmpty());
         var projection=views.project(ref,reader,null);

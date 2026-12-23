@@ -11,7 +11,6 @@ import tools.jackson.databind.*;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
-import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
@@ -24,27 +23,6 @@ public final class FilingImport {
     private final SourceRights rights;
 
     public FilingImport(SourceRights rights) { this.rights=rights; }
-
-    // A licensed LOCAL grant addresses exactly one byte sequence. H alone owns the lifetime of its parsed
-    // object. The weak index never keeps an upload alive, and is consulted only after H admits that input.
-    private final Map<UUID,List<WeakReference<Parsed>>> documents=new HashMap<>();
-
-    private synchronized void index(UUID grant,Parsed parsed) {
-        documents.values().removeIf(refs->{ refs.removeIf(ref->ref.get()==null); return refs.isEmpty(); });
-        documents.computeIfAbsent(grant,ignored->new ArrayList<>()).add(new WeakReference<>(parsed));
-    }
-
-    Optional<Parsed> review(String owner,UUID id) {
-        var grant=rights.db().current(owner,id).orElseThrow(FilingImport::denied);
-        if ("owner".equals(grant.family())) return Optional.empty();
-        var p=rights.policy(grant);
-        if (!"LOCAL".equals(grant.protocol()) || !"filing".equals(grant.dataset())
-                || !p.permits(Purpose.DISPLAY,OWNER_WEB) || !p.permits(Purpose.CALCULATE,OWNER_WEB)
-                || !p.permits(Purpose.READ,OWNER_WEB)) throw denied();
-        synchronized (this) {
-            return documents.getOrDefault(id,List.of()).stream().map(WeakReference::get).filter(Objects::nonNull).findFirst();
-        }
-    }
 
     public static final int LIMIT = 12*1024*1024;
     static final int ROWS = 4096;
@@ -103,7 +81,6 @@ public final class FilingImport {
         if (rights.policy(matches.getFirst()).fields().stream().filter(f->f.startsWith("sha256:")).count()!=1)
             throw denied();
         var parsed=parse(owner,ref,format,bytes);
-        index(ref,parsed);
         return new Authorized(ref,parsed);
     }
 

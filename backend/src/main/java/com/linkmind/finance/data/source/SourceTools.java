@@ -60,16 +60,20 @@ record SourceTools(ToolExecution tools,InputGuard guard,OriginMapper origins,Res
             };
             if (!active.getAsBoolean()) throw denied();
             var request=parse(definition,call.arguments(),Instant.now());
+            var quotes=new ArrayList<ReadResult>(1);
             var receipt=switch(definition.name()) {
                 case IDENTITY -> resolve(scope.owner(),request);
-                case DATA -> data(scope,request,op,Instant.now().plusMillis(Math.min(call.budget().remaining(),30_000)),active);
+                case DATA -> data(scope,request,op,Instant.now().plusMillis(Math.min(call.budget().remaining(),30_000)),active,quotes::add);
                 case EVIDENCE -> inspect(scope,origin.messageId(),request);
                 default -> throw denied();
             };
             if (!active.getAsBoolean()) throw denied();
             var ref=new ResultRef(scope.owner(),scope.conversationId(),UUID.randomUUID(),1,null);
-            bindings.stage(scope.owner(),scope.conversationId(),turn.turnId(),op,results.name(),ref.resultId(),null,null,
-                    results.opening(ref,receipt));
+            var open=results.opening(ref,receipt);
+            bindings.stage(scope.owner(),scope.conversationId(),turn.turnId(),op,results.name(),ref.resultId(),null,null,()->{
+                open.run();
+                for (var quote:quotes) evidence.retainQuotes(scope.owner(),quote,receipt.grants());
+            });
             outcome=new Outcome("SUCCEEDED",null,null);
         } catch (SecurityException | ResponseStatusException unavailable) {
             outcome=new Outcome("SKIPPED","TOOL_ACCESS_CHANGED",null);
@@ -120,7 +124,8 @@ record SourceTools(ToolExecution tools,InputGuard guard,OriginMapper origins,Res
                 List.of(),List.of(),r.page());
     }
 
-    Receipt data(Scope scope,SourceRequest r,UUID operation,Instant deadline,BooleanSupplier active) {
+    Receipt data(Scope scope,SourceRequest r,UUID operation,Instant deadline,BooleanSupplier active,
+                 java.util.function.Consumer<ReadResult> capture) {
         String owner=scope.owner();
         var grants=new HashSet<UUID>();
         var labels=new LinkedHashMap<Subject,String>();
@@ -178,6 +183,7 @@ record SourceTools(ToolExecution tools,InputGuard guard,OriginMapper origins,Res
             rows.addAll(next);
             partial|=!item.quality().flags().isEmpty() || item.quality().presence()!=Quality.Presence.AVAILABLE;
         }
+        if (!partial && "quote".equals(r.dataset()) && response.items().size()==labels.size()) capture.accept(response);
         String summary=(partial?"部分数据缺失、延迟或待核对，请查看各行状态。":"已按请求取得数据。")
                 +"本次派发 "+response.requests()+" 次，未发生付费。";
         return new Receipt(r.freshness()==Query.Freshness.HISTORICAL?r.asOf():Instant.now(),r.view(),expires(owner,grants),
