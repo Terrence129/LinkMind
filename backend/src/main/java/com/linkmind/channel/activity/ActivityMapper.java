@@ -29,7 +29,8 @@ public interface ActivityMapper {
                    voice.verified, voice.total,
                    (SELECT i.send_detail FROM channel_event i WHERE i.id=activity.id AND i.owner_id=activity.owner_id) AS send_detail, activity.notice_kind
             FROM (
-                SELECT *, NULL::text AS notice_kind FROM assistant_activity_record WHERE owner_id=#{owner}
+                SELECT a.*, NULL::text AS notice_kind FROM assistant_activity_record a WHERE a.owner_id=#{owner}
+                  AND (a.work_id IS NULL OR EXISTS (SELECT FROM work_visible w WHERE w.owner_id=a.owner_id AND w.id=a.work_id))
                 UNION ALL
                 SELECT n.id,n.owner_id,c.application,n.target,n.title,h.kind,coalesce(n.target_turn,n.source_turn),
                        CASE WHEN n.composition->>'kind'='TEXT' AND n.mode IN ('SEND','EXACT')
@@ -42,10 +43,10 @@ public interface ActivityMapper {
                        """ + NOTICE_PENDING + """
                        ,n.composition->>'kind'
                 FROM conversation_notice n JOIN channel_connection c ON c.id=n.connection_id
-                JOIN channel_resource h ON h.conversation_id=n.target JOIN conversation m ON m.id=n.main_id AND m.owner_id=n.owner_id
+                JOIN channel_resource h ON h.conversation_id=n.target JOIN conversation_available m ON m.id=n.main_id AND m.owner_id=n.owner_id
                 LEFT JOIN work_visible w ON w.id=n.work_id AND w.owner_id=n.owner_id
                 LEFT JOIN conversation_turn t ON t.id=n.target_turn
-                WHERE n.owner_id=#{owner}
+                WHERE n.owner_id=#{owner} AND (n.work_id IS NULL OR w.id IS NOT NULL)
             ) activity LEFT JOIN channel_owner_origin origin ON origin.event_id=activity.id AND origin.initial
             LEFT JOIN LATERAL (SELECT t.state,t.reason,t.id AS execution_id FROM conversation_turn t
                 WHERE t.id=coalesce(origin.turn_id,activity.turn)) execution ON true
@@ -71,7 +72,12 @@ public interface ActivityMapper {
     List<Entry> records(String owner, String app, UUID thread, UUID work, boolean pending,
                         OffsetDateTime before, UUID beforeId, int limit);
 
-    @Select("SELECT count(*) FROM conversation_notice n WHERE n.owner_id=#{owner} AND " + NOTICE_PENDING)
+    @Select("""
+            SELECT count(*) FROM conversation_notice n JOIN conversation_available c ON c.id=n.main_id AND c.owner_id=n.owner_id
+            WHERE n.owner_id=#{owner}
+              AND (n.work_id IS NULL OR EXISTS(SELECT FROM work_visible w WHERE w.owner_id=n.owner_id AND w.id=n.work_id))
+              AND
+            """ + NOTICE_PENDING)
     long noticeAttention(String owner);
 
     @Update("""

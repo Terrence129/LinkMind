@@ -202,12 +202,29 @@ interface WorkMapper extends WorkAccess {
             """)
     Optional<Origin> channelOrigin(String owner,UUID operation,UUID message);
 
-    @Select("""
-            SELECT EXISTS(SELECT FROM channel_work_destination d JOIN channel_owner_origin o ON o.turn_id=#{turn}
-                JOIN channel_event e ON e.id=o.event_id WHERE d.work_id=#{id} AND o.initial
-                  AND d.connection_id=e.connection_id AND d.thread_id=e.thread_id AND d.grant_version=e.grant_version)
-            """)
+    // An incoming DM can reach only this exact current DM route. Group continuations likewise stay
+    // in the authorized group. Neither route can name or enumerate an OWNER_WEB assignment.
+    String CHANNEL_WORK = """
+            SELECT d.work_id FROM channel_owner_entry a
+            LEFT JOIN channel_owner_origin o ON o.turn_id=a.turn_id
+            JOIN channel_event e ON (o.initial AND e.id=o.event_id)
+                 OR (o.turn_id IS NULL AND e.turn_id=a.turn_id AND e.owner_turn)
+            JOIN channel_current_work_destination d ON d.connection_id=e.connection_id
+                AND d.thread_id=e.thread_id AND d.grant_version=e.grant_version AND d.owner_id=e.owner_id
+            WHERE a.turn_id=#{turn} AND a.allowed
+            """;
+
+    @Select("SELECT EXISTS(" + CHANNEL_WORK + " AND d.work_id=#{id})")
     boolean sameDestination(UUID id, UUID turn);
+
+    @Select(WORK + """
+             JOIN work_authorized v ON v.id=w.id
+             WHERE v.origin_conversation_id=#{main} AND v.origin_grant_version=#{grant} AND w.destination_kind='CHANNEL'
+               AND NOT EXISTS(SELECT FROM channel_history_invalid s WHERE s.worker_id=w.worker_id)
+               AND (strpos(lower(w.title),lower(#{query}))>0 OR strpos(lower(w.goal),lower(#{query}))>0)
+               AND w.id IN (
+            """ + CHANNEL_WORK + ") ORDER BY (w.question IS NOT NULL) DESC,w.updated_at DESC,w.id LIMIT #{limit} OFFSET #{offset}")
+    List<Item> discoverChannel(UUID main, long grant, UUID turn, String query, int limit, int offset);
 
     @Update("""
             UPDATE delegated_work SET version = version + 1, state = #{state}, question = #{question},

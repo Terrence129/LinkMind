@@ -6,7 +6,7 @@ import type {AvailableModel, WorkAction, WorkCommand, WorkItem} from './api';
 import {usePolling} from './usePolling';
 import {Icon} from './WorkspaceControls';
 import {PendingQueue} from './PendingQueue';
-import {ScheduleControls} from './WorkSchedules';
+import {ObservationSettings, ScheduleControls} from './WorkSchedules';
 import {AssistantStopped} from './AssistantSettings';
 
 export type OwnedWork = WorkItem & {
@@ -58,6 +58,7 @@ export function WorkCard({item, model, update, openActivity}: {
     const [command, setCommand] = useState(() => readCommand(storage));
     const [draft, setDraft] = useState(() => command?.text ?? '');
     const [busy, setBusy] = useState(false);
+    const [showScope, setShowScope] = useState(false);
     const [error, setError] = useState('');
     const running = useRef(false);
     const pending = useRef<{version: number; text: string; operationId: string} | undefined>(undefined);
@@ -149,6 +150,12 @@ export function WorkCard({item, model, update, openActivity}: {
         <header><strong>{item.title}</strong><span className="muted" data-work-state={item.state} role="status">{workStateLabel(item)}</span></header>
         {stopped && canWithdraw && <p className="muted" role="status">助手当前不可用。请在设置中查看助手状态。</p>}
         {item.observation && <p className="muted">仅你可见 · 只观察已授权的来源，不代为执行操作。</p>}
+        {item.observation && canWithdraw && item.originConversationId && openActivity &&
+            <details className="work-activity" onToggle={event => setShowScope(event.currentTarget.open)}>
+                <summary>观察条件与最近变化</summary>
+                {showScope && <ObservationSettings key={item.version} conversation={item.originConversationId}
+                    work={item} saved={openActivity}/>}
+            </details>}
         {item.schedule && <ScheduleControls item={item} update={update} disabled={disabled}/>}
         {item.reading && <p className="muted" data-reading-progress>
             {new Date(item.reading.from).toLocaleString('zh-CN')} 至 {new Date(item.reading.until).toLocaleString('zh-CN')}

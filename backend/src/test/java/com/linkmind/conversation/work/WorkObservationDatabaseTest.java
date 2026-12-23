@@ -9,14 +9,22 @@ import com.linkmind.conversation.work.WorkScopeController.Confirmation;
 import com.linkmind.finance.data.evidence.*;
 import com.linkmind.finance.data.source.*;
 import com.linkmind.finance.data.source.Access.Purpose;
+import com.linkmind.finance.research.Research;
+import com.linkmind.finance.research.ResearchAccess;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.annotation.ClassPathBeanDefinitionScanner;
+import org.springframework.core.type.filter.RegexPatternTypeFilter;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.util.ClassUtils;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
@@ -25,6 +33,7 @@ import java.time.*;
 import java.util.*;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static com.linkmind.conversation.work.ObservationFixtures.IMPORT;
@@ -46,6 +55,11 @@ class WorkObservationDatabaseTest {
     private WorkObservations observations;
     private LocalFeed feed;
 
+    private static boolean researchInstalled() {
+        return ClassUtils.isPresent("com.linkmind.finance.research.ResearchArchive",
+                WorkObservationDatabaseTest.class.getClassLoader());
+    }
+
     @BeforeAll void migrate() {
         var env = System.getenv();
         var schema = env.get("LINKMIND_MEMORY_TEST_SCHEMA");
@@ -56,6 +70,14 @@ class WorkObservationDatabaseTest {
         context.registerBean(DataSource.class, () -> data);
         context.register(AccountAccess.class, ConversationSchema.class);
         context.scan("com.linkmind.persistence");
+        if (researchInstalled()) {
+            context.registerBean(ObjectMapper.class, () -> JSON);
+            context.registerBean(TransactionTemplate.class, () -> new TransactionTemplate(new DataSourceTransactionManager(data)));
+            context.register(SourceRights.class);
+            var scanner = new ClassPathBeanDefinitionScanner(context, false);
+            scanner.addIncludeFilter(new RegexPatternTypeFilter(Pattern.compile(".*[.]Research(Archive|Evidence)")));
+            scanner.scan("com.linkmind.finance.research");
+        }
         context.refresh();
         jdbc = new JdbcTemplate(data);
         tx = new TransactionTemplate(new DataSourceTransactionManager(data));
@@ -83,7 +105,7 @@ class WorkObservationDatabaseTest {
     private WorkObservations service(ObservationSource source) {
         return new WorkObservations(context.getBean(AccountAccess.class), context.getBean(OriginMapper.class),
                 new TurnJournal(context.getBean(ConversationMapper.class), JSON, null, null, 60),
-                works, db, Optional.of(source), Optional.empty(), JSON);
+                works, db, Optional.of(source), context.getBeanProvider(ResearchAccess.class).stream().findFirst(), JSON);
     }
 
     // Deterministic source pages. The account, generation, grants, Work checks, transactions and receipts are real.
@@ -296,6 +318,97 @@ class WorkObservationDatabaseTest {
         jdbc.update("UPDATE finance_followup SET next_due=now() WHERE owner_id=?",owner);
         wake();
         assertTrue(works.find(first.workId()).orElseThrow().closed());
+    }
+
+    // Seed the archive through its persisted format. Only ResearchAccess can decide if a revision is usable.
+    private UUID savedResearch(Fact basis) {
+        var id = UUID.randomUUID();
+        tx.executeWithoutResult(status -> {
+            jdbc.update("""
+                    INSERT INTO finance_research(owner_id,id,conversation_id,subject,head_rev,saved_rev,
+                        assistant_generation,origin_grant_version) VALUES(?,?,?,'合成研究',2,2,1,8)
+                    """,owner,id,chat);
+            var claim = UUID.randomUUID();
+            for (int rev = 1; rev <= 2; rev++) {
+                var support = rev == 1 ? "," + JSON.writeValueAsString(Map.of("role","support","fact",basis.ref())) : "";
+                var claims = """
+                        [{"id":"%s","kind":"hypothesis","text":"受限结论","author":"assistant","state":"untested",
+                          "alternatives":["回款周期不同"],"invalidation":"账龄未变",
+                          "evidence":[{"role":"gap","gap":"需核对账龄"}%s]}]
+                        """.formatted(claim,support);
+                jdbc.update("""
+                        INSERT INTO finance_revision(owner_id,research_id,revision,parent,operation_id,message_id,
+                            message_revision,author,as_of,knowledge_view,method,method_version,model_provider,model_name,
+                            change_note,claims,changed_claim_ids)
+                        VALUES(?,?,?,?,?,?,?,'assistant',now(),'system','cash',1,'fixture','snapshot','合成变更',?::jsonb,
+                            jsonb_build_array(?::uuid))
+                        """,owner,id,rev,rev==1 ? null : 1,UUID.randomUUID(),UUID.randomUUID(),REF,claims,claim);
+                jdbc.update("""
+                        INSERT INTO finance_evidence(owner_id,research_id,revision,claim_id,evidence_id,role)
+                        VALUES(?,?,?,?,0,'gap')
+                        """,owner,id,rev,claim);
+            }
+            var ref = basis.ref();
+            jdbc.update("""
+                    INSERT INTO finance_evidence(owner_id,research_id,revision,claim_id,evidence_id,role,
+                        document_id,document_rev,fact_key,mapping_version,rights_ref,rights_version)
+                    VALUES(?,?,1,?,1,'support',?,?,?,?,?,?)
+                    """,owner,id,claim,ref.documentId(),ref.rev(),ref.factKey(),ref.mappingVersion(),
+                    basis.rightsRef(),basis.rightsVersion());
+        });
+        return id;
+    }
+
+    @EnabledIf("researchInstalled")
+    @ParameterizedTest
+    @ValueSource(strings={"deleteResearch","deleteChat","revokeEvidence"})
+    void aPinnedSavedEditionStopsWhenItsArchiveOriginOrHistoricalEvidenceIsWithdrawn(String withdrawal) {
+        var rights = context.getBean(SourceRights.class);
+        var store = new EvidenceStore(context.getBean(EvidenceMapper.class),rights,JSON,tx);
+        observations = service(new ObservationEvidence(context.getBean(ObservationEvidenceMapper.class),JSON));
+        record(store,1,"100",IMPORT);
+        var target = observations.list(owner,chat).targets().getFirst();
+        var basis = ObservationFixtures.publish(store,owner);
+        var access = context.getBean(ResearchAccess.class);
+        var revision = new Research.Rev(savedResearch(basis),1);
+        assertTrue(access.active(owner,chat,revision));
+        assertFalse(access.active(owner,main,revision));
+        var command = action();
+        command.spec().asObject().put("targetRef",target.targetRef())
+                .put("researchId",revision.researchId().toString()).put("rev",revision.rev());
+        var work = confirm(command);
+        record(store,2,"200",IMPORT);
+        jdbc.update("UPDATE finance_followup SET next_due=now() WHERE owner_id=?",owner);
+        wake();
+        assertEquals(1,count("finance_delivery"));
+        assertEquals(1,observations.list(owner,chat).active().getFirst().spec().rev());
+        assertEquals(0,jdbc.queryForObject("""
+                SELECT count(*) FROM delegated_work_message WHERE work_id=? AND text LIKE '%受限结论%'
+                """,Integer.class,work.workId()));
+        if ("revokeEvidence".equals(withdrawal)) {
+            assertTrue(rights.revoke(owner,basis.rightsRef(),basis.rightsVersion()));
+            assertFalse(access.active(owner,chat,revision));
+            assertTrue(access.active(owner,chat,new Research.Rev(revision.researchId(),2)));
+            assertEquals(target.targetRef(),observations.list(owner,chat).targets().getFirst().targetRef());
+            assertTrue(observations.list(owner,chat).active().isEmpty());
+        } else if ("deleteResearch".equals(withdrawal)) {
+            assertEquals(1,jdbc.update("DELETE FROM finance_research WHERE owner_id=? AND id=?",owner,revision.researchId()));
+            assertFalse(access.active(owner,chat,revision));
+            assertTrue(observations.list(owner,chat).active().isEmpty());
+        } else {
+            tx.executeWithoutResult(status -> {
+                works.retire(owner,chat);
+                jdbc.update("UPDATE conversation SET deleted_at=now() WHERE id=?",chat);
+            });
+            assertFalse(works.authorized(work.workId(),works.find(work.workId()).orElseThrow().version()));
+            assertThrows(ResponseStatusException.class, () -> observations.list(owner,chat));
+        }
+        record(store,3,"300",IMPORT);
+        jdbc.update("UPDATE finance_followup SET next_due=now() WHERE owner_id=?",owner);
+        wake();
+        assertEquals(1,count("finance_delivery"));
+        assertEquals(1,count("finance_event"));
+        assertTrue(works.find(work.workId()).orElseThrow().closed());
     }
 
     @Test void oneReviewedModelMayDiscoverTheFieldButNotItsValuesOrAnotherConversationsTarget() {

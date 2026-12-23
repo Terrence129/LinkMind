@@ -97,20 +97,29 @@ public final class NoticeTools implements LocalReadTool {
     LocalTool channelAction() { return proposal(true); }
 
     private boolean authorized(Scope scope, boolean write, boolean action) {
-        if (!scope.allowed() || !origins.current(scope.owner(),scope.turn().turnId())) return false;
-        if (scope.webOwner() || "MAIN".equals(scope.entry()) && channel.ownerTurnAllowed(scope.turn().turnId()))
-            return !write || notices.directTextInput(scope.turn().turnId(),null);
-        return !action && "WORKER".equals(scope.entry()) && notices.watched(scope.owner(),scope.conversationId(),write);
+        if (!scope.allowed() || !scope.personal() && (action || !"WORKER".equals(scope.entry()))) return false;
+        boolean enabled=channel.connections(scope.owner()).stream().anyMatch(c -> {
+            if (!c.enabled()) return false;
+            boolean text=capabilities.supports(c.application(),"TEXT");
+            boolean actions=capabilities.hasActions(c.application());
+            if (write) return (action ? actions : text)
+                    && channel.permissions(scope.owner(),c.id()).filter(ChannelMapper.Permissions::canInitiate).isPresent();
+            return text || actions || channel.permissions(scope.owner(),c.id()).filter(ChannelMapper.Permissions::archiveRead).isPresent()
+                    || channel.overrides(scope.owner(),c.id()).stream().anyMatch(ChannelMapper.Access::history);
+        });
+        if (!enabled) return false;
+        var turn=scope.turn().turnId();
+        if (scope.personal() && write) return notices.directTextInput(turn,null);
+        if (!origins.current(scope.owner(),turn)) return false;
+        if (scope.personal()) return scope.webOwner() || "MAIN".equals(scope.entry()) && channel.ownerTurnAllowed(turn);
+        return notices.watched(scope.owner(),scope.conversationId(),write);
     }
 
     private LocalTool proposal(boolean operation) {
         return new LocalTool() {
             public Definition definition() { return operation ? action : propose; }
             public boolean available(Scope scope) {
-                return authorized(scope,true,operation)
-                        && channel.connections(scope.owner()).stream().anyMatch(c -> c.enabled()
-                            && (operation ? capabilities.hasActions(c.application()) : capabilities.supports(c.application(),"TEXT"))
-                            && channel.permissions(scope.owner(),c.id()).filter(ChannelMapper.Permissions::canInitiate).isPresent());
+                return authorized(scope,true,operation);
             }
             public void lockResource(String owner) {
                 channel.lockConnections(owner);
@@ -123,10 +132,11 @@ public final class NoticeTools implements LocalReadTool {
     }
 
     public boolean available(Scope scope) {
-        return authorized(scope,false,false)
-                && channel.connections(scope.owner()).stream().anyMatch(c -> c.enabled() && (capabilities.supports(c.application(),"TEXT")
-                    || capabilities.hasActions(c.application()) || channel.permissions(scope.owner(),c.id()).filter(ChannelMapper.Permissions::archiveRead).isPresent()
-                    || channel.overrides(scope.owner(),c.id()).stream().anyMatch(ChannelMapper.Access::history)));
+        return authorized(scope,false,false);
+    }
+
+    private Optional<WorkAccess.Item> worker(Scope scope) {
+        return "WORKER".equals(scope.entry()) ? works.worker(scope.conversationId()) : Optional.empty();
     }
 
     private Optional<ChannelMapper.Watch> grant(WorkAccess.Item item, UUID target) {
@@ -136,7 +146,8 @@ public final class NoticeTools implements LocalReadTool {
     public Optional<JsonNode> read(Scope scope, JsonNode args) {
         var offset = args.path("offset");
         if (!LocalReadTool.validSearch(args)) return Optional.empty();
-        var worker = works.worker(scope.conversationId());
+        var worker = worker(scope);
+        if (!scope.personal() && worker.isEmpty()) return Optional.empty();
         var query = args.path("query").asString().toLowerCase(Locale.ROOT);
         var result = json.createObjectNode();
         var targets = result.putArray("conversations");
@@ -322,9 +333,9 @@ public final class NoticeTools implements LocalReadTool {
                 composition.put("value",value);
             }
         }
-        var worker = works.worker(work.conversationId());
+        var worker = worker(scope);
         var watch = worker.flatMap(w -> grant(w,target));
-        if (worker.isPresent() && watch.isEmpty()) return new Outcome("SKIPPED","WORK_ACCESS_CHANGED",null);
+        if (!scope.personal() && watch.isEmpty()) return new Outcome("SKIPPED","WORK_ACCESS_CHANGED",null);
         String block=capabilities.sendBlock(application);
         if (block!=null && Set.of("SEND","EXACT").contains(mode))
             return new Outcome("SKIPPED","CHANNEL_SEND_UNAVAILABLE",json.createObjectNode()

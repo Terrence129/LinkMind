@@ -218,7 +218,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
             setAccessError(current !== null || focusMessage !== null ? inaccessible : '');
             return;
         }
-        if (!chatting || !visible) return;
+        if (!visible || channel) return;
         const controller = new AbortController();
         let timer: number | undefined;
         const query = focusMessage ? '?messageId=' + focusMessage : '';
@@ -229,7 +229,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                 if (controller.signal.aborted) return;
                 setPermission({id, message: focusMessage, value});
                 setAccessError('');
-                if (value.running) timer = window.setTimeout(() => void read(id), 2000);
+                if (chatting && value.running) timer = window.setTimeout(() => void read(id), 2000);
             } catch (failure) {
                 if (controller.signal.aborted) return;
                 if (failure instanceof ApiError && [403, 404, 410].includes(failure.status)) {
@@ -240,7 +240,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
         }
         void read(current);
         return () => {controller.abort(); window.clearTimeout(timer);};
-    }, [current, focusMessage, focusRevision, revision, chatting, visible]);
+    }, [current, focusMessage, focusRevision, revision, chatting, channel, visible]);
 
     useLayoutEffect(() => {
         if (!access || !chatting || !focusTarget.current) return;
@@ -248,6 +248,11 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
         target?.focus({preventScroll: true});
         focusTarget.current = null;
     }, [access, chatting, focusRevision]);
+
+    function activityChanged() {
+        setRevision(value => value + 1);
+        attention.refresh();
+    }
 
     function navigate(id: string, message?: string | null, writing = false, replace = false) {
         setError('');
@@ -537,7 +542,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
             {current && access && <PollingEnabled value={chatting}><div className="workspace-chat" hidden={!chatting}>
                 <Chat {...chatProps} key={current} composerPreferences={composerPreferences} assistant={assistant} releaseIntro={chatting && !mobileSidebar ? releases.intro : null}
                     releasePrompt={releasePrompt?.id === current ? releasePrompt.text : undefined} clearPrompt={() => setReleasePrompt(undefined)} conversationId={current} owner={owner} models={models}
-                    onActivity={() => {setRevision(value => value + 1); attention.refresh();}}
+                    onActivity={activityChanged}
                     navigate={navigate} focusMessage={focusMessage} focusRevision={focusRevision}
                     selectedModel={choices[current]} onSelectModel={selectModel} onModelContext={setChatModel}
                     openSettings={openSettings} organize={action => void organize(current, action)}
@@ -547,7 +552,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
             </div></PollingEnabled>}
             {channel && <ChannelView owner={owner} selection={channel} open={openChannel} models={models} sidebarButton={sidebarButton}/>}
             {activity && <Activity selection={activity} open={openActivity} models={models} conversations={conversations} current={current} sidebarButton={sidebarButton}
-                onChanged={attention.refresh} onSettings={() => openSettings('connections')} onChannel={openChannel}
+                onChanged={activityChanged} onSettings={() => openSettings('connections')} onChannel={openChannel}
                 onChat={navigate} onCreate={() => void create()}/>}
         </main>
         {releases.dialog(destination => {

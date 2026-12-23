@@ -121,7 +121,7 @@ export function Activity({selection, open, onChat, onCreate, onSettings, onChann
                 </>}
                 {selection.tab === 'watching' && !selection.work && available && <>
                     {!stopped && conversations.length > 0 && <NewObservation conversations={conversations} current={current}
-                        saved={id => {work.refresh(); open({tab: 'watching', work: id});}}/>}
+                        saved={id => {onChanged(); open({tab: 'watching', work: id});}}/>}
                     <WorkSchedules items={available} update={update} open={id => open({tab: 'watching', work: id})}/>
                 </>}
                 {selection.tab === 'watching' && (selection.work
