@@ -149,6 +149,17 @@ public class ConnectorTransport {
         }
     }
 
+    /** Same negotiated MCP and live schema check, with a per-HTTP-exchange source budget. */
+    public JsonNode readBound(String endpoint,Credential token,Tool expected,JsonNode arguments,ConnectorHttp.Guard guard) {
+        http.endpoint(endpoint);
+        if (expected.destructive() || token==null || !token.apiKey() || !endpoint.equals(token.endpoint())) throw new Changed();
+        try (var mcp=new McpSession(http,endpoint,token,guard)) {
+            var current=directory(mcp,endpoint,token,null,false);
+            check(current,expected.name(),expected,arguments);
+            return verified(token,mcp.call(expected.name(),arguments,null,()->{}));
+        }
+    }
+
     private void check(List<Tool> current, String name, Tool expected, JsonNode arguments) {
         Tool tool = current.stream().filter(item -> item.name().equals(name)).findFirst().orElseThrow(Changed::new);
         if (expected != null && !tool.equals(expected)) throw new Changed();

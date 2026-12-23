@@ -20,6 +20,11 @@ import static com.linkmind.connector.protocol.ConnectorTransport.*;
 
 /** One invocation owns its headers and any negotiated legacy session. */
 final class McpSession implements AutoCloseable {
+    private ConnectorHttp.Response send(String method,String url,Map<String,String> headers,String body,
+                                        ConnectorHttp.Reader reader,long millis) {
+        return guard.exchange(()->http.send(method,url,headers,body,reader,millis));
+    }
+
     private static final String STATELESS_VERSION = "2026-07-28";
     private static final Map<String,Object> META = Map.of(
             "io.modelcontextprotocol/protocolVersion", STATELESS_VERSION,
@@ -48,7 +53,14 @@ final class McpSession implements AutoCloseable {
         }
     }
 
+    private final ConnectorHttp.Guard guard;
+
     McpSession(ConnectorHttp http, String endpoint, Credential auth) {
+        this(http,endpoint,auth,java.util.function.Supplier::get);
+    }
+
+    McpSession(ConnectorHttp http, String endpoint, Credential auth, ConnectorHttp.Guard guard) {
+        this.guard=guard;
         this.http = http;
         this.endpoint = endpoint;
         this.token = auth==null?null:auth.value();
@@ -66,7 +78,7 @@ final class McpSession implements AutoCloseable {
         String protocol = init.path("protocolVersion").asString("");
         if (!SUPPORTED.contains(protocol)) throw new IllegalArgumentException("不支持此 MCP 协议版本");
         headers.put("MCP-Protocol-Version", protocol);
-        var response = http.send("POST", endpoint, headers,
+        var response = send("POST", endpoint, headers,
                 JSON.writeValueAsString(Map.of("jsonrpc", "2.0", "method", "notifications/initialized")),
                 ConnectorHttp::readText, remainingMillis());
         success(response);
@@ -169,7 +181,7 @@ final class McpSession implements AutoCloseable {
                 "params", params, "id", requestId));
         long timeout = remainingMillis();
         beforeSend.run();
-        var response = http.send("POST", endpoint, requestHeaders, request,
+        var response = send("POST", endpoint, requestHeaders, request,
                 (input, type) -> readReply(input, type, requestId), Math.min(timeout,remainingMillis()));
         // Replay only directory reads. Calls and form continuations are never retried.
         if (stateless && !"tools/call".equals(method) && (response.status()==502 || response.status()==503
@@ -179,7 +191,7 @@ final class McpSession implements AutoCloseable {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("目录重试中断");
             }
-            response=http.send("POST",endpoint,requestHeaders,request,(input,type)->readReply(input,type,requestId),remainingMillis());
+            response=send("POST",endpoint,requestHeaders,request,(input,type)->readReply(input,type,requestId),remainingMillis());
         }
         if (stateless && requestId == 1 && "tools/list".equals(method) && response.status() == 400
                 && legacyRejection(response.body())) throw new HandshakeRequired();
@@ -238,7 +250,7 @@ final class McpSession implements AutoCloseable {
     @Override public void close() {
         if (headers.containsKey("Mcp-Session-Id")) {
             try {
-                http.send("DELETE", endpoint, headers, null, ConnectorHttp::readText, 1000);
+                send("DELETE", endpoint, headers, null, ConnectorHttp::readText, 1000);
             } catch (IllegalArgumentException ignored) {
                 // A failed best-effort session close does not change the operation's evidence.
             }

@@ -45,7 +45,7 @@ public class ConnectorHttp {
     static final int MAX_BYTES = 2 * 1024 * 1024;
     private static final Set<String> METHODS = Set.of("GET", "POST", "DELETE", "PUT", "PATCH");
     private static final Set<String> HEADERS = Set.of("accept", "authorization", "x-api-key", "content-type",
-            "mcp-session-id", "mcp-protocol-version", "mcp-method", "mcp-name", "user-agent");
+            "mcp-session-id", "mcp-protocol-version", "mcp-method", "mcp-name", "user-agent", "x-api-signature", "x-timestamp");
     private final CloseableHttpClient client;
     private final URI replay;
 
@@ -129,6 +129,21 @@ public class ConnectorHttp {
 
     public Response send(String method, String url, Map<String, String> headers, String body) {
         return send(method, url, headers, body, ConnectorHttp::readText, 12_000);
+    }
+
+    /** All bodies, including slow streams, are bounded before conversion to text. */
+    public Response sendLimited(String method,String url,Map<String,String> headers,String body,int bytes,long millis) {
+        if (bytes<1 || bytes>16*1024*1024) throw new IllegalArgumentException("response_size");
+        return send(method,url,headers,body,(input,type)->{
+            byte[] raw=input.readNBytes(bytes+1);
+            if (raw.length>bytes) throw new IOException("Response exceeds limit");
+            return new String(raw,StandardCharsets.UTF_8);
+        },millis);
+    }
+
+    @FunctionalInterface
+    public interface Guard {
+        Response exchange(java.util.function.Supplier<Response> request);
     }
 
     @FunctionalInterface
