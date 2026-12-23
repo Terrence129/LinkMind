@@ -18,27 +18,34 @@ import static com.linkmind.finance.input.PrivateImport.require;
  * for the actual bytes. A file cannot choose a provider, upgrade its own quality or claim an issuer ID. */
 @Component
 record PrivateFilings(FilingImport parser, EvidenceStore evidence, SourceRights rights, PrivateMapper db) {
-    record Document(FilingImport.Parsed parsed, RightsMapper.Grant source, Instant validatedAt) {
+    record Document(FilingImport.Parsed parsed, RightsMapper.Grant source, Instant validatedAt,
+                    boolean observe, UUID seriesRef) {
         @Override public String toString() { return "Document[private]"; }
     }
 
     Document parse(String owner, PrivateInput.Upload upload) {
         var data=upload.data();
-        require(data.propertyNames().equals(Set.of("format","contentBase64"))
+        boolean observe=upload.purposes().contains(PrivateInput.Purpose.observe);
+        boolean continuation=data.has("seriesRef");
+        require(!continuation || observe);
+        var fields=continuation ? Set.of("format","contentBase64","seriesRef") : Set.of("format","contentBase64");
+        require(data.propertyNames().equals(fields)
                 && data.path("format").isString() && data.path("contentBase64").isString());
         String format=data.get("format").asString();
         require(Set.of("json","pdf","ixbrl").contains(format));
+        require(!observe || format.equals("json") && upload.retention()==PrivateInput.Retention.saved);
         try {
+            UUID seriesRef=continuation ? UUID.fromString(data.get("seriesRef").asString()) : null;
             byte[] bytes=Base64.getDecoder().decode(data.get("contentBase64").asString());
             require(bytes.length>0 && bytes.length<=FilingImport.LIMIT);
-            if (format.equals("json")) return new Document(parser.parseOwnedTable(bytes),null,Instant.now());
+            if (format.equals("json")) return new Document(parser.parseOwnedTable(bytes),null,Instant.now(),observe,seriesRef);
             // Page and XBRL candidates lack verified scope and entity mapping. Never save them as confirmed
             // accounting facts. A matching license allows inspection during this login only.
             require(upload.retention()==PrivateInput.Retention.memory
                     && !upload.purposes().contains(PrivateInput.Purpose.export));
             var approved=parser.parseAuthorized(owner,format,bytes);
             var source=rights.db().current(owner,approved.rightsRef()).orElseThrow(PrivateImport::invalid);
-            return new Document(approved.parsed(),source,Instant.now());
+            return new Document(approved.parsed(),source,Instant.now(),false,null);
         } catch (IllegalArgumentException malformed) {
             throw PrivateImport.invalid();
         }
@@ -56,13 +63,13 @@ record PrivateFilings(FilingImport parser, EvidenceStore evidence, SourceRights 
         return new InformationTime(null,null,"UTC",null,h.receivedAt(),doc.validatedAt(),true,h.confirmedAt());
     }
 
-    private static Subject subject(Header h) {
-        // Isolate unidentified issuers per import. Never merge an owner-authored table into a listed issuer.
-        return new Subject(h.id(),null,null,null,h.receivedAt().atZone(ZoneOffset.UTC).toLocalDate());
+    private static Subject subject(Header h, UUID group) {
+        // The key is always a server-generated personal input id. Never attach a table to a listed issuer.
+        return new Subject(group,null,null,null,h.receivedAt().atZone(ZoneOffset.UTC).toLocalDate());
     }
 
-    void save(Header h, Document document) {
-        var rows=parser.facts(h.owner(),h.rightsRef(),h.id(),1,h.id().toString(),"1",subject(h),
+    void save(Header h, Document document, UUID group) {
+        var rows=parser.facts(h.owner(),h.rightsRef(),h.id(),1,h.id().toString(),"1",subject(h,group),
                 times(h,document),document.parsed(),h.expiresAt());
         require(!rows.isEmpty() && rows.size()==document.parsed().candidates().size());
         evidence.record(h.owner(),rows);
@@ -82,7 +89,7 @@ record PrivateFilings(FilingImport parser, EvidenceStore evidence, SourceRights 
             var ref=new FactRef(h.id(),1,"row/"+result.size(),"filing/1");
             var evidence=new Fact.Provenance("owner",h.id().toString(),"1",c.locator(),c.excerpt(),null,"json/1",null);
             require(!c.quality().verified());
-            result.add(new Fact(ref,subject(h),"local",c.metric(),c.taxonomy(),c.taxonomyVersion(),c.scope(),
+            result.add(new Fact(ref,subject(h,h.id()),"local",c.metric(),c.taxonomy(),c.taxonomyVersion(),c.scope(),
                     c.attribution(),c.comparabilityId(),c.dimensions(),c.period(),c.raw(),c.value(),null,c.unit(),
                     c.currency(),c.scale(),c.sign(),c.decimals(),List.of(),times(h,document),evidence,c.quality(),
                     h.rightsRef(),h.rightsVersion(),h.expiresAt(),0L,List.of(),List.of()));

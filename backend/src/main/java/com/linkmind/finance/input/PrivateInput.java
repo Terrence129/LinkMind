@@ -20,7 +20,12 @@ public record PrivateInput(UUID privateInputRef, int inputRev, Kind kind, State 
     public enum Kind { portfolio, quote, fx, action, filing }
     public enum State { pending, confirmed, revoked }
     public enum Retention { memory, saved }
-    public enum Purpose { display, calculate, export }
+    public enum Purpose { display, calculate, export, observe }
+
+    /** GET on the collection lists only this conversation's active personal observation sources.
+     * groupRef is an opaque grouping key, never a security id. Reuse a selected privateInputRef for seriesRef. */
+    public record Series(UUID privateInputRef, int inputRev, Kind kind, State state,
+                         Instant confirmedAt, Instant expiresAt, UUID groupRef) {}
 
     /**
      * Request purposes include display and calculate. Export is separately optional.
@@ -35,7 +40,10 @@ public record PrivateInput(UUID privateInputRef, int inputRev, Kind kind, State 
      * Fx: {from,to,rate,tick}. One unit of from buys rate units of to.
      * Action: {instrument,effectiveAt,splitRatio,cashPerShare,currency,tick}.
      * Tick: {source,observedAt,receivedAt,zone,session,delayStatus}. Local snapshots cannot assert realtime.
-     * filing data: {format:pdf|ixbrl|json,contentBase64}. No path, URL, filename or private preview.
+     * filing data: {format:pdf|ixbrl|json,contentBase64,seriesRef?}. No path, URL, filename or private preview.
+     * Only a saved, personally authored JSON table may opt into purposes += "observe". An explicit seriesRef
+     * links it to a previous approved table. Omit for a new group. Work separately confirms any subscription.
+     * DELETE /{privateInputRef} withdraws the entire source and removes its table.
      */
     public record Upload(UUID operationId, Kind kind, Retention retention, List<Purpose> purposes, JsonNode data) {
         @Override public String toString() { return "Upload[redacted]"; }

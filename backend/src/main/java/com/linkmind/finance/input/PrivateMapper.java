@@ -45,6 +45,29 @@ interface PrivateMapper {
             + EvidenceMapper.VISIBLE + EvidenceMapper.NOT_WITHDRAWN + " ORDER BY f.fact_key LIMIT 4096")
     List<String> filing(String owner, UUID id, Instant asOf, String view, String purpose, String destination);
 
+    // The first input in a group supplied its random key. Revoking that document does not
+    // revoke independently approved later documents that still refer to the same group.
+    @Select("""
+            SELECT i.id,i.revision,i.kind,'confirmed',i.confirmed_at,least(i.expires_at,d.expires_at,r.expires_at),d.issuer_id
+              FROM finance_private_input i
+              JOIN finance_document d ON (d.owner_id,d.id,d.revision,d.rights_ref,d.rights_version)
+                    =(i.owner_id,i.id,i.revision,i.rights_ref,i.rights_version)
+              JOIN finance_private_input root ON root.owner_id=i.owner_id AND root.conversation_id=i.conversation_id
+                   AND root.id=d.issuer_id AND root.kind='filing'
+              JOIN finance_current_rights r ON r.owner_id=i.owner_id AND r.id=i.rights_ref AND r.rights_version=i.rights_version
+             WHERE i.owner_id=#{owner} AND i.conversation_id=#{conversationId} AND i.grant_version=#{grantVersion}
+               AND (#{ref}::uuid IS NULL OR i.id=#{ref}) AND i.revoked_at IS NULL AND i.expires_at>statement_timestamp()
+               AND i.kind='filing' AND d.source_family='owner' AND d.system_at<=statement_timestamp()
+               AND d.expires_at>statement_timestamp() AND r.dataset='filing' AND r.source_family='owner' AND r.protocol='LOCAL'
+               AND r.policy#>>'{permissions,OBSERVE,OWNER_WEB}'='ALLOW'
+               AND r.policy#>>'{permissions,DISPLAY,OWNER_WEB}'='ALLOW'
+               AND jsonb_exists(r.policy->'fields','filing')
+               AND EXISTS(SELECT FROM finance_fact f WHERE f.owner_id=d.owner_id AND f.document_id=d.id
+                    AND f.revision=d.revision AND f.issuer_id=d.issuer_id AND f.security_id IS NULL AND f.listing_id IS NULL
+                    AND jsonb_exists(r.policy->'fields',f.metric)
+            """ + EvidenceMapper.NOT_WITHDRAWN + ") ORDER BY i.confirmed_at DESC,i.id")
+    List<PrivateInput.Series> observed(String owner, UUID conversationId, long grantVersion, UUID ref);
+
     String HEADER = """
             SELECT owner_id,id,conversation_id,grant_version,kind,import_id,confirm_id,fingerprint,rights_ref,
                    rights_version,privacy_epoch,allow_export,as_of,base_currency,received_at,confirmed_at,expires_at,revoked_at

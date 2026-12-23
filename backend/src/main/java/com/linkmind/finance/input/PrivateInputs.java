@@ -130,6 +130,8 @@ public class PrivateInputs {
                 if (!request.operationId().equals(prior.importId()) || !digest.equals(prior.fingerprint())) throw conflict();
                 return describe(checked(owner,conversation,prior.id(),device(session),current));
             }
+            if (document!=null && document.seriesRef()!=null)
+                observedGroup(owner,conversation,current.grantVersion(),document.seriesRef());
             var header=new Header(owner,id,conversation,current.grantVersion(),request.kind(),request.operationId(),
                     null,digest,null,1,1,request.purposes().contains(PrivateInput.Purpose.export),
                     parsed.market()==null ? null : parsed.market().asOf(),
@@ -196,6 +198,17 @@ public class PrivateInputs {
         if (pending.save) purposes.addAll(EnumSet.of(Purpose.RETAIN,Purpose.REPLAY,Purpose.RETAIN_IDENTIFIER,
                 Purpose.RETAIN_DERIVED,Purpose.RETAIN_DIGEST));
         if (h.allowExport()) purposes.add(Purpose.EXPORT);
+        UUID group=id;
+        if (pending.document!=null && pending.document.observe()) {
+            if (!pending.save || !pending.ownGrant() || !"json".equals(pending.document.parsed().format())) throw unavailable();
+            var ref=pending.document.seriesRef();
+            if (ref!=null) {
+                var previous=db.header(owner,conversation,ref);
+                if (previous==null || db.lockRights(owner,List.of(previous.rightsRef())).isEmpty()) throw unavailable();
+                group=observedGroup(owner,conversation,h.grantVersion(),ref);
+            }
+            purposes.add(Purpose.OBSERVE);
+        }
         UUID grant;
         long version=1;
         if (pending.ownGrant()) {
@@ -220,7 +233,7 @@ public class PrivateInputs {
         if (pending.save) {
             require(active,Purpose.RETAIN);
             db.save(active);
-            if (pending.document!=null) filings.save(active,pending.document);
+            if (pending.document!=null) filings.save(active,pending.document,group);
             else persist(active,pending.data);
             // Remove the pending view before releasing the conversation lock. A concurrent retry will
             // see the confirmed database header, or the restored pending input if this transaction fails.
@@ -260,6 +273,16 @@ public class PrivateInputs {
         return new Parsed(portfolio,JSON.readValue(db.market(h),Portfolio.Market.class));
     }
 
+    List<Series> observed(String owner, UUID conversation) {
+        login(owner);
+        return db.observed(owner,conversation,context(owner,conversation,false).grantVersion(),null);
+    }
+
+    private UUID observedGroup(String owner, UUID conversation, long grantVersion, UUID ref) {
+        return db.observed(owner,conversation,grantVersion,ref).stream()
+                .findFirst().orElseThrow(PrivateInputs::unavailable).groupRef();
+    }
+
     PrivateInput inspect(String owner, UUID conversation, UUID id) {
         return describe(checked(owner,conversation,id,device(login(owner)),context(owner,conversation,false)));
     }
@@ -280,6 +303,11 @@ public class PrivateInputs {
         if (pending!=null && pending.document()!=null)
             checks.add(pending.ownGrant() ? "仅确认自己制作的表格，所填数字将标记为未经核实。"
                     : "已提取原件候选，缺少已核定的主体或报表口径，不能参与计算。");
+        if (pending!=null && pending.document()!=null && pending.document().observe()) {
+            checks.add(pending.document().seriesRef()==null ? "作为新的一组本人表格保存。"
+                    : "请确认这份表格与所选旧表属于同一主体。");
+            checks.add("授权本机在保存期内观察这份表格的变化。观察任务需另行确认，删除表格将撤销资料授权。");
+        }
         if (pending!=null && pending.data.market()!=null) {
             var market=pending.data.market();
             checks.add("快照时点 "+market.asOf()+"。");
