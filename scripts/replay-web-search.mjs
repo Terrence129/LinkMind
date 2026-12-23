@@ -1,3 +1,4 @@
+import {openMain} from './replay-entry.mjs';
 // Run via run-conversation-replay.sh --web-live. Only public prompts and isolated owners.
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
@@ -63,7 +64,7 @@ try {
     await page.getByLabel('用户名', {exact: true}).fill('model-check-' + env.LINKMIND_REPLAY_NAMESPACE + '-a');
     await page.getByLabel('密码', {exact: true}).fill(env.LINKMIND_REPLAY_PASSWORD_A);
     await button('登录').click();
-    await button('私人助手').click();
+    await openMain(page);
     if (env.LINKMIND_MODEL_ID === 'gpt-6.1-terra') {
         await page.locator('.composer-model .model-effort').waitFor();
         assert.equal(await page.locator('.composer-model .model-name').innerText(), 'gpt-6.1-terra');

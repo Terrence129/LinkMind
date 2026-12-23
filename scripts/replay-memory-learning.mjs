@@ -1,3 +1,4 @@
+import {openMain} from './replay-entry.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {mkdir,writeFile} from 'node:fs/promises';
@@ -43,7 +44,7 @@ export async function personalLearning({page,web,models,owner,login,openChat,cho
             await login(owner.slice(0,-1)+'b',process.env.LINKMIND_REPLAY_PASSWORD_B);
         }
         const main=async chosen=>{
-            await page.getByRole('button',{name:'私人助手',exact:true}).click();
+            await openMain(page);
             await choose(chosen);
             return new URL(page.url()).searchParams.get('chat');
         };

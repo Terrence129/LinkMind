@@ -105,7 +105,7 @@ async function login() {
     await page.getByLabel('密码', {exact: true}).fill(owner.endsWith('-b')
         ? process.env.LINKMIND_REPLAY_PASSWORD_B : process.env.LINKMIND_REPLAY_PASSWORD_A);
     await page.getByRole('button', {name: '登录', exact: true}).click();
-    await page.getByRole('button', {name: '私人助手', exact: true}).waitFor();
+    await page.locator('#chat-title').waitFor();
     await modelControl(page).waitFor();
 }
 

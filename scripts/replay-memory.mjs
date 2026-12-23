@@ -1,3 +1,4 @@
+import {openMain} from './replay-entry.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -33,7 +34,7 @@ async function checkMobileActivity(page, web, turn, chat, replyId, entries) {
         try {
             await Promise.all([mobile.waitForRequest(`**/turns/${turn}/memory-activity`), capsule.tap()]);
             await compact.tap();
-            await mobile.getByRole('button', {name: '私人助手', exact: true}).tap();
+            await openMain(mobile);
             await mobile.waitForURL(url => url.searchParams.get('chat') !== chat);
         } finally { held.resolve(); }
         await mobile.unrouteAll({behavior: 'wait'});
