@@ -33,21 +33,8 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json, Researc
 
     public String instructions(Scope scope, Optional<ConversationContext.Assignment> worker) { return ""; }
 
-    public boolean guards(Scope scope, List<UUID> ordinaryOperations) {
-        if (!scope.webOwner() || !ledger.guarded(scope.turn().turnId())) return false;
-        return ordinaryOperations.isEmpty() || !ledger.onlyLegacy(scope.turn().turnId(),
-                json.writeValueAsString(ordinaryOperations));
-    }
-
-    // C advertises one v2 definition for both input grammars. Only the trusted local v1 response
-    // can continue normally. The v2 delivery marker, selected results, uploads and replay never qualify.
-    public boolean ordinary(ToolProgress progress) {
-        if (!"financial_analysis".equals(progress.tool()) || !"SUCCEEDED".equals(progress.state())) return false;
-        var data = progress.receipt();
-        return data != null && data.isObject() && data.path("entity").isString() && data.path("unit").isString()
-                && data.path("scope").isString() && (data.has("statements") || data.has("enterpriseValues"))
-                && Set.of("entity","unit","scope","statements","sources","forecastAssumptions","enterpriseValues")
-                .containsAll(data.propertyNames());
+    public boolean guards(Scope scope) {
+        return scope.webOwner() && ledger.guarded(scope.turn().turnId());
     }
 
     public boolean available(String tool) {
@@ -188,18 +175,6 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json, Researc
     interface Ledger {
         @Select("SELECT EXISTS(SELECT FROM finance_guarded_turn WHERE turn_id=#{turn})")
         boolean guarded(UUID turn);
-
-        @Select("""
-                SELECT NOT EXISTS (SELECT FROM finance_model_dispatch WHERE turn_id=#{turn})
-                  AND NOT EXISTS (SELECT FROM conversation_message m WHERE m.turn_id=#{turn}
-                    AND (EXISTS (SELECT FROM finance_private_binding b WHERE b.message_id=m.id)
-                      OR EXISTS (SELECT FROM conversation_result_selection s WHERE s.message_id=m.id)))
-                  AND NOT EXISTS (SELECT FROM conversation_tool_call op WHERE op.turn_id=#{turn}
-                    AND (op.tool IN ('read_research','save_research','financial_data','read_financial_evidence','portfolio_scenario')
-                      OR (op.tool='financial_analysis' AND op.definition_version>=2
-                          AND NOT jsonb_exists(#{ordinary}::jsonb,op.operation_id::text))))
-                """)
-        boolean onlyLegacy(UUID turn, String ordinary);
 
         @Select("""
                 SELECT m.id FROM conversation_message m
