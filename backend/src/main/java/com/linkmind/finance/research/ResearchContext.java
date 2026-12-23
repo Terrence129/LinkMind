@@ -1,0 +1,155 @@
+package com.linkmind.finance.research;
+
+import com.linkmind.agent.tool.AgentTool.Scope;
+import com.linkmind.conversation.context.ConversationContext;
+import com.linkmind.conversation.session.Session.Message;
+import com.linkmind.conversation.turn.Turn.Step;
+import com.linkmind.conversation.turn.Turn.ToolProgress;
+import com.linkmind.conversation.turn.TurnJournal;
+import com.linkmind.model.ModelDisclosure;
+import org.apache.ibatis.annotations.*;
+import org.springframework.context.annotation.Bean;
+import org.springframework.stereotype.Component;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+import java.net.URI;
+import java.util.*;
+
+@Component
+record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json) implements ConversationContext.Protection {
+    static final Set<String> REASONS = Set.of("RESEARCH_UNAVAILABLE", "RESEARCH_CONFLICT", "RESEARCH_INVALID",
+            "SOURCE_UNAVAILABLE", "TOOL_ARGUMENTS", "TOOL_ACCESS_CHANGED", "REQUIRES_SOLE_CALL", "NEW_INPUT");
+
+    @Bean TurnJournal.ProtectedTool researchRead() {
+        return new TurnJournal.ProtectedTool("read_research", REASONS);
+    }
+
+    @Bean TurnJournal.ProtectedTool researchWrite() {
+        return new TurnJournal.ProtectedTool("save_research", REASONS);
+    }
+
+    public String instructions(Scope scope, Optional<ConversationContext.Assignment> worker) { return ""; }
+
+    public boolean guards(Scope scope) {
+        return scope.webOwner() && ledger.guarded(scope.turn().turnId());
+    }
+
+    public boolean protects(String tool, int version) {
+        return switch (tool) {
+            case "save_research", "read_research", "financial_data", "read_financial_evidence", "portfolio_scenario" -> true;
+            case "financial_analysis" -> version >= 2;
+            default -> false;
+        };
+    }
+
+    public List<Message> visible(Scope scope, List<Message> history) {
+        if (history.isEmpty()) return history;
+        var excluded = ledger.excluded(scope.conversationId(), scope.webOwner() && scope.allowed());
+        if (excluded.isEmpty()) return history;
+        return history.stream().filter(m -> !excluded.contains(m.id())).toList();
+    }
+
+    public ToolProgress project(Step step, ToolProgress raw) {
+        var scope = step.audience().scope();
+        if (!scope.webOwner() || !scope.allowed() || !scope.turn().turnId().equals(raw.turnId()))
+            return new ToolProgress(raw.operationId(), raw.turnId(), raw.step(), raw.tool(), "SKIPPED", "TOOL_ACCESS_CHANGED", null);
+        String reason = raw.reason() == null || REASONS.contains(raw.reason()) ? raw.reason() : "MATERIAL_UNAVAILABLE";
+        String state = switch (raw.state()) {
+            case "SUCCEEDED", "FAILED", "SKIPPED" -> raw.state();
+            default -> "UNKNOWN";
+        };
+        // Reconstruct; never forward a provider-defined map, image or error. Archive metadata is
+        // supplied by the local handler only, after ToolExecution has settled a status-only receipt.
+        JsonNode safe = null;
+        if (("read_research".equals(raw.tool()) || "save_research".equals(raw.tool())) && raw.receipt() != null
+                && ("SUCCEEDED".equals(state) || "RESEARCH_CONFLICT".equals(reason))) {
+            safe = identifiers(raw.receipt());
+        }
+        return new ToolProgress(raw.operationId(), raw.turnId(), raw.step(), raw.tool(), state, reason, safe);
+    }
+
+    private JsonNode identifiers(JsonNode receipt) {
+        var result = json.createObjectNode();
+        var revisions = result.putArray("revisions");
+        for (var item : receipt.path("revisions")) {
+            if (revisions.size() >= 10 || !item.path("rev").isInt() || item.get("rev").asInt() < 1) break;
+            var value = item.path("researchId").asString("");
+            if (!uuid(value)) continue;
+            var row = revisions.addObject().put("researchId", value).put("rev", item.get("rev").asInt());
+            var ids = row.putArray("claimIds");
+            for (var id : item.path("claimIds"))
+                if (ids.size() < 64 && id.isString() && uuid(id.asString())) ids.add(id.asString());
+        }
+        if (receipt.path("nextOffset").isInt()) {
+            int next = receipt.path("nextOffset").asInt();
+            if (next >= 0 && next <= 1000) result.put("nextOffset", next);
+        }
+        return result;
+    }
+
+    private static boolean uuid(String value) {
+        try { return value.length() == 36 && UUID.fromString(value).toString().equals(value); }
+        catch (IllegalArgumentException invalid) { return false; }
+    }
+
+    public boolean allow(Step step, URI destination, ModelDisclosure.Manifest sent) {
+        var scope = step.audience().scope();
+        var turn = scope.turn();
+        if (!scope.webOwner() || !scope.allowed() || sent.images() != 0
+                || !URI.create(turn.settings().url()).equals(destination)
+                || !turn.settings().protocol().name().equals(sent.protocol())) return false;
+        for (var receipt : sent.receipts())
+            if (!step.operations().contains(receipt.operationId())) return false;
+        return ledger.dispatched(scope.owner(), turn.turnId(), step.number(), scope.grantVersion(),
+                sent.protocol(), sent.messages(), json.writeValueAsString(sent.receipts())) == 1;
+    }
+
+    public String summary(Step call) {
+        // The final binding, if any, replaces this neutral fallback under the same conversation lock.
+        return switch (ledger.lastReason(call.audience().scope().turn().turnId()).orElse("")) {
+            case "RESEARCH_CONFLICT" -> "档案已有新版本，请核对变更后再提交。";
+            case "RESEARCH_INVALID", "TOOL_ARGUMENTS" -> "这次没有保存。请核对论点、依据及复查条件。";
+            case "RESEARCH_UNAVAILABLE", "SOURCE_UNAVAILABLE", "TOOL_ACCESS_CHANGED" -> "所选版本或来源当前不可用，无法核实。";
+            default -> "本次没有可核验的展示结果。请确认所选资料、版本和用途。";
+        };
+    }
+
+    @Mapper
+    interface Ledger {
+        @Select("SELECT EXISTS(SELECT FROM finance_guarded_turn WHERE turn_id=#{turn})")
+        boolean guarded(UUID turn);
+
+        @Select("""
+                SELECT m.id FROM conversation_message m
+                LEFT JOIN conversation_message seed ON seed.id=m.fork_source_id
+                WHERE m.conversation_id=#{conversation} AND
+                    ((NOT #{web} AND EXISTS(SELECT FROM finance_guarded_turn WHERE turn_id=m.turn_id))
+                      OR (seed.id IS NOT NULL AND EXISTS(SELECT FROM finance_guarded_turn WHERE turn_id=seed.turn_id)))
+                """)
+        Set<UUID> excluded(UUID conversation, boolean web);
+
+        @Select("""
+                SELECT reason FROM conversation_tool_call WHERE turn_id=#{turn} AND state IN ('FAILED','SKIPPED')
+                ORDER BY step DESC, batch_index DESC LIMIT 1
+                """)
+        Optional<String> lastReason(UUID turn);
+
+        @Insert("""
+                INSERT INTO finance_model_dispatch(owner_id,turn_id,step,protocol,message_count,image_count,fields)
+                SELECT c.owner_id,t.id,mc.sequence,#{protocol},#{messages},0,#{fields}::jsonb
+                FROM conversation_turn t JOIN conversation_available c ON c.id=t.conversation_id
+                JOIN conversation_model_call mc ON mc.turn_id=t.id AND mc.sequence=#{step}
+                LEFT JOIN assistant_preferences p ON p.owner_id=c.owner_id
+                WHERE t.id=#{turn} AND t.state='RUNNING' AND c.owner_id=#{owner} AND c.entry IN ('MAIN','CHAT')
+                  AND c.fixture_tools_allowed AND c.fixture_tools_version=#{version}
+                  AND t.assistant_generation=coalesce(p.generation,1)
+                  AND (c.entry='CHAT' OR NOT coalesce(p.paused OR p.deleted,false))
+                  AND NOT EXISTS (SELECT FROM channel_owner_entry WHERE turn_id=t.id)
+                  AND NOT EXISTS (SELECT FROM channel_thread WHERE owner_conversation_id=c.id)
+                  AND EXISTS (SELECT FROM finance_guarded_turn WHERE turn_id=t.id)
+                ON CONFLICT DO NOTHING
+                """)
+        int dispatched(String owner, UUID turn, int step, long version, String protocol, int messages, String fields);
+    }
+}
