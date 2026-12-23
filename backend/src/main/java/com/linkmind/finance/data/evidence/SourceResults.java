@@ -13,6 +13,7 @@ import org.springframework.web.server.ResponseStatusException;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Stream;
 import static com.linkmind.finance.data.source.Access.OWNER_WEB;
 
 /** Short-lived display results. V holds only the message binding. H remains the authority for any uploaded file. */
@@ -175,7 +176,7 @@ public final class SourceResults implements ResultProvider {
             if (!"filing".equals(m.kind()) || exporting && !m.exportAllowed() || !receipt.grants.contains(m.rightsRef()))
                 throw denied();
         }
-        if (!receipt.stored.isEmpty() && stored(ref,receipt,reader).size()!=receipt.stored.size()) throw denied();
+        if (!receipt.stored.isEmpty()) stored(ref,receipt,reader);
         return receipt;
     }
 
@@ -183,7 +184,9 @@ public final class SourceResults implements ResultProvider {
         var facts=store.resolveAll(ref.owner(),receipt.stored,receipt.asOf,receipt.view,
                 OUTPUT.contains(reader.purpose())?Purpose.EXPORT:Purpose.DISPLAY,OWNER_WEB);
         if (facts.stream().anyMatch(f->f.time().privateImport() || !receipt.grants.contains(f.rightsRef()))) throw denied();
-        return EvidenceComparison.reconcile(facts);
+        var checked=EvidenceComparison.reconcile(facts);
+        if (checked.size()!=receipt.stored.size()) throw denied();
+        return checked;
     }
 
     @Override public Optional<Access> access(ResultRef ref,ReaderContext reader) {
@@ -196,6 +199,7 @@ public final class SourceResults implements ResultProvider {
         }
     }
 
+    private record Entry(Line line,Fact fact) {}
     private record Visible(int index,Line line,Fact fact) {
         String id() { return "r"+index; }
         String evidenceId() { return "e"+index; }
@@ -232,22 +236,23 @@ public final class SourceResults implements ResultProvider {
         int skip=page.offset;
         var purpose=OUTPUT.contains(reader.purpose())?"export":"display";
         for (int i=0;i<Math.max(1,r.materials.size());i++) {
-            java.util.stream.Stream<Visible> content;
+            Stream<Entry> content;
             if (!r.materials.isEmpty()) {
                 var id=r.materials.get(i);
                 String label="材料 "+(i+1);
                 var parsed=inputs.review(ref.owner(),ref.conversationId(),id,reader.device(),purpose);
-                content=parsed.isPresent()?parsed.get().candidates().stream().map(c->new Visible(rows.size(),candidate(label,c),null)):
+                content=parsed.isPresent()?parsed.get().candidates().stream().map(c->new Entry(candidate(label,c),null)):
                         inputs.facts(ref.owner(),ref.conversationId(),id,reader.device(),purpose)
-                                .stream().map(f->new Visible(rows.size(),fact(label,f),f));
+                                .stream().map(f->new Entry(fact(label,f),f));
             } else if (!r.stored.isEmpty()) {
-                content=stored(ref,r,reader).stream().map(f->new Visible(rows.size(),fact(f.evidence().sourceFamily(),f),f));
-            } else content=r.rows.stream().map(line->new Visible(rows.size(),line,null));
+                content=stored(ref,r,reader).stream().map(f->new Entry(fact(f.evidence().sourceFamily(),f),f));
+            } else content=r.rows.stream().map(line->new Entry(line,null));
             for (var it=content.iterator();it.hasNext();) {
-                var row=it.next();
-                if (!page.includes(row.line)) continue;
+                var entry=it.next();
+                if (!page.includes(entry.line)) continue;
                 if (skip>0) { skip--; continue; }
                 if (rows.size()==page.limit) return new Slice(rows,true);
+                var row=new Visible(rows.size(),entry.line,entry.fact);
                 if (page.focus!=null && !page.focus.equals(row.ref())) throw denied();
                 rows.add(row);
             }
@@ -270,7 +275,7 @@ public final class SourceResults implements ResultProvider {
         String text=r.title;
         if (rows.isEmpty() && (!r.materials.isEmpty() || !r.rows.isEmpty() || !r.stored.isEmpty()))
             text+=" 当前范围没有可展示的原行，请核对页码、期间或字段。";
-        if (part.more) text+=" 本页仅列部分结果，可继续从第 "+(r.page.offset+rows.size()+1)+" 行查看。";
+        if (part.more && r.page.focus==null) text+=" 本页仅列部分结果，可继续从第 "+(r.page.offset+rows.size()+1)+" 行查看。";
         var labels=r.grants.isEmpty()?List.<String>of():rights.db().currentBatch(ref.owner(),r.grants).stream()
                 .map(g->clean(rights.policy(g).attribution(),256)).distinct().sorted().toList();
         var datasets=rows.isEmpty()?Map.<String,Projection.Dataset>of():Map.of("sources",new Projection.Dataset(columns,rows));

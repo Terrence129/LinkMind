@@ -12,6 +12,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.context.support.AnnotationConfigWebApplicationContext;
+import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.time.*;
@@ -128,19 +129,26 @@ class EvidenceProjectionDatabaseTest extends PrivateInputFixture {
             assertEquals(original.ref(),next.page().focus());
             assertEquals(1,next.page().limit());
             assertEquals(i+1,next.page().offset());
-            assertThrows(RuntimeException.class,()->views.selectedFacts(owner,UUID.randomUUID(),message,cell));
-            assertThrows(RuntimeException.class,()->views.selectedFacts("other",conversation,message,cell));
-            assertThrows(RuntimeException.class,()->views.selectedFacts(owner,conversation,message,selection(d,"r00","value")));
+            var zoom=new ResultRef(owner,conversation,UUID.randomUUID(),1,null);
+            context.getBean(TransactionTemplate.class).executeWithoutResult(status->views.opening(zoom,next).run());
+            var focused=views.project(zoom,new ReaderContext("display",null,null,false),null).datasets().get("sources");
+            assertEquals(1,focused.rows().size());
+            var zoomed=views.evidence(zoom,new ReaderContext("evidence",null,null,false),
+                    focused.rows().getFirst().evidence().get("value")).orElseThrow();
+            assertEquals(detail.text(),zoomed.text());
+            assertThrows(IllegalArgumentException.class,()->views.selectedFacts(owner,UUID.randomUUID(),message,cell));
+            assertThrows(IllegalArgumentException.class,()->views.selectedFacts("other",conversation,message,cell));
+            assertThrows(IllegalArgumentException.class,()->views.selectedFacts(owner,conversation,message,selection(d,"r00","value")));
         }
         var firstCell=selection(d,rows.getFirst().id(),"value");
-        assertThrows(RuntimeException.class,()->views.selectedFacts(owner,conversation,ids.getLast(),firstCell));
+        assertThrows(IllegalArgumentException.class,()->views.selectedFacts(owner,conversation,ids.getLast(),firstCell));
         for (var invalid:List.of(selection(d,"r2","value"),selection(d,"r0","bogus"),
                 new ResultLink.Selection(d.ref.resultId(),1,new ResultLink.Cell("other","r0","value"))))
-            assertThrows(RuntimeException.class,()->select(invalid));
+            assertThrows(ResponseStatusException.class,()->select(invalid));
         var now=Instant.now();
         context.getBean(EvidenceStore.class).event(owner,expected.get(1).ref(),false,UUID.randomUUID(),
                 EvidenceStore.Event.WITHDRAW,null,new InformationTime(null,null,"UTC",null,now,now,true,now));
-        assertThrows(RuntimeException.class,()->views.selectedFacts(owner,conversation,ids.getFirst(),firstCell));
+        assertThrows(IllegalArgumentException.class,()->views.selectedFacts(owner,conversation,ids.getFirst(),firstCell));
         send(first,"DELETE",path+"/"+d.file,"",200);
     }
 
@@ -149,13 +157,20 @@ class EvidenceProjectionDatabaseTest extends PrivateInputFixture {
         var views=context.getBean(SourceResults.class);
         var rows=d.projection.datasets().get("sources").rows();
         var absent=rows.stream().filter(r->r.missing().containsKey("value")).findFirst().orElseThrow();
-        assertThrows(RuntimeException.class,()->select(selection(d,absent.id(),"value")));
+        assertThrows(ResponseStatusException.class,()->select(selection(d,absent.id(),"value")));
         for (var item:List.of(selection(d,absent.id(),"field"),selection(d,rows.getFirst().id(),"status"),
                 new ResultLink.Selection(d.ref.resultId(),1,null))) {
             var message=select(item);
             assertTrue(views.selectedFacts(owner,conversation,message,item).isEmpty());
         }
+        var available=rows.stream().filter(r->r.cells().containsKey("value")).findFirst().orElseThrow();
+        var cell=selection(d,available.id(),"value");
+        UUID edited=select(cell);
+        sql.update("UPDATE conversation_message SET text='edited' WHERE id=?",edited);
+        assertThrows(IllegalArgumentException.class,()->views.selectedFacts(owner,conversation,edited,cell));
+        UUID revoked=select(cell);
         send(first,"DELETE",path+"/"+d.file,"",200);
+        assertThrows(ResponseStatusException.class,()->views.selectedFacts(owner,conversation,revoked,cell));
     }
 
     @Test void licensedCandidatesStayInTheAdmittedSessionAndCannotBecomeFacts() throws Exception {
