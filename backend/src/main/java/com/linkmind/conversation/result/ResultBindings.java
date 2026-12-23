@@ -180,6 +180,32 @@ public final class ResultBindings {
         return detail;
     }
 
+    List<Projection.Recipient> recipients(Session s, UUID turn, UUID result, int revision) {
+        var display = open(binding(s.owner(),turn,result),revision,s.device(),"display",null,false);
+        var recipients = new ArrayList<Projection.Recipient>();
+        // Only inspect locally reachable IDs. Read a label after authorization, never load inbox content.
+        for (var id : mapper.destinations(s.owner())) {
+            current(display.link().validUntil().isAfter(now()));
+            var reader = new ReaderContext("sharePreview",id,null,false);
+            try {
+                var grant = access(display.provider(),display.ref(),reader);
+                if (!sameRevision(display.access(),grant)) continue;
+                var target = mapper.audience(s.owner(),id).orElse(null);
+                if (target!=null && grant.equals(access(display.provider(),display.ref(),reader)))
+                    recipients.add(new Projection.Recipient(id,target.kind(),ResultValues.text(target.title())));
+            } catch (ResponseStatusException denied) {
+                if (!Set.of(NOT_FOUND,FORBIDDEN,GONE).contains(denied.getStatusCode())) throw denied;
+            }
+        }
+        recheck(s,display);
+        return List.copyOf(recipients);
+    }
+
+    private static boolean sameRevision(Access display, Access grant) {
+        return display.baseRef().equals(grant.baseRef()) && display.privacyEpoch()==grant.privacyEpoch()
+                && display.status().equals(grant.status());
+    }
+
     private ResultMapper.Audience audience(Session s, Projection.Output output) {
         if (!"sharePreview".equals(output.purpose())) return null;
         return mapper.audience(s.owner(),output.destinationRef()).orElseThrow(ResultBindings::missing);
@@ -188,12 +214,15 @@ public final class ResultBindings {
     Projection.Text output(Session s, UUID turn, UUID result, Projection.Output output) {
         // Resolve the directory independently of the business permission. A route or recipient
         // change during projection invalidates the entire preview, even for the same thread UUID.
+        var b = binding(s.owner(),turn,result);
         var recipient = audience(s,output);
-        var view = open(binding(s.owner(),turn,result),output.revision(),s.device(),output.purpose(),
-                output.destinationRef(),false);
+        var display = recipient==null ? null : open(b,output.revision(),s.device(),"display",null,false);
+        var view = open(b,output.revision(),s.device(),output.purpose(),output.destinationRef(),false);
+        if (display!=null) current(sameRevision(display.access(),view.access()));
         current(view.access().privacyEpoch()==output.privacyEpoch());
         var text = ResultValues.render(project(view),"markdown".equals(output.format()));
         recheck(s,view);
+        if (display!=null) recheck(s,display);
         if (!Objects.equals(recipient,audience(s,output))) throw missing();
         return new Projection.Text(text);
     }
@@ -205,11 +234,8 @@ public final class ResultBindings {
         var audience = open(b,b.rev(),null,"sharePreview",target,false);
         var grant = open(b,b.rev(),null,"share",target,write);
         var rights = grant.access();
-        current(b.active() && display.access().privacyEpoch()==rights.privacyEpoch()
-                && display.access().baseRef().equals(rights.baseRef())
-                && audience.access().baseRef().equals(rights.baseRef())
-                && audience.access().privacyEpoch()==rights.privacyEpoch()
-                && audience.access().hidden()==rights.hidden() && audience.access().status().equals(rights.status()));
+        current(b.active() && sameRevision(display.access(),rights) && sameRevision(audience.access(),rights)
+                && audience.access().hidden()==rights.hidden());
         var text = ResultValues.render(project(audience),false);
         for (var read : List.of(display,audience,grant))
             current(read.link().validUntil().isAfter(now())

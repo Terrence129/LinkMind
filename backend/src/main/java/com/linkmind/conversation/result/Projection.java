@@ -46,6 +46,7 @@ public record Projection(int schemaVersion, ResultLink link, UUID baseRef, Offse
     }
     public record Evidence(String id, String label) {}
     public record Detail(String id, String text) {}
+    public record Recipient(UUID id, String kind, String title) {}
     public record Output(int revision, long privacyEpoch, String purpose, String format, UUID destinationRef) {}
     public record Text(String copyText) {}
     public record Preview(Projection projection, long requestSeq) {}

@@ -75,7 +75,9 @@ class ResultHttpTest {
             String result = "turns/" + UUID.randomUUID() + "/results/" + UUID.randomUUID();
             String detail = result + "?revision=1";
             String commands = result + "/commands";
+            String recipients = result + "/recipients?revision=1";
             assertEquals(401, send(browser, detail, null, null, null).statusCode());
+            assertEquals(401, send(browser, recipients, null, null, null).statusCode());
 
             String password = UUID.randomUUID().toString();
             String credentials = "{\"username\":\"fixtureA\",\"password\":\"" + password + "\"}";
@@ -93,6 +95,10 @@ class ResultHttpTest {
             assertEquals(422, send(browser, result + "/projections", ORIGIN, owner, "{}").statusCode());
             assertEquals(422, send(browser, result + "/evidence/constructor?revision=1", null, owner, null).statusCode());
             assertEquals(422, send(browser, detail + "&revision=1", null, owner, null).statusCode());
+            assertEquals(422, send(browser, recipients + "&owner=x", null, owner, null).statusCode());
+            var directory = send(browser, recipients, null, owner, null);
+            assertEquals(404, directory.statusCode());
+            assertEquals("private, no-store", directory.headers().firstValue("Cache-Control").orElseThrow());
             assertEquals(404, send(browser, commands + "/" + UUID.randomUUID(), null, owner, null).statusCode());
             var recovery = commands + "/" + UUID.randomUUID();
             assertEquals(403, send(browser, recovery, null, owner, "{}").statusCode());
@@ -106,6 +112,7 @@ class ResultHttpTest {
             assertEquals(200, send(other, "session", ORIGIN, null, credentials).statusCode());
             String change = "{\"currentPassword\":\"" + password + "\",\"newPassword\":\"" + UUID.randomUUID() + "\"}";
             assertEquals(204, send(other, "session/password", ORIGIN, owner, change).statusCode());
+            assertEquals(401, send(browser, recipients, null, owner, null).statusCode());
             assertEquals(401, send(browser, detail, null, owner, null).statusCode());
             assertEquals(404, send(other, detail, null, owner, null).statusCode());
             var second = send(browser, "session/register", ORIGIN, null, credentials.replace("fixtureA", "fixtureB"));

@@ -57,14 +57,18 @@ interface ResultMapper {
             """)
     List<Binding> bindings(String owner, UUID conversation, UUID turn, UUID result, List<UUID> messages);
 
-    record Audience(UUID connectionId, long version, String accountId, String threadId, String kind) {}
+    record Audience(UUID connectionId, long version, String accountId, String threadId, String kind, String title) {}
 
-    @Select("""
-            SELECT c.id,c.version,c.account_id,h.thread_id,h.kind
+    String DIRECTORY = """
             FROM channel_thread h JOIN channel_route c ON c.id=h.connection_id AND c.owner_id=h.owner_id
-            WHERE h.owner_id=#{owner} AND h.conversation_id=#{destination}
-              AND c.enabled AND c.can_initiate AND h.available
-            """)
+            WHERE h.owner_id=#{owner} AND c.enabled AND c.can_initiate AND h.available
+            """;
+
+    @Select("SELECT h.conversation_id " + DIRECTORY + " ORDER BY h.title,h.conversation_id")
+    List<UUID> destinations(String owner);
+
+    @Select("SELECT c.id,c.version,c.account_id,h.thread_id,h.kind,h.title " + DIRECTORY
+            + " AND h.conversation_id=#{destination}")
     Optional<Audience> audience(String owner, UUID destination);
 
     record Proposal(UUID conversationId, boolean proposed, UUID sourceMessage) {}
