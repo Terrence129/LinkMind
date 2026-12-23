@@ -18,7 +18,7 @@ public record WorkView(UUID id, String title, String state, long version, String
                            List<InputStatus> inputs, List<QueueItem> queue, String provider, String model,
                            String reasoningEffort, List<ReasoningPart> reasoning, List<ChannelMapper.WatchSource> sources,
                            List<ChannelMapper.WatchEvent> questionSources, OffsetDateTime wakeAt, Reading reading,
-                           Schedule schedule) {
+                           Schedule schedule, UUID originConversationId, UUID originMessageId, boolean observation) {
     public record Schedule(long revision, List<Integer> days, String time, String zone, OffsetDateTime nextAt,
                            OffsetDateTime lastScheduledFor, OffsetDateTime lastAt, String lastStatus) {}
     public record Reading(OffsetDateTime from,OffsetDateTime until,int batches,long messages,

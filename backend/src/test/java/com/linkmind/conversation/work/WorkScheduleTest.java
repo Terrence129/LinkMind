@@ -72,7 +72,7 @@ class WorkScheduleTest {
         assertThrows(WorkView.WorkRejection.class, () -> WorkSchedule.of(DAILY,"09:00","EST+1"));
     }
 
-    @Test void requireExplicitRecurringToolsOnlyInMain() {
+    @Test void requireExplicitRecurringToolsInOwnerWebAndKeepWorkersOut() {
         var json = new ObjectMapper();
         var tools = new WorkTools(json);
         var args = json.readTree("""
@@ -88,7 +88,8 @@ class WorkScheduleTest {
         assertFalse(tools.valid(WorkTools.RECURRING,fixed.putNull("fixedText").put("target","another group")));
         for (String name : List.of(WorkTools.RECURRING,WorkTools.CHANGE_SCHEDULE)) {
             assertTrue(tools.find("MAIN",name).isPresent());
-            for (String entry : List.of("CHAT","WORKER","EXTERNAL")) assertTrue(tools.find(entry,name).isEmpty());
+            assertTrue(tools.find("CHAT",name).isPresent());
+            for (String entry : List.of("WORKER","EXTERNAL")) assertTrue(tools.find(entry,name).isEmpty());
         }
         var invalid = json.createObjectNode().setAll((tools.jackson.databind.node.ObjectNode) args);
         invalid.putArray("days").add("1");
@@ -117,6 +118,6 @@ class WorkScheduleTest {
 
     private static WorkAccess.Item work(String state, String question) {
         return new WorkAccess.Item(UUID.randomUUID(),null,null,"", "",1,1,state,question,null,null,null,
-                null,null,null,null,null,null,null,1L,127,"09:00",SINGAPORE,null);
+                null,null,null,null,null,null,null,1L,127,"09:00",SINGAPORE,null,UUID.randomUUID(),2,"revision",1,"OWNER_WEB",null,null,null,false);
     }
 }

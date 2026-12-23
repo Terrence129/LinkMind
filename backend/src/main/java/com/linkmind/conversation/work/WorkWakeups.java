@@ -13,7 +13,7 @@ import org.springframework.stereotype.Component;
 /** The database is the queue. Each wake-up is consumed in the transaction that records its input. */
 @Component
 record WorkWakeups(ConversationSchema schema, AccountAccess access, WorkMapper work, WorkInbox inbox,
-                   NoticeMapper notices, ChannelMapper channel, NoticeService instructions) {
+                   NoticeMapper notices, ChannelMapper channel, NoticeService instructions, WorkObservations observations) {
     private static final Logger log = LoggerFactory.getLogger(WorkWakeups.class);
 
     // A restarted local service must not wait for an HTTP request to resume scheduled work.
@@ -22,7 +22,8 @@ record WorkWakeups(ConversationSchema schema, AccountAccess access, WorkMapper w
         if (schema.isReady()) return;
         // Preserve lazy migration for a new installation and for databases belonging to another owner.
         attempt(() -> {
-            if (work.scheduleTableInstalled() && access.owners().stream().anyMatch(work::hasScheduledWork))
+            if (work.scheduleTableInstalled() && access.owners().stream().anyMatch(work::hasScheduledWork)
+                    || work.observationTableInstalled() && access.owners().stream().anyMatch(work::hasObservations))
                 schema.ensureReady();
         });
     }
@@ -35,6 +36,7 @@ record WorkWakeups(ConversationSchema schema, AccountAccess access, WorkMapper w
         var runnable = work.runnableOwners(owners);
         for (String owner : owners) {
             if (!runnable.contains(owner)) continue;
+            attempt(() -> observations.poll(owner));
             for (var alarm : work.due(owner)) attempt(() -> inbox.wake(owner,alarm));
             notices.recover(owner);
             for (var n : notices.active(owner)) {

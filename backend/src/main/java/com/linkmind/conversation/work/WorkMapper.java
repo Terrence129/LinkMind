@@ -2,6 +2,7 @@ package com.linkmind.conversation.work;
 
 import com.linkmind.connector.ConnectorMapper;
 import com.linkmind.conversation.notice.NoticeMapper;
+import com.linkmind.conversation.assistant.Origin;
 import com.linkmind.conversation.session.Session;
 import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Insert;
@@ -26,7 +27,10 @@ interface WorkMapper extends WorkAccess {
                    CASE WHEN live.id IS NULL THEN t.reason ELSE live.reason END AS reason,
                    CASE WHEN live.state = 'RUNNING' THEN live.id END AS active_turn_id, w.reasoning_effort,
                    (SELECT a.due_at FROM work_alarm a WHERE a.work_id=w.id AND NOT a.consumed) AS wake_at,
-                   s.revision AS schedule_revision,s.day_mask,s.local_time,s.zone,s.next_at
+                   s.revision AS schedule_revision,s.day_mask,s.local_time,s.zone,s.next_at,
+                   w.origin_conversation_id,w.origin_grant_version,w.origin_revision,w.assistant_generation,
+                   w.destination_kind,w.scope_grant_id,w.scope_grant_rev,w.origin_message_id,
+                   EXISTS(SELECT FROM finance_followup f WHERE f.owner_id=w.owner_id AND f.work_id=w.id) AS observation
             FROM delegated_work w JOIN conversation_turn t ON t.id = w.last_turn_id
             LEFT JOIN work_schedule s ON s.work_id=w.id
             LEFT JOIN LATERAL (
@@ -51,6 +55,66 @@ interface WorkMapper extends WorkAccess {
     @Select("SELECT entry FROM conversation WHERE id = #{id}")
     String entry(UUID id);
 
+    @Select("SELECT EXISTS(SELECT FROM work_authorized w WHERE w.id=#{id} AND w.version=#{version})")
+    boolean authorized(UUID id, long version);
+
+    @Select("SELECT EXISTS(SELECT FROM channel_active_turn WHERE owner_id=#{owner} AND id=#{turn})")
+    boolean currentTurn(String owner, UUID turn);
+
+    @Select("SELECT EXISTS(SELECT FROM work_visible WHERE id=#{id} AND owner_id=#{owner})")
+    boolean visible(String owner, UUID id);
+
+    @Select("""
+            SELECT EXISTS(SELECT FROM channel_active_turn a JOIN conversation c ON c.id=a.conversation_id
+                WHERE a.owner_id=#{owner} AND a.id=#{turn} AND c.fixture_tools_allowed
+                  AND NOT EXISTS(SELECT FROM conversation m WHERE m.owner_id=c.owner_id AND m.entry='MAIN'
+                      AND m.deleted_at IS NULL AND NOT m.fixture_tools_allowed))
+            """)
+    boolean accepts(String owner,UUID turn);
+
+    @Update("""
+            WITH affected AS (
+                UPDATE delegated_work SET version=version+1,
+                    paused_from=CASE WHEN state='ACTIVE' THEN 'ACTIVE' ELSE paused_from END,
+                    state=CASE WHEN state='ACTIVE' THEN 'PAUSED' ELSE state END
+                WHERE owner_id=#{owner} AND state IN ('ACTIVE','WAITING','PAUSED') RETURNING id
+            )
+            UPDATE delegated_work_input SET discarded_at=now()
+            WHERE work_id IN (SELECT id FROM affected) AND turn_id IS NULL AND discarded_at IS NULL
+            """)
+    void suspend(String owner);
+
+    @Update("""
+            WITH renewed AS (
+                UPDATE delegated_work w SET assistant_generation=#{generation},version=w.version+1
+                FROM work_visible v WHERE v.id=w.id AND v.owner_id=#{owner}
+                  AND w.assistant_generation=#{generation}-2 AND w.state IN ('PAUSED','WAITING')
+                RETURNING w.id
+            ), stale AS (
+                UPDATE work_alarm SET consumed=true WHERE work_id IN (SELECT id FROM renewed)
+                  AND NOT consumed AND due_at<=clock_timestamp()
+            )
+            UPDATE delegated_work_input SET discarded_at=now()
+            WHERE work_id IN (SELECT id FROM renewed) AND turn_id IS NULL AND discarded_at IS NULL
+            """)
+    void renew(String owner,long generation);
+
+    @Update("""
+            WITH stopped AS (
+                UPDATE delegated_work SET state='WITHDRAWN',question=NULL,event_key=NULL,version=version+1,
+                    paused_from=NULL,updated_at=now()
+                WHERE owner_id=#{owner} AND (main_id=#{conversation} OR origin_conversation_id=#{conversation})
+                  AND state NOT IN ('WITHDRAWN','COMPLETED') RETURNING id,scope_grant_id,scope_grant_rev
+            ), revoked AS (
+                UPDATE work_scope_grant g SET revoked_at=now() FROM stopped w
+                WHERE g.owner_id=#{owner} AND g.id=w.scope_grant_id AND g.rev=w.scope_grant_rev AND g.revoked_at IS NULL
+            ), ended AS (
+                UPDATE finance_followup SET ended_at=now() WHERE work_id IN (SELECT id FROM stopped) AND ended_at IS NULL
+            )
+            UPDATE work_alarm SET consumed=true WHERE work_id IN (SELECT id FROM stopped) AND NOT consumed
+            """)
+    void retire(String owner,UUID conversation);
+
     @Select(WORK + " WHERE w.id = #{id}")
     Optional<Item> find(UUID id);
 
@@ -58,15 +122,16 @@ interface WorkMapper extends WorkAccess {
     Optional<Item> worker(UUID id);
 
     @Select(WORK + """
-             JOIN conversation main ON main.id=w.main_id AND main.fixture_tools_version=w.grant_version
-             WHERE w.main_id=#{id} AND (NOT #{openOnly} OR w.state NOT IN ('COMPLETED','WITHDRAWN'))
+             JOIN work_visible v ON v.id=w.id
+             WHERE v.owner_id=#{owner} AND (CAST(#{id} AS uuid) IS NULL OR v.origin_conversation_id=#{id}) AND (NOT #{openOnly} OR w.state NOT IN ('COMPLETED','WITHDRAWN'))
                AND (NOT #{pendingOnly} OR (w.state='WAITING' AND w.question IS NOT NULL))
              ORDER BY w.updated_at DESC, w.id LIMIT CASE WHEN #{openOnly} THEN NULL ELSE 100 END
             """)
-    List<Item> list(UUID id, boolean openOnly, boolean pendingOnly);
+    List<Item> list(String owner,UUID id, boolean openOnly, boolean pendingOnly);
 
     @Select(WORK + """
-             WHERE w.main_id=#{main} AND w.grant_version=#{grant}
+             JOIN work_authorized v ON v.id=w.id
+             WHERE v.origin_conversation_id=#{main} AND v.origin_grant_version=#{grant} AND w.destination_kind='OWNER_WEB'
                AND NOT EXISTS(SELECT FROM channel_history_invalid s WHERE s.worker_id=w.worker_id)
                AND (NOT #{openOnly} OR w.state IN ('ACTIVE','WAITING','PAUSED'))
                AND (strpos(lower(w.title),lower(#{query}))>0 OR strpos(lower(w.goal),lower(#{query}))>0)
@@ -75,8 +140,8 @@ interface WorkMapper extends WorkAccess {
     List<Item> discover(UUID main, long grant, boolean openOnly, String query, int limit, int offset);
 
     @Select("""
-            SELECT count(*) FROM delegated_work w JOIN conversation main ON main.id=w.main_id
-            WHERE main.owner_id=#{owner} AND w.grant_version=main.fixture_tools_version
+            SELECT count(*) FROM work_authorized w
+            WHERE w.owner_id=#{owner}
               AND w.state='WAITING' AND w.question IS NOT NULL
             """)
     long actionableQuestions(String owner);
@@ -84,18 +149,40 @@ interface WorkMapper extends WorkAccess {
     @Select(value = """
             INSERT INTO conversation (id, owner_id, entry, title, fixture_tools_allowed, fixture_tools_version)
             SELECT #{id}, owner_id, 'WORKER', #{title}, fixture_tools_allowed, fixture_tools_version
-            FROM conversation WHERE id = #{main}
+            FROM conversation WHERE id = #{main} AND entry='MAIN' AND deleted_at IS NULL AND fixture_tools_allowed
             RETURNING id, entry, title, updated_at
             """, affectData = true)
     Session createWorker(UUID id, UUID main, String title);
 
     @Insert("""
             INSERT INTO delegated_work(id, main_id, worker_id, accepted_operation, origin_message_id,
-                title, goal, grant_version, state, last_turn_id, reasoning_effort)
-            VALUES(#{id}, #{main}, #{worker}, #{operation}, #{origin}, #{title}, #{goal}, #{grant}, #{state}, #{turn}, #{effort})
+                title, goal, grant_version, state, last_turn_id, reasoning_effort,owner_id,origin_conversation_id,
+                origin_grant_version,origin_revision,assistant_generation,destination_kind)
+            VALUES(#{id},#{origin.mainId},#{worker},#{origin.operationId},#{origin.messageId},#{title},#{goal},
+                #{origin.mainGrantVersion},#{state},#{turn},#{effort},#{origin.owner},#{origin.conversationId},
+                #{origin.originGrantVersion},#{origin.messageRevision},#{origin.assistantGeneration},#{origin.destinationKind})
             """)
-    void create(UUID id, UUID main, UUID worker, UUID operation, UUID origin, String title, String goal,
-                long grant, UUID turn, String state, String effort);
+    void create(UUID id, UUID worker, Origin origin, String title, String goal, UUID turn, String state, String effort);
+
+    @Select("""
+            SELECT c.owner_id,c.id,t.id AS turn_id,m.id AS message_id,encode(sha256(convert_to(m.text,'UTF8')),'hex'),op.operation_id,
+                   c.fixture_tools_version,c.id AS main_id,c.fixture_tools_version AS main_grant_version,t.assistant_generation,'CHANNEL'
+            FROM conversation_tool_call op JOIN conversation_turn t ON t.id=op.turn_id
+            JOIN channel_active_turn live ON live.id=t.id
+            JOIN conversation_available c ON c.id=t.conversation_id
+            JOIN conversation_message m ON m.turn_id=t.id AND m.id=#{message} AND m.role='user'
+            WHERE op.operation_id=#{operation} AND op.access_version=c.fixture_tools_version
+              AND c.entry='MAIN' AND c.fixture_tools_allowed AND c.owner_id=#{owner}
+              AND EXISTS(SELECT FROM channel_owner_entry e WHERE e.turn_id=t.id AND e.allowed)
+            """)
+    Optional<Origin> channelOrigin(String owner,UUID operation,UUID message);
+
+    @Select("""
+            SELECT EXISTS(SELECT FROM channel_work_destination d JOIN channel_owner_origin o ON o.turn_id=#{turn}
+                JOIN channel_event e ON e.id=o.event_id WHERE d.work_id=#{id} AND o.initial
+                  AND d.connection_id=e.connection_id AND d.thread_id=e.thread_id AND d.grant_version=e.grant_version)
+            """)
+    boolean sameDestination(UUID id, UUID turn);
 
     @Update("""
             UPDATE delegated_work SET version = version + 1, state = #{state}, question = #{question},
@@ -133,7 +220,7 @@ interface WorkMapper extends WorkAccess {
 
     @Select("""
             SELECT input.source, input.source_id, input.text, input.turn_id FROM delegated_work_input input
-            WHERE input.work_id = #{id} AND input.turn_id IS NULL
+            WHERE input.work_id = #{id} AND input.turn_id IS NULL AND input.discarded_at IS NULL
               AND (input.source <> 'channel' OR EXISTS (
                   SELECT 1 FROM channel_event i JOIN channel_route c ON c.id=i.connection_id
                   JOIN channel_delivery d ON d.event_id=i.id AND d.work_id=input.work_id
@@ -240,13 +327,13 @@ interface WorkMapper extends WorkAccess {
     int schedule(UUID id, UUID work, OffsetDateTime due, String reason);
 
     String DUE_ALARM = """
-            FROM work_alarm a JOIN delegated_work w ON a.work_id=w.id
+            FROM work_alarm a JOIN work_authorized w ON a.work_id=w.id
             JOIN conversation m ON m.id=w.main_id
             WHERE NOT a.consumed AND now()>=a.due_at AND w.state!='PAUSED'
             """;
     String DUE_SCHEDULE = """
             FROM work_schedule s
-            JOIN delegated_work w ON w.id=s.work_id
+            JOIN work_authorized w ON w.id=s.work_id
             JOIN conversation_available m ON m.id=w.main_id AND m.fixture_tools_version=w.grant_version
             WHERE w.state IN ('WAITING','ACTIVE') AND now()>=s.next_at
             """;
@@ -257,6 +344,10 @@ interface WorkMapper extends WorkAccess {
             SELECT DISTINCT owner_id FROM (
             SELECT m.owner_id
             """ + DUE_ALARM + " UNION ALL SELECT m.owner_id " + DUE_SCHEDULE + """
+            UNION ALL SELECT f.owner_id FROM finance_followup f JOIN work_visible w ON w.id=f.work_id
+              LEFT JOIN assistant_preferences p ON p.owner_id=f.owner_id
+              WHERE f.ended_at IS NULL AND NOT coalesce(p.paused OR p.deleted,false)
+                AND (f.expires_at&lt;=now() OR (w.state='WAITING' AND f.next_due&lt;=now()))
             UNION ALL SELECT owner_id FROM conversation_notice
               WHERE state IN ('REVIEW','QUESTION','RUNNING','READY')
                  OR
@@ -302,6 +393,12 @@ interface WorkMapper extends WorkAccess {
             </script>
             """)
     Map<UUID, WorkSchedule.Last> lastRuns(List<Item> items);
+
+    @Select("SELECT to_regclass('finance_followup') IS NOT NULL")
+    boolean observationTableInstalled();
+
+    @Select("SELECT EXISTS(SELECT FROM finance_followup WHERE owner_id=#{owner} AND ended_at IS NULL)")
+    boolean hasObservations(String owner);
 
     @Select("SELECT to_regclass('work_schedule') IS NOT NULL")
     boolean scheduleTableInstalled();

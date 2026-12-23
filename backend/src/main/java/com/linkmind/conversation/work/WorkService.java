@@ -1,6 +1,9 @@
 package com.linkmind.conversation.work;
 
 import com.linkmind.agent.tool.AgentTool.Outcome;
+import com.linkmind.agent.tool.AgentTool.Scope;
+import com.linkmind.conversation.assistant.Origin;
+import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.ChannelTools;
 import com.linkmind.channel.archive.ArchiveTools;
@@ -66,10 +69,14 @@ public class WorkService {
     private final RuntimeSettings runtime;
     private final ModelCatalog models;
     private final ObjectMapper json;
+    private final OriginMapper origins;
+    private final WorkObservations observations;
 
     WorkService(TurnJournal journal, InputGuard guard, SessionService sessions, WorkInbox inbox, WorkMapper works, WorkTools workTools, ArchiveTools archives, HistoryWork history,
             ConversationMapper mapper, ChannelMapper channel, ConnectorMapper connectors, NoticeMapper notices,
-            RuntimeSettings runtime, ModelCatalog models, ObjectMapper json) {
+            RuntimeSettings runtime, ModelCatalog models, ObjectMapper json, OriginMapper origins, WorkObservations observations) {
+        this.origins = origins;
+        this.observations = observations;
         this.journal = journal;
         this.guard = guard;
         this.sessions = sessions;
@@ -90,7 +97,7 @@ public class WorkService {
     @Transactional
     public WorkView changeWorkQueue(String owner, UUID workId, UUID messageId, QueueChange change) {
         var item = inbox.ownWork(owner, workId);
-        if (item.closed()) throw workConflict();
+        if (item.closed() || item.observation()) throw workConflict();
         Message moved = sessions.changeQueueLocked(item.workerId(), messageId, change);
         if (moved != null) works.retargetInput(workId, moved.id(), moved.turnId(), moved.text());
         works.touch(workId);
@@ -100,7 +107,7 @@ public class WorkService {
     @Transactional
     public WorkView setWorkReasoning(String owner, UUID workId, long version, String effort) {
         var item = inbox.ownWork(owner, workId);
-        if (item.closed() || item.version() != version) throw workConflict();
+        if (item.closed() || item.observation() || item.version() != version) throw workConflict();
         models.settings(new Choice(item.provider(), item.model()), effort);
         works.setReasoningEffort(workId, effort);
         return inbox.workView(works.find(workId).orElseThrow());
@@ -108,17 +115,35 @@ public class WorkService {
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public List<WorkView> workItems(String owner, UUID conversationId, boolean openOnly, boolean pendingOnly) {
-        return journal.ownedConversation(owner, conversationId, false).entry().equals("MAIN")
-                ? inbox.workViews(works.list(conversationId, openOnly || pendingOnly, pendingOnly), false)
-                : List.of();
+        if (conversationId!=null) journal.ownedConversation(owner, conversationId, false);
+        return inbox.workViews(works.list(owner,conversationId,openOnly || pendingOnly,pendingOnly), false);
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public WorkView viewWork(String owner, UUID id) {
         var item = works.find(id).orElseThrow(TurnJournal::notFound);
-        journal.ownedConversation(owner, item.mainId(), false);
-        if (!guard.validGrant(item)) throw notFound();
+        if (!works.visible(owner,id)) throw notFound();
         return inbox.workView(item);
+    }
+
+    boolean available(Scope scope) {
+        if ("WORKER".equals(scope.entry()))
+            return works.worker(scope.conversationId()).filter(w -> !w.observation() && "ACTIVE".equals(w.state())
+                    && guard.validGrant(w)).isPresent();
+        return works.accepts(scope.owner(),scope.turn().turnId());
+    }
+
+    private boolean visible(Turn turn, WorkAccess.Item item) {
+        if (!item.originConversationId().equals(turn.conversationId()) || !guard.validGrant(item)) return false;
+        return channel.ownerIngress(turn.turnId()) ? !item.ownerWeb() && works.sameDestination(item.id(),turn.turnId())
+                : item.ownerWeb();
+    }
+
+    private Optional<Origin> authority(Turn turn, ToolRow row) {
+        if (!channel.ownerIngress(turn.turnId()))
+            return origins.web(turn.owner(),turn.conversationId(),turn.turnId(),row.operationId());
+        return works.origin(turn.turnId(),row.step()).filter(id -> notices.directInput(turn.turnId(),id))
+                .flatMap(id -> works.channelOrigin(turn.owner(),row.operationId(),id));
     }
 
     @Transactional
@@ -126,10 +151,24 @@ public class WorkService {
         // The frozen provider chooses the lock order. Verify the stored proposal under those locks.
         if (WorkTools.HISTORY.equals(declared) || WorkTools.CHECKPOINT.equals(declared) || WorkTools.scheduleTool(declared))
             channel.lockConnections(work.owner());
+        var scope=step.audience().scope();
+        if (scope.personal()) {
+            origins.lock(work.owner());
+            // Serialize first delegation without making discovery, reads or ordinary turns create a MAIN.
+            if (scope.webOwner() && "CHAT".equals(scope.entry())
+                    && (WorkTools.ACCEPT.equals(declared) || WorkTools.RECURRING.equals(declared))
+                    && scope.allowed() && works.accepts(work.owner(),work.turnId()) && workTools.valid(declared,args)
+                    && mapper.findTool(work.turnId(),callId).filter(row -> row.tool().equals(declared)
+                        && "PROPOSED".equals(row.state()) && authority(work,row).isPresent()).isPresent())
+                origins.ensureMain(work.owner());
+            else origins.lockMain(work.owner());
+        }
         guard.lockToolScope(work);
         ToolRow row = mapper.findTool(work.turnId(), callId).orElseThrow();
         String name = row.tool();
         String reason = guard.toolDenial(work, step, row, stop.get(), !workTools.readOnly(name));
+        if (reason==null && (!scope.allowed() || "CHAT".equals(scope.entry()) && !scope.webOwner()
+                || !available(scope))) reason="WORK_ACCESS_CHANGED";
         if (reason == null && (!declared.equals(name) || workTools.find(works.entry(work.conversationId()), name)
                 .filter(step.definitions()::contains).isEmpty())) reason = "TOOL_NOT_DECLARED";
         if (reason == null && WorkTools.scheduleTool(name) && channel.ownerIngress(work.turnId())
@@ -139,13 +178,17 @@ public class WorkService {
         if (!"PROPOSED".equals(row.state())) return reason == null ? journal.progress(row) : redacted(row, reason);
         if (reason != null) return journal.settle(row, new Outcome("SKIPPED", reason, null));
         return switch (name) {
-            case WorkTools.ACCEPT, WorkTools.RECURRING, WorkTools.HISTORY -> works.origin(work.turnId(), step.number())
-                    .map(id -> acceptWork(work, row, args, id, row.accessVersion()))
+            case WorkTools.ACCEPT, WorkTools.RECURRING, WorkTools.HISTORY -> authority(work,row)
+                    .filter(Origin::canDelegate)
+                    .map(origin -> acceptWork(work,row,args,origin))
                     .orElseGet(() -> journal.settle(row, new Outcome("SKIPPED", "WORK_ORIGIN_REQUIRED", null)));
             case WorkTools.MANAGE, WorkTools.CHANGE_SCHEDULE ->
-                    manageWork(work, row, args, works.origin(work.turnId(), step.number()).orElse(null));
+                    manageWork(work, row, args, authority(work,row).map(Origin::messageId).orElse(null));
+            case WorkTools.TARGETS -> journal.settle(row, scope.webOwner()
+                    ? new Outcome("SUCCEEDED",null,json.valueToTree(observations.targets(work.owner(),work.conversationId(),work.choice().provider())))
+                    : new Outcome("SKIPPED","WORK_NOT_VISIBLE",null));
             case WorkTools.READ -> works.find(WorkTools.id(args))
-                    .filter(item -> item.mainId().equals(work.conversationId()) && guard.validGrant(item))
+                    .filter(item -> visible(work,item))
                     .map(item -> journal.settle(row, new Outcome("SUCCEEDED", null, json.valueToTree(inbox.workView(item, true)))))
                     .orElseGet(() -> journal.settle(row, new Outcome("SKIPPED", "WORK_NOT_VISIBLE", null)));
             case WorkTools.CHECKPOINT, WorkTools.SCHEDULE, WorkTools.WAIT, ChannelTools.ASK_OWNER, WorkTools.REPORT, WorkTools.UPDATE, WorkTools.HAND_BACK ->
@@ -161,7 +204,11 @@ public class WorkService {
                 .filter(p -> p.canInitiate() && p.directSend()).isPresent());
     }
 
-    private ToolProgress acceptWork(Turn main, ToolRow row, JsonNode args, UUID origin, long grant) {
+    private ToolProgress acceptWork(Turn main, ToolRow row, JsonNode args, Origin origin) {
+        boolean observe=args.hasNonNull("observation");
+        if (observe && (!"OWNER_WEB".equals(origin.destinationKind())
+                || !observations.available(main.owner(),origin.conversationId(),args.path("observation"),main.choice().provider())))
+            return journal.settle(row,new Outcome("SKIPPED","OBSERVATION_NOT_AUTHORIZED",null));
         ArchiveTools.Grant range=null;
         if (row.tool().equals(WorkTools.HISTORY)) {
             try {
@@ -179,10 +226,10 @@ public class WorkService {
         UUID id = UUID.randomUUID();
         String title = args.path("title").asString();
         String goal = args.path("goal").asString();
-        Session conversation = works.createWorker(UUID.randomUUID(), main.conversationId(), title);
+        Session conversation = works.createWorker(UUID.randomUUID(),origin.mainId(),title);
         boolean recurring = row.tool().equals(WorkTools.RECURRING);
         UUID first;
-        if (recurring) {
+        if (recurring || observe) {
             // A durable scheduling receipt records the route, but only a real trigger submits worker input.
             first = journal.createTurn(conversation.id(), "WORKER", mapper.nextMessageSequence(conversation.id()),
                     main.choice(), main.settings());
@@ -191,13 +238,14 @@ public class WorkService {
             first = sessions.deliver(new Input(conversation.id(), "WORKER", main.owner(), main.choice(),
                     "Accepted assignment. Goal and limits:\n" + goal, id), Optional.empty()).turnId();
         }
-        works.create(id, main.conversationId(), conversation.id(), row.operationId(), origin, title, goal, grant,
-                first, recurring ? "WAITING" : "ACTIVE", recurring ? main.settings().reasoningEffort() : null);
+        works.create(id,conversation.id(),origin,title,goal,first,recurring || observe ? "WAITING" : "ACTIVE",
+                recurring ? main.settings().reasoningEffort() : null);
+        if (observe) observations.follow(main.owner(),id,args.path("observation"));
         if (recurring) {
             var rule = WorkSchedule.from(args).orElseThrow();
             works.addSchedule(id, rule, rule.next(OffsetDateTime.now()), args.path("fixedText").asString(null));
         }
-        if (!recurring || channel.ownerIngress(main.turnId())) {
+        if ("CHANNEL".equals(origin.destinationKind())) {
             if (channel.bindWorkDestination(id)==0 && recurring) throw workConflict("定时任务的回送会话已失效");
         }
         if (range!=null) history.bind(id,range);
@@ -225,7 +273,7 @@ public class WorkService {
         if (item.closed() || item.version() != change.version()) throw workConflict();
         var now = OffsetDateTime.now();
         switch (change.action()) {
-            case CANCEL -> withdraw(item);
+            case CANCEL -> withdraw(owner,item);
             case EDIT -> {
                 if (item.state().equals("ACTIVE")) throw workConflict("任务正在执行，请先暂停或等待本次完成");
                 var rule = WorkSchedule.of(change.days(), change.time(), change.zone());
@@ -250,7 +298,7 @@ public class WorkService {
     }
 
     private ToolProgress manageWork(Turn main, ToolRow row, JsonNode args, UUID origin) {
-        var visible = works.find(WorkTools.id(args)).filter(item -> item.mainId().equals(main.conversationId()) && guard.validGrant(item));
+        var visible = works.find(WorkTools.id(args)).filter(item -> visible(main,item));
         if (origin == null || visible.isEmpty()) return journal.settle(row, new Outcome("SKIPPED", "WORK_NOT_VISIBLE", null));
         journal.lock(visible.get().workerId());
         var item = works.find(visible.get().id()).orElseThrow();
@@ -265,7 +313,7 @@ public class WorkService {
             } else if (action.equals("withdraw")) {
                 if (item.version() != version || item.closed())
                     return journal.settle(row, new Outcome("SKIPPED", "WORK_VERSION_CHANGED", null));
-                withdraw(item);
+                withdraw(main.owner(),item);
             } else {
                 if (works.returnedBy(origin, item.id()))
                     return journal.settle(row, new Outcome("SKIPPED", "WORK_INPUT_CONFLICT", null));
@@ -338,16 +386,17 @@ public class WorkService {
                     channel.invalidateWatchedReplies(item.id());
                 }
                 works.publish(row.operationId(), item.id(), version, "RESULT", report);
-                channel.queueWorkNotice(row.operationId(), worker.turnId());
+                if (!item.ownerWeb()) channel.queueWorkNotice(row.operationId(), worker.turnId());
             }
             case WorkTools.HAND_BACK -> {
                 var human = works.latestHuman(item.id(), worker.turnId());
                 if (human.isEmpty()) return journal.settle(row, new Outcome("SKIPPED", "WORK_ORIGIN_REQUIRED", null));
-                sessions.deliver(new Input(item.mainId(), "MAIN", worker.owner(), worker.choice(), human.get().text(),
-                        row.operationId()), mapper.findPendingTail(item.mainId()));
+                UUID source=item.originConversationId();
+                sessions.deliver(new Input(source,works.entry(source),worker.owner(),worker.choice(),human.get().text(),
+                        row.operationId()),Optional.empty());
                 works.transition(item.id(), "WAITING", null, item.eventKey(), worker.turnId());
                 works.publish(row.operationId(), item.id(), version, "HAND_BACK", report);
-                channel.queueWorkNotice(row.operationId(), worker.turnId());
+                if (!item.ownerWeb()) channel.queueWorkNotice(row.operationId(), worker.turnId());
             }
             default -> throw new IllegalStateException("Unexpected worker report");
         }
@@ -371,7 +420,7 @@ public class WorkService {
             if (!prior.get().text().equals(reply.text())) throw workConflict();
             return inbox.workView(item);
         }
-        if (reply.version() != item.version() || item.closed() || item.question() == null) throw workConflict();
+        if (item.observation() || reply.version() != item.version() || item.closed() || item.question() == null) throw workConflict();
         if (item.state().equals("PAUSED")) throw workConflict();
         inbox.receive(item, owner, "human", sourceId, reply.text(), true);
         return inbox.workView(works.find(id).orElseThrow());
@@ -379,10 +428,10 @@ public class WorkService {
 
     @Transactional
     public WorkView withdrawWork(String owner, UUID id, long version) {
-        var item = inbox.ownWork(owner, id);
+        var item = inbox.lockVisibleWork(owner,id).orElseThrow(TurnJournal::notFound);
         if (item.state().equals("WITHDRAWN")) return inbox.workView(item);
         if (version != item.version() || item.closed()) throw workConflict();
-        withdraw(item);
+        withdraw(owner,item);
         return inbox.workView(works.find(id).orElseThrow());
     }
 
@@ -396,7 +445,7 @@ public class WorkService {
             if (!prior.get().text().equals(event.text())) throw workConflict();
             return inbox.workView(item);
         }
-        if (item.closed() || !event.eventKey().equals(item.eventKey())) throw workConflict();
+        if (item.observation() || item.closed() || !event.eventKey().equals(item.eventKey())) throw workConflict();
         inbox.receive(item, owner, "fixture:" + event.eventKey(), event.eventId(), event.text(), item.question() == null && !item.state().equals("PAUSED"));
         return inbox.workView(works.find(id).orElseThrow());
     }
@@ -404,7 +453,7 @@ public class WorkService {
     @Transactional
     public WorkView resumeWork(String owner, UUID id, long version) {
         var item = inbox.ownWork(owner, id);
-        if (item.version() != version || !item.state().equals("ACTIVE")
+        if (item.observation() || item.version() != version || !item.state().equals("ACTIVE")
                 || !Set.of("FAILED", "INTERRUPTED", "COMPLETED").contains(item.turnState())) throw workConflict();
         Receipt receipt = sessions.deliver(new Input(item.workerId(), "WORKER", owner, new Choice(item.provider(), item.model()),
                 "The user resumed this work. Continue with the existing facts and receipts.", UUID.randomUUID()), Optional.empty());
@@ -432,6 +481,8 @@ public class WorkService {
             throw workError("缺少事项操作、标识或版本");
         }
         boolean offersText = input.action() == WorkAction.RESUME || input.action() == WorkAction.PAUSE;
+        if (item.observation() && (!offersText || input.text()!=null))
+            throw workError("只读观察仅可暂停、恢复、调整范围或停止");
         if ((!offersText || input.text() != null) && !Session.validText(input.text(), 6000)) {
             throw workError("请输入有效的事项要求");
         }
@@ -459,7 +510,8 @@ public class WorkService {
             }
             case RESUME -> {
                 if (!item.state().equals("PAUSED")) throw workConflict();
-                resumePaused(owner, item, input);
+                if (item.observation()) works.transition(item.id(),"WAITING",null,null,item.lastTurnId());
+                else resumePaused(owner, item, input);
             }
             case STEER -> {
                 if (item.state().equals("PAUSED")) {
@@ -572,7 +624,8 @@ public class WorkService {
         works.transition(item.id(), "ACTIVE", null, item.eventKey(), next.id());
     }
 
-    private void withdraw(WorkAccess.Item item) {
+    private void withdraw(String owner, WorkAccess.Item item) {
+        if (item.observation()) observations.stop(owner,item.id());
         connectors.stopForWork(item.workerId());
         notices.stopWork(item.id());
         works.clearAlarm(item.id());

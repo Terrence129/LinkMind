@@ -220,9 +220,10 @@ class InputGuardDatabaseTest {
             var row = new ConversationMapper.ToolRow(turn.conversationId(), UUID.randomUUID(), turn.turnId(), 1, 0, "read", "lookup", 1, 1, "hash", "PROPOSED", null, null);
             assertFalse(guard.callInputsCurrent(turn, step));
             jdbc.update("""
-                    INSERT INTO delegated_work(id,main_id,worker_id,accepted_operation,origin_message_id,title,goal,grant_version,state,last_turn_id)
-                    VALUES(gen_random_uuid(),?,?,?,?,'check','check',1,'ACTIVE',?)
-                    """, main, turn.conversationId(), accepted, request.id(), turn.turnId());
+                    INSERT INTO delegated_work(id,main_id,worker_id,accepted_operation,origin_message_id,title,goal,grant_version,state,last_turn_id,
+                        owner_id,origin_conversation_id,origin_grant_version,origin_revision,destination_kind)
+                    VALUES(gen_random_uuid(),?,?,?,?,'check','check',1,'ACTIVE',?,?,?,1,?,'OWNER_WEB')
+                    """, main, turn.conversationId(), accepted, request.id(), turn.turnId(),turn.owner(),main,request.revision());
             assertTrue(guard.callInputsCurrent(turn, step));
             assertNull(guard.toolDenial(turn, step, row, null, false));
             assertTrue(guard.modelInputsCurrent(turn, step));
@@ -237,6 +238,9 @@ class InputGuardDatabaseTest {
             jdbc.update("UPDATE conversation SET fixture_tools_version=2 WHERE id=?", main);
             assertFalse(guard.callInputsCurrent(turn, step));
             jdbc.update("UPDATE delegated_work SET grant_version=2 WHERE worker_id=?", turn.conversationId());
+            assertFalse(guard.callInputsCurrent(turn, step)); // Altering only the work cannot upgrade either grant.
+            jdbc.update("UPDATE delegated_work SET grant_version=1 WHERE worker_id=?", turn.conversationId());
+            jdbc.update("UPDATE conversation SET fixture_tools_version=1 WHERE id=?", main);
             assertTrue(guard.callInputsCurrent(turn, step));
             jdbc.update("UPDATE conversation SET deleted_at=now() WHERE id=?", main);
             assertFalse(guard.callInputsCurrent(turn, step));

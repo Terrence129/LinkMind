@@ -62,17 +62,23 @@ public class WorkInbox {
     }
 
     public Optional<WorkAccess.Item> lockOwnedWork(String owner, UUID id) {
+        return lockVisibleWork(owner,id).filter(guard::validGrant);
+    }
+
+    Optional<WorkAccess.Item> lockVisibleWork(String owner, UUID id) {
         var first = works.find(id).orElse(null);
-        // 主会话与事项会话可能被两个入口同时修改。按主会话、事项会话的顺序取锁。
+        // Keep MAIN, original CHAT and the worker in the same order as InputGuard.
         if (first == null || mapper.findOwnedConversation(owner, first.mainId(), true).isEmpty()) return Optional.empty();
+        if (!first.originConversationId().equals(first.mainId())
+                && mapper.findOwnedConversation(owner, first.originConversationId(), true).isEmpty()) return Optional.empty();
         journal.lock(first.workerId());
-        return works.find(id).filter(guard::validGrant);
+        return works.find(id).filter(item -> works.visible(owner,id));
     }
 
     @Transactional
     public void wake(String owner, WorkMapper.Alarm alarm) {
         var item = lockOwnedWork(owner,alarm.workId());
-        if (item.filter(w -> w.state().equals("PAUSED")).isPresent()) return;
+        if (item.isEmpty() || item.get().observation() || item.get().state().equals("PAUSED")) return;
         if (alarm.revision() != null) {
             item.filter(w -> !w.closed()).ifPresent(w -> wakeSchedule(owner, w, alarm));
             return;
@@ -109,7 +115,7 @@ public class WorkInbox {
             if (fixed.isPresent()) {
                 works.touch(item.id());
                 works.publish(run,item.id(),item.version()+1,"RESULT",fixed.get());
-                channel.queueWorkNotice(run,item.lastTurnId());
+                if (!item.ownerWeb()) channel.queueWorkNotice(run,item.lastTurnId());
                 return;
             }
             var data = Map.of("scheduledFor",slot.toString(), "zone",schedule.zone(),
@@ -148,12 +154,14 @@ public class WorkInbox {
     }
 
     public void receive(WorkAccess.Item item, String owner, String source, String sourceId, String text, boolean run) {
+        if (item.observation() || item.closed() || !guard.validGrant(item)) throw WorkView.workConflict();
         if (works.register(item.id(), source, sourceId, text, item.version()) == 0) return;
         if (source.equals("human")) works.publish(UUID.randomUUID(), item.id(), item.version() + 1, "REPLY", text);
         if (run) drain(item, owner);
     }
 
     void drain(WorkAccess.Item item, String owner) {
+        if (item.observation()) throw WorkView.workConflict();
         UUID last = item.lastTurnId();
         // A user's decision is passed before any events buffered while the worker waited for it.
         var pending = works.pending(item.id()).stream()
@@ -226,7 +234,8 @@ public class WorkInbox {
                     stale ? List.of() : activity.apply(id), inputs.apply(id), item.closed() ? List.of() : queues.apply(worker),
                     item.provider(), item.model(), item.reasoningEffort(), stale ? List.of() : reasoning.apply(worker),
                     sources.apply(id), events.apply(id), item.wakeAt(), reading,
-                    item.schedule().map(s -> s.view(item, runs.get(id))).orElse(null));
+                    item.schedule().map(s -> s.view(item, runs.get(id))).orElse(null),
+                    item.originConversationId(),item.originMessageId(),item.observation());
         }).toList();
     }
 
