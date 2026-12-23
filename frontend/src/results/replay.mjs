@@ -20,6 +20,59 @@ const artifacts = process.env.LINKMIND_REPLAY_ARTIFACTS;
 const button = (page, name) => page.getByRole('button', {name, exact: true});
 const screenshot = (page, name) => artifacts && page.screenshot({path: join(artifacts, name + '.png')});
 
+export async function checkReplyContrast(footer) {
+    const icons = await footer.getByRole('button').locator('svg').evaluateAll(nodes => nodes.map(icon => {
+        let background, opacity = Number(getComputedStyle(icon).strokeOpacity);
+        for (let node = icon; node; node = node.parentElement) {
+            const style = getComputedStyle(node);
+            opacity *= Number(style.opacity);
+            if (!background && style.backgroundColor !== 'rgba(0, 0, 0, 0)') background = style.backgroundColor;
+        }
+        return {label: icon.closest('button').getAttribute('aria-label'), ink: getComputedStyle(icon).stroke, background, opacity};
+    }));
+    const luminance = color => {
+        const [r, g, b, alpha = 1] = color.match(/[\d.]+/g).map(Number);
+        assert.equal(alpha, 1, 'Expected an opaque button surface');
+        const linear = n => n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+        return 0.2126 * linear(r / 255) + 0.7152 * linear(g / 255) + 0.0722 * linear(b / 255);
+    };
+    assert(icons.length);
+    for (const {label, ink, background, opacity} of icons) {
+        assert.equal(opacity, 1, label);
+        const [dark, light] = [luminance(ink), luminance(background)].sort((a, b) => a - b);
+        const ratio = (light + 0.05) / (dark + 0.05);
+        assert(ratio >= 3, label + ' 对比度 ' + ratio.toFixed(3) + '∶1');
+    }
+}
+
+// Shared by the ordinary chat replay and isolated browser runs. Stop before file selection.
+export async function checkImportFocus(page) {
+    const editor = page.getByRole('textbox', {name: '消息', exact: true});
+    const dialog = page.getByRole('dialog', {name: '仅在本机处理'});
+    const focused = element => element.evaluate(node => document.activeElement === node);
+    const draft = '继续写草稿';
+    for (const exit of ['Escape', '取消', '关闭']) {
+        await editor.fill(draft);
+        await editor.press('ArrowLeft');
+        await page.keyboard.press('Tab');
+        assert(await focused(button(page, '添加附件')));
+        await page.keyboard.press('Enter');
+        await page.keyboard.press('Tab');
+        assert(await focused(button(page, '仅在本机处理')));
+        await page.keyboard.press('Enter');
+        await dialog.waitFor();
+        assert(await focused(button(dialog, '关闭')));
+        if (exit === 'Escape') await page.keyboard.press(exit);
+        else await button(dialog, exit).click();
+        await dialog.waitFor({state: 'detached'});
+        assert(await focused(editor), exit + ' 应让焦点回到消息框');
+        assert(await editor.evaluate(node => node.matches(':focus-visible')));
+        await page.keyboard.insertText('1');
+        assert.equal(await editor.inputValue(), draft.slice(0, -1) + '1' + draft.slice(-1));
+    }
+    await editor.fill('');
+}
+
 function snapshot(p) {
     const {link} = p;
     const messages = [
