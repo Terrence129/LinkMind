@@ -37,6 +37,13 @@ const components: Components = {
     table: ({children}) => <div className="message-table"><table>{children}</table></div>,
 };
 
+// A result never inherits GFM autolinks, images, quote offsets or code actions.
+export function ResultMarkdown({text}: {text: string}) {
+    return <Markdown skipHtml unwrapDisallowed
+        allowedElements={['p', 'strong', 'em', 'br', 'ul', 'ol', 'li', 'blockquote', 'code']}
+        components={{code: ({children}) => <code>{children}</code>}}>{text}</Markdown>;
+}
+
 export default function MessageMarkdown({text, link}: {text: string; link?: Components['a']}) {
     return <Markdown remarkPlugins={[remarkGfm]} rehypePlugins={[quoteOffsets]}
         components={link ? {...components, a: link} : components}>{text}</Markdown>;

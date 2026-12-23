@@ -1,4 +1,6 @@
 import {useMedia} from './Media';
+import {useResultSession} from './results/session';
+import {validLink} from './results/schema';
 import {alternateShortcut, followUpLabels, modifiedEnter, type ComposerPreferences} from './followUp';
 import {Brand} from './Brand';
 import {usePollingVisible} from './usePolling';
@@ -6,7 +8,7 @@ import {Welcome, type AssistantState} from './AssistantSettings';
 import {Player, ReadAloud, VoiceComposer, useVoice} from './Voice';
 import type {Transcript} from './Voice';
 import {reasons} from './turnReasons';
-import {useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import type {FormEvent, KeyboardEvent, ReactNode} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
 import {effortLabel} from './Reasoning';
@@ -21,7 +23,9 @@ import {ModelControl} from './ModelControl';
 import {MemoryIndicator} from './MemoryIndicator';
 import {ActionMenu, CopyButton, Icon} from './WorkspaceControls';
 import type {SettingsSection} from './SettingsDialog';
-import type {AvailableModel, Choice, Delivery, History, Message, Quote, ReasoningPart, StreamEvent, Submission, ToolProgress, Turn, TurnView} from './api';
+import type {AvailableModel, Choice, Delivery, EntryCapabilities, History, Message, Quote, ReasoningPart, StreamEvent, Submission, ToolProgress, Turn, TurnView} from './api';
+
+const MessageResult = lazy(() => import('./results/MessageResult'));
 
 function mergeTools(previous: ToolProgress[], updates: ToolProgress[]) {
     const rows = new Map(previous.map(tool => [tool.operationId, tool]));
@@ -105,6 +109,7 @@ function useHistory(owner: string, conversationId: string) {
     const [error, setError] = useState('');
     const [reconnecting, setReconnecting] = useState(false);
     const [revision, setRevision] = useState(0);
+    const generation = useRef(0);
     const channel = useRef<BroadcastChannel | null>(null);
     const turns = useMemo(() => new Map(history?.turns.map(turn => [turn.id, turn])), [history?.turns]);
     const settlingTurns = [...new Set((history?.tools ?? []).filter(tool => {
@@ -113,7 +118,8 @@ function useHistory(owner: string, conversationId: string) {
     }).map(tool => tool.turnId))].join(',');
 
     function reload() {
-        setRevision(value => value + 1);
+        generation.current++;
+        setRevision(generation.current);
     }
 
     useEffect(() => {
@@ -133,6 +139,7 @@ function useHistory(owner: string, conversationId: string) {
 
     useEffect(() => {
         const controller = new AbortController();
+        const stale = () => controller.signal.aborted || revision !== generation.current;
         let source: EventSource | undefined;
         let retry: number | undefined;
         setError('');
@@ -141,7 +148,7 @@ function useHistory(owner: string, conversationId: string) {
         async function open() {
             try {
                 const snapshot = await api<History>(`/conversations/${conversationId}/messages`, {signal: controller.signal});
-                if (controller.signal.aborted) return;
+                if (stale() || snapshot.conversation.id !== conversationId) return;
                 setHistory(snapshot);
                 const active = snapshot.turns.find(turn => turn.state === 'RUNNING');
                 if (!active) {
@@ -151,16 +158,19 @@ function useHistory(owner: string, conversationId: string) {
                 }
                 let received = active.cursor;
                 source = new EventSource(`/api/turns/${active.id}/events?after=${active.cursor}`);
-                source.onopen = () => setReconnecting(false);
+                source.onopen = () => {
+                    window.clearTimeout(retry);
+                    retry = undefined;
+                    if (!stale()) setReconnecting(false);
+                };
                 source.onerror = () => {
-                    if (controller.signal.aborted) return;
+                    if (stale()) return;
                     setReconnecting(true);
-                    if (source?.readyState === EventSource.CLOSED) {
-                        retry = window.setTimeout(reload, 1000);
-                    }
+                    // A lost terminal event may leave EventSource reconnecting forever.
+                    retry ??= window.setTimeout(reload, source?.readyState === EventSource.CLOSED ? 1000 : 5000);
                 };
                 source.onmessage = ({data}) => {
-                    if (controller.signal.aborted) return;
+                    if (stale()) return;
                     const event: StreamEvent = JSON.parse(data);
                     if (event.sequence <= received) return;
                     if (event.sequence !== received + 1) {
@@ -176,7 +186,7 @@ function useHistory(owner: string, conversationId: string) {
                     }
                 };
             } catch (failure) {
-                if (!controller.signal.aborted) setError(errorMessage(failure));
+                if (!stale()) setError(errorMessage(failure));
             }
         }
 
@@ -210,11 +220,21 @@ function useHistory(owner: string, conversationId: string) {
         };
     }, [conversationId, settlingTurns, pollingVisible]);
 
-    function replaceTurn(view: TurnView) {
-        setHistory(previous => previous && ({
+    const turnReads = useRef(new Map<string, number>());
+    async function replaceTurn(id: string) {
+        const expected = generation.current;
+        const n = (turnReads.current.get(id) ?? 0) + 1;
+        turnReads.current.set(id, n);
+        const view = await api<TurnView>('/turns/' + id);
+        if (expected !== generation.current || n !== turnReads.current.get(id)
+            || view.turn.id !== id || view.turn.conversationId !== conversationId) return;
+        turnReads.current.delete(id);
+        setHistory(previous => !previous || previous.turns.some(t => t.id === id && t.cursor > view.turn.cursor) ? previous : ({
             ...previous,
             messages: [...previous.messages.filter(message => message.turnId !== view.turn.id || message.role !== 'assistant'),
                 ...view.replies],
+            results: [...(previous.results ?? []).filter(link => link.turnId !== id),
+                ...(view.results ?? []).filter(link => link.turnId === id)],
             tools: mergeTools(previous.tools ?? [], view.tools),
             reasoning: [...(previous.reasoning ?? []).filter(part => part.turnId !== view.turn.id), ...(view.reasoning ?? [])],
             turns: previous.turns.map(turn => turn.id === view.turn.id ? view.turn : turn),
@@ -226,7 +246,8 @@ function useHistory(owner: string, conversationId: string) {
 
 function readPending(key: string): Submission | null {
     try {
-        return JSON.parse(sessionStorage.getItem(key) ?? 'null');
+        const input: Submission | null = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+        return input?.privateInputRefs || input?.resultSelection ? null : input;
     } catch {
         return null;
     }
@@ -244,9 +265,7 @@ export type ChatModelContext = {conversationId: string; choice?: AvailableModel;
 
 // The workspace supplies capabilities for the selected conversation. Only legacy
 // histories rely on the old entry defaults; the server rechecks every action.
-export type ChatAccess = {
-    send: boolean; fork: boolean; organize: boolean; work: boolean; notices: boolean; reason?: string;
-};
+export type ChatAccess = Pick<EntryCapabilities, 'send' | 'fork' | 'organize' | 'work' | 'notices' | 'reason'>;
 
 export function Chat({composerPreferences, access, assistant, releaseIntro, releasePrompt, clearPrompt, conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, sidebarButton,
     openSettings, selectedModel, onSelectModel, onModelContext, organize, organizationVersion, openWorkActivity, openReceipt}: {
@@ -263,6 +282,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
 }) {
     const storageKey = `linkmind.pending.${owner}.${conversationId}`;
     const {history, turns, error, reconnecting, reload, replaceTurn, changed} = useHistory(owner, conversationId);
+    const results = useResultSession(owner, conversationId, !!history?.results?.length, reload);
     const [pending, setPending] = useState(() => readPending(storageKey));
     const web = useWebSearch(owner, conversationId);
     const webMode = pending?.webSearch ?? web.mode;
@@ -291,6 +311,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const voice = useVoice(conversationId,history,setFeedback);
     const [recording,setRecording] = useState(false);
     const submitLock = useRef(false);
+    const protectedBinding = useRef<Pick<Submission, 'privateInputRefs' | 'resultSelection'>>({});
     const scroller = useRef<HTMLDivElement>(null);
     const thread = useRef<HTMLElement>(null);
     const editor = useRef<HTMLTextAreaElement>(null);
@@ -316,7 +337,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const sendingChoice = pending
         ? models.find(model => model.provider === pending.provider && model.model === pending.model) : choice;
     const frozenTurn = pendingStop?.turnId ?? (pending?.delivery === 'INTERRUPT_AND_SEND' ? pending.targetTurnId : undefined);
-    const {messages, byTurn, active, notices, queue, queuedIds, resumed} = useMemo(() => {
+    const {messages, byTurn, bindings, active, notices, queue, queuedIds, resumed} = useMemo(() => {
         const queue = (history?.queue ?? []).filter(item => turns.get(item.turnId)?.state === 'QUEUED');
         const queuedIds = new Set(queue.map(item => item.turnId));
         const saved = history?.messages ?? [];
@@ -333,10 +354,17 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
         }
         for (const tool of history?.tools ?? []) byTurn.get(tool.turnId)?.tools.push(tool);
         for (const part of history?.reasoning ?? []) byTurn.get(part.turnId)?.thinking.push(part);
+        const bindings = new Map<string, NonNullable<History['results']>>();
+        for (const link of history?.results ?? []) {
+            if (!validLink(link)) continue;
+            const links = bindings.get(link.messageId) ?? [];
+            if (!links.some(l => l.resultId === link.resultId)) links.push(link);
+            bindings.set(link.messageId, links);
+        }
         const active = history?.turns.filter(t => t.state === 'QUEUED' || t.state === 'RUNNING') ?? [];
         const notices = history?.turns.filter(t => t.state === 'FAILED' || t.state === 'CANCELLED' || t.state === 'INTERRUPTED') ?? [];
         const resumed = new Set(history?.turns.map(t => t.resumedFrom));
-        return {messages, byTurn, active, notices, queue, queuedIds, resumed};
+        return {messages, byTurn, bindings, active, notices, queue, queuedIds, resumed};
     }, [history, turns, frozenTurn, frozen]);
     const running = active.find(turn => turn.state === 'RUNNING');
     const empty = !messages.length && !active.length && !notices.length;
@@ -344,12 +372,13 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const externalRunning = running && history?.externalRunningTurn === running.id;
     const mainEntry = history?.conversation.entry === 'MAIN';
     const chatEntry = history?.conversation.entry === 'CHAT';
-    const allowed = access ?? {send: true, fork: chatEntry, organize: chatEntry, work: mainEntry, notices: mainEntry};
+    const allowed: ChatAccess = history?.capabilities ?? access ?? {send: true, fork: chatEntry, organize: chatEntry, work: mainEntry, notices: mainEntry};
     const media = useMedia(conversationId, messages.length+':'+(history?.tools?.length??0), !allowed.send || !!pending || recording, setFeedback);
+    const selection = results.selection;
     const hasInput = draft.trim() || media.has;
     const canChooseDelivery = Boolean(hasInput && choice && !pending && !pendingStop && !sending);
     const {followUp, enter} = composerPreferences;
-    const canSteer = !media.has && running && !externalRunning && steerChoice && running.webSearch === webMode;
+    const canSteer = !selection && !media.has && running && !externalRunning && steerChoice && running.webSearch === webMode;
     const primary = canSteer ? followUp : active.length ? 'QUEUE' : undefined;
     const alternate = canSteer ? (followUp === 'STEER' ? 'QUEUE' : 'STEER') : undefined;
     const requiresModifier = enter === 'always' || (enter === 'multiline' && draft.includes('\n'));
@@ -380,6 +409,8 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
             setPending(null);
             if (pending.delivery === 'INTERRUPT_AND_SEND') setFrozen(null);
             media.clear();
+            results.select(undefined);
+            protectedBinding.current = {};
             setDraft('');
             setRequiredToolResult(undefined);
             setQuote(null);
@@ -505,18 +536,20 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
         setFeedback('');
         const replaces = input.delivery === 'INTERRUPT_AND_SEND';
         try {
-            sessionStorage.setItem(storageKey, JSON.stringify(input));
-            const receipt = await post<{turnId:string}>(`/conversations/${conversationId}/turns`, input);
+            if (!pending) protectedBinding.current = {privateInputRefs: media.privateRefs, resultSelection: selection};
+            const binding = protectedBinding.current;
+            if (!binding.privateInputRefs && !binding.resultSelection) sessionStorage.setItem(storageKey, JSON.stringify(input));
+            const receipt = await post<{turnId:string}>(`/conversations/${conversationId}/turns`, {...input, ...binding});
             voice.submitted(receipt.turnId,Boolean(input.voiceClip));
             if (replaces) {
-                const view = await api<TurnView>(`/turns/${input.targetTurnId}`)
-                    .catch(() => undefined);
-                if (view) replaceTurn(view);
+                await replaceTurn(input.targetTurnId!).catch(() => undefined);
                 setFrozen(null);
             }
             sessionStorage.removeItem(storageKey);
             web.sent();
             media.clear();
+            results.select(undefined);
+            protectedBinding.current = {};
             setDraft('');
             setDraftReader('');
             setSelectedRange(undefined);
@@ -530,6 +563,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
             if (failure instanceof ApiError && failure.status >= 400 && failure.status < 500) {
                 sessionStorage.removeItem(storageKey);
                 setPending(null);
+                protectedBinding.current = {};
                 if (replaces) setFrozen(null);
                 setFeedback(errorMessage(failure));
                 reload();
@@ -567,8 +601,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
         setStopping(true);
         try {
             await post(`/turns/${input.turnId}/cancel`, {renderedThrough: input.renderedThrough});
-            const view = await api<TurnView>(`/turns/${input.turnId}`);
-            replaceTurn(view);
+            await replaceTurn(input.turnId);
             sessionStorage.removeItem(stopKey);
             setPendingStop(null);
             setFrozen(null);
@@ -685,6 +718,9 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                         const lastReply = row?.reply;
                         const settled = turn && !['RUNNING', 'QUEUED'].includes(turn.state);
                         const tools = row?.tools ?? [];
+                        const links = message.role === 'assistant' && turn?.state === 'COMPLETED' && turn.reason !== 'FORK_SEED'
+                            ? bindings.get(message.id)?.filter(l => l.turnId === message.turnId && l.messageRevision === message.revision)
+                            : undefined;
                         const process = row?.first === message.id &&
                             <TurnProcess tools={tools.filter(tool => !isWebTool(tool))}
                                 thinking={row.thinking}
@@ -706,17 +742,21 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                                 <div className="message-text message-markdown" data-quote-source={settled && message.revision ? message.id : undefined}
                                     data-revision={message.revision}><MessageBody text={message.text}
                                         tools={message.role === 'assistant' ? row?.tools : undefined}/></div>}
+                                {links?.map(link => <Suspense key={link.resultId} fallback={<p role="status">正在打开结果…</p>}>
+                                    <MessageResult link={link} session={results} canSelect={allowed.send && !pending}
+                                        onSelect={value => {results.select(value); focusComposer();}}/>
+                                </Suspense>)}
                                 {message.role === 'user' && message.modelStep !== 1 && <div className="message-status">{messageStatus(message, turn)}</div>}
                                 {settled && <div className="message-actions" role="group"
                                     aria-label={message.role === 'assistant' ? '回复操作' : '消息操作'}>
-                                    <CopyButton label={message.role === 'assistant' ? '复制回复' : '复制消息'} text={() => message.text}/>
+                                    {!links?.length && <CopyButton label={message.role === 'assistant' ? '复制回复' : '复制消息'} text={() => message.text}/>}
                                     {message.role === 'assistant' && message.revision && message.text.trim() &&
                                         message.text.length <= 8000 && turn.state === 'COMPLETED' &&
                                         <button type="button" className="icon-button" aria-label="纠正这条回复"
                                             title="告诉助手这次或以后怎么改" disabled={!!pending || !!quote}
                                             onClick={() => chooseQuote({messageId: message.id, revision: message.revision!,
                                                 start: 0, end: message.text.length, feedback: true})}><Icon name="quote"/></button>}
-                                    {message.role==='assistant' && turn.state==='COMPLETED' && message.revision &&
+                                    {!links?.length && message.role==='assistant' && turn.state==='COMPLETED' && message.revision &&
                                         <ReadAloud message={message} conversation={conversationId} enabled={voice.enabled}
                                             settings={()=>openSettings('voice')}/>}
                                     {allowed.fork && message.revision && message.role === 'user' && <button type="button" className="icon-button" disabled={forking}
@@ -803,6 +843,11 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                     <blockquote>{quotedMessage?.text.slice(quote.start, quote.end) ?? '引用原文暂不可用'}</blockquote>
                     <button type="button" className="icon-button" disabled={pending !== null} title="移除引用" aria-label="移除引用"
                         onClick={() => {setQuote(null); focusComposer();}}><Icon name="close"/></button>
+                </div>}
+                {selection && <div className="quote-preview" role="group" aria-label="引用结果">
+                    <Icon name="quote"/><span>引用第 {selection.rev} 版{selection.cellId ? '中的所选数据' : '结果'}</span>
+                    <button type="button" className="icon-button" disabled={!!pending} aria-label="移除结果引用"
+                        onClick={() => {results.select(undefined); focusComposer();}}><Icon name="close"/></button>
                 </div>}
                 <form className="composer" onSubmit={handleSend}
                     onDragOver={e=>{if (e.dataTransfer.types.includes('Files')) e.preventDefault();}}
