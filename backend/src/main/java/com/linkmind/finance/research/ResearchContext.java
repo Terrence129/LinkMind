@@ -7,6 +7,8 @@ import com.linkmind.conversation.turn.Turn.Step;
 import com.linkmind.conversation.turn.Turn.ToolProgress;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.model.ModelDisclosure;
+import com.linkmind.finance.data.source.Access;
+import com.linkmind.finance.data.source.SourceRights;
 import org.apache.ibatis.annotations.*;
 import org.springframework.context.annotation.Bean;
 import org.springframework.stereotype.Component;
@@ -17,7 +19,7 @@ import java.net.URI;
 import java.util.*;
 
 @Component
-record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json) implements ConversationContext.Protection {
+record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json, ResearchArchive archive, SourceRights rights) implements ConversationContext.Protection {
     static final Set<String> REASONS = Set.of("RESEARCH_UNAVAILABLE", "RESEARCH_CONFLICT", "RESEARCH_INVALID", "RESEARCH_AMBIGUOUS",
             "SOURCE_UNAVAILABLE", "TOOL_ARGUMENTS", "TOOL_ACCESS_CHANGED", "REQUIRES_SOLE_CALL", "NEW_INPUT");
 
@@ -31,8 +33,28 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json) impleme
 
     public String instructions(Scope scope, Optional<ConversationContext.Assignment> worker) { return ""; }
 
-    public boolean guards(Scope scope) {
-        return scope.webOwner() && ledger.guarded(scope.turn().turnId());
+    public boolean guards(Scope scope, List<UUID> ordinaryOperations) {
+        if (!scope.webOwner() || !ledger.guarded(scope.turn().turnId())) return false;
+        return ordinaryOperations.isEmpty() || !ledger.onlyLegacy(scope.turn().turnId(),
+                json.writeValueAsString(ordinaryOperations));
+    }
+
+    // C advertises one v2 definition for both input grammars. Only the trusted local v1 response
+    // can continue normally. The v2 delivery marker, selected results, uploads and replay never qualify.
+    public boolean ordinary(ToolProgress progress) {
+        if (!"financial_analysis".equals(progress.tool()) || !"SUCCEEDED".equals(progress.state())) return false;
+        var data = progress.receipt();
+        return data != null && data.isObject() && data.path("entity").isString() && data.path("unit").isString()
+                && data.path("scope").isString() && (data.has("statements") || data.has("enterpriseValues"))
+                && Set.of("entity","unit","scope","statements","sources","forecastAssumptions","enterpriseValues")
+                .containsAll(data.propertyNames());
+    }
+
+    public boolean available(String tool) {
+        // These operations consume only local references. Web search, generic connectors, command
+        // execution, delegation and memory writes cannot become a second destination for a receipt.
+        return Set.of("read_research","save_research","research_method","financial_analysis","portfolio_scenario")
+                .contains(tool);
     }
 
     public boolean protects(String tool, int version) {
@@ -64,26 +86,72 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json) impleme
         JsonNode safe = null;
         if (("read_research".equals(raw.tool()) || "save_research".equals(raw.tool())) && raw.receipt() != null
                 && ("SUCCEEDED".equals(state) || "RESEARCH_CONFLICT".equals(reason))) {
-            safe = identifiers(raw.receipt());
+            try {
+                safe = identifiers(scope,raw);
+            } catch (IllegalArgumentException denied) {
+                state = "SKIPPED";
+                reason = "TOOL_ACCESS_CHANGED";
+            }
         }
         return new ToolProgress(raw.operationId(), raw.turnId(), raw.step(), raw.tool(), state, reason, safe);
     }
 
-    private JsonNode identifiers(JsonNode receipt) {
+    public boolean current(Scope scope, ToolProgress projected) {
+        try {
+            return projected.receipt() == null || projected.receipt().equals(identifiers(scope,projected));
+        } catch (IllegalArgumentException denied) {
+            return false;
+        }
+    }
+
+    private JsonNode identifiers(Scope scope, ToolProgress progress) {
+        var receipt = progress.receipt();
+        var origin = archive.origin(scope.turn(),progress.operationId());
+        if (!scope.allowed() || !scope.webOwner() || origin.originGrantVersion() != scope.grantVersion()) return null;
         var result = json.createObjectNode();
         var revisions = result.putArray("revisions");
         for (var item : receipt.path("revisions")) {
             if (revisions.size() >= 10 || !item.path("rev").isInt() || item.get("rev").asInt() < 1) break;
             var value = item.path("researchId").asString("");
             if (!uuid(value)) continue;
+            var page = archive.open(origin,UUID.fromString(value),item.get("rev").asInt(),null);
+            if (page.isEmpty() || page.get().visible().isEmpty()) continue;
             var row = revisions.addObject().put("researchId", value).put("rev", item.get("rev").asInt());
             var ids = row.putArray("claimIds");
-            for (var id : item.path("claimIds"))
-                if (ids.size() < 64 && id.isString() && uuid(id.asString())) ids.add(id.asString());
+            page.get().ids().forEach(id -> ids.add(id.toString()));
+            var allowed = observations(scope,page.get());
+            if (!allowed.isEmpty()) row.set("observations",allowed);
         }
         if (receipt.path("nextOffset").isInt()) {
             int next = receipt.path("nextOffset").asInt();
             if (next >= 0 && next <= 1000) result.put("nextOffset", next);
+        }
+        return result;
+    }
+
+    /** A per-endpoint MODEL grant can expose a bounded numeric field. Never infer it from display
+     * or a provider name. Private imports, statements, documents and generated hypotheses stay local. */
+    private JsonNode observations(Scope scope, ResearchArchive.Page page) {
+        var result = json.createArrayNode();
+        var endpoint = URI.create(scope.turn().settings().url());
+        if (!"https".equals(endpoint.getScheme()) || endpoint.getHost() == null || endpoint.getUserInfo() != null
+                || endpoint.getRawQuery() != null || endpoint.getRawFragment() != null) return result;
+        var grants = page.checked().facts().values().stream().map(f -> f.rightsRef()).distinct().toList();
+        if (grants.isEmpty()) return result;
+        var allowed = new HashSet<UUID>();
+        for (var grant : rights.db().currentBatch(scope.owner(),grants)) {
+            var policy = rights.policy(grant);
+            if (policy.permits(Access.Purpose.MODEL,endpoint.toASCIIString())
+                    && policy.permits(Access.Purpose.RETAIN_RAW,Access.OWNER_WEB)) allowed.add(grant.id());
+        }
+        for (var claim : page.visible()) {
+            if (claim.kind() != Research.Kind.fact || result.size() >= 16) continue;
+            var fact = page.checked().facts().get(claim.evidence().getFirst().fact());
+            if (fact.value() == null || !allowed.contains(fact.rightsRef()) || fact.time().privateImport()
+                    || !fact.quality().flags().isEmpty() || !fact.conversions().isEmpty() || !fact.checks().isEmpty()) continue;
+            result.addObject().put("claimId",claim.id().toString()).put("metric",fact.metric()).put("value",fact.value())
+                    .put("currency",fact.currency()).put("unit",fact.unit()).put("periodEnd",fact.period().end().toString())
+                    .put("basis",fact.period().basis());
         }
         return result;
     }
@@ -120,6 +188,18 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json) impleme
     interface Ledger {
         @Select("SELECT EXISTS(SELECT FROM finance_guarded_turn WHERE turn_id=#{turn})")
         boolean guarded(UUID turn);
+
+        @Select("""
+                SELECT NOT EXISTS (SELECT FROM finance_model_dispatch WHERE turn_id=#{turn})
+                  AND NOT EXISTS (SELECT FROM conversation_message m WHERE m.turn_id=#{turn}
+                    AND (EXISTS (SELECT FROM finance_private_binding b WHERE b.message_id=m.id)
+                      OR EXISTS (SELECT FROM conversation_result_selection s WHERE s.message_id=m.id)))
+                  AND NOT EXISTS (SELECT FROM conversation_tool_call op WHERE op.turn_id=#{turn}
+                    AND (op.tool IN ('read_research','save_research','financial_data','read_financial_evidence','portfolio_scenario')
+                      OR (op.tool='financial_analysis' AND op.definition_version>=2
+                          AND NOT jsonb_exists(#{ordinary}::jsonb,op.operation_id::text))))
+                """)
+        boolean onlyLegacy(UUID turn, String ordinary);
 
         @Select("""
                 SELECT m.id FROM conversation_message m

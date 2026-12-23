@@ -7,6 +7,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 /** Transient proof for one projected tool output. Keep the capability with the corresponding
  * native item through compaction. Only the actual field names, never values, enter the manifest. */
@@ -21,15 +22,23 @@ public final class ModelDisclosure {
     private final int version;
     private final String callId;
     private final String projected;
+    private final BooleanSupplier current;
 
     public ModelDisclosure(UUID operationId, int version, String callId, String projected) {
+        this(operationId,version,callId,projected,() -> true);
+    }
+
+    public ModelDisclosure(UUID operationId, int version, String callId, String projected, BooleanSupplier current) {
+        this.current = current;
         this.operationId = operationId;
         this.version = version;
         this.callId = callId;
         this.projected = projected;
     }
 
-    boolean protectedInput() { return version > 0; }
+    public UUID operationId() { return operationId; }
+
+    public boolean protectedInput() { return version > 0; }
 
     /** Inspect the final bytes, not an estimate, a UI summary or a previous retry. */
     static Manifest inspect(ObjectMapper json, byte[] encoded, ModelCatalog.Protocol protocol,
@@ -54,7 +63,8 @@ public final class ModelDisclosure {
             var permit = expected.next();
             String output = message.path(responses ? "output" : "content").asString(null);
             if (!permit.callId.equals(message.path(responses ? "call_id" : "tool_call_id").asString(null))
-                    || !permit.projected.equals(output)) throw new ModelFailure("MATERIAL_UNAVAILABLE");
+                    || !permit.projected.equals(output) || !permit.current.getAsBoolean())
+                throw new ModelFailure("MATERIAL_UNAVAILABLE");
             if (permit.version > 0) {
                 var names = new ArrayList<String>();
                 collect(json.readTree(output), "", names);

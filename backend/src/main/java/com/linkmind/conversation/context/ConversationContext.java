@@ -32,7 +32,10 @@ public record ConversationContext(List<Source> sources, MemoryService memory, Me
 
     /** A provider may supply a local result instead of streaming unverified model output. */
     public interface Protection extends Source {
-        boolean guards(AgentTool.Scope scope);
+        boolean guards(AgentTool.Scope scope, List<UUID> ordinaryOperations);
+        boolean ordinary(Turn.ToolProgress receipt);
+        boolean available(String tool);
+        boolean current(AgentTool.Scope scope, Turn.ToolProgress projection);
         boolean protects(String tool, int version);
         Turn.ToolProgress project(Step step, Turn.ToolProgress progress);
         boolean allow(Step call, URI destination, ModelDisclosure.Manifest sent);
@@ -57,7 +60,19 @@ public record ConversationContext(List<Source> sources, MemoryService memory, Me
     }
 
     public Snapshot capture(AgentTool.Scope scope, Optional<WorkAccess.Item> worker, ToolRegistry.Snapshot tools) {
-        var protection = protections().stream().filter(p -> p.guards(scope)).findFirst().orElse(null);
+        return capture(scope,worker,tools,List.of());
+    }
+
+    Snapshot capture(AgentTool.Scope scope, Optional<WorkAccess.Item> worker, ToolRegistry.Snapshot tools,
+                     java.util.Collection<Input> exchanges) {
+        var ordinary = exchanges.stream().flatMap(i -> i.disclosures().stream()).filter(d -> !d.protectedInput())
+                .map(ModelDisclosure::operationId).toList();
+        var protection = protections().stream().filter(p -> p.guards(scope,ordinary)).findFirst().orElse(null);
+        if (protection != null) {
+            var local = new java.util.LinkedHashMap<>(tools.tools());
+            local.keySet().removeIf(name -> !protection.available(name));
+            tools = new ToolRegistry.Snapshot(java.util.Collections.unmodifiableMap(local));
+        }
         var background = protection == null && scope.personal() && worker.isEmpty()
                 ? memory.background(scope.turn().owner()) : PersonalContext.EMPTY;
         var assignment = worker.map(item -> new Assignment(item.id(), item.title(), item.goal()));
