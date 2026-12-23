@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {readFileSync} from 'node:fs';
 import {checkImportFocus, checkReplyContrast} from '../../frontend/src/results/replay.mjs';
+import {checkScroll, checkType} from './layout.mjs';
 
 const require = createRequire(new URL('../../frontend/package.json', import.meta.url));
 const {chromium} = require('playwright-core');
@@ -108,6 +109,8 @@ try {
     await freshChat();
     await send(questions[4]);
     const annual = page.locator('.message-result').filter({hasText: '600000 CNY'});
+    await annual.waitFor();
+    await checkScroll(page,annual);
     const slider = annual.getByRole('slider', {name: '年度期末读数'});
     await slider.waitFor();
     await annual.locator('figure svg').waitFor();
@@ -147,6 +150,7 @@ try {
     assert.equal(await prose.locator('tbody tr').count(), 2);
     assert.equal(await page.locator('article.assistant').filter({hasText:'潮汐怎样变化'}).locator('.message-result').count(), 0);
     console.log('PASS ordinary chat and Markdown headings, bold, list, inline and fenced code, table');
+    await checkType(page, prose);
 } finally {
     await browser.close();
 }
