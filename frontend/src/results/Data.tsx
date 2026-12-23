@@ -36,8 +36,8 @@ export function DataTable({name, data, inspect, columns = data.columns.map(c => 
             </button>}
             {length > size && <>
                 <span role="status" className="result-meta">{start + 1}–{start + rows.length} / {length}</span>
-                <button type="button" disabled={!start} onClick={() => setPage(start / size - 1)}>上一页</button>
-                <button type="button" disabled={start + size >= length} onClick={() => setPage(start / size + 1)}>下一页</button>
+                <button type="button" aria-label="上一页" disabled={!start} onClick={() => setPage(start / size - 1)}>‹</button>
+                <button type="button" aria-label="下一页" disabled={start + size >= length} onClick={() => setPage(start / size + 1)}>›</button>
             </>}
         </div>;
     if (asList) return <div>{navigation}
@@ -55,22 +55,22 @@ export function DataTable({name, data, inspect, columns = data.columns.map(c => 
     </div>;
     return <div>{navigation}
         <div className="result-table" key={start} tabIndex={0} role="region" aria-label={columnLabel(first) + '数据表'}>
-        <table>
-            <thead><tr><th scope="col">{columnLabel(first)}</th>
-                {rest.map(c => <th key={c.id} scope="col">{columnLabel(c)}</th>)}</tr></thead>
-            <tbody>{rows.map(row => <tr key={row.id}>
-                <th scope="row">{value(row, first.id, formatCell(row, first))}</th>
-                {rest.map(c => <td key={c.id} className={row.cells[c.id] == null ? 'result-missing' :
-                    c.kind === 'text' ? 'result-text' : undefined}>
-                    <div className="result-measure">
-                        {bars && row.cells[c.id] != null && <span className="result-bar" aria-hidden="true">
-                            <i style={{width: Number(row.cells[c.id]) * 100 + '%'}}/>
-                        </span>}
-                        {value(row, c.id, formatCell(row, c))}
-                    </div>
-                </td>)}
-            </tr>)}</tbody>
-        </table>
+            <table>
+                <thead><tr><th scope="col">{columnLabel(first)}</th>
+                    {rest.map(c => <th key={c.id} scope="col">{columnLabel(c)}</th>)}</tr></thead>
+                <tbody>{rows.map(row => <tr key={row.id}>
+                    <th scope="row">{value(row, first.id, formatCell(row, first))}</th>
+                    {rest.map(c => <td key={c.id} className={row.cells[c.id] == null ? 'result-missing' :
+                        c.kind === 'text' ? 'result-text' : undefined}>
+                        <div className="result-measure">
+                            {bars && row.cells[c.id] != null && <span className="result-bar" aria-hidden="true">
+                                <i style={{width: Number(row.cells[c.id]) * 100 + '%'}}/>
+                            </span>}
+                            {value(row, c.id, formatCell(row, c))}
+                        </div>
+                    </td>)}
+                </tr>)}</tbody>
+            </table>
         </div>
     </div>;
 }

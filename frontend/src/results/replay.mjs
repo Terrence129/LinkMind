@@ -139,7 +139,11 @@ async function open(browser, width, options = {}) {
             if (state.leaseMs) link.validUntil = new Date(Date.now() + state.leaseMs).toISOString();
             return send({...p, link});
         }
-        if (path === endpoint + '/results/check') return send(state.revoked ? [] : [fresh(p)]);
+        if (path === endpoint + '/results/check') {
+            const link = fresh(p);
+            if (state.leaseMs) link.validUntil = new Date(Date.now() + state.leaseMs).toISOString();
+            return send(state.revoked ? [] : [link]);
+        }
         if (path === root + '/evidence/basis') return send({id: 'basis', text: '合成年报 · 第 9 页 · 第 2 行'});
         if (path === root + '/preview') {
             state.peak = Math.max(++state.inFlight, state.peak);
@@ -223,6 +227,14 @@ async function widths(browser) {
                 await layout();
                 assert.equal(await button(result, '结束模拟').count(), n === 2 ? 1 : 0);
                 assert((await result.innerText()).includes(n === 4 ? '48.14%' : '47.37%'));
+                if (n === 2) {
+                    const tree = await result.ariaSnapshot();
+                    assert(tree.includes('slider "港股价格变化滑杆": "10"'));
+                    assert(tree.includes('columnheader "模拟"') && tree.includes('49.75%') && tree.includes('结束模拟'));
+                    assert(!tree.includes(fixture.baseRef) && !tree.includes(fixture.link.resultId));
+                    if (artifacts) writeFileSync(join(artifacts, 'v2-' + width + '.aria.txt'), tree);
+                    assert(await result.evaluate(el => !el.dispatchEvent(new Event('copy', {cancelable:true, bubbles:true}))));
+                }
                 if (width === 320) await result.locator('.result-summary').evaluate(el => el.scrollIntoView({block: 'start'}));
                 if ([1440,390].includes(width) || n === 2) await screenshot(page, 'v' + n + '-' + width);
             }
@@ -302,7 +314,9 @@ async function controls(browser) {
         assert(!requests('/preview').some(r => r.body.inputs.hkPriceShock === '0.13'));
         await spin.press('Escape');
         const range = result.getByRole('slider');
+        assert.equal(await range.getAttribute('aria-valuetext'), '10%');
         await range.press('ArrowUp');
+        assert.equal(await range.inputValue(), '11');
         assert.equal(await spin.inputValue(), '11');
         assert.equal(requests('/commands').length, 0);
         await spin.press('Escape');
@@ -531,6 +545,9 @@ async function changes(browser) {
         assert.equal(await spin.inputValue(), '10.01');
         await result.getByText('每步 1 基点').waitFor();
         await result.getByText('已按新参数试算 · 0.1001').waitFor();
+        await result.getByRole('slider').press('ArrowRight');
+        assert.equal(await spin.inputValue(), '10.02');
+        await result.getByText('已按新参数试算 · 0.1002').waitFor();
         await spin.press('Escape');
         for (const [label, kind] of [['保存', 'save'], ['删除', 'deleteResearch']]) {
             await button(result, label + '研究').click();
@@ -592,6 +609,50 @@ async function marks(browser) {
         assert.deepEqual(state.external, []);
         console.log('PASS additional four chart marks, cycles, shared nodes, prototype, mixed units, unknown version and href');
     } finally {await page.close();}
+}
+
+async function contexts(browser) {
+    const a = await open(browser, 1440);
+    const b = await open(browser, 390);
+    try {
+        assert.notEqual(a.page.context(), b.page.context());
+        a.state.leaseMs = 1800;
+        await Promise.all([a.loadPage(), b.loadPage()]);
+        await button(a.result, '临时显示').click();
+        await a.result.getByText('临时显示 · 仅合成样本').waitFor();
+        await b.result.getByText(fixture.summaryMarkdown).waitFor();
+        assert(!(await b.result.innerText()).includes('临时显示 · 仅合成样本'));
+        a.state.hold = Promise.withResolvers();
+        const preview = a.page.waitForRequest('**/preview');
+        await a.result.getByRole('spinbutton').fill('13');
+        await preview;
+        await button(b.result, '结束模拟').click();
+        await b.result.getByText(/已结束模拟，恢复/).waitFor();
+        // This is a wire replay, with two independent browser contexts and no shared account or session.
+        a.state.p = structuredClone(b.state.p);
+        await a.result.getByText(/已结束模拟，恢复/).waitFor();
+        a.state.hold.resolve();
+        await a.page.waitForFunction(() => document.querySelector('.message-result table'));
+        assert(!(await a.result.innerText()).includes('已按新参数试算'));
+        assert(!(await a.result.innerText()).includes('仅合成样本'));
+        assert(!a.state.calls.some(c => c.body?.kind === 'apply'));
+        const checks = () => a.state.calls.filter(c => c.path.endsWith('/results/check')).length;
+        await a.page.evaluate(() => document.dispatchEvent(new Event('freeze')));
+        await a.result.getByText('恢复连接后重新核对结果。').waitFor();
+        assert(!await a.result.locator('table').count());
+        const before = checks();
+        await new Promise(resolve => setTimeout(resolve, 1900));
+        assert.equal(checks(), before);
+        a.state.rejectRead = 404;
+        await a.page.evaluate(() => document.dispatchEvent(new Event('resume')));
+        await a.result.getByText(/此结果暂不可见/).waitFor();
+        assert(!await a.result.locator('table').count());
+        assert.deepEqual([...a.state.errors, ...b.state.errors], []);
+        console.log('PASS two synthetic browser contexts, late preview, freeze without checks and denied return');
+    } finally {
+        a.state.hold?.resolve();
+        await Promise.all([a.page.close(), b.page.close()]);
+    }
 }
 
 async function timing(browser) {
@@ -667,6 +728,7 @@ export async function replayResults(browser) {
     await fallback(browser);
     await narrative(browser);
     await changes(browser);
+    await contexts(browser);
     await marks(browser);
     await widths(browser);
     await timing(browser);

@@ -16,12 +16,14 @@ function seriesOf(node: ChartNode, {columns, rows}: DataProps['data']) {
     const metric = columns.find(c => c.id === y)!;
     const upper = columns.find(c => c.id === y2);
     const groups = group ? [...new Set(rows.map(r => r.cells[group]!))] : [metric.label || metric.id];
-    const keys = [...new Set(rows.map(row => row.cells[x]!))];
+    const byDimension = new Map(rows.map(row => [row.cells[x]!, row]));
+    const keys = [...byDimension.keys()];
     const numeric = dimension.kind === 'date' ? Date.parse : dimension.kind === 'decimal' ? Number : undefined;
     if (numeric) keys.sort((a, b) => numeric(a) - numeric(b));
     const positions = keys.map((key, i) => numeric ? numeric(key) : i);
     const extent = positions.at(-1)! - positions[0] || 1;
     const coordinates = positions.map(v => (v - positions[0]) / extent * Math.max(1, keys.length - 1));
+    const labels = dimension.kind === 'decimal' ? keys.map(key => formatCell(byDimension.get(key)!, dimension)) : keys;
     const phases = boundary ? [...new Set(rows.map(r => r.cells[boundary]!))] : [''];
     const lines = groups.map((label, groupIndex) => {
         const subset = group ? rows.filter(row => row.cells[group] === label) : rows;
@@ -40,7 +42,7 @@ function seriesOf(node: ChartNode, {columns, rows}: DataProps['data']) {
         });
         return {label, points, color: colors[groupIndex], symbol: symbols[groupIndex]};
     });
-    return {keys, coordinates, metric, dimension, lines, phases, upper};
+    return {keys: labels, coordinates, metric, dimension, lines, phases, upper};
 }
 
 function draw(model: ReturnType<typeof seriesOf>, mark: ChartNode['mark'], width: number, fontSize: number) {
@@ -112,6 +114,7 @@ function draw(model: ReturnType<typeof seriesOf>, mark: ChartNode['mark'], width
 export default function Chart({node, data, name, inspect}: DataProps & {node: ChartNode}) {
     const model = useMemo(() => seriesOf(node, data), [node, data]);
     const {keys, lines, metric, phases, upper} = model;
+    const figure = useRef<HTMLElement>(null);
     const body = useRef<HTMLDivElement>(null);
     const [positions, setPositions] = useState<number[]>([]);
     const [index, setIndex] = useState<number>();
@@ -121,13 +124,15 @@ export default function Chart({node, data, name, inspect}: DataProps & {node: Ch
 
     useLayoutEffect(() => {
         const element = body.current!;
-        let previous = 0;
+        let previous = '';
         function render() {
             const width = element.clientWidth;
-            if (!width || previous === width) return;
-            previous = width;
+            const font = Math.max(12, parseFloat(getComputedStyle(element).fontSize) * 0.84);
+            const dimensions = width + '/' + font;
+            if (!width || previous === dimensions) return;
+            previous = dimensions;
             try {
-                const {plot, pixel} = draw(model, node.mark, width, Math.max(12, parseFloat(getComputedStyle(element).fontSize) * 0.84));
+                const {plot, pixel} = draw(model, node.mark, width, font);
                 element.replaceChildren(plot);
                 setPositions(pixel);
             } catch {
@@ -138,6 +143,7 @@ export default function Chart({node, data, name, inspect}: DataProps & {node: Ch
         render();
         const observer = new ResizeObserver(render);
         observer.observe(element);
+        observer.observe(figure.current!);
         return () => {observer.disconnect(); element.replaceChildren();};
     }, [model, node.mark]);
     function nearest(clientX: number) {
@@ -159,8 +165,9 @@ export default function Chart({node, data, name, inspect}: DataProps & {node: Ch
         event.stopPropagation();
     }
     if (failed) return <p role="status">无法绘图，请查看数据表。</p>;
-    return <figure className="result-chart">
+    return <figure ref={figure} className="result-chart">
         <figcaption>{columnLabel(metric)}{upper && ' – ' + columnLabel(upper)}
+            {model.dimension.kind === 'decimal' && <span>横轴 {columnLabel(model.dimension)}</span>}
             {phases.length === 2 && <span>{node.mark === 'bar' || node.mark === 'dot' ? <>实心 {phases[0]} · 浅色 {phases[1]}</> : <>实线 {phases[0]} · 虚线 {phases[1]}</>}</span>}
         </figcaption>
         <div role="slider" tabIndex={0} aria-label={columnLabel(model.dimension) + '读数'}

@@ -18,6 +18,10 @@ export function Parameter({control, draft, change, locked}: {
     const description = invalid ? id + '-reason' : undefined;
     if (!control.enabled) return <div className="result-meta">{label} · {control.reason || '已锁定'}</div>;
     const index = domain ? domain.read(text)?.index : undefined;
+    // Keep the native accessibility value in display units. If adjacent steps collapse
+    // in a browser range input, the text field and exact step buttons still work.
+    const slider = domain && (domain.initial || index != null) &&
+        +domain.step > 4 * Number.EPSILON * Math.max(Math.abs(+domain.min), Math.abs(+domain.max));
     function move(e: KeyboardEvent<HTMLInputElement>) {
         if (!domain) return;
         if (!['Home', 'End', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
@@ -30,9 +34,13 @@ export function Parameter({control, draft, change, locked}: {
             {domain && domain.basisPoints && <small>每步 {domain.basisPoints} 基点</small>}
         </label>
         {domain ? <>
-            {(domain.initial || index != null) && <input type="range" min={0} max={domain.count} step={1} aria-label={label + '滑杆'} disabled={locked}
-                aria-valuetext={(index == null ? '待输入' : text + domain.unit)}
-                value={index ?? domain.read(domain.initial)?.index ?? 0} onChange={event => change(domain.at(+event.target.value))}/>}
+            {slider && <input type="range" min={domain.min} max={domain.at(domain.count)} step={domain.step}
+                aria-label={label + '滑杆'} disabled={locked} aria-valuetext={index == null ? '待输入' : text + domain.unit}
+                value={index == null ? domain.initial : domain.at(index)}
+                onChange={event => {
+                    const position = (event.target.valueAsNumber - Number(domain.min)) / Number(domain.step);
+                    change(domain.at(Math.round(position)));
+                }}/>}
             <div className="result-number">
                 <button type="button" aria-label={'减小' + label} disabled={locked || index == null || index === 0}
                     onClick={() => change(domain.at((index ?? 0) - 1))}>−</button>
