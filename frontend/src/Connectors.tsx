@@ -320,6 +320,49 @@ const datasets: Record<string,string> = {
     income:'利润表', balance:'资产负债表', fx:'汇率',
 };
 
+function QuoteCredentials() {
+    return <>{['key','secret','token'].map((name,i) => <label className="settings-row" key={name}>
+        {['App Key','App Secret','Access Token'][i]}
+        <input name={name} type="password" autoComplete="new-password" maxLength={4096} required/>
+    </label>)}</>;
+}
+
+function quoteCredentials(form: FormData) {
+    return {key:form.get('key'), secret:form.get('secret'), token:form.get('token')};
+}
+
+function QuoteAccount({row, change}: {row: Connection; change: (action: string, fields?: object) => void}) {
+    const [disconnect, setDisconnect] = useState(false);
+    return <>
+        <strong>Longbridge · 只读报价</strong>
+        <small>仅允许行情请求。暂停或换密钥会使原数据授权失效，恢复后需要重新核准用途。</small>
+        <small>连接编号 {row.id} · 版本 {row.version}</small>
+        <div className="cx-row">
+            {row.status === 'READY' && <button type="button" className="settings-button"
+                onClick={() => change('pause')}>暂停报价</button>}
+            {(row.status === 'PAUSED' || row.status === 'REVIEW') && row.tools.length > 0 &&
+                <button type="button" className="settings-button"
+                    onClick={() => change('activate', {allowed:['quote'], automatic:['quote']})}>允许读取报价</button>}
+            {disconnect ? <>
+                <button type="button" className="settings-button danger" onClick={() => change('disconnect')}>确认断开</button>
+                <button type="button" className="settings-button" onClick={() => setDisconnect(false)}>取消</button>
+            </> : <button type="button" className="settings-button" onClick={() => setDisconnect(true)}>断开连接</button>}
+        </div>
+        {row.status === 'PAUSED' ? <small>请先恢复报价权限再更换凭据。</small> : <details className="settings-disclosure">
+            <summary>更换专用行情凭据</summary>
+            <form className="cx-stack" autoComplete="off" onSubmit={event => {
+                event.preventDefault();
+                const credentials = quoteCredentials(new FormData(event.currentTarget));
+                event.currentTarget.reset();
+                change('authorize', {token: JSON.stringify(credentials), enableAll:true});
+            }}>
+                <QuoteCredentials/>
+                <button type="submit" className="settings-button">更新凭据并使旧授权失效</button>
+            </form>
+        </details>}
+    </>;
+}
+
 function FinancialSources({connections, submit}: {
     connections: Connection[]; submit: (route: string, fields: object, done: () => void) => Promise<void>;
 }) {
@@ -369,16 +412,11 @@ function FinancialSources({connections, submit}: {
                     const form = new FormData(event.currentTarget);
                     event.currentTarget.reset();
                     setNotice('');
-                    void submit('/financial-sources/quote-key', {account:form.get('account'), credentials:{
-                        key:form.get('key'),secret:form.get('secret'),token:form.get('token'),
-                    }}, () => { refresh(); setNotice('已保存报价凭据。数据授权和可用性仍需核对。'); });
+                    void submit('/financial-sources/quote-key', {account:form.get('account'), credentials:quoteCredentials(form)}, () => { refresh(); setNotice('已保存报价凭据。数据授权和可用性仍需核对。'); });
                 }}>
                     <small>只使用专用行情凭据。若凭据也能交易或查仓，请勿连接。保存时不会请求报价。</small>
                     <label className="settings-row">账号备注<input name="account" maxLength={160} required/></label>
-                    {['key','secret','token'].map((name,i) => <label className="settings-row" key={name}>
-                        {['App Key','App Secret','Access Token'][i]}
-                        <input name={name} type="password" autoComplete="new-password" maxLength={4096} required/>
-                    </label>)}
+                    <QuoteCredentials/>
                     <button className="settings-button" type="submit">保存专用凭据</button>
                 </form>
             </details>
@@ -644,8 +682,11 @@ export function Connectors({children, initialRequest, finish}: {
                                     </>}
                                     {(!group || request || view.service) && <div className="cx-stack">
                                         {group && <strong>{detail.name}</strong>}
-                                        <Manage key={detail.id + detail.version} missingClient={data.missingOAuthClients?.includes(detail.endpoint)}
-                                            connection={detail} change={update} forRequest={!!request} alwaysAsk={mode === 'ASK'} authorizationUrl={view.authorizationUrl}/>
+                                        {detail.serviceId === 'longbridge.quotes'
+                                            ? <QuoteAccount key={detail.id + detail.version} row={detail} change={update}/>
+                                            : <Manage key={detail.id + detail.version} missingClient={data.missingOAuthClients?.includes(detail.endpoint)}
+                                                connection={detail} change={update} forRequest={!!request} alwaysAsk={mode === 'ASK'} authorizationUrl={view.authorizationUrl}/>}
+                                        {detail.serviceId?.startsWith('hithink-') && <small>金融数据使用范围须另行确认。连接编号 {detail.id} · 版本 {detail.version}</small>}
                                         <Activity data={data} connectionId={detail.id} stop={stop} acknowledge={acknowledge}/>
                                     </div>}
                                     {!request && data.approval && <details className="settings-disclosure">

@@ -115,6 +115,19 @@ class SourceDatabaseTest {
         assertEquals(3,store.db().changes(owner,a.subject().issuerId(),0,10).size());
     }
 
+    @Test void observedAndEffectiveDatesAlsoConstrainExactReadsAndSnapshotBatches() {
+        var node=(ObjectNode)json.valueToTree(fact(1,"revenue","10",times(1,2,3)));
+        ((ObjectNode)node.get("period")).put("observedAt",t.plusSeconds(10).toString())
+                .put("effectiveAt",t.plusSeconds(20).toString());
+        var fact=json.treeToValue(node,Fact.class);
+        store.record(owner,List.of(fact));
+        for (var view:KnowledgeView.values()) {
+            assertTrue(store.resolve(owner,fact.ref(),t.plusSeconds(15),view,Purpose.READ,OWNER_WEB).isEmpty());
+            assertTrue(store.resolveAll(owner,List.of(fact.ref()),t.plusSeconds(19),view,Purpose.READ,OWNER_WEB).isEmpty());
+            assertEquals(1,store.resolveAll(owner,List.of(fact.ref()),t.plusSeconds(20),view,Purpose.READ,OWNER_WEB).size());
+        }
+    }
+
     @Test void snapshotsCannotBeResurrectedByOldAsOfWrongOwnerOrChangingUses() {
         var a=fact(1,"operatingCash","120",times(10,12,15));
         store.record(owner,List.of(a));
@@ -205,6 +218,12 @@ class SourceDatabaseTest {
         assertTrue(db.evidence(owner,turn,ids.get(2)).isEmpty());
         assertTrue(db.evidence(owner,UUID.randomUUID(),ids.getFirst()).isEmpty());
         assertTrue(db.evidence("other",turn,ids.getFirst()).isEmpty());
+        jdbc.update("UPDATE connector_operation SET created_at=now()-interval '2 days' WHERE id=?",ids.getFirst());
+        assertTrue(db.evidence(owner,turn,ids.getFirst()).isEmpty());
+        jdbc.update("UPDATE connector_operation SET created_at=now(),review_turn=? WHERE id=?",turn,ids.getFirst());
+        assertTrue(db.evidence(owner,turn,ids.getFirst()).isEmpty());
+        jdbc.update("UPDATE connector_operation SET review_turn=NULL WHERE id=?",ids.getFirst());
+        assertTrue(db.evidence(owner,turn,ids.getFirst()).isPresent());
         jdbc.update("UPDATE app_connection SET version=version+1 WHERE id=?",connection);
         assertTrue(db.evidence(owner,turn,ids.getFirst()).isEmpty());
     }

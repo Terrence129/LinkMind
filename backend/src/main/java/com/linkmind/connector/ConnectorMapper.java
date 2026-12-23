@@ -206,12 +206,17 @@ public interface ConnectorMapper {
                 FROM finance_current_rights r, jsonb_array_elements_text(r.policy->'fields') field
                 WHERE r.owner_id=o.owner_id AND r.connection_id=a.id AND r.connection_version=a.version
                   AND r.dataset=o.payload::jsonb->>'tool'
+                  AND r.policy#>>'{permissions,READ,OWNER_WEB}'='ALLOW'
                   AND r.policy#>>'{permissions,CALCULATE,OWNER_WEB}'='ALLOW'
                   AND r.policy#>>'{permissions,DISPLAY,OWNER_WEB}'='ALLOW'
                   AND r.policy->'permissions'->'MODEL'->>(t.provider||'/'||t.model)='ALLOW'
             ) paths
             WHERE o.id=#{id} AND o.owner_id=#{owner} AND o.source_turn=#{turn} AND paths.allowed IS NOT NULL
               AND o.kind='CALL' AND o.state='RETURNED' AND tc.state='SUCCEEDED'
+              AND t.entry IN ('MAIN','CHAT')
+              AND NOT EXISTS(SELECT FROM connector_operation r WHERE r.id=o.id AND r.review_turn IS NOT NULL)
+              AND NOT EXISTS(SELECT FROM channel_thread WHERE owner_conversation_id=o.conversation_id)
+              AND NOT EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=t.id)
               AND tc.receipt->'data'=o.result::jsonb AND tc.receipt->>'tool'=o.payload::jsonb->>'tool'
               AND tc.receipt->>'source'=o.payload::jsonb->>'name'
               AND a.status='READY' AND a.version=o.revision
