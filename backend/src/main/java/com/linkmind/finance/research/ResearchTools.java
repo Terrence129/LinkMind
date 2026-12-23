@@ -77,7 +77,9 @@ record ResearchTools(ToolExecution execution, ResearchArchive archive, ResearchM
         stage(origin, plan, () -> {
             var change = archive.append(turn,origin.operationId(),edit);
             var revision = new Rev(change.researchId(),change.rev());
-            return new ResearchResults.Target(revision,"conflict".equals(change.state()) ? edit.expectedHead() : null);
+            var conflict = "conflict".equals(change.state());
+            return new ResearchResults.Target(revision,conflict ? edit.expectedHead() : null,
+                    conflict || edit.method() == ResearchMethod.review && edit.expectedHead() > 0 ? edit.expectedHead() : null);
         });
     }
 
@@ -110,7 +112,9 @@ record ResearchTools(ToolExecution execution, ResearchArchive archive, ResearchM
         }
         if (request.display()) {
             if (matches.size() != 1 || envelope.has("nextOffset")) throw new IllegalArgumentException("RESEARCH_AMBIGUOUS");
-            var target = new ResearchResults.Target(matches.getFirst().revision(),null);
+            var revision = matches.getFirst().revision();
+            if (request.reviewFrom() != null && request.reviewFrom() >= revision.rev()) throw unavailable();
+            var target = new ResearchResults.Target(revision,null,request.reviewFrom());
             stage(origin,ResearchRequest.optional(args,"plan"),() -> target);
         }
         return envelope;

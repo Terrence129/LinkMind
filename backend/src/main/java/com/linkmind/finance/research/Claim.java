@@ -10,7 +10,13 @@ import java.util.*;
 /** A stored argument, never accepted directly from a model. Facts and numbers carry no generated text. */
 record Claim(UUID id, Kind kind, String text, Author author, String horizon, State state,
              List<Evidence> evidence, List<String> alternatives, LocalDate nextCheck, String invalidation,
-             Formula formula, Quotation quotation) {
+             Formula formula, Quotation quotation, ResearchReview.Test test) {
+
+    Claim(UUID id, Kind kind, String text, Author author, String horizon, State state,
+          List<Evidence> evidence, List<String> alternatives, LocalDate nextCheck, String invalidation,
+          Formula formula, Quotation quotation) {
+        this(id,kind,text,author,horizon,state,evidence,alternatives,nextCheck,invalidation,formula,quotation,null);
+    }
 
     record Quotation(UUID messageId, String revision) {
         Quotation {
@@ -89,7 +95,10 @@ record Claim(UUID id, Kind kind, String text, Author author, String horizon, Sta
         var byId = new LinkedHashMap<UUID, Claim>();
         for (var claim : claims) check(byId.put(claim.id, claim) == null);
         var visited = new HashSet<UUID>();
-        for (var claim : claims) visit(claim, byId, visited, new HashSet<>());
+        for (var claim : claims) {
+            visit(claim,byId,visited,new HashSet<>());
+            if (claim.test != null) claim.test.validate(claim,byId);
+        }
         return List.copyOf(claims);
     }
 
