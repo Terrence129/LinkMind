@@ -246,6 +246,14 @@ class NoticeAuthorizationDatabaseTest {
             assertFalse(notices.automatic(notice.id(),notice.version()));
             assertTrue(notices.list(OWNER,main.id()).isEmpty());
             assertEquals(List.of(notice),notices.list(OWNER,chat.id()));
+            assertFalse(notices.usesResult(OWNER,notice.sourceTurn(),notice.id()));
+            assertEquals(1,db.update("""
+                    INSERT INTO finance_private_binding(owner_id,conversation_id,message_id,message_revision,ordinal,slot)
+                    SELECT owner_id,conversation_id,message_id,revision,0,gen_random_uuid() FROM conversation_web_input
+                    WHERE owner_id=? AND message_id=?
+                    """,OWNER,submission.messageId()));
+            assertTrue(notices.usesResult(OWNER,notice.sourceTurn(),notice.id()));
+            assertFalse(context.getBean(NoticeAuthority.class).permits(OWNER,notice));
             db.update("UPDATE conversation SET fixture_tools_version=5 WHERE id=?",main.id());
             assertFalse(notices.current(notice.id(),notice.version()));
             assertFalse(proposal.available(request.scope()));

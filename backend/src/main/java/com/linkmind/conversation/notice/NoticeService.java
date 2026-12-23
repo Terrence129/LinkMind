@@ -105,9 +105,9 @@ public class NoticeService {
     }
 
     private boolean valid(String owner, NoticeMapper.Notice n) {
-        if (!authority.permits(owner,n)) return false;
         var locked=notices.lockDelivery(n.id());
-        return locked.contains(n.mainId()) && locked.contains(n.target()) && notices.current(n.id(),n.version())
+        return locked.contains(n.mainId()) && locked.contains(n.target()) && authority.permits(owner,n)
+                && notices.current(n.id(),n.version())
                 && (!channel.ownerIngress(n.sourceTurn()) || channel.ownerTurnAllowed(n.sourceTurn()));
     }
 
