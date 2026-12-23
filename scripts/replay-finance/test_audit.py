@@ -65,6 +65,18 @@ class Audits(unittest.TestCase):
                 with self.assertRaises(Rejected):
                     perf(bad)
 
+    def test_synthetic_timing_requires_consistent_summary(self):
+        capture=dict(device='synthetic',browser='runner',coldChartRows=10,coldMs=830,chartGzipBytes=1234,
+                     observersAfterRemoval=0,warmTableRows=2,previewRequests=30,peak=1,feedbackMs=[15,29],paintMs=[150,290],
+                     samples=[dict(feedbackMs=i,paintMs=i*10) for i in range(1,31)])
+        with redirect_stdout(io.StringIO()):
+            perf(capture,True)
+            for key,value in [('feedbackMs',[15,15]),('paintMs',[150,288]),('peak',2),('previewRequests',29)]:
+                with self.assertRaises(Rejected):
+                    perf(dict(capture,**{key:value}),True)
+            with self.assertRaises(Rejected):
+                perf(capture)
+
     def test_devices(self):
         def event(at,action,visible=False,device='A',**kw):
             return dict(atMs=at,device=device,action=action,visible=visible,**kw)

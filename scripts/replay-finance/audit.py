@@ -213,22 +213,31 @@ def hidden_pair(samples):
     need(views[0]==views[1],'P7/P8 hidden projection differs')
 
 
-def perf(data):
-    fields(data,'device browser points coldMs bundleDeltaBytes samples requests listenersAfterSwitch')
+def perf(data,synthetic=False):
+    if synthetic:
+        fields(data,'device browser coldChartRows coldMs chartGzipBytes observersAfterRemoval warmTableRows '
+                    'previewRequests peak feedbackMs paintMs samples')
+        need(data['observersAfterRemoval']==0 and data['previewRequests']==len(data['samples']) and data['peak']==1,
+             'UI8 synthetic request or observer count')
+        need(all(type(data[k]) is int and data[k]>0 for k in ('coldChartRows','warmTableRows','chartGzipBytes')),
+             'UI8 synthetic sizes')
+        print('Synthetic page only. No backend, physical device or hidden-page audit.')
+    else:
+        fields(data,'device browser points coldMs bundleDeltaBytes samples requests listenersAfterSwitch')
+        need(type(data['points']) is int and data['points']>0,'UI8 need positive dataset size')
+        need(type(data['listenersAfterSwitch']) is int,'UI8 invalid listener count')
+        fields(data['requests'],'model source outstanding pending duplicate hiddenPolls')
+        requests=data['requests']
+        need(all(type(n) is int and n>=0 for n in requests.values()),'UI8 invalid counters')
+        need(requests['model']==requests['source']==requests['duplicate']==requests['hiddenPolls']==data['listenersAfterSwitch']==0,
+             'UI8 calls or listeners')
+        need(max(requests['outstanding'],requests['pending'])<=1,'UI8 preview queue')
+        need(type(data['bundleDeltaBytes']) is int,'UI8 bundle delta')
     need(all(isinstance(data[k],str) and data[k].strip() for k in ('device','browser'))
          and len(data['samples'])>=30,'UI8 need device and 30 warm samples')
-    need(type(data['points']) is int and data['points']>0,'UI8 need positive dataset size')
-    need(type(data['listenersAfterSwitch']) is int,'UI8 invalid listener count')
     for sample in data['samples']:
         fields(sample,'feedbackMs paintMs')
-    fields(data['requests'],'model source outstanding pending duplicate hiddenPolls')
-    requests=data['requests']
-    need(all(type(n) is int and n>=0 for n in requests.values()),'UI8 invalid counters')
-    need(requests['model']==requests['source']==requests['duplicate']==requests['hiddenPolls']==data['listenersAfterSwitch']==0,
-         'UI8 calls or listeners')
-    need(max(requests['outstanding'],requests['pending'])<=1,'UI8 preview queue')
-    for key in ('coldMs','bundleDeltaBytes'):
-        need(type(data[key]) in (int,float) and math.isfinite(data[key]) and data[key]>=0,'UI8 cold or bundle')
+    need(type(data['coldMs']) in (int,float) and math.isfinite(data['coldMs']) and data['coldMs']>=0,'UI8 cold time')
     missed=[]
     for field,budget in [('feedbackMs',100),('paintMs',300)]:
         values=sorted(s[field] for s in data['samples'])
@@ -236,6 +245,9 @@ def perf(data):
         n=len(values)
         median,tail=(values[math.ceil(n*p/100)-1] for p in (50,95))
         print(f'{field} n={n} p50={median:g} p95={tail:g}')
+        if synthetic:
+            need(len(data[field])==2 and all(abs(reported-measured)<=.050001 for reported,measured
+                    in zip(data[field],(median,tail))),'UI8 summary differs from samples')
         if tail>budget:
             missed.append(field)
     need(not missed,'UI8 above suggested budget for '+','.join(missed))
@@ -303,7 +315,7 @@ def devices(data):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode',choices=['markers','text','hidden','perf','devices'])
+    parser.add_argument('mode',choices=['markers','text','hidden','perf','synthetic','devices'])
     args=parser.parse_args()
     raw=sys.stdin.buffer.read(LIMIT+1)
     need(0<len(raw)<=LIMIT,'empty or too large')
@@ -311,9 +323,12 @@ def main():
     scan(text)
     if args.mode=='text':
         safe_text(text)
-    elif args.mode in ('hidden','perf','devices'):
+    elif args.mode in ('hidden','perf','devices','synthetic'):
         data=json.loads(text,object_pairs_hook=unique)
-        {'hidden':hidden_pair,'perf':perf,'devices':devices}[args.mode](data)
+        if args.mode in ('perf','synthetic'):
+            perf(data,args.mode=='synthetic')
+        else:
+            {'hidden':hidden_pair,'devices':devices}[args.mode](data)
     print('Checked supplied '+args.mode+' only. Completeness and provenance require independent observation.')
 
 

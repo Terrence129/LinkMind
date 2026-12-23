@@ -25,6 +25,7 @@ MODULES = ('SourceDatabaseTest','FinancialAnalysisDatabaseTest','PrivateInputDat
            'PortfolioResultsDatabaseTest','PortfolioQuotesDatabaseTest','ResearchDatabaseTest',
            'ResultBindingsDatabaseTest','ResultHttpTest','WorkObservationDatabaseTest',
            'WorkEntryDatabaseTest','WorkMigrationDatabaseTest')
+WORK = ('WorkEntryDatabaseTest','NoticeAuthorizationDatabaseTest','WorkObservationDatabaseTest','WorkMigrationDatabaseTest')
 
 
 def clean_env():
@@ -101,18 +102,24 @@ def verify_reports(tests,started):
 
 
 def run_tests(options):
-    if options.modules and (BACKEND/'.env.local').exists():
+    if (options.modules or options.work) and (BACKEND/'.env.local').exists():
         raise SystemExit('WorkEntryDatabaseTest imports .env.local. Run --modules in a clean checkout.')
     with cluster() as env, TemporaryDirectory(prefix='qa-home-',dir=TARGET) as home:
         if options.regression:
             env.update(LINKMIND_MEMORY_DATABASE_TESTS='1',LINKMIND_ACCOUNT_TESTS='1',LINKMIND_CONCURRENCY_TESTS='1')
-        if options.modules:
-            env.update(LINKMIND_MEMORY_DATABASE_TESTS='1',LINKMIND_CONCURRENCY_TESTS='1')
+        if options.modules or options.work:
+            env.update(LINKMIND_MEMORY_DATABASE_TESTS='1',LINKMIND_CONCURRENCY_TESTS='1',SERVER_ADDRESS='127.0.0.1')
         vectors = TARGET / ('qa-'+env['LINKMIND_FINANCE_QA_RUN']+'.json')
         # Only independent DCF vectors. Never write private inputs or transport traces to reports.
         with vectors.open('x') as file:
             json.dump(list(v1_vectors()), file)
-        tests = REGRESSION if options.regression else MODULES if options.modules else ('FinanceReplayTest',)
+        tests = ('FinanceReplayTest',)
+        if options.regression:
+            tests = REGRESSION
+        elif options.modules:
+            tests = MODULES
+        elif options.work:
+            tests = WORK
         try:
             started = time.time_ns()
             subprocess.run(['mvn','-o','-B','-ntp','-Dtest='+','.join(tests),
@@ -127,6 +134,7 @@ if __name__ == '__main__':
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--regression',action='store_true',help='Run the existing DB/finance regression whitelist only')
     group.add_argument('--modules',action='store_true',help='Run the integrated modules’ separate SQL and HTTP tests')
+    group.add_argument('--work',action='store_true',help='Recheck Web, paired channels, activity and observability')
     try:
         run_tests(parser.parse_args())
     except subprocess.CalledProcessError as error:
