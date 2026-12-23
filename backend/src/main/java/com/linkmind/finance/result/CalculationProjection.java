@@ -102,7 +102,11 @@ final class CalculationProjection {
                 case "price" -> node.currency()+(node.nodeId().equals("perShare") || node.nodeId().endsWith("PerShare")
                         ? "/股" : "/份");
                 case "shares" -> "股";
-                case "number" -> node.nodeId().equals("runwayMonths")?"月":"单位";
+                case "number" -> switch (node.nodeId()) {
+                    case "runwayMonths" -> "月";
+                    case "impliedPriceToBook" -> "倍";
+                    default -> "单位";
+                };
                 case "ratio" -> "ratio";
                 default -> null;
             };
@@ -154,17 +158,18 @@ final class CalculationProjection {
                 new Dataset(List.of(text("label","项目"),measure),List.copyOf(rows))));
         sensitivity(items).ifPresent(grid->data.put("sensitivity",grid));
         var controls=new ArrayList<Control>();
+        var parameters=parameters(input);
         if (link.active() && link.rev()==link.headRev() && !data.isEmpty()) {
-            controls.addAll(parameters(input).values());
+            controls.addAll(parameters.values());
             if (!controls.isEmpty()) controls.add(Control.action("apply"));
             if (!input.scenario().isEmpty()) controls.add(Control.action("end"));
         }
         var summary=summary(input,items,link);
-        if (input.method().equals("dcf")) {
+        if (!parameters.isEmpty()) {
             var rates=new StringJoiner("，","采用","。");
-            parameters(input).values().forEach(p->rates.add(p.label()+" "
+            parameters.values().forEach(p->rates.add(p.label()+" "
                     +new BigDecimal(p.value()).movePointRight(2).toPlainString()+"%"));
-            summary+=rates.setEmptyValue("");
+            summary+=rates;
         }
         var freshness=result.nodes().stream().anyMatch(n->n.quality().flags().contains(Flag.STALE))
                 ?"含过期输入，仅供回顾":"基于所选时点的测算";
@@ -241,7 +246,8 @@ final class CalculationProjection {
         String state="ended".equals(link.status())?(simulation?"历史模拟已结束。":"已恢复基准。"):simulation?"模拟。":"";
         var focus=switch (input.method()) {
             case "dcf" -> List.of(input.operands().stream().anyMatch(o->o.role().equals("fcff1"))?"enterpriseValue":"equityValue",
-                    "perShare","terminalShare");
+                    "terminalShare","perShare");
+            case "transition" -> List.of("fcff1","roic1");
             case "bankEquity" -> List.of("equityValue","maxDividend1","capitalHeadroom1");
             case "growthFunding" -> List.of("runwayMonths","successPerShare","failurePerShare");
             case "shareCount" -> List.of("dilutedShares");
@@ -254,10 +260,16 @@ final class CalculationProjection {
         if (primary.isEmpty()) primary=items.values().stream().filter(i->i.value()!=null).limit(2).toList();
         if (primary.isEmpty()) primary=items.values().stream().limit(1).toList();
         var body=new StringJoiner("，");
-        for (var item:primary) body.add(item.label()+" "+item.display());
+        var gaps=new StringBuilder();
+        for (var item:primary) {
+            if (item.value()!=null) body.add(item.label()+" "+item.display());
+            else if (item.node().nodeId().equals("unavailable")) gaps.append("无法计算，").append(item.display()).append("。");
+            else gaps.append(item.label()).append("暂不可得，").append(item.display()).append("。");
+        }
+        if (body.length()==0 && !gaps.isEmpty()) return state+gaps;
         if (body.length()==0) body.add("没有可展示的计算结果");
         var caution=switch (input.method()) {
-            case "dcf" -> "年末折现测算，结果依赖稳态假设。";
+            case "dcf" -> sensitivitySummary(items);
             case "reverseDcf" -> "隐含参数不代表预测。";
             case "ownerEarnings" -> "维持性投入取决于更新周期，尚需核实。";
             case "statements","issuerFcf","cfoToFcff" -> "现金差额不能单独说明原因。";
@@ -265,13 +277,27 @@ final class CalculationProjection {
             case "growthFunding" -> "假设现金消耗固定且融资后同股同权。";
             default -> "";
         };
-        return state+body+"。"+caution;
+        return state+body+"。"+caution+gaps;
+    }
+
+    private static String sensitivitySummary(Map<String,Item> items) {
+        var low=items.get("gridLow");
+        var high=items.get("gridHigh");
+        if (low==null || high==null || low.value()==null || high.value()==null) return "按年末现金流折现。";
+        var range="折现率和增长率各变动 100 基点时，有效估值为 "+low.display()+" 至 "+high.display()+"。";
+        var rate=items.get("rateSpan");
+        var growth=items.get("growthSpan");
+        if (rate==null || growth==null || rate.value()==null || growth.value()==null)
+            return range+"部分组合无效，无法比较两项敏感度。";
+        int comparison=new BigDecimal(rate.value()).compareTo(new BigDecimal(growth.value()));
+        return range+(comparison==0?"按显示精度，两项影响相当。":comparison>0?"对折现率更敏感。":"对永续增长率更敏感。");
     }
 
     private static String reason(Node n) {
         if (n.reason()==null) return "超出显示精度";
         return switch (n.reason()) {
-            case "require_positive_rate_above_growth" -> "折现率须为正且高于永续增长率，增长率须高于 −100%";
+            case "require_positive_rate_above_growth" -> "折现率须高于增长率";
+            case "growth_below_floor" -> "增长率须高于 −100%";
             case "non_positive_rate" -> "折现率须为正";
             case "non_positive_stable_cash_flow" -> "稳态现金流须为正";
             case "steady_state_not_supported" -> "稳态或杠杆可持续性未确认";
@@ -279,7 +305,7 @@ final class CalculationProjection {
             case "non_positive_or_immaterial_capital" -> "资本基数非正或过小";
             case "non_positive_value" -> "价值非正，无法计算占比";
             case "unverified_comparable_target","require_verified_quote" -> "缺少同口径的已核价格";
-            case "missing_equity_bridge","incomplete_equity_bridge" -> "缺少完整的企业到普通股价值桥";
+            case "missing_equity_bridge","incomplete_equity_bridge" -> "尚未核全债务等股权调整项";
             case "require_diluted_shares_at_valuation_date","missing_diluted_shares" -> "缺少同日完全稀释股数";
             case "investment_already_in_cash_flow" -> "投资已计入现金流";
             case "incentives_counted_twice" -> "股权激励重复扣除";
@@ -288,6 +314,7 @@ final class CalculationProjection {
             case "no_root_in_interval" -> "区间内无解";
             case "unsustainable_payout_or_capital_shortfall" -> "股利不可持续或资本不足";
             case "insufficient_runway" -> "融资不足以支撑到盈亏平衡";
+            case "non_positive_unit_contribution" -> "单位贡献非正，增加销量无法覆盖固定成本";
             case "missing_failure_probability" -> "未提供失败概率";
             case "currency_mismatch","forecast_currency_or_scale","bridge_currency_mismatch" -> "币种或计量倍率不一致";
             case "non_adjacent_cumulative","incomparable_basis","non_contiguous_forecast" -> "期间或报表口径不可比";
@@ -330,6 +357,8 @@ final class CalculationProjection {
             case "incrementalRoic" -> "同口径税后经营利润增量除以投入资本增量。";
             case "dcf","equityBridge" -> switch (n.nodeId()) {
                 case "terminalShare" -> "终值现值除以总估值。";
+                case "gridLow","gridHigh" -> "只在九格敏感性表的有效组合中取极值，区间不代表概率。";
+                case "rateSpan","growthSpan" -> "固定另一变量，比较上下各 100 基点的估值差额绝对值。";
                 case "equityValue" -> n.inputs().contains("enterpriseValue") || n.inputs().contains("input.enterpriseValue")
                         ?"企业价值加超额现金与未计价投资，减有息债务、优先权、少数权益和其他权利。"
                         :"逐年股东现金流与终值按股权成本折现，不再扣债。";
@@ -346,6 +375,7 @@ final class CalculationProjection {
             case "growthFunding" -> "资金需求按每月消耗与盈亏平衡时间估算。成功和失败情景均按融资后的稀释股数分摊。";
             case "sumOfParts" -> "按有效权益比例归集独立分部价值，扣控股层权利、交叉持股和内部往来。";
             case "midCycle" -> "按中周期产量和单位价差求经营利润，再扣税和再投资。";
+            case "transition" -> "税后经营利润减净再投资得到企业现金流，资本回报以平均投入资本为分母。亏损不预认抵税收益。";
             case "fundNav" -> "净资产除以基金份额。含分配的持有收益与基准收益相减得到跟踪偏差。";
             case "reitCash" -> "按出租率估计租金，再扣现金成本、维护投入和偿债。";
             default -> switch (n.nodeId()) {
@@ -375,6 +405,9 @@ final class CalculationProjection {
             case "previous" -> "可比前期数";
             case "netIncome" -> "净利润";
             case "revenue" -> "营业收入";
+            case "reinvestment" -> "净再投资";
+            case "operatingMargin" -> "营业利润率";
+            case "cashTaxRate" -> "现金税率";
             case "operatingCash" -> "经营现金流";
             case "capex" -> "资本支出";
             case "maintenance" -> "维护支出";
@@ -417,6 +450,16 @@ final class CalculationProjection {
             case "pvExplicit" -> "显式期现值";
             case "pvTerminal" -> "终值现值";
             case "terminalShare" -> "终值占比";
+            case "gridLow" -> "敏感性区间下限";
+            case "gridHigh" -> "敏感性区间上限";
+            case "rateSpan" -> "折现率影响幅度";
+            case "growthSpan" -> "增长率影响幅度";
+            case "salesGrowth" -> "收入增速";
+            case "nopat" -> "税后经营利润";
+            case "nopatMargin" -> "税后经营利润率";
+            case "closingCapital" -> "期末投入资本";
+            case "roic" -> "投入资本回报率";
+            case "netReinvestmentRate" -> "净再投资率";
             case "enterpriseValue" -> "企业价值";
             case "equityValue" -> "普通股价值";
             case "perShare" -> "每股价值";
@@ -437,11 +480,14 @@ final class CalculationProjection {
             case "marginOfSafety" -> "安全边际";
             case "comprehensiveIncome" -> "综合收益";
             case "residualIncome" -> "剩余收益";
+            case "adjustedRoe" -> "综合收益与期初权益之比";
+            case "impliedPriceToBook" -> "估值对应市净率";
             case "maxDividend" -> "可持续股利上限";
             case "capitalHeadroom" -> "资本余量";
             case "closingBook" -> "期末普通权益";
             case "runwayMonths" -> "可用现金月数";
             case "fundingNeed" -> "资金缺口";
+            case "breakEvenVolume" -> "月度盈亏平衡销量";
             case "newShares" -> "新增股份";
             case "postFundingShares" -> "融资后股数";
             case "dilution" -> "稀释比例";
@@ -451,6 +497,7 @@ final class CalculationProjection {
             case "normalizedVolume" -> "中周期销量";
             case "midCycleOperatingProfit" -> "中周期营业利润";
             case "midCycleFcff" -> "中周期企业现金流";
+            case "replacementReturn" -> "税后经营利润与重置成本之比";
             case "attributableValue" -> "分部归属价值";
             case "netAssets" -> "净资产";
             case "navPerUnit" -> "每份净值";
