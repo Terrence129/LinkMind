@@ -623,6 +623,24 @@ class ResultBindingsDatabaseTest {
                 """,owner,target,route);
     }
 
+    @Test void selectingOneCellNeverGrantsDeliveryOfTheWholeResult() {
+        deliver(null);
+        var target = UUID.randomUUID();
+        directory(UUID.randomUUID(),target);
+        source.recipient = target;
+        source.deliverable = true;
+        var sharing = context.getBean(NoticeSharing.class);
+        var proposal = draft(true,"propose_message");
+        tx.executeWithoutResult(status -> {
+            var user = proposal.user().id();
+            results.select(owner,conversation,user,new ResultLink.Selection(result,1,
+                    new ResultLink.Cell("weights","row1","baseWeight")));
+            assertFalse(sharing.recipient(owner,conversation,user,target));
+            assertTrue(sharing.prepare(owner,proposal.work().turnId(),proposal.operation(),target,
+                    "{\"kind\":\"TEXT\",\"auto\":false}").isEmpty());
+        });
+    }
+
     @Test void protectedDeliveryPinsReviewedTextAndRechecksAuthorizationWithoutSending() {
         var link = deliver(null);
         var route = UUID.randomUUID();
@@ -639,10 +657,24 @@ class ResultBindingsDatabaseTest {
         var user = proposal.user().id();
         var options = "{\"kind\":\"TEXT\",\"auto\":false}";
         tx.executeWithoutResult(status -> {
+            assertTrue(sharing.prepare(owner,turn,op,target,options).isEmpty());
             assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options));
             results.select(owner,conversation,user,new ResultLink.Selection(result,1,null));
+            assertFalse(sharing.recipient(owner,conversation,user,target));
+            assertTrue(sharing.prepare(owner,turn,op,target,options).isEmpty());
             assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options)); // Preview only.
             source.deliverable=true;
+            assertTrue(sharing.recipient(owner,conversation,user,target));
+            assertFalse(sharing.recipient("other",conversation,user,target));
+            assertFalse(sharing.recipient(owner,conversation,user,UUID.randomUUID()));
+            assertTrue(sharing.prepare(owner,turn,op,target,options.replace("false","true")).isEmpty());
+            assertTrue(sharing.prepare(owner,turn,op,target,options.replace("TEXT","FILE")).isEmpty());
+            assertTrue(sharing.prepare(owner,turn,op,target,options.replace("}",",\"mentions\":[]}")).isEmpty());
+            assertTrue(sharing.prepare("other",turn,op,target,options).isEmpty());
+            assertTrue(sharing.prepare(owner,turn,op,UUID.randomUUID(),options).isEmpty());
+            assertTrue(sharing.prepare(owner,turn,UUID.randomUUID(),target,options).isEmpty());
+            assertFalse(sharing.permits(owner,turn,op,target,"EXACT",null,options));
+            assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options)); // Caller text cannot create a pin.
             assertFalse(sharing.permits(owner,turn,op,target,"SEND",text,options));
             assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options.replace("false","true")));
             assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options.replace("TEXT","FILE")));
@@ -650,7 +682,10 @@ class ResultBindingsDatabaseTest {
             assertFalse(sharing.permits(owner,turn,op,UUID.randomUUID(),"EXACT",text,options));
             assertFalse(sharing.permits("other",turn,op,target,"EXACT",text,options));
             assertEquals(0,db.queryForObject("SELECT count(*) FROM conversation_result_command WHERE command_id=?",Integer.class,op));
-            assertTrue(sharing.permits(owner,turn,op,target,"EXACT",text,options));
+            assertEquals(text,sharing.prepare(owner,turn,op,target,options).orElseThrow());
+            assertEquals(text,sharing.prepare(owner,turn,op,target,options).orElseThrow());
+            assertFalse(sharing.visible(owner,turn,op,target,"EXACT",text,options));
+            assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text+"extra",options));
             assertTrue(sharing.permits(owner,turn,op,target,"EXACT",text,options));
             assertEquals(1,notices.propose(op,owner,conversation,turn,user,null,null,target,"EXACT",text,options,false));
             mapper.settleTool(op,"SUCCEEDED",null,null).orElseThrow();
@@ -661,10 +696,12 @@ class ResultBindingsDatabaseTest {
         assertTrue(notices.current(op,record.version()));
         assertTrue(sharing.visible(owner,turn,op,target,"EXACT",text,record.composition()));
         tx.executeWithoutResult(status -> {
+            assertTrue(sharing.prepare(owner,turn,op,target,options).isEmpty());
             assertTrue(sharing.permits(owner,turn,op,target,"EXACT",text,record.composition()));
             assertEquals(1,notices.approveDispatch(op,record.version()));
             assertTrue(sharing.permits(owner,turn,op,target,"EXACT",text,options));
             source.deliverable=false;
+            assertFalse(sharing.recipient(owner,conversation,user,target));
             assertFalse(sharing.permits(owner,turn,op,target,"EXACT",text,options));
             assertFalse(sharing.visible(owner,turn,op,target,"EXACT",text,record.composition()));
             source.deliverable=true;
