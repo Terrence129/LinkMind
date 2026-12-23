@@ -19,7 +19,7 @@ import java.util.UUID;
 @RestController
 @RequestMapping({"/api/wechat","/api/channel"})
 record ChannelController(AccountAccess access, List<ChannelEndpoint> endpoints, ChannelMapper mapper,
-                         ChannelInbox inbox, NoticeMapper notices, NoticeService instructions,
+                         ChannelInbox inbox, NoticeService instructions,
                          ChannelTurns channels, ActivityMapper activity, ChannelReplies replies, OwnerContact.Routes routes) {
     ChannelController {
         endpoints = List.copyOf(endpoints);
@@ -119,12 +119,12 @@ record ChannelController(AccountAccess access, List<ChannelEndpoint> endpoints, 
 
     @GetMapping("/notices")
     List<NoticeMapper.Notice> notices(HttpServletRequest request, @RequestParam UUID main) {
-        return notices.list(access.requireWorkspace(request),main);
+        return instructions.list(access.requireWorkspace(request),main);
     }
 
     @GetMapping("/notices/{id}")
     NoticeMapper.Notice notice(HttpServletRequest request, @PathVariable UUID id) {
-        return notices.find(access.requireWorkspace(request),id).orElseThrow(ChannelInbox::missing);
+        return instructions.find(access.requireWorkspace(request),id).orElseThrow(ChannelInbox::missing);
     }
 
     @PostMapping("/notices/{id}")
