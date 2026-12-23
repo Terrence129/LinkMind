@@ -26,6 +26,15 @@ interface ObservationEvidenceMapper {
 
     String ALLOWED = """
               AND p.rights_version=d.rights_version AND p.market=f.market AND p.source_family=d.source_family
+              AND NOT EXISTS (
+                  SELECT FROM finance_private_input i
+                  LEFT JOIN memory_owner m ON m.owner_id=i.owner_id
+                  WHERE i.owner_id=d.owner_id AND i.id=d.id AND i.rights_ref=d.rights_ref
+                    AND (i.conversation_id<>#{origin}::uuid OR i.revoked_at IS NOT NULL
+                      OR i.expires_at<=statement_timestamp() OR m.cleared_at>=i.received_at
+                      OR NOT EXISTS (SELECT FROM conversation_available c
+                         WHERE c.id=i.conversation_id AND c.owner_id=i.owner_id AND c.fixture_tools_allowed
+                           AND c.fixture_tools_version=i.grant_version)))
               AND d.issuer_id=f.issuer_id AND p.dataset<>'portfolio'
               AND p.policy#>>'{permissions,READ,OWNER_WEB}'='ALLOW'
               AND p.policy#>>'{permissions,DISPLAY,OWNER_WEB}'='ALLOW'

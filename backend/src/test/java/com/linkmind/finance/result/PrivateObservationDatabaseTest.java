@@ -81,6 +81,10 @@ class PrivateObservationDatabaseTest extends PrivateInputFixture {
         assertTrue(target.path("unit").isNull() || target.path("unit").isMissingNode());
         assertFalse(page.toString().contains(firstRef.toString()));
         send(stranger,"GET",watches,"",404);
+        var other=UUID.randomUUID();
+        sql.update("INSERT INTO conversation(id,owner_id,entry,title) VALUES(?,?,'CHAT','other')",other,owner);
+        var elsewhere=send(first,"GET","/api/conversations/"+other+"/observations","",200);
+        assertTrue(json.readTree(elsewhere).path("targets").isEmpty());
         var spec=json.createObjectNode().put("targetRef",target.path("targetRef").asString()).put("operator","CHANGE")
                 .putNull("threshold").put("periods",1).put("cadence","DAILY").put("time","10:00").put("zone","UTC")
                 .put("expiresAt",OffsetDateTime.now(ZoneOffset.UTC).plusDays(7).toString())
