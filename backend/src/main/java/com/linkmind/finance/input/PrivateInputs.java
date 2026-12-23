@@ -51,6 +51,8 @@ public class PrivateInputs {
     }
     private record Supplement(List<PortfolioPerformance.Entry> ledger, List<PortfolioExposure.Fund> funds) {}
 
+    private record Admission(String device,String revision,Instant expiresAt) {}
+    private final Map<UUID,Admission> admissions=new ConcurrentHashMap<>();
     private final Map<UUID,Temporary> memory = new ConcurrentHashMap<>();
     private final AccountAccess accounts;
     private final PrivateMapper db;
@@ -265,6 +267,26 @@ public class PrivateInputs {
     /** SessionService calls this only after its submission fingerprint check and the new user-message insert. */
     @Transactional(propagation=Propagation.MANDATORY)
     public void bind(String owner, UUID conversationId, UUID messageId, List<UUID> refs) {
+        if (!memory.isEmpty()) {
+            // A later natural-language command runs without the HTTP request. Only a genuine message
+            // admitted on this login can keep using a temporary input. No signature or cookie is persisted.
+            var expiry=memory.values().stream().map(Temporary::header)
+                    .filter(h -> h.confirmedAt()!=null && h.revokedAt()==null
+                            && owner.equals(h.owner()) && conversationId.equals(h.conversationId()))
+                    .map(Header::expiresAt).max(Instant::compareTo);
+            if (expiry.isPresent() && admissions.size()<4096) {
+                var revision=db.webRevision(owner,conversationId,messageId);
+                if (revision!=null) {
+                    var admission=new Admission(device(login(owner)),revision,expiry.get());
+                    if (admissions.putIfAbsent(messageId,admission)==null)
+                        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                            @Override public void afterCompletion(int status) {
+                                if (status!=STATUS_COMMITTED) admissions.remove(messageId,admission);
+                            }
+                        });
+                }
+            }
+        }
         if (refs==null || refs.isEmpty()) return;
         if (refs.size()>12 || refs.stream().anyMatch(Objects::isNull) || new HashSet<>(refs).size()!=refs.size())
             throw PrivateImport.invalid();
@@ -279,6 +301,18 @@ public class PrivateInputs {
             if (db.bind(owner,conversationId,messageId,i,temp==null ? id : temp.slot,temp==null ? id : null)!=1)
                 throw unavailable();
         }
+    }
+
+    public void checkOrigin(String owner, UUID conversationId, UUID ref, UUID messageId) {
+        var current=context(owner,conversationId,false);
+        if (!memory.containsKey(ref)) {
+            checked(owner,conversationId,ref,null,current);
+            return;
+        }
+        var admission=admissions.get(messageId);
+        if (admission==null || !admission.expiresAt.isAfter(now())
+                || !admission.revision.equals(db.webRevision(owner,conversationId,messageId))) throw unavailable();
+        checked(owner,conversationId,ref,admission.device,current);
     }
 
     /** Only the current Web turn can discover new inputs. A fork, another turn, or a channel cannot inherit them. */
@@ -376,6 +410,8 @@ public class PrivateInputs {
     @Transactional
     public void expire() {
         if (!schema.isReady()) return;
+        var cutoff=now();
+        admissions.values().removeIf(a -> !a.expiresAt.isAfter(cutoff));
         for (var temp:memory.values()) {
             var h=temp.header;
             boolean invalid=!h.expiresAt().isAfter(now());

@@ -187,6 +187,11 @@ public abstract class PrivateInputFixture {
                 INSERT INTO conversation_message(id,conversation_id,turn_id,sequence,role,client_message_id,text)
                 VALUES(?,?,?,?,'user',?,'synthetic')
                 """,message,conversation,turn,seq,UUID.randomUUID());
+        sql.update("""
+                INSERT INTO conversation_web_input(owner_id,conversation_id,message_id,revision,assistant_generation)
+                SELECT ?,conversation_id,id,encode(sha256(convert_to(text,'UTF8')),'hex'),1
+                  FROM conversation_message WHERE id=? ON CONFLICT DO NOTHING
+                """,owner,message);
         String target="/api/test/"+conversation+"/"+message;
         send(first,"POST",target,JSON.writeValueAsString(List.of(id,UUID.randomUUID())),404);
         assertEquals(0,sql.queryForObject("SELECT count(*) FROM finance_private_binding WHERE message_id=?",Integer.class,message));

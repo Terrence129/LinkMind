@@ -130,8 +130,12 @@ class PrivateInputDatabaseTest extends PrivateInputFixture {
         confirm(ref);
         var scope=bind(ref);
         assertFalse(inputs.bound(scope).isEmpty());
+        var message=sql.queryForObject("SELECT id FROM conversation_message WHERE turn_id=?",UUID.class,scope.turn().turnId());
+        inputs.checkOrigin(owner,conversation,ref,message);
+        assertThrows(ResponseStatusException.class,() -> inputs.checkOrigin(owner,conversation,ref,UUID.randomUUID()));
         sql.update("UPDATE conversation_message SET text='changed' WHERE turn_id=?",scope.turn().turnId());
         assertTrue(inputs.bound(scope).isEmpty());
+        assertThrows(ResponseStatusException.class,() -> inputs.checkOrigin(owner,conversation,ref,message));
         assertThrows(ResponseStatusException.class,() -> inputs.read(owner,conversation,ref,null,"display"));
         send(first,"POST","/api/session/logout","",204);
         try {

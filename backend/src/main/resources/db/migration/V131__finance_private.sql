@@ -4,7 +4,8 @@ CREATE TABLE finance_private_input (
     owner_id text NOT NULL,
     id uuid NOT NULL,
     revision integer NOT NULL CHECK (revision=1),
-    conversation_id uuid NOT NULL REFERENCES conversation(id),
+    conversation_id uuid NOT NULL,
+    FOREIGN KEY(owner_id,conversation_id) REFERENCES conversation(owner_id,id),
     grant_version bigint NOT NULL CHECK (grant_version>0),
     kind text NOT NULL CHECK (kind IN ('portfolio','quote','fx','action','filing')),
     import_id uuid NOT NULL,
@@ -102,8 +103,10 @@ CREATE TABLE finance_private_observation (
 -- are recoverable from a temporary slot. The message revision prevents queued edits inheriting authorization.
 CREATE TABLE finance_private_binding (
     owner_id text NOT NULL,
-    conversation_id uuid NOT NULL REFERENCES conversation(id),
-    message_id uuid NOT NULL REFERENCES conversation_message(id),
+    conversation_id uuid NOT NULL,
+    FOREIGN KEY(owner_id,conversation_id) REFERENCES conversation(owner_id,id),
+    message_id uuid NOT NULL,
+    FOREIGN KEY(conversation_id,message_id) REFERENCES conversation_message(conversation_id,id),
     message_revision text NOT NULL,
     ordinal integer NOT NULL CHECK (ordinal>=0),
     slot uuid NOT NULL,
