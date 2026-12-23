@@ -32,13 +32,15 @@ class AssistantController {
         this.journal=journal;
     }
 
-    record Clear(long revision, String confirmation) {}
-    record Change(long revision) {}
+    record Clear(Long revision, String confirmation) {}
+    record Change(Long revision) {}
 
     @PostMapping("/{action:reset|delete}")
     @Transactional
     public void clear(HttpServletRequest request, @PathVariable String action, @RequestBody Clear input) {
         String owner=access.requireWorkspace(request);
+        if (input.revision()==null || input.revision()<0)
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"缺少有效的助手版本");
         if (!"CLEAR_SHARED_MEMORY".equals(input.confirmation()))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"需要确认清空共享长期记忆");
         origins.lock(owner);
@@ -58,6 +60,8 @@ class AssistantController {
     @Transactional
     public AssistantProfile change(HttpServletRequest request, @PathVariable String action, @RequestBody Change input) {
         String owner=access.requireWorkspace(request);
+        if (input.revision()==null || input.revision()<0)
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"缺少有效的助手版本");
         origins.lock(owner);
         var main=origins.lockMain(owner);
         var profile=db.change(owner,input.revision(),action,false).orElseThrow(AssistantController::conflict);

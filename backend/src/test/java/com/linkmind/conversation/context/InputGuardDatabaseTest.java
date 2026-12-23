@@ -5,7 +5,7 @@ import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.ConversationSchema;
-import com.linkmind.conversation.session.SessionAccess;
+import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.memory.PersonalContext;
@@ -50,7 +50,7 @@ class InputGuardDatabaseTest {
             context.refresh();
             var mapper = context.getBean(ConversationMapper.class);
             var guard = new InputGuard(mapper, new ObjectMapper(), context.getBean(WorkAccess.class),
-                    context.getBean(SessionAccess.class), null, context.getBean(ChannelMapper.class), null, null,
+                    context.getBean(OriginMapper.class), null, context.getBean(ChannelMapper.class), null, null,
                     context.getBean(AccountAccess.class));
             var jdbc = new JdbcTemplate(data);
             new TransactionTemplate(new DataSourceTransactionManager(data)).executeWithoutResult(tx -> {

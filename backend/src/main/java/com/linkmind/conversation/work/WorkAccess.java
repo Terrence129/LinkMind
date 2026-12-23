@@ -5,7 +5,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
-/** Read-only facts needed to bind a turn to its delegation and grant. */
+/** Work visibility, dispatch grants and assistant lifecycle transitions. */
 public interface WorkAccess {
     String entry(UUID id);
     Optional<Item> worker(UUID id);
@@ -13,9 +13,10 @@ public interface WorkAccess {
     List<UUID> liveTurns(UUID id);
 
     boolean authorized(UUID id, long version);
-    boolean currentTurn(String owner, UUID turn);
+    boolean pendingOrigin(UUID origin);
     void suspend(String owner);
     void renew(String owner, long generation);
+    List<UUID> lockWorkers(String owner, UUID conversation);
     void retire(String owner, UUID conversation);
 
     record Item(UUID id, UUID mainId, UUID workerId, String title, String goal, long grantVersion, long version,

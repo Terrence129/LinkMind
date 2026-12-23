@@ -8,7 +8,7 @@ import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.memory.ConversationMemoryMapper;
 import com.linkmind.conversation.notice.NoticeMapper;
 import com.linkmind.conversation.session.Session.Message;
-import com.linkmind.conversation.session.SessionAccess;
+import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.turn.Turn.Step;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.TurnJournal;
@@ -23,7 +23,7 @@ import java.util.Set;
 import java.util.UUID;
 
 @Service
-public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAccess works, SessionAccess chats,
+public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAccess works, OriginMapper origins,
                          ConversationMemoryMapper dependencies, ChannelMapper channel, NoticeMapper notices, TurnJournal journal,
                          AccountAccess accounts) {
     public void recordReplyDependencies(UUID reply, Collection<UUID> messages, Step step) {
@@ -86,7 +86,9 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
 
     /** Resource locks (if needed) precede the main conversation, then its worker. */
     public void lockToolScope(Turn work) {
-        works.worker(work.conversationId()).ifPresent(item -> {
+        String entry=works.entry(work.conversationId());
+        if ("EXTERNAL".equals(entry)) origins.lock(work.owner());
+        if ("WORKER".equals(entry)) works.worker(work.conversationId()).ifPresent(item -> {
             journal.lock(item.mainId());
             if (!item.originConversationId().equals(item.mainId())) journal.lock(item.originConversationId());
         });
@@ -107,10 +109,11 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
         if (live.version() != step.accessVersion() || tool != null && tool.accessVersion() != step.accessVersion())
             return "TOOL_ACCESS_CHANGED";
         if (!live.available()) return "MATERIAL_UNAVAILABLE";
-        if ((!"CHAT".equals(live.entry()) || live.ownerIngress()) && !works.currentTurn(work.owner(),work.turnId()))
+        if ((!"CHAT".equals(live.entry()) || live.ownerIngress()) && !origins.current(work.owner(),work.turnId()))
             return "ASSISTANT_ACCESS_CHANGED";
         if ("WORKER".equals(live.entry()) && works.worker(work.conversationId())
-                .filter(item -> "ACTIVE".equals(item.state()) && !item.observation() && validGrant(item))
+                .filter(item -> "ACTIVE".equals(item.state()) && !item.observation() && validGrant(item)
+                        && !works.pendingOrigin(item.originConversationId()))
                 .isEmpty()) return "WORK_ACCESS_CHANGED";
         return null;
     }

@@ -146,12 +146,6 @@ interface ChatHistoryMapper extends SessionAccess {
             """)
     List<Session.Hit> search(String owner, String query, OffsetDateTime before, UUID beforeId, int limit);
 
-    @Select("""
-            SELECT EXISTS(SELECT FROM conversation_message m JOIN conversation_turn t ON t.id=m.turn_id
-                WHERE m.conversation_id=#{id} AND t.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN')
-            """)
-    boolean hasHistory(UUID id);
-
     @Insert("""
             INSERT INTO conversation_web_input(owner_id,conversation_id,message_id,revision,assistant_generation)
             SELECT c.owner_id,c.id,m.id,encode(sha256(convert_to(m.text,'UTF8')),'hex'),t.assistant_generation
@@ -166,6 +160,13 @@ interface ChatHistoryMapper extends SessionAccess {
             FROM conversation_message m WHERE m.id=#{message} AND web.message_id=m.id
             """)
     void edited(UUID message);
+
+    @Select("""
+            SELECT EXISTS(SELECT FROM conversation_message m WHERE m.turn_id=#{turn}
+                AND (EXISTS(SELECT FROM finance_private_binding b WHERE b.message_id=m.id)
+                    OR EXISTS(SELECT FROM conversation_result_selection s WHERE s.message_id=m.id)))
+            """)
+    boolean bound(UUID turn);
 
     @Select("SELECT archived FROM conversation WHERE id = #{id}")
     boolean archived(UUID id);

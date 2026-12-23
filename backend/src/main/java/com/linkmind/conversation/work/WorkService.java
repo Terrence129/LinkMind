@@ -184,9 +184,6 @@ public class WorkService {
                     .orElseGet(() -> journal.settle(row, new Outcome("SKIPPED", "WORK_ORIGIN_REQUIRED", null)));
             case WorkTools.MANAGE, WorkTools.CHANGE_SCHEDULE ->
                     manageWork(work, row, args, authority(work,row).map(Origin::messageId).orElse(null));
-            case WorkTools.TARGETS -> journal.settle(row, scope.webOwner()
-                    ? new Outcome("SUCCEEDED",null,json.valueToTree(observations.targets(work.owner(),work.conversationId(),work.choice().provider())))
-                    : new Outcome("SKIPPED","WORK_NOT_VISIBLE",null));
             case WorkTools.READ -> works.find(WorkTools.id(args))
                     .filter(item -> visible(work,item))
                     .map(item -> journal.settle(row, new Outcome("SUCCEEDED", null, json.valueToTree(inbox.workView(item, true)))))
@@ -207,7 +204,7 @@ public class WorkService {
     private ToolProgress acceptWork(Turn main, ToolRow row, JsonNode args, Origin origin) {
         boolean observe=args.hasNonNull("observation");
         if (observe && (!"OWNER_WEB".equals(origin.destinationKind())
-                || !observations.available(main.owner(),origin.conversationId(),args.path("observation"),main.choice().provider())))
+                || !observations.available(main.owner(),origin.conversationId(),args.path("observation"),main.choice().provider()+"/"+main.choice().model())))
             return journal.settle(row,new Outcome("SKIPPED","OBSERVATION_NOT_AUTHORIZED",null));
         ArchiveTools.Grant range=null;
         if (row.tool().equals(WorkTools.HISTORY)) {
@@ -510,8 +507,10 @@ public class WorkService {
             }
             case RESUME -> {
                 if (!item.state().equals("PAUSED")) throw workConflict();
-                if (item.observation()) works.transition(item.id(),"WAITING",null,null,item.lastTurnId());
-                else resumePaused(owner, item, input);
+                if (item.observation()) {
+                    observations.resume(owner,item.id());
+                    works.transition(item.id(),"WAITING",null,null,item.lastTurnId());
+                } else resumePaused(owner, item, input);
             }
             case STEER -> {
                 if (item.state().equals("PAUSED")) {
