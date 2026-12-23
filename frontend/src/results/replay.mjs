@@ -184,6 +184,12 @@ async function open(browser, width, options = {}) {
         if (path.startsWith(root + '/commands/')) {
             const commandId = path.split('/').at(-1);
             statuses.push({commandId, method: req.method(), body});
+            if (state.holdStatus) await state.holdStatus.promise;
+            if (state.rejectStatus) return send({}, state.rejectStatus);
+            if (state.conflict === req.method()) {
+                state.conflict = undefined;
+                return send({}, 409);
+            }
             if (state.ambiguous && req.method() === 'GET') return send({commandId, state: 'unknown'});
             return send({commandId, state: 'succeeded', rev: p.link.rev});
         }
@@ -363,6 +369,104 @@ async function controls(browser) {
         await layout();
         console.log('PASS loading, cancel, invalid, coalesced preview, keyboard, lost receipt, refresh choice and end');
     } finally {state.delay?.resolve(); state.hold?.resolve(); await page.close();}
+}
+
+async function refreshRecovery(browser) {
+    const {page, result, loadPage, state, layout} = await open(browser, 390);
+    const commands = () => state.calls.filter(c => c.path === root + '/commands').map(c => c.body);
+    const refresh = async () => {
+        await button(result, '刷新').click();
+        await button(page, '仅查看新快照，保留原模拟').click();
+    };
+    const check = button(result, '核对回执');
+    try {
+        await loadPage();
+        state.denyCommand = 409;
+        await refresh();
+        await result.locator('.result-status').filter({hasText: '版本已变化，请核对最新结果。'}).waitFor();
+        assert.equal(await check.count(), 0);
+        assert.deepEqual(state.statuses, []);
+        state.denyCommand = undefined;
+        await button(result, '重新核对').click();
+        await button(result, '临时显示').click();
+        await result.getByText('临时显示 · 仅合成样本').waitFor();
+
+        // A lost dispatch response followed by a conflict in either status path keeps the same key.
+        state.loseReceipt = true;
+        state.conflict = 'GET';
+        await refresh();
+        await check.waitFor();
+        const id = commands().at(-1).commandId;
+        assert.equal(await button(result, '刷新').count(), 0);
+        state.loseReceipt = false;
+        state.ambiguous = true;
+        state.conflict = 'POST';
+        const conflict = page.waitForResponse(r => r.url().endsWith('/commands/' + id) && r.status() === 409);
+        await check.click();
+        await conflict;
+        await check.waitFor();
+        assert.deepEqual(state.statuses.map(s => s.method), ['GET', 'GET', 'POST']);
+
+        // Failure must leave the display sealed; a successful hide resumes only the suspended status check.
+        state.denyCommand = 422;
+        await button(result, '隐藏金额').click();
+        await button(result, '重新隐藏').waitFor();
+        assert(!(await result.innerText()).includes('仅合成样本'));
+        state.denyCommand = undefined;
+        await button(result, '重新隐藏').click();
+        await result.getByText('已隐藏。', {exact:true}).waitFor();
+        assert.equal(await button(result, '刷新').count(), 0);
+        await check.click();
+        await result.getByText('刷新检查已完成').waitFor();
+        assert.deepEqual(state.statuses.map(s => s.method), ['GET', 'GET', 'POST', 'GET', 'POST']);
+        assert(state.statuses.every(s => s.commandId === id && (s.method === 'GET' || !Object.keys(s.body).length)));
+        assert.deepEqual(commands().map(c => c.kind), ['refresh', 'reveal', 'refresh', 'hide', 'hide']);
+
+        // A late status response must not undo hiding or dispatch the refresh again.
+        state.ambiguous = false;
+        state.loseReceipt = true;
+        state.holdStatus = Promise.withResolvers();
+        const waiting = page.waitForRequest('**/commands/*');
+        await refresh();
+        await waiting;
+        const slow = commands().at(-1).commandId;
+        state.loseReceipt = false;
+        await button(result, '在所有设备隐藏金额').click();
+        await result.getByText('已隐藏。', {exact:true}).waitFor();
+        state.holdStatus.resolve();
+        state.holdStatus = undefined;
+        await result.getByText('刷新检查已完成').waitFor();
+        assert.deepEqual(state.statuses.slice(5).map(s => s.commandId), [slow, slow]);
+        assert.deepEqual(commands().slice(5).map(c => c.kind), ['refresh', 'hide']);
+        await layout();
+
+        // Replace the reader while the original check is pending. Revocation must clear the new reader too,
+        // even if the independently fetched history still contains a stale binding.
+        await button(result, '临时显示').click();
+        await result.getByText('临时显示 · 仅合成样本').waitFor();
+        state.loseReceipt = true;
+        state.conflict = 'GET';
+        await refresh();
+        await check.waitFor();
+        await result.getByText('原操作尚未确认，请核对回执。', {exact:true}).waitFor();
+        state.holdStatus = Promise.withResolvers();
+        const held = page.waitForRequest('**/commands/*');
+        await check.click();
+        await held;
+        const detail = page.waitForResponse(r => new URL(r.url()).pathname === root);
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await detail;
+        await result.getByText('临时显示 · 仅合成样本').waitFor();
+        state.rejectStatus = 404;
+        state.holdStatus.resolve();
+        await result.locator('.result-status').filter({hasText:'此结果暂不可见'}).waitFor();
+        assert(!(await result.innerText()).includes('仅合成样本'));
+        assert.equal(await result.locator('table').count(), 0);
+        assert.equal(await button(result, '刷新').count(), 0);
+        assert.deepEqual(commands().slice(7).map(c => c.kind), ['reveal', 'refresh']);
+        assert.deepEqual(state.errors, []);
+        console.log('PASS dispatch conflict, lost refresh, priority hide and late access denial without redispatch');
+    } finally {state.holdStatus?.resolve(); await page.close();}
 }
 
 async function outputs(browser) {
@@ -1105,6 +1209,7 @@ async function timing(browser) {
 
 export async function replayResults(browser) {
     await controls(browser);
+    await refreshRecovery(browser);
     await outputs(browser);
     await recipients(browser);
     await privateInput(browser);

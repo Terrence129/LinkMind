@@ -25,8 +25,10 @@ export default function MessageResult({link, session, canSelect, onSelect}: Prop
     const [pending, setPending] = useState<Pending>();
     const [hideBase, setHideBase] = useState<string>();
     const [minimum, setMinimum] = useState(0);
-    const lock = useRef(false);
+    const lock = useRef<Pending | undefined>(undefined);
+    const interrupted = useRef<Pending | undefined>(undefined);
     const command = useRef<AbortController | null>(null);
+    const stopReading = useRef<Loaded['stop'] | undefined>(undefined);
     const returnFocus = useRef(false);
     const readers = session.readers;
     const key = JSON.stringify([link.turnId, link.messageId, link.messageRevision, link.resultId, link.boundRev, link.rev,
@@ -62,6 +64,7 @@ export default function MessageResult({link, session, canSelect, onSelect}: Prop
             setLoaded(undefined);
             setFailure(reason);
         }
+        stopReading.current = stop;
         setFailure('');
         const start = performance.now();
         void resultApi.read(link, signal).then(projection => {
@@ -77,6 +80,7 @@ export default function MessageResult({link, session, canSelect, onSelect}: Prop
             if (!signal.aborted) stop(resultProblem(error));
         });
         return () => {
+            stopReading.current = undefined;
             controller.abort();
             lease?.close();
             setLoaded(undefined);
@@ -95,54 +99,74 @@ export default function MessageResult({link, session, canSelect, onSelect}: Prop
         }
     }, [current]);
 
+    function track(item?: Pending) {
+        lock.current = item;
+        setPending(item);
+    }
+
     function settle(item: Pending, receipt?: CommandReceipt, error?: unknown) {
+        if (lock.current?.commandId !== item.commandId) return;
+        // Focus or another tab can replace the reader while a receipt check is in flight.
+        if (denied(error)) stopReading.current?.(resultProblem(error));
+        if (item.checking && error instanceof ApiError && error.status === 409) {
+            setNotice('原操作尚未确认，请核对回执。');
+            track({...item, unknown: true});
+            session.revoked();
+            return;
+        }
         if (error instanceof ApiError && error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status)) {
             setNotice(resultProblem(error));
-            lock.current = false;
-            setPending(undefined);
-            if (denied(error)) {
-                loaded?.stop(resultProblem(error));
-                session.reload();
-            }
+            track();
+            if (denied(error)) session.reload();
             return;
         }
         if (!receipt || receipt.commandId !== item.commandId || receipt.state === 'unknown') {
             setNotice('还没确认操作结果。请核对原回执，避免重复提交。');
-            setPending({...item, checking: true, unknown: true});
+            track({...item, checking: true, unknown: true});
             return;
         }
         if (receipt.state === 'running' || receipt.state === 'registered') {
-            setPending({...item, checking: true});
+            track({...item, checking: true});
             return;
         }
-        setPending(undefined);
-        lock.current = false;
+        const hidden = item.kind === 'hide' && receipt.state === 'succeeded';
+        track(hidden ? interrupted.current : undefined);
+        if (hidden) {
+            interrupted.current = undefined;
+            setHideBase(undefined);
+        }
         if (receipt.state === 'failed') {
             setNotice('操作未完成，仍为上次确认的结果。');
             return;
         }
         if (receipt.state === 'superseded') setNotice('操作已过时，请核对新版。');
         else if (receipt.state === 'succeeded') {
-            setHideBase(undefined);
-            setMinimum(receipt.rev ?? 0);
-            setNotice(({apply: '已应用', end: '已结束模拟', hide: '已更新所有设备的隐藏设置', reveal: '已在本设备临时显示',
+            setMinimum(previous => Math.max(previous, receipt.rev ?? 0));
+            setNotice(({apply: '已应用', end: '已结束模拟', hide: '已更新所有设备的隐藏设置', reveal: '已核对临时显示请求',
                 refresh: '刷新检查已完成', save: '已保存研究', deleteResearch: '已删除研究'})[item.kind]);
         } else {
             setNotice('无法确认回执。');
             return;
         }
         returnFocus.current = true;
-        session.invalidate();
-        if (canSelect && receipt.state === 'succeeded' && receipt.rev && ['apply', 'refresh'].includes(item.kind)) {
+        if (hidden) session.invalidate();
+        else session.revoked();
+        if (canSelect && link.active && receipt.state === 'succeeded' && receipt.rev && receipt.rev >= link.rev
+                && ['apply', 'refresh'].includes(item.kind)) {
             session.select({resultId: link.resultId, rev: receipt.rev});
         }
     }
 
     function execute(kind: Command['kind'], baseRef: string, inputs: Command['inputs'] = {}) {
-        if (lock.current || !session.active || (!current?.current() && !(kind === 'hide' && hideBase))) return;
-        lock.current = true;
+        if (!session.active || (!current?.current() && !(kind === 'hide' && hideBase))) return;
+        if (lock.current) {
+            if (kind !== 'hide' || lock.current.kind === 'hide') return;
+            // Hide immediately. Resume only by receipt ID, never by dispatching the original inputs again.
+            interrupted.current = {...lock.current, checking: true};
+            command.current?.abort();
+        }
         const item = {commandId: crypto.randomUUID(), kind, checking: false};
-        setPending(item);
+        track(item);
         setNotice('');
         if (kind === 'hide') {
             setHideBase(baseRef);
@@ -151,8 +175,11 @@ export default function MessageResult({link, session, canSelect, onSelect}: Prop
         const request = command.current = new AbortController();
         void resultApi.command(link, {commandId: item.commandId, expectedRev: link.rev, privacyEpoch: link.privacyEpoch,
             kind, baseRef, inputs}, request.signal)
-            .then(receipt => settle(item, receipt), error => {
-                if (request.signal.aborted || !(error instanceof ApiError)) setPending({...item, checking: true});
+            .then(receipt => {
+                if (command.current === request) settle(item, receipt);
+            }, error => {
+                if (command.current !== request) return;
+                if (request.signal.aborted || !(error instanceof ApiError)) track({...item, checking: true});
                 else settle(item, undefined, error);
             });
     }
@@ -174,7 +201,7 @@ export default function MessageResult({link, session, canSelect, onSelect}: Prop
     return <div ref={root} className="message-result" data-protected-result="" tabIndex={-1}>
         <div role="status" className="result-status">{pending && !pending.unknown ?
             (pending.kind === 'refresh' ? '正在检查新数据，仍显示原基准…' : '正在确认操作…') : notice}</div>
-        {pending?.unknown && <button type="button" onClick={() => setPending({...pending, unknown: false})}>核对回执</button>}
+        {pending?.unknown && <button type="button" onClick={() => track({...pending, unknown: false})}>核对回执</button>}
         {session.sealed ? <div className="result-meta">已清除显示内容。
             {hideBase && !pending && <button type="button" onClick={() => execute('hide', hideBase)}>重新隐藏</button>}
         </div> : expired ? <p className="result-meta">资料已过期，请重新提供或获取。</p>

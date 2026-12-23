@@ -136,7 +136,7 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
         editor.current?.focus({preventScroll: true});
     }
     function commit(kind: Command['kind'], values?: Changes) {
-        if (!allows(kind) || busy || !loaded.current()) return;
+        if (!allows(kind) || (busy && kind !== 'hide') || !loaded.current()) return;
         show(undefined);
         preview.discard();
         setDraft({});
@@ -232,7 +232,7 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
             <div className="result-actions">
                 {allows('hide') && <button type="button" className="result-link"
                     title="其他设备将在下次核对权限时清除临时显示的金额"
-                    disabled={busy} onClick={() => commit('hide')}><Icon name="eyeOff"/>
+                    onClick={() => commit('hide')}><Icon name="eyeOff"/>
                     {view.hidden ? '在所有设备隐藏金额' : '隐藏金额'}
                 </button>}
                 {!dirty && !busy && <>
