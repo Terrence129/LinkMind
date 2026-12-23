@@ -5,8 +5,13 @@ cd "$(dirname "$0")/.."
 root=$(pwd)
 mode=${1:---text}
 case "$mode" in
+    --finance-matrix)
+        # Enumerate pending cases only. No browser, service, or database is needed.
+        shift
+        exec python3 scripts/replay-finance/matrix.py "$@"
+        ;;
     --text|--tools|--live|--web-live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live|--memory|--memory-live|--memory-quality-live) ;;
-    *) printf 'Usage: %s [--text|--tools|--live|--web-live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live|--memory|--memory-live|--memory-quality-live]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [--text|--tools|--live|--web-live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live|--memory|--memory-live|--memory-quality-live|--finance-matrix [--all|CASE...]]\n' "$0" >&2; exit 2 ;;
 esac
 if ! node scripts/replay-conversations.mjs --check-browser; then
     printf 'Replay requires Playwright and Chromium. From any directory, run:\n' >&2
