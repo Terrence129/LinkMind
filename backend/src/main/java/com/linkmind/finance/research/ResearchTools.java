@@ -58,6 +58,15 @@ record ResearchTools(ToolExecution execution, ResearchArchive archive, ResearchM
     }
 
     private List<Fact> source(Origin origin, ResultLink.Selection selection) {
+        if (selection.cellId()!=null) {
+            var facts = sources.selectedFacts(origin.owner(),origin.conversationId(),origin.messageId(),selection);
+            if (facts.isEmpty()) throw unavailable();
+            if (facts.size()!=1) throw new IllegalArgumentException("RESEARCH_AMBIGUOUS");
+            // Reconciliation can flag a conflict absent from the original document in the archive.
+            var fact = facts.getFirst();
+            if (!fact.conflicts().isEmpty() || fact.quality().flags().contains(Quality.Flag.CONFLICT)) throw unavailable();
+            return facts;
+        }
         var source = sources.selected(origin.owner(),origin.conversationId(),origin.messageId(),selection,
                 new SourceResults.Page(0,60,"",""));
         var records = new ArrayList<Fact>();
@@ -71,8 +80,6 @@ record ResearchTools(ToolExecution execution, ResearchArchive archive, ResearchM
             records.addAll(inputs.facts(origin.owner(),origin.conversationId(),input,null,"display"));
         }
         if (records.isEmpty() || records.size()>4096) throw unavailable();
-        // V validates the selected cell. Never guess its original record from display text or row order.
-        if (selection.cellId()!=null && records.size()!=1) throw new IllegalArgumentException("RESEARCH_AMBIGUOUS");
         return records;
     }
 
