@@ -1,3 +1,4 @@
+import {openMain} from './replay-entry.mjs';
 import {sendChat, selectChatEffort, selectChatModel} from './replay-workspace-controls.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -76,7 +77,7 @@ async function login(account = owner, password = process.env.LINKMIND_REPLAY_PAS
     await page.getByLabel('用户名', {exact: true}).fill(account);
     await page.getByLabel('密码', {exact: true}).fill(password);
     await page.getByRole('button', {name: '登录', exact: true}).click();
-    await page.getByRole('button', {name: '私人助手', exact: true}).waitFor();
+    await page.locator('#chat-title').waitFor();
 }
 
 async function openChat(model) {
@@ -620,7 +621,7 @@ async function replayAgentProfile() {
             '请问您是什么样的助手，Yaqi 为什么开发了您？', false);
         if (!live) assert(hasText(quote.initial, identity.reply), 'Profile-based answer disappeared from later context');
 
-        await page.getByRole('button', {name: '私人助手', exact: true}).click();
+        await openMain(page);
         await choose(model);
         const current = await ask(model, `current-${index}`, '你这条回复实际用的模型 ID 是什么？', model.model);
         assert(current.reply.includes(model.model), 'Answer should report the selected model ID');

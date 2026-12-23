@@ -79,6 +79,7 @@ public class WorkInbox {
     public void wake(String owner, WorkMapper.Alarm alarm) {
         var item = lockOwnedWork(owner,alarm.workId());
         if (item.isEmpty() || item.get().observation() || item.get().state().equals("PAUSED")) return;
+        if (works.pendingOrigin(item.get().originConversationId())) return;
         if (alarm.revision() != null) {
             item.filter(w -> !w.closed()).ifPresent(w -> wakeSchedule(owner, w, alarm));
             return;
@@ -98,7 +99,8 @@ public class WorkInbox {
             works.pause(item.id(),item.lastTurnId());
             return;
         }
-        recordRun(owner, item, schedule, schedule.outcome(item, now), now);
+        String outcome=works.missedWhilePaused(owner,schedule.nextAt()) ? "MISSED" : schedule.outcome(item,now);
+        recordRun(owner,item,schedule,outcome,now);
     }
 
     // Caller holds both conversation locks. The slot, next time and worker input commit together.

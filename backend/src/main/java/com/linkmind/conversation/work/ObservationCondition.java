@@ -11,7 +11,7 @@ import static com.linkmind.conversation.session.Session.digest;
 /** One sample per economic period. Re-checking or correcting a period cannot count as another period. */
 record ObservationCondition(List<Sample> samples, boolean triggered) {
     record Sample(LocalDate date, String digest, boolean satisfied) {}
-    enum Effect { CHANGED, CROSSED, CORRECTED, GAP, QUIET }
+    enum Effect { CHANGED, CANDIDATE, CROSSED, CORRECTED, GAP, QUIET }
     record Result(ObservationCondition condition, Effect effect) {}
     static final ObservationCondition EMPTY = new ObservationCondition(List.of(), false);
 
@@ -20,7 +20,10 @@ record ObservationCondition(List<Sample> samples, boolean triggered) {
     }
 
     Result apply(ObservationSpec spec, Fact fact, boolean correction) {
-        if (!fact.quality().verified() || fact.quality().flags().contains(Quality.Flag.PARTIAL)
+        boolean candidate = spec.operator() == ObservationSpec.Operator.CHANGE
+                && fact.quality().presence()==Quality.Presence.AVAILABLE
+                && fact.quality().flags().equals(Set.of(Quality.Flag.UNVERIFIED));
+        if ((!fact.quality().verified() && !candidate) || fact.quality().flags().contains(Quality.Flag.PARTIAL)
                 || fact.quality().flags().contains(Quality.Flag.STALE)
                 || spec.operator() != ObservationSpec.Operator.CHANGE && fact.value() == null) {
             // Missing data breaks a streak. It does not prove recovery from an earlier breach.
@@ -40,10 +43,26 @@ record ObservationCondition(List<Sample> samples, boolean triggered) {
         while (periods.size() > spec.periods()) periods.pollFirstEntry();
         if (!periods.containsKey(date)) return new Result(this, Effect.QUIET);
         if (changes) {
-            var effect = correction || prior != null ? Effect.CORRECTED : Effect.CHANGED;
+            var effect = candidate ? Effect.CANDIDATE : correction || prior != null ? Effect.CORRECTED : Effect.CHANGED;
             return new Result(new ObservationCondition(List.of(sample), false), effect);
         }
 
+        // A missing fiscal period is unknown, even if both reported endpoints satisfy the test.
+        int months = switch (fact.period().basis()) {
+            case "annual" -> 12;
+            case "quarter", "ytd" -> 3;
+            default -> 0;
+        };
+        if (months>0 && periods.size()>1) {
+            var last = periods.lastKey();
+            for (var earlier : periods.descendingKeySet().stream().skip(1).toList()) {
+                if (Math.abs(java.time.temporal.ChronoUnit.DAYS.between(earlier.plusMonths(months),last))>7) {
+                    periods.headMap(earlier,true).clear();
+                    return new Result(new ObservationCondition(List.copyOf(periods.values()), triggered), Effect.GAP);
+                }
+                last = earlier;
+            }
+        }
         boolean complete = periods.size() == spec.periods();
         boolean all = periods.values().stream().allMatch(Sample::satisfied);
         boolean next = all && (triggered || complete);

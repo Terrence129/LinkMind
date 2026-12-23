@@ -1,3 +1,4 @@
+import {openMain} from './replay-entry.mjs';
 import {checkAccounts} from './replay-accounts.mjs';
 import {selectChatModel} from './replay-workspace-controls.mjs';
 import assert from 'node:assert/strict';
@@ -89,13 +90,11 @@ async function signIn(page, origin, username, password) {
     await page.goto(origin);
     await page.getByLabel('用户名', {exact: true}).fill(username);
     await page.getByLabel('密码', {exact: true}).fill(password);
-    if (page.viewportSize().width <= 1000) {
-        await page.getByRole('button', {name: '登录', exact: true}).click();
-        await page.getByRole('button', {name: '会话列表'}).click();
-    } else {
-        await page.getByRole('button', {name: '登录', exact: true}).click();
-    }
-    await page.getByRole('button', {name: '私人助手', exact: true}).waitFor();
+    await page.getByRole('button', {name: '登录', exact: true}).click();
+    await page.locator('#chat-title').waitFor();
+    if (page.viewportSize().width <= 1000) await page.getByRole('button', {name: '会话列表'}).click();
+    assert.equal(await page.locator('.sidebar-primary').getByRole('button', {name: /新建对话/}).count(), 1);
+    assert.equal(await page.locator('.sidebar-primary .assistant-name').count(), 0);
     assert.equal((await json(await page.request.get(`${origin}/api/health`))).status, 'up');
     assert.equal(await page.getByText('连接正常', {exact: true}).count(), 0);
 }
@@ -204,6 +203,7 @@ async function main() {
     assert.deepEqual(await json(retried, 202), {messageId: original.messageId, turnId: original.turnId});
     await reply(page, 'A 的可见首段').waitFor();
     const initial = await history(page.request, a);
+    assert.equal(initial.conversation.entry, 'CHAT');
     assert.equal(initial.messages.filter(message => message.role === 'user').length, 1);
     assert.equal(initial.turns.length, 1);
     assert.equal((await callsFor(a1)).length, 1);
@@ -371,8 +371,8 @@ async function checkNormal(origin) {
     });
     assert.equal(signed.status(), 201);
     await normal.reload();
+    await normal.locator('#chat-title').waitFor();
     await normal.getByRole('button', {name: '会话列表'}).click();
-    await normal.getByRole('button', {name: '私人助手', exact: true}).waitFor();
     assert.equal((await json(await normal.request.get(origin + '/api/session'))).username, username);
     const chat = await createChat(normal);
     const input = `回放 ${run} · 常规配置文本`;
@@ -403,6 +403,117 @@ async function checkNormal(origin) {
     assert.equal(await normal.evaluate(() => document.documentElement.scrollWidth), 390);
     if (artifacts) await normal.screenshot({path: `${artifacts}/mobile-no-tool.png`});
     console.log(`PASS live SSE on an already-open subscription, default profile, single request, no tools, 390px layout chat=${chat}`);
+    await checkEntry(normal, origin, chat, view.messages[0].id);
+}
+
+// Only the freshly registered, disposable normal-profile account is used here.
+async function checkEntry(page, origin, chat, chatMessage) {
+    const get = path => page.request.get(origin + '/api' + path).then(json);
+    const post = (path, data) => page.request.post(origin + '/api' + path, {headers: {origin}, data});
+    const button = name => page.getByRole('button', {name, exact: true});
+    const settings = async () => {
+        await button('会话列表').click();
+        await page.locator('.settings-entry').click();
+        await page.getByRole('combobox', {name: '设置栏目'}).selectOption('assistant');
+    };
+    const main = await openMain(page);
+    assert.equal((await get('/conversations')).some(row => row.id === main), false);
+    const text = '核对历史-' + run;
+    await plan('replay-normal', [{text: '保留原对话。'}, ...success]);
+    const {messageId} = await send(page, text);
+    await reply(page, '保留原对话。').waitFor();
+    const link = page.locator(`[data-conversation-id="${main}"]`);
+    await link.waitFor({state: 'attached'});
+    assert.equal(await link.count(), 1);
+    await page.goto(origin);
+    await page.waitForURL(url => url.searchParams.get('chat') === main);
+    await page.locator('#chat-title').waitFor();
+    await button('会话列表').click();
+    await page.locator(`[data-conversation-id="${chat}"]`).click();
+    await page.waitForURL(url => url.searchParams.get('chat') === chat);
+    await button('会话列表').click();
+    await page.locator('.sidebar-primary').getByRole('button', {name: /搜索/}).click();
+    await page.getByRole('combobox', {name: '搜索聊天'}).fill(text);
+    await page.getByRole('option').filter({hasText: text}).click();
+    await page.waitForURL(url => url.searchParams.get('chat') === main && url.searchParams.get('message') === messageId);
+    await page.locator(`[data-message-id="${messageId}"]:focus`).waitFor();
+    await page.goBack();
+    await page.waitForURL(url => url.searchParams.get('chat') === chat);
+    await page.goto(origin + '/?chat=' + main + '&message=' + chatMessage);
+    await page.getByText(/无法打开这段对话或消息/).waitFor();
+    assert.equal(await page.locator('#message').count(), 0);
+    await page.goto(origin + '/?chat=' + main);
+    await page.locator('#message').waitFor();
+    console.log('PASS one history, MAIN discovery, search focus, back, invalid deep link denies submission');
+
+    await settings();
+    const before = await get('/assistant/profile');
+    await button('暂停私人助手').click();
+    await button('恢复私人助手').waitFor();
+    const paused = await get('/assistant/profile');
+    assert(paused.paused && paused.generation > before.generation);
+    assert.equal((await post('/conversations/main')).status(), 409);
+    assert.equal((await post('/assistant/profile/resume', {revision: before.revision})).status(), 409);
+    assert.equal((await get('/conversations/' + main + '/access')).send, false);
+    const permission = await get('/conversations/' + chat + '/access');
+    assert(permission.send && !permission.delegate);
+    await button('关闭').click();
+    await page.locator('#message').waitFor({state: 'detached'});
+    await reply(page, '保留原对话。').waitFor();
+    await button('会话列表').click();
+    const independent = await createChat(page);
+    await plan('replay-normal', [{text: '仍可交谈。'}, ...success]);
+    await send(page, '暂停期间的一次对话。');
+    await reply(page, '仍可交谈。').waitFor();
+    await settings();
+    await button('恢复私人助手').click();
+    await button('暂停私人助手').waitFor();
+    assert.equal((await json(await post('/conversations/main'))).id, main);
+    assert.equal((await get('/conversations/' + main + '/access')).send, true);
+    console.log('PASS assistant pause keeps history, CHAT, generation CAS and explicit resume');
+
+    const active = await get('/assistant/profile');
+    let warning;
+    page.once('dialog', dialog => {warning = dialog.message(); void dialog.dismiss();});
+    await button('重置私人助手').click();
+    assert.match(warning, /普通聊天也会失去/);
+    assert.deepEqual(await get('/assistant/profile'), active);
+    page.once('dialog', dialog => {warning = dialog.message(); void dialog.accept();});
+    const removed = page.waitForResponse(origin + '/api/assistant/profile/delete');
+    const reloaded = page.waitForEvent('domcontentloaded');
+    await button('删除私人助手').click();
+    assert((await removed).ok());
+    await reloaded;
+    assert.match(warning, /共享长期记忆/);
+    await page.waitForURL(url => url.searchParams.get('chat') === independent);
+    await page.locator('#message').waitFor();
+    assert.equal((await page.request.get(origin + '/api/conversations/' + main + '/messages')).status(), 404);
+    assert.equal((await post('/conversations/main')).status(), 409);
+    await settings();
+    await button('重新创建私人助手').click();
+    await button('暂停私人助手').waitFor();
+    assert.notEqual((await json(await post('/conversations/main'))).id, main);
+    assert.equal((await get('/conversations/' + chat + '/messages')).messages[0].id, chatMessage);
+    console.log('PASS reset cancelled, deletion retires MAIN, recreation explicit, CHAT preserved');
+    await button('关闭').click();
+    await button('会话列表').click();
+    await page.locator('.sidebar-primary').getByRole('button', {name: /活动/}).click();
+    await button('正在关注').click();
+    await button('添加只读观察').click();
+    await page.getByText(/此对话暂无可观察的已授权来源/).waitFor();
+    assert.equal(await button('确认授权并开始观察').count(), 0);
+    const scope = '/conversations/' + independent + '/observations';
+    assert.deepEqual(await get(scope), {targets: [], active: []});
+    const spec = {
+        targetRef: 'a'.repeat(64), operator: 'CHANGE', threshold: null, periods: 1,
+        cadence: 'DAILY', time: '09:00', zone: 'Asia/Shanghai',
+        expiresAt: new Date(Date.now() + 7 * 86400000).toISOString(), researchId: null, rev: null,
+    };
+    const forged = await post(scope, {spec, operationId: randomUUID(), confirmation: 'OBSERVE_PRIVATELY'});
+    assert.equal(forged.status(), 404);
+    assert.deepEqual(await get('/activity/work?openOnly=true'), []);
+    console.log('PASS unlicensed observations stay unavailable, unknown target rejected without work');
+
 }
 
 try {

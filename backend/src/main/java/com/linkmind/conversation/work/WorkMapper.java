@@ -58,8 +58,20 @@ interface WorkMapper extends WorkAccess {
     @Select("SELECT EXISTS(SELECT FROM work_authorized w WHERE w.id=#{id} AND w.version=#{version})")
     boolean authorized(UUID id, long version);
 
-    @Select("SELECT EXISTS(SELECT FROM channel_active_turn WHERE owner_id=#{owner} AND id=#{turn})")
-    boolean currentTurn(String owner, UUID turn);
+    @Select("""
+            SELECT EXISTS(SELECT FROM assistant_preferences
+                WHERE owner_id=#{owner} AND generation_started_at>=#{slot})
+            """)
+    boolean missedWhilePaused(String owner, OffsetDateTime slot);
+
+    @Select("""
+            SELECT EXISTS(
+                SELECT FROM conversation_turn t JOIN conversation_message m ON m.turn_id=t.id
+                JOIN conversation_web_input web ON web.message_id=m.id
+                WHERE t.conversation_id=#{origin} AND t.state IN ('RUNNING','QUEUED')
+                  AND m.model_step IS NULL AND m.role='user')
+            """)
+    boolean pendingOrigin(UUID origin);
 
     @Select("SELECT EXISTS(SELECT FROM work_visible WHERE id=#{id} AND owner_id=#{owner})")
     boolean visible(String owner, UUID id);
@@ -74,10 +86,11 @@ interface WorkMapper extends WorkAccess {
 
     @Update("""
             WITH affected AS (
-                UPDATE delegated_work SET version=version+1,
-                    paused_from=CASE WHEN state='ACTIVE' THEN 'ACTIVE' ELSE paused_from END,
-                    state=CASE WHEN state='ACTIVE' THEN 'PAUSED' ELSE state END
-                WHERE owner_id=#{owner} AND state IN ('ACTIVE','WAITING','PAUSED') RETURNING id
+                UPDATE delegated_work w SET version=w.version+1,
+                    paused_from=CASE WHEN w.state='ACTIVE' AND s.work_id IS NULL THEN 'ACTIVE' ELSE w.paused_from END,
+                    state=CASE WHEN w.state<>'ACTIVE' THEN w.state WHEN s.work_id IS NULL THEN 'PAUSED' ELSE 'WAITING' END
+                FROM delegated_work a LEFT JOIN work_schedule s ON s.work_id=a.id
+                WHERE w.id=a.id AND w.owner_id=#{owner} AND w.state IN ('ACTIVE','WAITING','PAUSED') RETURNING w.id
             )
             UPDATE delegated_work_input SET discarded_at=now()
             WHERE work_id IN (SELECT id FROM affected) AND turn_id IS NULL AND discarded_at IS NULL
@@ -99,12 +112,24 @@ interface WorkMapper extends WorkAccess {
             """)
     void renew(String owner,long generation);
 
+    @Select("""
+            SELECT c.id FROM conversation c JOIN delegated_work w ON c.id=w.worker_id
+            WHERE w.owner_id=#{owner} AND w.origin_conversation_id=#{conversation}
+                AND w.state NOT IN ('WITHDRAWN','COMPLETED')
+            ORDER BY c.id FOR UPDATE OF c
+            """)
+    List<UUID> lockWorkers(String owner,UUID conversation);
+
     @Update("""
             WITH stopped AS (
                 UPDATE delegated_work SET state='WITHDRAWN',question=NULL,event_key=NULL,version=version+1,
                     paused_from=NULL,updated_at=now()
                 WHERE owner_id=#{owner} AND (main_id=#{conversation} OR origin_conversation_id=#{conversation})
                   AND state NOT IN ('WITHDRAWN','COMPLETED') RETURNING id,scope_grant_id,scope_grant_rev
+            ), cancelled AS (
+                UPDATE conversation_notice SET state='CANCELLED',version=version+1
+                WHERE owner_id=#{owner} AND (main_id=#{conversation} OR work_id IN (SELECT id FROM stopped))
+                    AND state IN ('REVIEW','RUNNING','QUESTION','READY')
             ), revoked AS (
                 UPDATE work_scope_grant g SET revoked_at=now() FROM stopped w
                 WHERE g.owner_id=#{owner} AND g.id=w.scope_grant_id AND g.rev=w.scope_grant_rev AND g.revoked_at IS NULL

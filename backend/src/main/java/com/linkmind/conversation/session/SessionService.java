@@ -2,6 +2,8 @@ package com.linkmind.conversation.session;
 
 import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.conversation.assistant.OriginMapper;
+import com.linkmind.conversation.result.ResultBindings;
+import com.linkmind.finance.input.PrivateInputs;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.ConversationMapper.ExistingMessage;
 import com.linkmind.conversation.ConversationMapper.QueueItem;
@@ -55,7 +57,10 @@ public class SessionService {
     private final ModelCatalog models;
     private final RuntimeSettings runtime;
     private final WorkAccess works;
+    private final com.linkmind.connector.ConnectorMapper connectors;
     private final OriginMapper origins;
+    private final PrivateInputs privateInputs;
+    private final ResultBindings results;
     private final ChatHistoryMapper chats;
     private final ConversationMemoryMapper dependencies;
     private final AudienceDraft drafts;
@@ -67,7 +72,11 @@ public class SessionService {
     SessionService(com.linkmind.media.MediaMapper media, ConversationMapper mapper, ObjectMapper json, ModelCatalog models,
                    RuntimeSettings runtime, WorkAccess works, OriginMapper origins, ChatHistoryMapper chats,
                    ConversationMemoryMapper dependencies, AudienceDraft drafts, ChannelMapper channel,
-                   TurnJournal journal, List<AgentTool.History> reusable, com.linkmind.voice.VoiceService voices) {
+                   TurnJournal journal, List<AgentTool.History> reusable, com.linkmind.voice.VoiceService voices,
+                   PrivateInputs privateInputs, ResultBindings results, com.linkmind.connector.ConnectorMapper connectors) {
+        this.connectors=connectors;
+        this.privateInputs=privateInputs;
+        this.results=results;
         this.media=media;
         this.voices = voices;
         this.mapper = mapper;
@@ -85,8 +94,7 @@ public class SessionService {
     }
 
     public List<Session> list(String owner) {
-        return mapper.listConversations(owner).stream()
-                .filter(c -> !"MAIN".equals(c.entry()) || chats.hasHistory(c.id())).toList();
+        return mapper.listConversations(owner);
     }
 
     public Session create(String owner) {
@@ -127,7 +135,12 @@ public class SessionService {
         var files=input.attachments()==null?List.<UUID>of():input.attachments();
         if (files.size()>6 || files.stream().anyMatch(Objects::isNull) || (!files.isEmpty() && mode==Delivery.STEER))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"最多 6 个附件，带附件请排队发送");
-        String fingerprint = files.isEmpty() && mode == null && input.reasoningEffort() == null && input.draftSelection() == null
+        boolean local=input.privateInputRefs()!=null && !input.privateInputRefs().isEmpty();
+        boolean bound=local || input.resultSelection()!=null;
+        if (bound && mode==Delivery.STEER || local && (!files.isEmpty() || input.draftSelection()!=null
+                || input.requiredToolResult()!=null || input.quote()!=null || input.voiceClip()!=null))
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"请将本机材料或结果选择单独排队发送");
+        String fingerprint = !bound && files.isEmpty() && mode == null && input.reasoningEffort() == null && input.draftSelection() == null
                 && input.voiceClip() == null && input.webSearch() == null ? null : digest(json.writeValueAsString(input));
 
         // Use the original submitted payload for explicit deliveries even after queue edits.
@@ -172,7 +185,7 @@ public class SessionService {
         String quoteText = input.quote() == null ? null : selectedText(id, input.quote());
         if (mode == Delivery.INTERRUPT_AND_SEND) journal.cancelLocked(target, input.renderedThrough());
         Optional<Snapshot> destination = steer ? Optional.of(target) : Optional.empty();
-        if (mode == null && files.isEmpty()) {
+        if (mode == null && files.isEmpty() && !bound) {
             destination = mapper.findPendingTail(id)
                     .filter(turn -> turn.provider().equals(choice.provider()) && turn.model().equals(choice.model())
                             && Objects.equals(turn.reasoningEffort(), input.reasoningEffort())
@@ -181,13 +194,15 @@ public class SessionService {
         var submitted = new Input(id, conversation.entry(), owner, choice, input.text(), input.clientMessageId());
         Message message = append(submitted, destination, webSearch, () -> route);
         if (chats.submitted(owner,message.id())!=1) throw notFound();
+        privateInputs.bind(owner,id,message.id(),input.privateInputRefs());
+        if (input.resultSelection()!=null) results.select(owner,id,message.id(),input.resultSelection());
         for (int i=0;i<files.size();i++) {
             if (media.bind(files.get(i),id,message.id(),i)!=1) throw new ResponseStatusException(HttpStatus.CONFLICT,"附件不可用，请重新上传");
         }
         if (input.voiceClip() != null) voices.attach(owner,id,message.id(),input.voiceClip(),input.text());
         UUID turnId = message.turnId();
         long sequence = message.sequence();
-        if (mode != null && !steer) mapper.setDeferred(turnId);
+        if ((mode != null && !steer) || bound) mapper.setDeferred(turnId);
         if (input.draftSelection() != null) drafts.bind(owner, message.id(), input.text(), input.draftSelection());
         if (fingerprint != null) mapper.recordDelivery(message.id(), fingerprint);
         if (steer) mapper.markSteer(turnId, sequence);
@@ -202,7 +217,7 @@ public class SessionService {
         }
         if (sequence == 1 && conversation.entry().equals("CHAT")) {
             int end = input.text().offsetByCodePoints(0, Math.min(32, input.text().codePointCount(0, input.text().length())));
-            mapper.updateTitle(id, input.text().substring(0, end).strip());
+            mapper.updateTitle(id, bound ? "本机资料与结果" : input.text().substring(0, end).strip());
         }
         return new Receipt(message.id(), turnId);
     }
@@ -239,6 +254,8 @@ public class SessionService {
     }
 
     private void requireWebTarget(UUID turn) {
+        if (chats.bound(turn))
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"这轮已绑定本机材料或所选结果，请单独排队发送");
         if (channel.ownerIngress(turn)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "可从网页停止外部会话。网页发出的新消息会在网页回复");
         }
@@ -252,6 +269,8 @@ public class SessionService {
         QueueItem item = queue.stream().filter(entry -> entry.messageId().equals(messageId)
                 && entry.version() == change.version()).findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT, "队列已更新，请刷新后再操作"));
+        if ((change.action()==QueueAction.EDIT || change.action()==QueueAction.STEER) && chats.bound(item.turnId()))
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"本机材料和所选结果已绑定原消息，请撤回后重新提交");
         switch (change.action()) {
             case EDIT -> {
                 validateMessage(change.text());
@@ -403,16 +422,19 @@ public class SessionService {
             case "delete" -> {
                 if (!conversation.entry().equals("CHAT"))
                     throw new ResponseStatusException(HttpStatus.CONFLICT,"请在助手设置中确认删除和共享记忆的清理范围");
+                for (UUID worker:works.lockWorkers(owner,id)) cancelDeleted(worker);
                 works.retire(owner,id);
-                for (UUID turn : works.liveTurns(id)) {
-                    mapper.cancelUnfinishedCalls(turn, "CONVERSATION_DELETED");
-                    journal.skipUnstarted(turn, "CONVERSATION_DELETED");
-                    journal.endTurn(turn, "CANCELLED", "CONVERSATION_DELETED");
-                }
+                cancelDeleted(id);
                 chats.delete(id);
             }
             default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "会话操作无效");
         }
+    }
+
+    private void cancelDeleted(UUID id) {
+        connectors.stopForWork(id);
+        for (UUID turn : works.liveTurns(id))
+            journal.cancelLocked(mapper.findScopedTurn(id,turn).orElseThrow(),null,"CONVERSATION_DELETED");
     }
 
     private String selectedText(UUID conversation, Quote quote) {

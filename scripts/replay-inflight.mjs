@@ -1,3 +1,4 @@
+import {openMain} from './replay-entry.mjs';
 import {openModelControl, selectChatEffort, selectChatModel} from './replay-workspace-controls.mjs';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -81,10 +82,15 @@ async function open(model, useMain = false, width = 1200) {
     await page.getByLabel('用户名', {exact: true}).fill(live ? 'model-check-a' : 'replay-a');
     await page.getByLabel('密码', {exact: true}).fill(process.env.LINKMIND_REPLAY_PASSWORD_A);
     await page.getByRole('button', {name: '登录', exact: true}).click();
+    await page.locator('#chat-title').waitFor();
     if (width <= 1000) await page.getByRole('button', {name: '会话列表'}).click();
-    await page.getByRole('button', {name: '私人助手', exact: true}).waitFor();
-    await page.getByRole('button', {name: useMain ? '私人助手' : /新建对话/, exact: useMain}).click();
-    await page.waitForURL(url => url.searchParams.has('chat'));
+    if (useMain) await openMain(page);
+    else {
+        const before = page.url();
+        await page.getByRole('button', {name: /新建对话/}).click();
+        await page.waitForURL(url => url.href !== before && url.searchParams.has('chat'));
+        assert.equal((await body(await page.request.get(path(page, 'messages')))).conversation.entry, 'CHAT');
+    }
     await selectChatModel(page, model.provider, model.model);
     return page;
 }

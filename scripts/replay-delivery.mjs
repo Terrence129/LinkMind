@@ -1,3 +1,4 @@
+import {openMain} from './replay-entry.mjs';
 import {conversationActions, selectChatModel} from './replay-workspace-controls.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
@@ -81,7 +82,7 @@ async function freshPage(account = owner) {
     await page.getByLabel('用户名', {exact: true}).fill(account);
     await page.getByLabel('密码', {exact: true}).fill(account.endsWith('-b') ? process.env.LINKMIND_REPLAY_PASSWORD_B : process.env.LINKMIND_REPLAY_PASSWORD_A);
     await page.getByRole('button', {name: '登录', exact: true}).click();
-    await page.getByRole('button', {name: '私人助手', exact: true}).waitFor({timeout});
+    await page.locator('#chat-title').waitFor({timeout});
     return page;
 }
 
@@ -90,7 +91,7 @@ async function choose(page, model) {
 }
 
 async function main(page, model) {
-    await page.getByRole('button', {name: '私人助手', exact: true}).click();
+    await openMain(page);
     await choose(page, model);
     return new URL(page.url()).searchParams.get('chat');
 }
@@ -235,6 +236,42 @@ async function runtimeImport(page, model, tag) {
     console.log('PASS import receipt followed by analysis', model.provider, started.receipt.importId);
 }
 
+async function chatDelegation(page, model, tag) {
+    assert(!live);
+    const chat = await createChat(page, model);
+    const title = '接收安排-' + tag;
+    const question = '哪天方便接收？';
+    const receipt = model.provider === 'OpenAI' ? 'function_call_output' : '"role": "tool"';
+    await match(model, [title], tool(model, 'accept_work', {title, goal: title}), ['You are the worker', receipt]);
+    await match(model, ['You are the worker', title], tool(model, 'wait_for_work_input', {question, eventKey: null}));
+    await match(model, [title, receipt], text(model, '已接单'), ['You are the worker']);
+    const {reply} = await sendComplete(page, '请跟进' + title + '，先问我哪天接收。');
+    const item = await waitFor(async () => (await works(page, chat)).find(row => row.title === title &&
+        row.state === 'WAITING' && row.question === question), 'No waiting item for originating CHAT');
+    assert.equal(item.originConversationId, chat);
+    assert.equal(item.originMessageId, reply.messageId);
+    await page.locator(`[data-work-id="${item.id}"]`).getByText(question, {exact: true}).waitFor({timeout});
+    const other = await createChat(page, model);
+    assert(!(await works(page, other)).some(row => row.id === item.id));
+    const path = web + '/api/activity/work?pendingOnly=true';
+    assert.equal((await body(await page.request.get(path))).filter(row => row.id === item.id).length, 1);
+    await page.locator('.sidebar-primary').getByRole('button', {name: /活动/}).click();
+    const card = page.locator('.activity-question').filter({hasText: title});
+    await card.locator(':scope > summary').click();
+    await card.getByRole('button', {name: '打开原对话'}).click();
+    await page.waitForURL(url => url.searchParams.get('chat') === chat && url.searchParams.get('message') === reply.messageId);
+    const work = page.locator(`[data-work-id="${item.id}"]`);
+    const answer = '周五-' + tag;
+    await match(model, ['You are the worker', title, answer], tool(model, 'report_work', {text: answer}));
+    await work.getByRole('textbox', {name: '答复事项'}).fill(answer);
+    await work.getByRole('button', {name: '提交答复'}).click();
+    await work.locator('[data-work-delivery="RESULT"]').filter({hasText: answer}).waitFor({timeout});
+    const finished = (await works(page, chat)).find(row => row.id === item.id);
+    assert.equal(finished.deliveries.filter(row => row.kind === 'RESULT').length, 1);
+    assert(!(await works(page, other)).some(row => row.id === item.id));
+    console.log('PASS CHAT delegation, isolated history, pending activity and return to original message', model.provider);
+}
+
 async function runtimeContracts(page, model, tag) {
     assert(!live);
     const id = await main(page, model);
@@ -375,7 +412,7 @@ async function delegation(page, model, tag) {
     page = await context.newPage();
     await page.goto(`${web}/?chat=${id}`);
     const loginField = page.getByLabel('用户名', {exact: true});
-    const workspace = page.getByRole('button', {name: '私人助手', exact: true});
+    const workspace = page.locator('#chat-title');
     await loginField.or(workspace).first().waitFor({timeout});
     if (await loginField.isVisible()) {
         await page.getByLabel('用户名', {exact: true}).fill(owner);
@@ -1020,6 +1057,7 @@ try {
             continue;
         }
         if (process.env.LINKMIND_REPLAY_PART === 'runtime-contracts') {
+            await chatDelegation(page, model, tag);
             await runtimeContracts(page, model, tag);
             await page.context().close();
             continue;

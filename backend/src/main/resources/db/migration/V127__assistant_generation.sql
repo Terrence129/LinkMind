@@ -36,4 +36,3 @@ SELECT t.id, t.conversation_id, c.owner_id, t.assistant_generation
 FROM conversation_turn t JOIN conversation_available c ON c.id=t.conversation_id
 LEFT JOIN assistant_preferences p ON p.owner_id=c.owner_id
 WHERE NOT coalesce(p.paused OR p.deleted,false) AND t.assistant_generation=coalesce(p.generation,1);
-
