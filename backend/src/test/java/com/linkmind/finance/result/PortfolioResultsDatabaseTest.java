@@ -10,8 +10,10 @@ import com.linkmind.conversation.result.*;
 import com.linkmind.conversation.tool.ToolExecution;
 import com.linkmind.conversation.turn.*;
 import com.linkmind.finance.input.PrivateInputFixture;
-import com.linkmind.finance.data.evidence.EvidenceStore;
-import com.linkmind.finance.data.source.SourceRights;
+import com.linkmind.finance.data.evidence.*;
+import com.linkmind.finance.data.instrument.Subject;
+import com.linkmind.finance.data.source.*;
+import com.linkmind.finance.data.source.Access.Purpose;
 import com.linkmind.memory.PersonalContext;
 import com.linkmind.memory.dreaming.DreamingJobs;
 import com.linkmind.model.ModelCatalog;
@@ -23,6 +25,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.context.support.AnnotationConfigWebApplicationContext;
 import tools.jackson.databind.ObjectMapper;
 
+import java.time.*;
 import java.net.URI;
 import java.net.http.*;
 import java.util.*;
@@ -166,6 +169,47 @@ class PortfolioResultsDatabaseTest extends PrivateInputFixture {
         assertEquals(9,rows.size());
         assertTrue(result.controls().isEmpty());
         assertFalse(json.writeValueAsString(result).contains("anonymous"));
+    }
+
+    @Test void currentLicensedPublicEvidenceIsQualifiedByOwnerTimePurposeAndRevision() throws Exception {
+        var rights=context.getBean(SourceRights.class);
+        var store=context.getBean(EvidenceStore.class);
+        var issuer=UUID.randomUUID();
+        var grant=UUID.randomUUID();
+        var now=Instant.now().minusSeconds(3).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var expiry=now.plusSeconds(1800);
+        var permissions=new EnumMap<Purpose,Map<String,SourceRights.Decision>>(Purpose.class);
+        for (var purpose:List.of(Purpose.READ,Purpose.DISPLAY,Purpose.CALCULATE,Purpose.REPLAY,Purpose.RETAIN,
+                Purpose.RETAIN_RAW,Purpose.RETAIN_IDENTIFIER,Purpose.RETAIN_DERIVED))
+            permissions.put(purpose,Map.of(Access.OWNER_WEB,SourceRights.Decision.ALLOW));
+        var policy=new SourceRights.Policy(Set.of("operatingCash"),permissions,"synthetic","synthetic",0L,
+                "fixture",5,2,100,0,86400);
+        rights.db().insert(new RightsMapper.Grant(owner,grant,1,"fixture","REST","CN","cash","local","test",
+                null,null,now.minusSeconds(600),expiry,json.writeValueAsString(policy)));
+        var operands=new ArrayList<Map<String,Object>>();
+        for (int q=1;q<=2;q++) {
+            var ref=new FactRef(UUID.randomUUID(),1,"cash/0","map1");
+            var start=LocalDate.of(2025,1,1);
+            var end=start.plusMonths(3*q).minusDays(1);
+            var fact=new Fact(ref,new Subject(issuer,null,null,null,end),"CN","operatingCash","fixture","1",
+                    "consolidated","all","original",Map.of(),new Fact.Period(start,end,"ytd",2025,null,null,
+                    null,"Asia/Shanghai",null,null),q==1?"8":"12",q==1?"80000":"120000",null,"money",
+                    "CNY","10000","reported",0,List.of(),new InformationTime(now,null,"UTC",now,now,now,false,null),
+                    new Fact.Provenance("fixture",ref.documentId().toString(),"1","probe-secret",null,null,"1",null),
+                    Quality.available(),grant,1,expiry,0L,List.of(),List.of());
+            assertTrue(store.record(owner,List.of(fact)));
+            operands.add(Map.of("role",q==1?"previous":"current","factRef",ref));
+            var db=context.getBean(CalculationEvidence.class);
+            assertThrows(IllegalArgumentException.class,()->db.resolve(json,owner,List.of(ref),now.minusSeconds(1),Purpose.DISPLAY));
+            assertThrows(IllegalArgumentException.class,()->db.resolve(json,"other",List.of(ref),now,Purpose.DISPLAY));
+        }
+        var link=deliver(json.writeValueAsString(Map.of("method","quarter","version","2","operands",operands)),List.of());
+        var view=read(first,link);
+        assertTrue(view.summaryMarkdown().contains("40000.00 CNY"),view.summaryMarkdown());
+        send(first,"POST",route(link)+"/projections",json.writeValueAsString(Map.of(
+                "revision",1,"privacyEpoch",0,"purpose","export","format","text")),404);
+        assertTrue(rights.revoke(owner,grant,1));
+        send(first,"GET",route(link)+"?revision=1","",404);
     }
 
     @Test void calculateFromBoundFieldsThenRevokeEveryProjection() throws Exception {
