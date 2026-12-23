@@ -5,6 +5,9 @@ import com.linkmind.conversation.assistant.OriginMapper;
 import com.linkmind.conversation.result.*;
 import com.linkmind.finance.calculation.*;
 import com.linkmind.finance.data.evidence.*;
+import com.linkmind.finance.data.source.Access.Purpose;
+import com.linkmind.finance.data.source.KnowledgeView;
+import tools.jackson.databind.ObjectMapper;
 import com.linkmind.finance.input.PrivateInputs;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -22,7 +25,7 @@ import java.util.function.Supplier;
 @Service
 public final class CalculationResults implements ResultProvider {
     private static final Set<String> OUTPUT=Set.of("copy","print","export","speech");
-    private record Revision(UUID base,CalcInput input,List<UUID> materials,ResultRef parent,
+    private record Revision(UUID base,CalcInput input,List<UUID> materials,Snapshot evidence,ResultRef parent,
                             Instant asOf,Instant expires,String status) {
         @Override public String toString() { return "Revision[restricted]"; }
     }
@@ -44,8 +47,13 @@ public final class CalculationResults implements ResultProvider {
     private final ResultBindings bindings;
     private final PrivateInputs inputs;
     private final OriginMapper origins;
+    private final CalculationEvidence documents;
+    private final ObjectMapper json;
 
-    public CalculationResults(ResultBindings bindings,PrivateInputs inputs,OriginMapper origins) {
+    public CalculationResults(ResultBindings bindings,PrivateInputs inputs,OriginMapper origins,
+                              CalculationEvidence documents,ObjectMapper json) {
+        this.documents=documents;
+        this.json=json;
         this.bindings=bindings;
         this.inputs=inputs;
         this.origins=origins;
@@ -87,7 +95,6 @@ public final class CalculationResults implements ResultProvider {
         }
         var rights=new HashSet<UUID>();
         for (var fact:facts) if (refs.remove(fact.ref())) rights.add(fact.rightsRef());
-        if (!refs.isEmpty()) throw new IllegalArgumentException("unbound_fact");
         var now=Instant.now();
         var expiry=now.plus(Duration.ofHours(4));
         var members=new ArrayList<UUID>();
@@ -96,6 +103,14 @@ public final class CalculationResults implements ResultProvider {
             if (m.expiresAt().isBefore(expiry)) expiry=m.expiresAt();
         }
         if (!rights.isEmpty()) throw new IllegalArgumentException("unbound_source");
+        var base=UUID.randomUUID();
+        Snapshot evidence=null;
+        if (!refs.isEmpty()) {
+            var rows=documents.resolve(json,owner,refs,now,Purpose.CALCULATE);
+            for (var fact:rows) if (fact.expiresAt().isBefore(expiry)) expiry=fact.expiresAt();
+            var grants=rows.stream().map(Fact::rightsRef).distinct().sorted().toList();
+            evidence=new Snapshot(base,null,now,KnowledgeView.SYSTEM,List.copyOf(refs),grants,expiry);
+        }
         ResultRef parent=null;
         if (usesParent) {
             var selected=bindings.selection(owner,conversation,origin.messageId()).orElseThrow(IllegalArgumentException::new);
@@ -105,7 +120,7 @@ public final class CalculationResults implements ResultProvider {
             for (var current=parent; current!=null; current=revision(current).parent())
                 for (var id:revision(current).materials()) inputs.checkOrigin(owner,conversation,id,origin.messageId());
         }
-        var data=new Revision(UUID.randomUUID(),input,List.copyOf(members),parent,now,expiry,
+        var data=new Revision(base,input,List.copyOf(members),evidence,parent,now,expiry,
                 input.scenario().isEmpty()?"base":"scenario");
         var ref=new ResultRef(owner,conversation,UUID.randomUUID(),1,null);
         evaluate(ref,data,new ReaderContext("display",null,null,false),0);
@@ -126,10 +141,21 @@ public final class CalculationResults implements ResultProvider {
         var needed=new HashSet<FactRef>();
         for (var o:data.input().operands()) if (o.factRef()!=null) needed.add(o.factRef());
         var facts=new ArrayList<Fact>();
-        if (reader.write() && !data.materials().isEmpty()) {
-            var grants=data.materials().stream().map(id->inputs.read(ref.owner(),ref.conversationId(),id,
-                    reader.device(),"calculate").rightsRef()).toList();
+        var snapshot=data.evidence();
+        if (reader.write() && (!data.materials().isEmpty() || snapshot!=null)) {
+            var grants=new HashSet<UUID>();
+            for (var id:data.materials()) grants.add(inputs.read(ref.owner(),ref.conversationId(),id,reader.device(),
+                    "calculate").rightsRef());
+            if (snapshot!=null) grants.addAll(snapshot.rightsRef());
             inputs.lockForResult(ref.owner(),ref.conversationId(),grants);
+        }
+        if (snapshot!=null) {
+            var purpose=OUTPUT.contains(reader.purpose())?Purpose.EXPORT:Purpose.DISPLAY;
+            for (var f:documents.resolve(json,ref.owner(),snapshot.members(),snapshot.asOf(),purpose)) {
+                if (!needed.remove(f.ref()) || !snapshot.rightsRef().contains(f.rightsRef()))
+                    throw new IllegalArgumentException("changed_evidence");
+                facts.add(f);
+            }
         }
         for (var id:data.materials()) {
             String purpose=OUTPUT.contains(reader.purpose())?"export":
@@ -221,7 +247,7 @@ public final class CalculationResults implements ResultProvider {
             case "end" -> new CalcInput(current.method(),current.version(),current.operands(),List.of());
             default -> throw new IllegalArgumentException("unsupported_command");
         };
-        var next=new Revision(data.base(),input,data.materials(),data.parent(),data.asOf(),data.expires(),
+        var next=new Revision(data.base(),input,data.materials(),data.evidence(),data.parent(),data.asOf(),data.expires(),
                 input.scenario().isEmpty()?"ended":"scenario");
         evaluate(ref,next,reader,0);
         var key=new ResultRef(ref.owner(),ref.conversationId(),ref.resultId(),Math.addExact(ref.rev(),1),null);
