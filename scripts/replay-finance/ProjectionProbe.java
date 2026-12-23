@@ -66,8 +66,13 @@ public final class ProjectionProbe {
     }
 
     public static void run(JsonNode data,List<PortfolioScenario> a,List<PortfolioScenario> b) {
+        var samples=JSON.createObjectNode();
+        var original=samples.putArray("P7");
+        var scaled=samples.putArray("P8");
         for (int i=0;i<4;i++) {
             var projection=project(a,i,true,false);
+            original.add(JSON.valueToTree(projection));
+            scaled.add(JSON.valueToTree(project(b,i,true,false)));
             assertEquals(JSON.valueToTree(projection),JSON.valueToTree(project(b,i,true,false)));
             verify(projection,data.get("rounds"),i);
             assertNotNull(projection.plan());
@@ -89,5 +94,6 @@ public final class ProjectionProbe {
         assertEquals(a.get(1).hidden(null),PortfolioProjection.apply(a.get(0),Map.of(id,"0.10")).hidden(null));
         for (var bad:List.of("1e9","0.10001","-1.01","NaN","0.10%"))
             assertThrows(IllegalArgumentException.class,()->PortfolioProjection.apply(a.getFirst(),Map.of(id,bad)));
+        System.out.println(JSON.writeValueAsString(samples));
     }
 }

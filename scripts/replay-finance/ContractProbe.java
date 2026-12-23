@@ -69,7 +69,7 @@ public final class ContractProbe {
         ProtocolProbe.run(data);
         WorkProbe.run(data);
         CalculationProbe.run(data);
-        System.out.printf("Component probes: %d passed, %d failed. No live service / UI claims.%n",passed,failed);
+        System.err.printf("Component probes: %d passed, %d failed. No live service / UI claims.%n",passed,failed);
         if (failed!=0) System.exit(1);
     }
 

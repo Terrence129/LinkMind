@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
 from database import TARGET, clean_env
+from audit import hidden_pair, unique
 from fixtures import probes
 from matrix import ROOT, HERE
 
@@ -61,8 +62,11 @@ def run(snapshots):
         subprocess.run(['javac','-proc:none','--release','21','-cp',classpath,'-d',tmp,*files],
                        check=True,cwd=tmp,env=clean_env())
         payload = json.dumps(probes(projection,fact)).encode()
-        subprocess.run(['java','-cp',str(tmp)+os.pathsep+classpath,'com.linkmind.finance.input.ContractProbe'],
-                       input=payload,cwd=tmp,check=True,env=clean_env())
+        actual = subprocess.check_output(['java','-cp',str(tmp)+os.pathsep+classpath,
+                                          'com.linkmind.finance.input.ContractProbe'],
+                                         input=payload,cwd=tmp,env=clean_env())
+        hidden_pair(json.loads(actual,object_pairs_hook=unique))
+        print('P7/P8 hidden DTO check passed (component test only).')
 
 
 if __name__ == '__main__':
