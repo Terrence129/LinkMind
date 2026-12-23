@@ -162,6 +162,8 @@ async function open(browser, width, options = {}) {
             if (body.kind === 'end') {
                 state.p = version(3);
                 state.p.link.boundRev = p.link.boundRev;
+                state.p.link.privacyEpoch = p.link.privacyEpoch;
+                state.p.link.rightsEpoch = p.link.rightsEpoch;
             } else if (body.kind === 'apply') {
                 const next = structuredClone(p);
                 const rev = ++next.link.rev;
@@ -728,15 +730,25 @@ async function grants(browser) {
             await button(page,'撤销授权').click();
             await button(page,'保留').click();
             state.sources = [{...old, privateInputRef:ref}];
+            const reads = () => state.calls.filter(c => c.path === path && c.method === 'GET').length;
+            const before = reads();
+            if (width === 1440) {
+                await page.reload();
+                await result.locator('table').waitFor();
+                assert(!await page.getByText(/已授权观察/).count());
+            }
             await launch();
+            assert.equal(reads(),before);
             await button(dialog,'管理已授权的观察表格').click();
             await button(dialog,'撤销授权').click();
+            assert.equal(reads(),before+1);
             await screenshot(page,'observe-revoke-' + width);
             assert(!state.calls.some(c=>c.method === 'DELETE'));
             state.failRevoke = true;
             await button(dialog,'确认撤销并删除').click();
             await dialog.getByRole('alert').waitFor();
-            assert(await page.getByText(/已授权观察/).count());
+            assert(await button(dialog,'确认撤销并删除').isEnabled());
+            if (width === 390) assert(await page.getByText(/已授权观察/).count());
             state.failRevoke = false;
             state.history = {...snapshot(state.p), results:[]};
             await button(dialog,'确认撤销并删除').click();
@@ -752,7 +764,7 @@ async function grants(browser) {
             assert.deepEqual(state.external,[]);
         } finally {await page.close();}
     }
-    console.log('PASS H filing contracts, explicit observation, linked series, failed revoke and confirmed withdrawal');
+    console.log('PASS H filing contracts, explicit observation, linked series, reload, failed revoke and confirmed withdrawal');
 }
 
 async function fallback(browser) {
@@ -1000,6 +1012,12 @@ async function contexts(browser) {
         assert(!(await a.result.innerText()).includes('已按新参数试算'));
         assert(!(await a.result.innerText()).includes('仅合成样本'));
         assert(!a.state.calls.some(c => c.body?.kind === 'apply'));
+        await button(b.result, '结束模拟').click();
+        await b.result.getByText(/已结束模拟，恢复/).waitFor();
+        a.state.p = structuredClone(b.state.p);
+        await a.result.getByText(/已结束模拟，恢复/).waitFor();
+        assert(!await button(a.result,'结束模拟').count());
+        assert(!(await a.result.innerText()).includes('仅合成样本'));
         const checks = () => a.state.calls.filter(c => c.path.endsWith('/results/check')).length;
         await a.page.evaluate(() => document.dispatchEvent(new Event('freeze')));
         await a.result.getByText('恢复连接后重新核对结果。').waitFor();
@@ -1012,7 +1030,7 @@ async function contexts(browser) {
         await a.result.getByText(/此结果暂不可见/).waitFor();
         assert(!await a.result.locator('table').count());
         assert.deepEqual([...a.state.errors, ...b.state.errors], []);
-        console.log('PASS two synthetic browser contexts, late preview, freeze without checks and denied return');
+        console.log('PASS two synthetic browser contexts, global hide, late preview, end, freeze without checks and denied return');
     } finally {
         a.state.hold?.resolve();
         await Promise.all([a.page.close(), b.page.close()]);
