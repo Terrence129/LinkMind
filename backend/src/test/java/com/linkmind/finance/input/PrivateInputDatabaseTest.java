@@ -13,6 +13,10 @@ import java.math.BigDecimal;
 import java.net.*;
 import java.net.http.*;
 import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.Executors;
+
+import static com.linkmind.finance.input.PrivateImport.JSON;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -83,9 +87,11 @@ class PrivateInputDatabaseTest extends PrivateInputFixture {
     }
 
     @Test void cancelAndPreResolverMultipartRejection() throws Exception {
-        var id=upload(upload(false));
+        String request=upload(false);
+        var id=upload(request);
         send(first,"DELETE",path+"/"+id,"",200);
         send(first,"GET",path+"/"+id,"",404);
+        send(first,"POST",path,request,409);
         var multipart=HttpRequest.newBuilder(URI.create(host+path)).header("Origin",ORIGIN)
                 .header("Content-Type","multipart/form-data; boundary=x")
                 .POST(HttpRequest.BodyPublishers.ofString("--x\r\nContent-Disposition: form-data; name=probe-secret\r\n--x--")).build();
@@ -97,5 +103,43 @@ class PrivateInputDatabaseTest extends PrivateInputFixture {
             for (var file:files.filter(Files::isRegularFile).toList())
                 assertFalse(new String(Files.readAllBytes(file),java.nio.charset.StandardCharsets.ISO_8859_1).contains("probe-secret"));
         }
+    }
+
+    @Test void concurrentRedeliveryIssuesOneGrantAndOneSavedVersion() throws Exception {
+        var upload=upload(true);
+        try (var threads=Executors.newVirtualThreadPerTaskExecutor()) {
+            var attempts=new ArrayList<java.util.concurrent.Future<UUID>>();
+            for (int i=0;i<4;i++) attempts.add(threads.submit(() -> upload(upload)));
+            var ref=attempts.getFirst().get();
+            for (var attempt:attempts) assertEquals(ref,attempt.get());
+            var body=JSON.writeValueAsString(new PrivateInput.Confirm(UUID.randomUUID(),1));
+            var confirmations=new ArrayList<java.util.concurrent.Future<String>>();
+            for (int i=0;i<4;i++) confirmations.add(threads.submit(() ->
+                    send(first,"POST",path+"/"+ref+"/confirm",body,200)));
+            for (var result:confirmations) assertEquals(confirmations.getFirst().get(),result.get());
+            assertEquals(1,count(ref,"finance_private_input","id"));
+            assertEquals(2,count(ref,"finance_portfolio_position","portfolio_version"));
+            assertEquals(1,sql.queryForObject("SELECT count(*) FROM finance_rights WHERE policy->>'basis'=?",
+                    Integer.class,"input:"+ref));
+            send(first,"DELETE",path+"/"+ref,"",200);
+        }
+    }
+
+    @Test void logoutAndChangedQueueRevisionInvalidateSessions() throws Exception {
+        var ref=upload(upload(false));
+        confirm(ref);
+        var scope=bind(ref);
+        assertFalse(inputs.bound(scope).isEmpty());
+        sql.update("UPDATE conversation_message SET text='changed' WHERE turn_id=?",scope.turn().turnId());
+        assertTrue(inputs.bound(scope).isEmpty());
+        assertThrows(ResponseStatusException.class,() -> inputs.read(owner,conversation,ref,null,"display"));
+        send(first,"POST","/api/session/logout","",204);
+        try {
+            send(first,"GET",path+"/"+ref,"",401);
+            inputs.expire();
+        } finally {
+            send(first,"POST","/api/session",credentials,200);
+        }
+        send(first,"GET",path+"/"+ref,"",404);
     }
 }
