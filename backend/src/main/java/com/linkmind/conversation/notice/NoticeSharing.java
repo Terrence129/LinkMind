@@ -8,4 +8,10 @@ import java.util.UUID;
 public interface NoticeSharing {
     boolean permits(String owner, UUID sourceTurn, UUID operation, UUID target,
                     String mode, String material, String composition);
+
+    /** Recheck a saved projection for the owner without issuing a new authorization. */
+    default boolean visible(String owner, UUID sourceTurn, UUID operation, UUID target,
+                            String mode, String material, String composition) {
+        return false;
+    }
 }

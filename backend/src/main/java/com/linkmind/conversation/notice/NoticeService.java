@@ -12,7 +12,9 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 @Service
@@ -36,6 +38,14 @@ public class NoticeService {
         this.json = json;
     }
 
+    public List<NoticeMapper.Notice> list(String owner,UUID main) {
+        return notices.list(owner,main).stream().map(n -> authority.forReader(owner,n,true)).toList();
+    }
+
+    public Optional<NoticeMapper.Notice> find(String owner,UUID id) {
+        return notices.find(owner,id).map(n -> authority.forReader(owner,n,true));
+    }
+
     public record Action(long version, String action, String answer) {}
 
     @Transactional
@@ -46,7 +56,7 @@ public class NoticeService {
         // The invalidation sweep can win while a review is open. Return its terminal
         // receipt without reapplying the approval or changing any authorization.
         if ("APPROVE".equals(action.action()) && "CANCELLED".equals(n.state()) && n.version()-1==action.version())
-            return n;
+            return authority.forReader(owner,n,true);
         if (n.version()!=action.version()) throw conflict();
         if ("CANCEL".equals(action.action())) {
             if (notices.cancel(id,n.version())!=1) throw conflict();
@@ -74,7 +84,7 @@ public class NoticeService {
                 enqueue(connection,n,json.writeValueAsString(instruction));
             }
         }
-        return notices.find(owner,id).orElseThrow();
+        return find(owner,id).orElseThrow();
     }
 
     @Transactional

@@ -75,8 +75,10 @@ public interface NoticeMapper {
             """)
     boolean currentSpeech(String owner, UUID event);
 
+    // A correction or a fork earns no new audience. Keep following the recorded sources
+    // even when the old body is no longer readable. UNION visits each message only once.
     @Select("""
-            WITH assignment AS (
+            WITH RECURSIVE assignment AS (
                 SELECT w.origin_message_id,w.accepted_operation FROM delegated_work w
                 JOIN conversation_turn t ON t.conversation_id=w.worker_id AND t.id=#{turn}
                 WHERE w.owner_id=#{owner}
@@ -89,14 +91,42 @@ public interface NoticeMapper {
                 CROSS JOIN LATERAL jsonb_array_elements_text(step.message_ids || step.source_message_ids) src(id)
                 WHERE (op.turn_id=#{turn} AND op.operation_id=#{operation})
                     OR op.operation_id IN (SELECT accepted_operation FROM assignment)
-            ), sources AS (
-                SELECT id FROM inputs
-                UNION SELECT q.source_id FROM conversation_quote q JOIN inputs i ON i.id=q.message_id
-                UNION SELECT m.fork_source_id FROM conversation_message m JOIN inputs i ON i.id=m.id
+            ), sources(id) AS (
+                SELECT id FROM inputs WHERE id IS NOT NULL
+                UNION
+                SELECT src.id FROM sources s JOIN conversation_message m ON m.id=s.id
+                JOIN conversation_turn t ON t.id=m.turn_id
+                CROSS JOIN LATERAL (
+                    SELECT m.fork_source_id AS id
+                    UNION ALL SELECT q.source_id FROM conversation_quote q WHERE q.message_id=m.id
+                    UNION ALL SELECT f.source_id FROM conversation_feedback f WHERE f.message_id=m.id
+                    UNION ALL SELECT f.source_message_id FROM conversation_fork f
+                        WHERE f.child_id=m.conversation_id AND (f.operation_id=m.client_message_id
+                            OR (m.role='assistant' AND t.id=(SELECT child.id FROM conversation_turn child
+                                WHERE child.conversation_id=f.child_id AND child.reason IS DISTINCT FROM 'FORK_SEED'
+                                ORDER BY child.first_sequence LIMIT 1)))
+                    UNION ALL SELECT input.id::uuid FROM conversation_model_call mc
+                        CROSS JOIN LATERAL jsonb_array_elements_text(mc.message_ids || mc.source_message_ids) input(id)
+                        WHERE mc.turn_id=t.id AND mc.assistant_message_id=m.id
+                    UNION ALL SELECT previous.id FROM conversation_message previous
+                        WHERE previous.turn_id=t.resumed_from
+                    UNION ALL SELECT previous.id FROM conversation_recovery_request r
+                        JOIN conversation_message previous ON previous.turn_id=r.interrupted_turn_id
+                        WHERE r.conversation_id=t.conversation_id AND r.successor_turn_id=t.id
+                    UNION ALL SELECT used.id FROM conversation_tool_call op
+                        JOIN conversation_message used ON used.turn_id=op.turn_id
+                        WHERE op.operation_id=m.required_tool_result
+                ) src WHERE src.id IS NOT NULL
             )
-            SELECT EXISTS(SELECT FROM sources s JOIN finance_private_binding p ON p.message_id=s.id WHERE p.owner_id=#{owner})
+            SELECT EXISTS(SELECT FROM conversation_result_command cmd
+                    WHERE cmd.owner_id=#{owner} AND cmd.command_id=#{operation} AND cmd.turn_id=#{turn})
+                OR EXISTS(SELECT FROM sources s JOIN finance_private_binding p ON p.message_id=s.id WHERE p.owner_id=#{owner})
                 OR EXISTS(SELECT FROM sources s JOIN conversation_result_selection r ON r.message_id=s.id WHERE r.owner_id=#{owner})
                 OR EXISTS(SELECT FROM sources s JOIN conversation_result_binding b ON b.message_id=s.id WHERE b.owner_id=#{owner})
+                OR EXISTS(SELECT FROM sources s JOIN conversation_message m ON m.id=s.id
+                    JOIN conversation_model_call mc ON mc.turn_id=m.turn_id AND mc.assistant_message_id=m.id
+                    JOIN finance_model_dispatch d ON d.owner_id=#{owner} AND d.turn_id=mc.turn_id AND d.step=mc.sequence
+                    WHERE mc.accepted_at IS NOT NULL AND jsonb_array_length(d.fields)>0)
             """)
     boolean usesResult(String owner, UUID turn, UUID operation);
 
