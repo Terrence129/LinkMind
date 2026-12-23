@@ -523,6 +523,22 @@ class ResultBindingsDatabaseTest {
         assertEquals(0,db.queryForObject("SELECT count(*) FROM conversation_notice WHERE target=?",Integer.class,target));
     }
 
+    @Test void batchCheckCannotRenewARevealedProjectionAfterTheGrantExpires() {
+        var base = deliver(null);
+        var turn = base.turnId();
+        var command = command(base,"reveal",Map.of());
+        results.command(session,turn,result,command);
+        var open = results.read(session,turn,result,1).link();
+        assertNotEquals(base.rightsEpoch(),open.rightsEpoch());
+        var check = new ResultLink.Check(result,1,base.messageId(),base.messageRevision(),1,open.rightsEpoch());
+        assertEquals(open.rightsEpoch(),results.check(session,conversation,List.of(check)).getFirst().rightsEpoch());
+        db.update("UPDATE fixture_policy SET device=NULL WHERE id=?",policy);
+        var closed = results.check(session,conversation,List.of(check)).getFirst();
+        assertEquals(open.privacyEpoch(),closed.privacyEpoch());
+        assertEquals(base.rightsEpoch(),closed.rightsEpoch());
+        assertTrue(results.read(session,turn,result,1).hidden());
+    }
+
     @Test void deviceGrantIsShortLivedAndOldHideWins() {
         var base = deliver(null);
         var a = base.turnId();

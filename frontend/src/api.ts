@@ -167,6 +167,7 @@ export type Projection = {
     sourceLabels: string[]; summaryMarkdown: string; copyText?: string;
     datasets: Record<string, {columns: ResultColumn[]; rows: ResultRow[]}>;
     controls: ResultControl[]; evidence: {id: string; label: string}[]; plan?: ResultPlan;
+    research?: {researchId: string; expectedHead: number};
 };
 export type ResultInputs = {expectedRev: number; baseRef: string; privacyEpoch: number; inputs: Record<string, string>};
 export type Command = ResultInputs & {

@@ -13,6 +13,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
@@ -103,8 +105,11 @@ public final class ResultBindings {
         if (!expires.isAfter(now)) throw new ResponseStatusException(GONE);
         var until = now.plusSeconds(15);
         String status = revision<=b.endedThrough() && grant.status().equals("scenario") ? "ended" : grant.status();
+        // A batch check must never renew a revealed projection after the login's grant has lapsed.
+        var rights = ref.privacyRef()!=null && !grant.hidden()
+                ? Sha256.hex("revealed/" + grant.rightsEpoch()) : grant.rightsEpoch();
         var link = new ResultLink(b.messageId(),b.messageRevision(),b.turnId(),b.resultId(),b.boundRev(),
-                revision,b.headRev(),status,active,grant.privacyEpoch(),grant.rightsEpoch(),expires,
+                revision,b.headRev(),status,active,grant.privacyEpoch(),rights,expires,
                 until.isBefore(expires) ? until : expires);
         return new Read(b,provider,reader,ref,grant,link);
     }
@@ -122,7 +127,13 @@ public final class ResultBindings {
     }
 
     public List<ResultLink> links(String owner, UUID conversation, UUID turn) {
-        return visible(mapper.bindings(owner,conversation,turn,null,null),null);
+        // History and turn reloads need the same device scope as the subsequent projection read.
+        String device = null;
+        if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes request) {
+            var login = request.getRequest().getSession(false);
+            if (login!=null) device = Sha256.hex(login.getId());
+        }
+        return visible(mapper.bindings(owner,conversation,turn,null,null),device);
     }
 
     public List<ResultLink> active(String owner, UUID conversation) {

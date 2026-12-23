@@ -65,8 +65,9 @@ final class ResultValues {
             }
             case "save", "deleteResearch" -> {
                 require(inputs.keySet().equals(Set.of("researchId", "expectedHead")));
-                ResultRequest.uuid(inputs.get("researchId"));
-                require(inputs.get("expectedHead").matches("0|[1-9][0-9]{0,8}"));
+                var archive = projection.research();
+                require(archive!=null && archive.researchId().equals(ResultRequest.uuid(inputs.get("researchId"))));
+                current(Integer.toString(archive.expectedHead()).equals(inputs.get("expectedHead")));
             }
             case "end", "hide", "reveal" -> require(inputs.isEmpty());
             default -> require(false);
@@ -165,13 +166,17 @@ final class ResultValues {
         // History cannot opt back in to a writable control. Rebuild the envelope, dropping any supplier copy.
         var controls = link.active() ? raw.controls() : raw.controls().stream()
                 .filter(c -> c.kind().equals("action") && c.id().equals("hide")).toList();
+        boolean archiveAction = controls.stream().anyMatch(c -> c.enabled()
+                && ("save".equals(c.id()) || "deleteResearch".equals(c.id())));
+        var research = archiveAction ? raw.research() : null;
+        if (archiveAction) require(research!=null && research.researchId()!=null && research.expectedHead()>=0);
         var plan = raw.plan() == null ? null : ResultPlan.validate(json.writeValueAsString(raw.plan()), raw);
         var safe = new Projection(1, link, raw.baseRef(), raw.asOf(), raw.freshness(), raw.hidden(), raw.sourceLabels(),
-                raw.summaryMarkdown(), null, raw.datasets(), controls, raw.evidence(), plan);
+                raw.summaryMarkdown(), null, raw.datasets(), controls, raw.evidence(), plan, research);
         if (json.writeValueAsBytes(safe).length <= 256 * 1024) return safe;
         require(plan != null);
         var fallback = new Projection(1, link, raw.baseRef(), raw.asOf(), raw.freshness(), raw.hidden(), raw.sourceLabels(),
-                raw.summaryMarkdown(), null, raw.datasets(), controls, raw.evidence(), null);
+                raw.summaryMarkdown(), null, raw.datasets(), controls, raw.evidence(), null, research);
         require(json.writeValueAsBytes(fallback).length <= 256 * 1024);
         return fallback;
     }

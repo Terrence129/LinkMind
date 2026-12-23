@@ -15,7 +15,16 @@ import static com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL;
 public record Projection(int schemaVersion, ResultLink link, UUID baseRef, OffsetDateTime asOf, String freshness,
                          boolean hidden, List<String> sourceLabels, String summaryMarkdown, String copyText,
                          Map<String, Dataset> datasets, List<Control> controls, List<Evidence> evidence,
-                         JsonNode plan) {
+                         JsonNode plan, Research research) {
+    public Projection(int schemaVersion, ResultLink link, UUID baseRef, OffsetDateTime asOf, String freshness,
+                      boolean hidden, List<String> sourceLabels, String summaryMarkdown, String copyText,
+                      Map<String, Dataset> datasets, List<Control> controls, List<Evidence> evidence, JsonNode plan) {
+        this(schemaVersion,link,baseRef,asOf,freshness,hidden,sourceLabels,summaryMarkdown,copyText,
+                datasets,controls,evidence,plan,null);
+    }
+
+    /** An active research view can act only on its own currently authorized archive revision. */
+    public record Research(UUID researchId, int expectedHead) {}
     public record Dataset(List<Column> columns, List<Row> rows) {}
     @JsonInclude(NON_NULL)
     public record Column(String id, String kind, String unit, String format, String label, String basis) {}

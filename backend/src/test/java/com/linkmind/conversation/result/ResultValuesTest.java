@@ -52,6 +52,27 @@ class ResultValuesTest {
         }
     }
 
+    @Test void researchCommandsAreBoundToTheProjectedArchiveAndHead() {
+        var research = new Projection.Research(java.util.UUID.randomUUID(),3);
+        var actions = List.of(Projection.Control.action("save"),Projection.Control.action("deleteResearch"));
+        var raw = new Projection(1,link,example.baseRef(),example.asOf(),example.freshness(),false,
+                example.sourceLabels(),example.summaryMarkdown(),null,example.datasets(),actions,example.evidence(),null,research);
+        var access = new ResultProvider.Access(grant.baseRef(),grant.status(),grant.privacyEpoch(),
+                grant.rightsEpoch(),grant.expiresAt(),false);
+        var safe = ResultValues.validate(raw,link,access,json);
+        assertEquals(research,safe.research());
+        assertThrows(ResponseStatusException.class,()->check(null,actions,example.datasets()));
+        for (var action : actions) {
+            var id = research.researchId().toString();
+            ResultValues.command(safe,action.id(),Map.of("researchId",id,"expectedHead","3"));
+            assertThrows(ResponseStatusException.class,()->ResultValues.command(safe,action.id(),
+                    Map.of("researchId",java.util.UUID.randomUUID().toString(),"expectedHead","3")));
+            var conflict = assertThrows(ResponseStatusException.class,()->ResultValues.command(safe,action.id(),
+                    Map.of("researchId",id,"expectedHead","2")));
+            assertEquals(409,conflict.getStatusCode().value());
+        }
+    }
+
     @Test void invalidWireSampleNeverReachesTheProvider() {
         var request = ResultRequest.command(json.readTree(getClass().getResourceAsStream("invalid-command.json")));
         assertThrows(ResponseStatusException.class,()->ResultValues.command(example,request.kind(),request.inputs()));
