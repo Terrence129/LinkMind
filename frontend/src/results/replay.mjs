@@ -118,7 +118,7 @@ async function open(browser, width, options = {}) {
     });
     await page.route('**/*', async route => {
         const req = route.request();
-        const {origin, pathname: path} = new URL(req.url());
+        const {origin, pathname: path, search} = new URL(req.url());
         if (origin !== 'https://linkmind.test') {external.push(origin); return route.abort();}
         if (path === '/' || path.startsWith('/assets/')) {
             assetNames.push(path);
@@ -129,7 +129,7 @@ async function open(browser, width, options = {}) {
         const body = req.postData() ? JSON.parse(req.postData()) : undefined;
         const send = (json, status = 200) => route.fulfill({json, status});
         const p = state.p;
-        calls.push({path, body, method: req.method(), owner: req.headers()['x-linkmind-owner']});
+        calls.push({path, search, body, method: req.method(), owner: req.headers()['x-linkmind-owner']});
         if (path === endpoint + '/messages') return send(state.history ?? snapshot(p));
         if (path === endpoint + '/turns' && state.dropSubmission) return route.abort();
         if (path === root) {
@@ -186,10 +186,13 @@ async function open(browser, width, options = {}) {
             return send({commandId, state: 'succeeded', rev: p.link.rev});
         }
         if (path === root + '/projections') {
-            if (body.purpose === 'sharePreview') return send({}, 404);
+            if (body.purpose === 'sharePreview') {
+                if (state.holdOutput) await state.holdOutput.promise;
+                return state.approved ? send({copyText: state.approved}) : send({}, 404);
+            }
             return send({copyText: '本次获准文本 · ' + p.summaryMarkdown});
         }
-        if (path === '/api/channel/inbox') return send({threads: [{id: ref, title: '合成目标', kind: 'direct'}]});
+        if (path === root + '/recipients') return send(state.recipients ?? [{id:ref, title:'合成目标', kind:'direct'}]);
         if (path.startsWith(endpoint + '/private-inputs')) {
             if (path === endpoint + '/private-inputs') {
                 if (req.method() === 'GET') return send(state.sources ?? []);
@@ -383,9 +386,11 @@ async function outputs(browser) {
         assert.equal(readFileSync(await file.path(), 'utf8'), expected);
         await menu('分享预览');
         const dialog = page.getByRole('dialog');
-        await dialog.locator('select').selectOption(ref);
+        await dialog.locator('select').selectOption({label:'合成目标 · 私聊'});
         await button(dialog, '生成预览').click();
         await dialog.getByText(/无法为该收件人/).waitFor();
+        assert(!state.calls.some(c => c.path === '/api/channel/inbox'));
+        assert(!await dialog.getByRole('combobox').count());
         await screenshot(page, 'share-denied');
         await page.keyboard.press('Escape');
         assert.deepEqual(state.calls.filter(r => r.path.endsWith('/projections')).map(r => r.body.purpose),
@@ -414,6 +419,122 @@ async function outputs(browser) {
         assert.deepEqual(state.errors, []);
         console.log('PASS re-authorized outputs, denied preview, hide failure and recovery, offline and bfcache events');
     } finally {await page.close();}
+}
+
+async function recipients(browser) {
+    const directory = root + '/recipients';
+    const projections = root + '/projections';
+    const direct = {id:ref, kind:'direct', title:'合成目标'};
+    const group = {id:'20000000-0000-4000-a000-000000000036', kind:'group', title:'合成研究组'};
+    const text = '仅该受众获准查看的摘要。\n时点和结论可见，明细已隐藏。';
+    for (const width of [390,1440]) {
+        const {page, result, state, loadPage, layout} = await open(browser,width);
+        const reads = () => state.calls.filter(c => c.path === directory);
+        const writes = () => state.calls.filter(c => c.path === projections);
+        const dialog = page.getByRole('dialog', {name:'分享预览'});
+        const list = dialog.getByRole('combobox', {name:/收件人/});
+        const generate = button(dialog,'生成预览');
+        async function show(rows) {
+            state.recipients = rows;
+            await button(result,'结果操作').click();
+            await result.getByRole('menuitem',{name:'分享预览'}).click();
+            await dialog.waitFor();
+        }
+        try {
+            await loadPage();
+            await result.locator('table').waitFor();
+            assert(!reads().length);
+            await show([]);
+            await dialog.getByText('没有可用的收件人。').waitFor();
+            assert(!await generate.count());
+            await page.keyboard.press('Escape');
+            for (const invalid of [[direct,{...group, kind:'channel'}],[direct,direct],[{...direct,thread:marker}]]) {
+                await show(invalid);
+                await dialog.getByText(/暂时无法核对获准的收件人/).waitFor();
+                assert(!await list.count());
+                assert(!(await dialog.innerText()).includes(direct.title));
+                await page.keyboard.press('Escape');
+            }
+            await show([direct,group]);
+            await list.waitFor();
+            assert.equal(await list.inputValue(),'');
+            assert(await generate.isDisabled());
+            assert(!writes().length);
+            assert.deepEqual(await list.locator('option').allTextContents(),['请选择','合成目标 · 私聊','合成研究组 · 群聊']);
+            state.approved = text;
+            await list.selectOption({label:'合成研究组 · 群聊'});
+            await list.press('Tab');
+            assert(await generate.evaluate(el => document.activeElement === el));
+            await generate.press('Enter');
+            await dialog.getByText(/仅该受众获准查看的摘要/).waitFor();
+            const first = writes()[0];
+            assert.equal(first.method,'POST');
+            assert.equal(first.owner,'preview');
+            assert.deepEqual(first.body,{purpose:'sharePreview',format:'text',revision:2,
+                privacyEpoch:fixture.link.privacyEpoch,destinationRef:group.id});
+            assert(!await dialog.getByRole('link').count());
+            const tree = await dialog.ariaSnapshot();
+            if (artifacts) writeFileSync(join(artifacts,'share-authorized-'+width+'.aria.txt'),tree);
+            const dom = await dialog.evaluate(el => el.outerHTML);
+            for (const token of [marker,ref,group.id,fixture.summaryMarkdown]) assert(!(tree+dom).includes(token));
+            assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+            await screenshot(page,'share-authorized-'+width);
+            await list.selectOption({label:'合成目标 · 私聊'});
+            assert(!(await dialog.innerText()).includes(text));
+            state.approved = undefined;
+            await generate.click();
+            await dialog.getByText(/无法为该收件人/).waitFor();
+            assert(!await list.count());
+            assert.equal(writes()[1].body.destinationRef,direct.id);
+            await screenshot(page,'share-denied-'+width);
+            await page.keyboard.press('Escape');
+            await show([direct]);
+            assert.equal(await list.inputValue(),'');
+            assert(!await dialog.getByText(/合成研究组/).count());
+            state.approved = text;
+            state.holdOutput = Promise.withResolvers();
+            await list.selectOption({label:'合成目标 · 私聊'});
+            const pending = page.waitForRequest('**/projections');
+            await generate.click();
+            await pending;
+            await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+            await dialog.waitFor({state:'detached'});
+            state.holdOutput.resolve();
+            await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
+            await result.locator('table').waitFor();
+            assert(!await dialog.count());
+            await loadPage(version(4));
+            await result.getByText(/港股占比 48.14%/).waitFor();
+            await show([group]);
+            await list.waitFor();
+            assert(!await dialog.getByText(/仅该受众获准查看的摘要/).count());
+            assert.deepEqual(reads().map(c => c.search), [...Array(6).fill('?revision=2'),'?revision=4']);
+            assert.equal(writes().length,3);
+            if (width === 1440) {
+                await list.selectOption({label:'合成研究组 · 群聊'});
+                await generate.click();
+                await dialog.getByText(/仅该受众获准查看的摘要/).waitFor();
+                await dialog.getByText('请重新核对收件人权限。').waitFor({timeout:19000});
+                assert(!await list.count() && !await dialog.getByText(/仅该受众获准查看的摘要/).count());
+                state.recipients = [];
+                await button(dialog,'重新核对收件人').click();
+                await dialog.getByText('没有可用的收件人。').waitFor();
+                assert.equal(reads().at(-1).search,'?revision=4');
+                assert.equal(writes().length,4);
+            }
+            await page.keyboard.press('Escape');
+            assert(reads().every(c => c.method === 'GET' && c.owner === 'preview' && !c.body));
+            assert(!state.calls.some(c => c.path.startsWith('/api/channel/') ||
+                c.method !== 'GET' && c.path !== projections && !c.path.endsWith('/check')));
+            const retained = await page.evaluate(() => document.body.innerHTML + JSON.stringify([localStorage,sessionStorage]));
+            for (const token of [ref,group.id,text,direct.title,group.title]) assert(!retained.includes(token));
+            await layout();
+        } finally {
+            state.holdOutput?.resolve();
+            await page.close();
+        }
+    }
+    console.log('PASS authorized recipient reads, keyboard preview, denial, late output, revision change, no inbox or sends');
 }
 
 async function privateInput(browser) {
@@ -967,6 +1088,7 @@ async function timing(browser) {
 export async function replayResults(browser) {
     await controls(browser);
     await outputs(browser);
+    await recipients(browser);
     await privateInput(browser);
     await filings(browser);
     await grants(browser);
