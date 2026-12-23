@@ -21,6 +21,7 @@ CREATE TABLE finance_private_input (
     expires_at timestamptz NOT NULL,
     revoked_at timestamptz,
     PRIMARY KEY(owner_id,id,revision),
+    FOREIGN KEY(owner_id,rights_ref,rights_version) REFERENCES finance_rights(owner_id,id,rights_version),
     UNIQUE(owner_id,conversation_id,import_id),
     UNIQUE(owner_id,conversation_id,confirm_id),
     CHECK (import_id<>confirm_id AND received_at<=confirmed_at AND confirmed_at<expires_at),
@@ -54,6 +55,17 @@ CREATE TABLE finance_portfolio_position (
         AND quantity IS NOT NULL AND quantity<>0 AND cash IS NULL AND corporate_action_basis IS NOT NULL
         ELSE instrument IS NULL AND market IS NULL AND quantity IS NULL AND cash IS NOT NULL AND cash>=0
         AND corporate_action_basis IS NULL AND cost IS NULL END)
+);
+
+-- Optional, versioned ledger and fund composition are read only alongside the approved custody snapshot.
+CREATE TABLE finance_portfolio_supplement (
+    owner_id text NOT NULL,
+    portfolio_version uuid NOT NULL,
+    revision integer NOT NULL,
+    ledger jsonb NOT NULL CHECK (jsonb_typeof(ledger)='array'),
+    funds jsonb NOT NULL CHECK (jsonb_typeof(funds)='array'),
+    PRIMARY KEY(owner_id,portfolio_version,revision),
+    FOREIGN KEY(owner_id,portfolio_version,revision) REFERENCES finance_private_input(owner_id,id,revision)
 );
 
 CREATE TABLE finance_private_observation (
