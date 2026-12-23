@@ -22,6 +22,23 @@ public record Portfolio(UUID portfolioVersion, Instant asOf, String baseCurrency
         }
     }
 
+    /** Combine trusted counter views in the caller's valuation order. Ordinary imports reject repeats. */
+    public static Portfolio fromCustodyViews(UUID version,Instant asOf,String currency,List<Position> rows,
+                                             Map<UUID,UUID> securityByListing) {
+        check(rows.size()<=10000,"position_count");
+        var lots=new LinkedHashMap<UUID,Position>();
+        for (var row:rows) {
+            var first=lots.putIfAbsent(row.positionId,row);
+            if (first==null) continue;
+            check(first.kind==Kind.security && row.kind==Kind.security && !first.instrument.equals(row.instrument)
+                    && securityByListing.get(row.instrument)!=null
+                    && securityByListing.get(row.instrument).equals(securityByListing.get(first.instrument))
+                    && first.quantity.compareTo(row.quantity)==0
+                    && first.corporateActionBasis.equals(row.corporateActionBasis),"conflicting_custody");
+        }
+        return new Portfolio(version,asOf,currency,List.copyOf(lots.values()));
+    }
+
     /** positionId identifies a custody lot, not an instrument. Quantity carries the short sign. */
     public record Position(UUID positionId, Kind kind, UUID instrument, String market, BigDecimal quantity,
                            BigDecimal cash, String currency, Instant corporateActionBasis, BigDecimal cost) {
