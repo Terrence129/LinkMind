@@ -1,0 +1,11 @@
+{
+  "commandId": "10000000-0000-4000-a000-000000000005",
+  "expectedRev": 2,
+  "baseRef": "10000000-0000-4000-a000-000000000002",
+  "privacyEpoch": 3,
+  "kind": "apply",
+  "inputs": {
+    "hkPriceShock": "1e100",
+    "arbitrary": "1"
+  }
+}

@@ -1,0 +1,45 @@
+package com.linkmind.conversation.result;
+
+import java.time.OffsetDateTime;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+/** Registered by trusted business code. No network or model calls inside the result transaction. */
+public interface ResultProvider {
+    String name();
+
+    record ResultRef(String owner, UUID conversationId, UUID resultId, int rev, UUID privacyRef) {}
+
+    /** Re-evaluate sources, retention and privacy for this precise purpose. Empty means invisible.
+     * For a sharePreview also resolve and authorize the destination. A null device never grants reveal.
+     * A write must hold the relevant resource locks through commit. */
+    record ReaderContext(String purpose, UUID destinationRef, String device, boolean write) {}
+    record Access(UUID baseRef, String status, long privacyEpoch, String rightsEpoch,
+                  OffsetDateTime expiresAt, boolean hidden) {}
+    Optional<Access> access(ResultRef ref, ReaderContext reader);
+
+    /** Construct a fresh allowlisted projection from the immutable business revision. */
+    Projection project(ResultRef ref, ReaderContext reader, ResultLink link);
+
+    default Optional<Projection.Detail> evidence(ResultRef ref, ReaderContext reader, String item) {
+        return Optional.empty();
+    }
+
+    default Projection preview(ResultRef ref, Map<String, String> inputs, ReaderContext reader, ResultLink link) {
+        throw new UnsupportedOperationException();
+    }
+
+    /** Persist a new immutable revision in this transaction for apply/end/refresh. Hide and reveal
+     * change only shared policy and a short-lived login grant. Research actions do not move the base.
+     * For refresh the provider resolves its independently recorded receipt by commandId. */
+    default void execute(ResultRef ref, Command command, ReaderContext reader) {
+        throw new UnsupportedOperationException();
+    }
+
+    /** Called once outside the transaction after registration and final preflight. Record the actual
+     * upstream outcome separately. No head changes here. Unknown outcomes must never be redispatched. */
+    default void refresh(ResultRef ref, Command command, ReaderContext reader) {
+        throw new UnsupportedOperationException();
+    }
+}
