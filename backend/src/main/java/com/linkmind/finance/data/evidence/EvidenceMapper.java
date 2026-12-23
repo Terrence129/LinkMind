@@ -35,7 +35,7 @@ public interface EvidenceMapper {
             AND f.fact_key=#{ref.factKey} AND f.mapping_version=#{ref.mappingVersion}
             """;
     String READ = """
-            SELECT (f.qualifiers || jsonb_build_object(
+            SELECT ((f.qualifiers - 'dependsOn') || jsonb_build_object(
                 'ref',jsonb_build_object('documentId',f.document_id,'rev',f.revision,'factKey',f.fact_key,
                     'mappingVersion',f.mapping_version),
                 'metric',f.metric,'market',f.market,'scope',f.reporting_scope,'dimensions',f.dimensions,
@@ -51,6 +51,13 @@ public interface EvidenceMapper {
             WHERE f.owner_id=#{owner} AND d.expires_at > statement_timestamp()
               AND p.policy->'permissions'->#{purpose}->>#{destination}='ALLOW'
               AND jsonb_exists(p.policy->'fields',f.metric)
+              AND p.rights_version=d.rights_version AND p.policy_version=d.policy_version
+              AND NOT EXISTS (
+                  SELECT FROM jsonb_array_elements_text(f.qualifiers->'dependsOn') dep(id)
+                  WHERE NOT EXISTS (
+                      SELECT FROM finance_current_rights other
+                      WHERE other.owner_id=f.owner_id AND other.id=dep.id::uuid
+                        AND other.policy->'permissions'->#{purpose}->>#{destination}='ALLOW'))
             """;
     String VISIBLE = """
               AND coalesce((f.qualifiers#>>'{period,observedAt}')::timestamptz,'-infinity') <= #{asOf}
@@ -114,6 +121,11 @@ public interface EvidenceMapper {
             WHERE e.owner_id=#{owner} AND d.issuer_id=#{issuer} AND e.event_seq>#{cursor}
               AND e.system_at <= statement_timestamp() AND d.expires_at>statement_timestamp()
               AND p.policy#>>'{permissions,OBSERVE,OWNER_WEB}'='ALLOW'
+              AND NOT EXISTS (
+                  SELECT FROM finance_fact f CROSS JOIN LATERAL jsonb_array_elements_text(f.qualifiers->'dependsOn') dep(id)
+                  WHERE (f.owner_id,f.document_id,f.revision)=(d.owner_id,d.id,d.revision)
+                  AND NOT EXISTS (SELECT FROM finance_current_rights g WHERE g.owner_id=d.owner_id AND g.id=dep.id::uuid
+                      AND g.policy#>>'{permissions,OBSERVE,OWNER_WEB}'='ALLOW'))
             ORDER BY e.event_seq LIMIT #{limit}
             """)
     List<Change> changes(String owner, UUID issuer, long cursor, int limit);
@@ -157,9 +169,27 @@ public interface EvidenceMapper {
     @Select("SELECT f.snapshot_id FROM finance_snapshot_member f WHERE f.owner_id=#{owner} AND " + KEY)
     List<UUID> dependents(String owner, FactRef ref);
 
-    @Delete("DELETE FROM finance_snapshot WHERE owner_id=#{owner} AND expires_at<=clock_timestamp()")
+    // Identity grants belong to the observation, not just to the view that first displayed it.
+    String UNAVAILABLE = """
+            (d.expires_at<=current_timestamp OR (d.mapping_version='quote/1' AND EXISTS (
+                SELECT FROM finance_fact f CROSS JOIN LATERAL jsonb_array_elements_text(f.qualifiers->'dependsOn') dep(id)
+                WHERE (f.owner_id,f.document_id,f.revision)=(d.owner_id,d.id,d.revision)
+                AND NOT EXISTS (SELECT FROM finance_current_rights g WHERE g.owner_id=f.owner_id AND g.id=dep.id::uuid))))
+            """;
+
+    @Select("SELECT d.owner_id FROM finance_document d WHERE " + UNAVAILABLE + """
+            UNION SELECT owner_id FROM finance_snapshot WHERE expires_at<=current_timestamp LIMIT 50
+            """)
+    List<String> expiredOwners();
+
+    @Delete("""
+            DELETE FROM finance_snapshot s WHERE s.owner_id=#{owner} AND (s.expires_at<=current_timestamp OR EXISTS (
+                SELECT FROM finance_snapshot_member m JOIN finance_document d
+                  ON (m.owner_id,m.document_id,m.revision)=(d.owner_id,d.id,d.revision)
+                WHERE (m.owner_id,m.snapshot_id)=(s.owner_id,s.id) AND
+            """ + UNAVAILABLE + "))")
     int expireSnapshots(String owner);
-    @Delete("DELETE FROM finance_document WHERE owner_id=#{owner} AND expires_at<=clock_timestamp()")
+    @Delete("DELETE FROM finance_document d WHERE d.owner_id=#{owner} AND " + UNAVAILABLE)
     int expireDocuments(String owner);
     @Update("""
             UPDATE finance_rights SET revoked_at=clock_timestamp()
