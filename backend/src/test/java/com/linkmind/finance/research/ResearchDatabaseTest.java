@@ -199,6 +199,7 @@ class ResearchDatabaseTest {
                 new ReaderContext("deleteResearch",null,null,true)));
         assertTrue(bindings.active(turn.owner(),turn.conversationId()).isEmpty());
         assertTrue(results.access(ref,display).isEmpty());
+        assertTrue(context.getBean(FinanceResult.class).read(turn.owner(),link.resultId(),1,results.name()).isEmpty());
     }
 
     @Test void rejectedPlanNeverStoredAndLostResultCannotRevealClaimText() {
@@ -209,6 +210,9 @@ class ResearchDatabaseTest {
         assertFalse(stored.payload().contains("INJECTED"));
         db.update("UPDATE finance_research SET draft_until=now()-interval '1 second' WHERE owner_id=?",turn.owner());
         assertTrue(bindings.active(turn.owner(),turn.conversationId()).isEmpty());
+        archive.purgeExpired();
+        assertTrue(context.getBean(FinanceResult.class).read(turn.owner(),link.resultId(),1,results.name()).isEmpty());
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM finance_revision WHERE owner_id=?",Integer.class,turn.owner()));
     }
 
     @Test void failedGenerationDiscardsProposal() {

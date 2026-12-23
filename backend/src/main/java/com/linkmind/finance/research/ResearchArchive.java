@@ -115,7 +115,6 @@ final class ResearchArchive implements ResearchAccess {
     private Change apply(Turn turn, UUID operation, Edit edit, boolean commit) {
         Origin origin = origin(turn, operation);
         String owner = origin.owner();
-        if (commit) db.expire(owner, origin.assistantGeneration());
         var replay = db.written(owner, operation);
         if (replay.isPresent()) {
             var r = replay.get();
@@ -170,16 +169,24 @@ final class ResearchArchive implements ResearchAccess {
         return new Change(id, head.headRev(), "conflict", db.differences(owner, id, after));
     }
 
+    @org.springframework.scheduling.annotation.Scheduled(fixedDelay=60000)
+    public void purgeExpired() { db.purgeExpired(); }
+
     boolean command(String owner, UUID conversation, Rev revision, String kind) {
         return Boolean.TRUE.equals(tx.execute(status -> {
             origins.lock(owner);
+            if ("save".equals(kind)) db.lockGrants(owner,revision);
             var page = page(owner, revision.researchId(), revision.rev(), null, Purpose.DISPLAY)
                     .filter(p -> p.current() && p.head().conversation().equals(conversation));
             if (page.isEmpty()) return false;
             return switch (kind) {
                 case "save" -> page.get().checked().unavailable().isEmpty() &&
                         db.confirm(owner,conversation,revision,origins.generation(owner)) == 1;
-                case "deleteResearch" -> db.delete(owner,conversation,revision) == 1;
+                case "deleteResearch" -> {
+                    if (db.delete(owner,conversation,revision) != 1) yield false;
+                    db.removeResults(owner,revision.researchId());
+                    yield true;
+                }
                 default -> false;
             };
         }));
