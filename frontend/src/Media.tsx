@@ -88,6 +88,10 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
     }
     function ordinary(files: File[]) {
         if (locked || !files.length) return;
+        if (local.length) {
+            report('请先发送或撤销本机材料，再添加普通附件。');
+            return;
+        }
         choose([]);
         if (files.length+draft.length>6 || files.some(file=>file.size>25*1024*1024)) {
             report('最多选择 6 个附件，每个不超过 25 MB');
@@ -100,8 +104,8 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
     const uploads = <>
         {!!dropped.length && !privateOpen && <div className="media-files" role="group" aria-label="选择附件用途">
             <span>{dropped.length} 份待处理</span>
-            <button type="button" onClick={() => ordinary(dropped)}>作为普通附件上传</button>
-            {dropped.length === 1 && <button type="button" disabled={local.length >= 12} onClick={() => open(true)}>仅在本机处理</button>}
+            <button type="button" disabled={!!local.length} onClick={() => ordinary(dropped)}>作为普通附件上传</button>
+            {dropped.length === 1 && <button type="button" disabled={!!draft.length || local.length >= 12} onClick={() => open(true)}>仅在本机处理</button>}
             <button type="button" onClick={() => choose([])}>取消</button>
         </div>}
         {!!local.length && <div className="media-files" aria-live="polite">{local.map(item =>
@@ -127,18 +131,18 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
         e.target.value='';
     }}/><button className="icon-button" type="button" title="添加图片、文件、录音或视频" aria-label="添加附件"
         ref={menu.anchor} disabled={locked || privateOpen || !!dropped.length} aria-expanded={menu.open} aria-controls={menu.id}
-        onClick={() => menu.open ? menu.close() : menu.show(menu.popup.current?.querySelector('button'))}><Icon name="plus"/></button>
+        onClick={() => menu.open ? menu.close() : menu.show(menu.popup.current?.querySelector('button:enabled'))}><Icon name="plus"/></button>
         <div id={menu.id} ref={menu.popup} popover="auto" className="anchored-popup action-menu" onToggle={menu.sync}
             onKeyDown={e => {
                 if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
                 e.preventDefault();
-                const buttons = Array.from(e.currentTarget.querySelectorAll('button'));
+                const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled'));
                 const last = e.key === 'End' || (e.key !== 'Home' && e.target === buttons[0]);
-                buttons[last ? 1 : 0].focus();
+                buttons[last ? buttons.length - 1 : 0]?.focus();
             }}>
-            <button type="button" disabled={locked} onClick={() => {menu.close(true); input.current?.click();}}>
+            <button type="button" disabled={locked || !!local.length} onClick={() => {menu.close(true); input.current?.click();}}>
                 <Icon name="plus"/>添加普通附件</button>
-            <button type="button" disabled={locked || local.length >= 12} onClick={() => {menu.close(true); open(true);}}>
+            <button type="button" disabled={locked || !!draft.length || local.length >= 12} onClick={() => {menu.close(true); open(true);}}>
                 <Icon name="eyeOff"/>仅在本机处理</button>
         </div></>;
     function render(message:string,finalTurn?:string) {

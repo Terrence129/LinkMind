@@ -82,6 +82,18 @@
 .result-link, .result-cell { color: inherit; background: none; padding: 0; border: 0; text-align: inherit; }
 .result-cell { font-weight: inherit; font-variant-numeric: tabular-nums; }
 .result-measure .result-cell { white-space: nowrap; min-width: 5em; }
+.result-table td.result-text { text-align: start; min-width: 11em; max-width: 26em; }
+.result-text .result-measure { justify-content: flex-start; }
+.result-text .result-cell, .result-list .result-cell { white-space: pre-wrap; overflow-wrap: anywhere; }
+.result-list { margin: 0; }
+.result-list > div { padding-block: 6px; border-top: var(--line); }
+.result-list dt { font-weight: 550; }
+.result-list dd { margin: 0; display: grid; grid-template-columns: minmax(5em, 23%) 1fr; align-items: baseline; gap: 0 12px; }
+.result-list dd > span { color: var(--soft); font-size: max(.9em,13px); }
+.result-list dd .result-cell { text-align: start; padding-block: 6px; }
+.result-list dd:has(> .result-missing) { padding-block: 6px; }
+.result-page { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 8px; }
+.result-page .result-link { color: var(--soft); font-size: max(.9em,13px); }
 .result-missing { font-size: .9em; color: var(--soft); }
 .result-table .result-cell:focus-visible { outline-offset: -2px; }
 .result-link:is(:hover, :focus-visible), .result-cell:is(:hover, :focus-visible) {
@@ -143,7 +155,7 @@
 }
 .result-chart svg { overflow: hidden; }
 .result-readings { gap: 0 14px; font-size: max(13px, .92em); }
-.result-readings i { display: inline-block; border-radius: 50%; width: 9px; height: 9px; }
+.result-readings i { font: normal 14px/1 var(--sans); }
 .result-readings .result-link:disabled { opacity: 1; text-decoration: none; color: var(--soft); }
 .result-licence:focus-visible { position: static; clip-path: none; color: var(--result-accent); }
 .result-dialog {
@@ -165,6 +177,9 @@
 .result-dialog .result-actions { justify-content: flex-end; }
 .result-dialog p { margin: 0; white-space: pre-wrap; }
 .result-dialog select { flex: 1; }
+.result-dialog details { font-size: max(13px, .93em); color: var(--soft); }
+.result-dialog summary { cursor: pointer; }
+.result-dialog details p { margin-block: 6px; }
 .result-value { font-size: 1.5em; font-weight: 550; }
 .result-detail { max-height: 44dvh; overflow-y: auto; }
 @container (max-width: 480px) {

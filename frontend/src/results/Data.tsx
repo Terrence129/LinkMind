@@ -8,10 +8,18 @@ import type {ViewProps} from './MessageResult';
 export type Cell = NonNullable<ResultSelection['cellId']>;
 export type DataProps = {name: string; data: Projection['datasets'][string]; inspect?: (cell: Cell) => void};
 
-export function DataTable({name, data, inspect, columns = data.columns.map(c => c.id), compare}: DataProps & {
-    columns?: string[]; compare?: boolean;
+export function DataTable({name, data, inspect, columns = data.columns.map(c => c.id), compare, keyValue}: DataProps & {
+    columns?: string[]; compare?: boolean; keyValue?: boolean;
 }) {
     const [first, ...rest] = columns.map(id => data.columns.find(c => c.id === id)!);
+    const [list, showList] = useState<boolean>();
+    const [page, setPage] = useState(0);
+    const length = data.rows.length;
+    const size = 50;
+    const start = Math.min(page, Math.max(0, Math.ceil(length / size) - 1)) * size;
+    const rows = data.rows.slice(start, start + size);
+    const narrative = keyValue || rest.some(c => c.kind === 'text' && data.rows.some(r => (r.cells[c.id]?.length ?? 0) > 42));
+    const asList = list ?? narrative;
     const bars = compare && rest.every(c => c.format === 'percent2') &&
         data.rows.every(r => rest.every(c => r.cells[c.id] == null || (Number(r.cells[c.id]) >= 0 && Number(r.cells[c.id]) <= 1)));
     function value(row: ResultRow, id: string, formatted: string) {
@@ -21,13 +29,39 @@ export function DataTable({name, data, inspect, columns = data.columns.map(c => 
             onClick={() => inspect({dataset: name, row: row.id, column: id})}>{formatted}</button>;
     }
     if (!data.rows.length) return <p className="result-meta">此范围没有可用数据。</p>;
-    return <div className="result-table" tabIndex={0} role="region" aria-label={columnLabel(first) + '数据表'}>
+    const navigation = (narrative || columns.length > 3 || length > size) &&
+        <div className="result-page">
+            {(narrative || columns.length > 3) && <button type="button" className="result-link" onClick={() => showList(!asList)}>
+                {asList ? '切换为表格' : '逐项阅读'}
+            </button>}
+            {length > size && <>
+                <span role="status" className="result-meta">{start + 1}–{start + rows.length} / {length}</span>
+                <button type="button" disabled={!start} onClick={() => setPage(start / size - 1)}>上一页</button>
+                <button type="button" disabled={start + size >= length} onClick={() => setPage(start / size + 1)}>下一页</button>
+            </>}
+        </div>;
+    if (asList) return <div>{navigation}
+        <dl className="result-list" aria-label={columnLabel(first)}>
+            {rows.map(row => <div key={row.id}>
+                <dt>{value(row, first.id, formatCell(row, first))}</dt>
+                {rest.map(c => <dd key={c.id}>
+                    <span>{columnLabel(c)}</span>
+                    <div className={row.cells[c.id] == null ? 'result-missing' : undefined}>
+                        {value(row, c.id, formatCell(row, c))}
+                    </div>
+                </dd>)}
+            </div>)}
+        </dl>
+    </div>;
+    return <div>{navigation}
+        <div className="result-table" key={start} tabIndex={0} role="region" aria-label={columnLabel(first) + '数据表'}>
         <table>
             <thead><tr><th scope="col">{columnLabel(first)}</th>
                 {rest.map(c => <th key={c.id} scope="col">{columnLabel(c)}</th>)}</tr></thead>
-            <tbody>{data.rows.map(row => <tr key={row.id}>
+            <tbody>{rows.map(row => <tr key={row.id}>
                 <th scope="row">{value(row, first.id, formatCell(row, first))}</th>
-                {rest.map(c => <td key={c.id} className={row.cells[c.id] == null ? 'result-missing' : undefined}>
+                {rest.map(c => <td key={c.id} className={row.cells[c.id] == null ? 'result-missing' :
+                    c.kind === 'text' ? 'result-text' : undefined}>
                     <div className="result-measure">
                         {bars && row.cells[c.id] != null && <span className="result-bar" aria-hidden="true">
                             <i style={{width: Number(row.cells[c.id]) * 100 + '%'}}/>
@@ -37,6 +71,7 @@ export function DataTable({name, data, inspect, columns = data.columns.map(c => 
                 </td>)}
             </tr>)}</tbody>
         </table>
+        </div>
     </div>;
 }
 

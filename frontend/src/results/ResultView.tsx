@@ -176,7 +176,7 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
                 const data = view.datasets[n.dataset];
                 if (n.columns.length + 1 === data.columns.length) presented.add(n.dataset);
                 return <DataTable key={n.id} name={n.dataset} data={data} columns={[n.label, ...n.columns]}
-                    compare={n.kind === 'compare'} inspect={select}/>;
+                    compare={n.kind === 'compare'} keyValue={n.kind === 'keyValue'} inspect={select}/>;
             }
             case 'chart': {
                 const data = view.datasets[n.dataset];
