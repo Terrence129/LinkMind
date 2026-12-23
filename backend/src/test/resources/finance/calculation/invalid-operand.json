@@ -1,0 +1,10 @@
+{
+  "role": "current",
+  "factRef": {
+    "documentId": "00000000-0000-4000-a000-000000000001",
+    "rev": 1,
+    "factKey": "consolidated/operatingCash/H1",
+    "mappingVersion": "1"
+  },
+  "nodeId": "another"
+}
