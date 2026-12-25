@@ -293,7 +293,7 @@ public final class SourceReader {
             symbols.add(new MarketRows.Symbol(s,symbol+"."+(bridge?m.market():m.venue()),m.currency()));
         }
         var grouped=new HashMap<Subject,List<Item>>();
-        int limit=bridge?500:10;
+        int limit=bridge?500:a.protocol()==Access.Protocol.MCP && !"quote".equals(a.dataset())?1:10;
         for (int i=0;i<symbols.size();i+=limit) {
             var batch=symbols.subList(i,Math.min(i+limit,symbols.size()));
             var codes=batch.stream().map(MarketRows.Symbol::code).toList();

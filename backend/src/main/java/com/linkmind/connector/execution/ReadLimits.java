@@ -10,7 +10,7 @@ import java.util.concurrent.TimeUnit;
 
 /** The turn already imposes a width. Bound simultaneous automatic reads across turns, too. */
 @Component
-final class ReadLimits {
+public final class ReadLimits {
     private final int total, service, account;
     private final Map<String,Integer> services=new HashMap<>();
     private final Map<UUID,Integer> accounts=new HashMap<>();
@@ -26,10 +26,10 @@ final class ReadLimits {
         this.account=account;
     }
 
-    interface Permit extends AutoCloseable { void close(); }
+    public interface Permit extends AutoCloseable { void close(); }
     static final class Limited extends IllegalStateException {}
 
-    synchronized Permit acquire(UUID id,String host) {
+    public synchronized Permit acquire(UUID id,String host) {
         long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(24);
         retryAfter.values().removeIf(time->time<=System.nanoTime());
         while (true) {
@@ -46,7 +46,7 @@ final class ReadLimits {
         return ()->release(id,host);
     }
 
-    synchronized void busy(UUID id,int seconds) {
+    public synchronized void busy(UUID id,int seconds) {
         retryAfter.merge(id,System.nanoTime()+TimeUnit.SECONDS.toNanos(seconds),Math::max);
         notifyAll();
     }

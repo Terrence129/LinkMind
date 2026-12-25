@@ -19,7 +19,9 @@ final class Fuyao {
             "cash","financials/cash-flow-statements-batch");
 
     static String tool(String dataset) {
-        return "get_a_share_"+PATHS.get(dataset).replace('/','_').replace('-','_');
+        if ("identity".equals(dataset)) return "get_meta_tickers_search";
+        if ("valuation".equals(dataset)) return "get_a_share_valuations_snapshot";
+        return "get_a_share_"+PATHS.get(dataset).replace("-batch","").replace('/','_').replace('-','_');
     }
     static Map<String,Object> args(Query q,String dataset,List<String> symbols) {
         if (!PATHS.containsKey(dataset) || symbols.isEmpty() || symbols.size()>10
@@ -38,6 +40,15 @@ final class Fuyao {
         } else params.put("period","quarterly");
         return params;
     }
+    static Map<String,Object> mcpArgs(Map<String,Object> params,String dataset) {
+        if ("quote".equals(dataset)) return params;
+        var single=new LinkedHashMap<>(params);
+        var code=(String)single.remove("thscodes");
+        if (code.contains(",")) throw new SourceDispatch.Rejected("unsupported_symbols");
+        single.put("thscode",code);
+        return single;
+    }
+
     private static String query(Map<String,Object> params) {
         return params.entrySet().stream().map(e -> e.getKey()+"="+URLEncoder.encode(e.getValue().toString(),StandardCharsets.UTF_8))
                 .collect(Collectors.joining("&"));
@@ -57,7 +68,7 @@ final class Fuyao {
         if ("ASK".equals(connections.reviewMode(account))) throw new SourceDispatch.Rejected("review_required");
         var credential=connections.credential(account);
         if (access.protocol()==Access.Protocol.MCP)
-            return transport.readBound(account.endpoint(),credential,current.get(),SourceReader.JSON.valueToTree(params),gate);
+            return transport.readBound(account.endpoint(),credential,current.get(),SourceReader.JSON.valueToTree(mcpArgs(params,dataset)),gate);
         if (access.protocol()!=Access.Protocol.REST) throw new SourceDispatch.Rejected("protocol_denied");
         return rest(http,credential,gate,"/api/a-share/"+PATHS.get(dataset),params);
     }

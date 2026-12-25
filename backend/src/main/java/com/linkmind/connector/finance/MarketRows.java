@@ -43,6 +43,19 @@ final class MarketRows {
                              int delaySeconds,boolean bridge,boolean bmp) {
         var rows=data.path(bridge?"secu_quote":"item");
         if (!rows.isArray() || rows.size()>1000) throw new IllegalArgumentException("invalid_groups");
+        // MCP returns a flat period series for a single listing. REST groups the rows by code.
+        if (!bridge && !"quote".equals(dataset) && symbols.size()==1 && !rows.isEmpty() && !rows.get(0).has("item")) {
+            String code=symbols.getFirst().code();
+            if ("daily".equals(dataset)) {
+                if (!code.equals(data.path("thscode").asString("")) || !"1d".equals(data.path("interval").asString(""))
+                        || !q.adjustment().method().name().equalsIgnoreCase(data.path("adjust").asString("")))
+                    throw new IllegalArgumentException("unexpected_series");
+            } else for (var row:rows)
+                if (!code.equals(row.path("thscode").asString(""))) throw new IllegalArgumentException("unexpected_symbol");
+            var groupedSeries=SourceReader.JSON.createArrayNode();
+            groupedSeries.addObject().put("thscode",code).set("item",rows);
+            rows=groupedSeries;
+        }
         var grouped=new HashMap<String,JsonNode>();
         var duplicates=new HashSet<String>();
         var requested=new HashSet<String>();
@@ -136,6 +149,8 @@ final class MarketRows {
         Quality quality=Quality.available();
         for (var f:q.fields()) {
             String name=keys.get(f.metric());
+            if ("total_assets".equals(name) && !row.has(name)) name="assets_total";
+            if ("total_equity".equals(name) && !row.has(name)) name="holder_equity_total";
             if (name==null || !row.hasNonNull(name)) { quality=quality.with(Flag.PARTIAL,"missing_"+f.metric()); continue; }
             String value=decimal(row.get(name));
             if ("price_change_ratio_pct".equals(name)) value=Fact.decimal(value).movePointLeft(2).toPlainString();

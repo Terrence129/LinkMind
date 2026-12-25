@@ -35,6 +35,16 @@ class ConnectorRiskTest {
         assertTrue(automatic(target(true,true,false,key),"LOW",()->true));
     }
 
+    @Test void directMcpReadStillHonorsCurrentReviewPolicy() {
+        var direct=target(false,false,false,UUID.randomUUID());
+        assertTrue(ConnectorActions.permitted(direct,"LOW",()->true,"LOW"));
+        assertFalse(ConnectorActions.permitted(direct,"LOW",()->false,"LOW"));
+        for (String mode:java.util.List.of("ASK","READ","UNKNOWN"))
+            assertFalse(ConnectorActions.permitted(direct,"LOW",()->true,mode));
+        assertFalse(ConnectorActions.permitted(target(true,false,false),"LOW",()->true,"LOW"));
+        assertTrue(ConnectorActions.permitted(target(true,true,false),"LOW",()->true,"READ"));
+    }
+
     @Test void lowRiskNeedsADirectOwnerInstructionForWrites() {
         var write=target(false,false,false);
         assertTrue(automatic(write,"LOW",()->true));

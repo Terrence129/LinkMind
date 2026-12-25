@@ -165,8 +165,12 @@ public class ConnectorActions {
     }
 
     private boolean permitted(Target t,String risk,BooleanSupplier direct) {
+        return permitted(t,risk,direct,connections.reviewMode(t.account()));
+    }
+
+    public static boolean permitted(Target t,String risk,BooleanSupplier direct,String mode) {
         if (!automatic(t,risk,direct)) return false;
-        return switch (connections.reviewMode(t.account())) {
+        return switch (mode) {
             case "LOW" -> true;
             case "READ" -> t.automatic();
             default -> false;
