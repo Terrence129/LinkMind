@@ -530,7 +530,7 @@ public final class ResultBindings {
             return;
         }
         var provider = provider(staged.provider());
-        String summary = "已整理本次结果。请在原对话中查看数据与依据。";
+        String summary = "结果已生成，可在下方核对数据与依据。";
         var command = staged.command();
         if (command == null) {
             if (staged.append()!=null) staged.append().run();

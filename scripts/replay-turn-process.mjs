@@ -194,6 +194,13 @@ try {
         const start = markdown.lastIndexOf('重复🙂');
         assert.deepEqual((await request).postDataJSON().quote, {messageId: 'message-1', revision: '1', start, end: start + 4});
         await preview.waitFor({state: 'detached'});
+        await load([call('resolve_instrument', 'SKIPPED', 'REQUIRES_SOLE_CALL'),
+            call('stock_market', 'SUCCEEDED', 'STOCK_PARTIAL'), call('financial_data', 'FAILED', 'NO_FINANCIAL_DATA')]);
+        await summary.click();
+        await log.getByText('核对本地证券身份未执行 · 该工具需要单独调用').waitFor();
+        await log.getByText('查询同花顺股票数据 · 仅取得部分数据').waitFor();
+        await log.getByText('查询金融数据 · 未取得符合条件的数据').waitFor();
+
         await load([call('memory_revise', 'FAILED', 'CONFLICT')], empty);
         const conflict = page.locator('[data-operation-id="op-0"]');
         await log.filter({has: conflict}).locator('summary').first().getByText('处理过程 · 1 次失败').click();

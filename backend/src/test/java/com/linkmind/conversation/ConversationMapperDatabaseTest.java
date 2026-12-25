@@ -99,6 +99,38 @@ class ConversationMapperDatabaseTest {
         return operation;
     }
 
+    @Test void eitherMarketGrantInvalidatesTheWholeReadAndLegacyReceiptsStayBlocked() {
+        inTransaction((mapper,channels,db)->{
+            var owner=UUID.randomUUID().toString();
+            var chat=mapper.insertChat(owner,UUID.randomUUID()).id();
+            var turn=UUID.randomUUID();
+            mapper.insertTurn(turn,chat,"CHAT",1,"fixture","local","{}",WebSearch.AUTO);
+            var op=receipt(db,turn,"stock_market",1);
+            var catalog=UUID.randomUUID();
+            var stock=UUID.randomUUID();
+            for (var id:List.of(catalog,stock)) {
+                db.update("""
+                        INSERT INTO app_connection(id,owner_id,name,account,endpoint,auth,status)
+                        VALUES(?,?,'fixture','owner','https://fuyao.aicubes.cn/mcp/meta','NONE','READY')
+                        """,id,owner);
+                db.update("INSERT INTO finance_market_read(operation_id,dataset,connection_id,revision) VALUES(?,?,?,1)",
+                        op,id.equals(catalog)?"identity":"quote",id);
+            }
+            String stale="SELECT EXISTS(SELECT FROM connector_stale_read WHERE operation_id=?)";
+            assertFalse(db.queryForObject(stale,Boolean.class,op));
+            db.update("UPDATE app_connection SET status='PAUSED' WHERE id=?",catalog);
+            assertTrue(db.queryForObject(stale,Boolean.class,op));
+            db.update("UPDATE app_connection SET status='READY' WHERE id=?",catalog);
+            db.update("UPDATE app_connection SET version=2 WHERE id=?",stock);
+            assertTrue(db.queryForObject(stale,Boolean.class,op));
+            var other=UUID.randomUUID();
+            mapper.insertTurn(other,chat,"CHAT",2,"fixture","local","{}",WebSearch.AUTO);
+            var legacy=receipt(db,other,"connector_call",1);
+            db.update("INSERT INTO connector_read VALUES(?,?,1)",legacy,catalog);
+            assertTrue(db.queryForObject(stale,Boolean.class,legacy));
+        });
+    }
+
     @Test void activityShowsTheChatWorkOnlyWhileBothGrantsMatch() {
         inTransaction((mapper, channels, db) -> {
             var owner = UUID.randomUUID().toString();

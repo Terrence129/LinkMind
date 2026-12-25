@@ -6,6 +6,11 @@ import {reasons} from './turnReasons';
 import {usePolling} from './usePolling';
 
 const toolNames: Record<string, string> = {
+    stock_market: '查询同花顺股票数据', resolve_instrument: '核对本地证券身份', financial_data: '查询金融数据',
+    read_financial_evidence: '核对财务原件', financial_analysis: '财务计算', portfolio_scenario: '组合模拟',
+    read_research: '读取研究档案', save_research: '保存研究档案', research_method: '查阅研究方法',
+    reply_format: '选择回复方式', get_delivery_preference: '核对投递偏好', observation: '设置观察条件',
+    resolve_channel_question: '处理渠道请示', group_memory_search: '检索群记忆', use_personal_assistant: '调用私人助手',
     web_search: '网页搜索', web_fetch: '读取网页',
     connector_search: '查找应用工具', connector_describe: '查看工具说明', connector_request: '请求连接应用',
     connector_call: '提交应用操作', connector_watch: '申请持续关注',
@@ -28,6 +33,7 @@ export function toolStatus(tool: Pick<ToolProgress, 'tool' | 'state' | 'reason' 
     switch (tool.state) {
         case 'DISPATCHED': return tool.tool === 'lookup_rooms' ? '正在查询会议室' : `${name}已派发，等待回执`;
         case 'SUCCEEDED':
+            if (tool.reason === 'STOCK_PARTIAL') return name + ' · ' + reasons[tool.reason];
             if (operation) {
                 switch (tool.receipt?.status) {
                     case 'REVIEW': case 'PENDING': return '应用操作等待你确认';
@@ -45,6 +51,7 @@ export function toolStatus(tool: Pick<ToolProgress, 'tool' | 'state' | 'reason' 
             return `${name}已完成`;
         case 'UNKNOWN': return `${name}结果待核对`;
         case 'FAILED':
+            if (tool.reason && reasons[tool.reason]) return name + ' · ' + reasons[tool.reason];
             if (tool.reason === 'CONFLICT') return `${name}失败 · 版本已变化`;
             if (tool.reason === 'NOT_AVAILABLE') return `${name}失败 · 所需材料不可用`;
             return `${name}失败`;
