@@ -106,7 +106,9 @@ record TelegramArchive(TelegramStore store,ObjectMapper json,TelegramApi api,Med
     public JsonNode fetch(Connection c,Query q) {
         if (q.kind()==Kind.MEDIA) {
             var row=store.message(c.id(),q.thread(),Long.parseLong(q.message()));
-            if (row==null || row.file()==null || row.media()==null) throw new IllegalArgumentException();
+            if (row==null || row.file()==null || row.media()==null || (q.receivedSender()!=null &&
+                    (row.outgoing() || !q.receivedSender().equals(row.sender()) || !MediaReader.IMAGES.contains(row.media()))))
+                throw new IllegalArgumentException();
             return json.createObjectNode().put("threadId",q.thread()).put("id",q.message()).put("kind",row.media());
         }
         if (q.kind()==Kind.MESSAGE) {

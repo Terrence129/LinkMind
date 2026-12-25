@@ -21,6 +21,7 @@ export const reasons: Record<string, string> = {
     MODEL_INCOMPLETE: '模型未完成回复',
     MODEL_RESPONSE_FAILED: '模型服务返回了失败状态',
     MODEL_HTTP_ERROR: '模型服务暂时无法处理请求',
+    SHARE_NOT_AUTHORIZED: 'LinkMind 未确认受保护内容的分享授权，未提交到渠道',
     REQUIRES_SOLE_CALL: '该工具需要单独调用',
     NO_LOCAL_INSTRUMENT: '本地没有匹配的证券资料',
     NO_FINANCIAL_DATA: '未取得符合条件的数据',

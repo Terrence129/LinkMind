@@ -10,7 +10,7 @@ import java.util.Set;
 
 record DouyinMessage(String thread, String kind, String title, String id, String sender, String text,
                      OffsetDateTime occurredAt, ChannelMapper.Trigger trigger, ChannelEndpoint.Share share, String senderName,
-                     String referenceServerId, String quote, boolean mentionsOthers)
+                     String referenceServerId, String quote, boolean mentionsOthers, boolean image)
         implements ChannelInbox.Incoming {
     public boolean verifiedSender() { return true; }
     public String serverId() { return id; }
@@ -49,7 +49,7 @@ record DouyinMessage(String thread, String kind, String title, String id, String
             if (reference!=null) trigger=ChannelMapper.Trigger.FOLLOW_UP;
         }
         return new DouyinMessage(thread,kind,title,id,sender,text,OffsetDateTime.parse(event.path("createdAt").asString()),trigger,share,
-                event.path("displayName").asString(""),reference,quote,others);
+                event.path("displayName").asString(""),reference,quote,others,"image".equals(event.path("media").asString("")));
     }
 
     static ChannelEndpoint.Share share(JsonNode event) {

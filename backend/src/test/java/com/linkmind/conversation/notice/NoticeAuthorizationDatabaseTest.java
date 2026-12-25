@@ -55,7 +55,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class NoticeAuthorizationDatabaseTest {
     static class Transport {
         @Bean ChannelTools.Features noticeFixture() {
-            return new ChannelTools.Features("notice-fixture",Set.of("TEXT"),Set.of(),ChannelText.PLAIN_TEXT);
+            return new ChannelTools.Features("notice-fixture",Set.of("TEXT","FAVORITE"),Set.of(),ChannelText.PLAIN_TEXT);
         }
 
         @Bean ResultProvider noticeFixtureResults(JdbcTemplate db) {
@@ -188,10 +188,14 @@ class NoticeAuthorizationDatabaseTest {
     }
 
     private NoticeMapper.Notice propose(Request request,boolean review) {
+        return propose(request,review,"EXACT");
+    }
+
+    private NoticeMapper.Notice propose(Request request,boolean review,String mode) {
         var scope=request.scope();
         assertTrue(proposal.available(scope));
         assertFalse(NoticeTools.reviewOnly(proposal.definition(scope)));
-        var args=JSON.createObjectNode().put("target",target.toString()).put("mode","EXACT").put("material","限定正文")
+        var args=JSON.createObjectNode().put("target",target.toString()).put("mode",mode).put("material","限定正文")
                 .putNull("replyTo").put("review",review);
         args.putArray("mentions");
         proposal.lockResource(OWNER);
@@ -387,6 +391,37 @@ class NoticeAuthorizationDatabaseTest {
         assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
     }
 
+    private void independentAfterDenied(Request blocked) {
+        denied(blocked);
+        var turn=blocked.scope().turn();
+        conversations.settleTool(blocked.operation(),"SKIPPED","SHARE_NOT_AUTHORIZED",null).orElseThrow();
+        db.update("UPDATE conversation_turn SET state='COMPLETED' WHERE id=?",turn.turnId());
+        var next=submit(turn.conversationId(),"通知大家周五照常开会",null);
+        var clean=stage(turn.conversationId(),next,turn.conversationId(),next.messageId());
+        var ids=conversations.listModelContext(turn.conversationId(),next.turnId(),Long.MAX_VALUE).stream()
+                .filter(m -> !m.text().isEmpty()).map(Session.Message::id).toList();
+        assertTrue(ids.contains(next.messageId()));
+        assertFalse(ids.contains(blocked.message()));
+        db.update("UPDATE conversation_model_call SET message_ids=?::jsonb WHERE turn_id=?",
+                JSON.writeValueAsString(ids),next.turnId());
+        assertFalse(notices.usesResult(OWNER,next.turnId(),clean.operation()));
+        assertTrue(proposal.available(clean.scope()));
+    }
+
+    @Test void recoveryInheritsProtectionWithoutTaintingIndependentFollowUps() {
+        within(inbox -> {
+            var chat=sessions.create(OWNER);
+            var input=submit(chat.id(),"私密材料",null);
+            bindPrivate(input.messageId());
+            answer(chat.id(),input,"私密内容");
+            db.update("UPDATE conversation_turn SET state='INTERRUPTED' WHERE id=?",input.turnId());
+            var recovery=request(chat,true);
+            db.update("INSERT INTO conversation_recovery_request VALUES(?,gen_random_uuid(),?,?)",
+                    chat.id(),input.turnId(),recovery.scope().turn().turnId());
+            independentAfterDenied(recovery);
+        });
+    }
+
     @Test void correctedAnswerAndEditedFeedbackKeepOriginalAudience() {
         within(inbox -> {
             var chat=sessions.create(OWNER).id();
@@ -402,10 +437,13 @@ class NoticeAuthorizationDatabaseTest {
             assertEquals(edited,sessions.fork(OWNER,chat,change));
             var revised=db.queryForObject("SELECT id FROM conversation_message WHERE turn_id=? AND role='user'",
                     UUID.class,edited.turnId());
-            denied(stage(edited.conversationId(),new Session.Receipt(revised,edited.turnId()),edited.conversationId(),revised));
+            independentAfterDenied(stage(edited.conversationId(),new Session.Receipt(revised,edited.turnId()),edited.conversationId(),revised));
 
             var next=submit(chat,"将订正的摘要发给指定联系人，先让我审核",corrected);
-            denied(stage(chat,next,chat,next.messageId()));
+            var referenced=stage(chat,next,chat,next.messageId());
+            assertTrue(conversations.listModelContext(chat,next.turnId(),Long.MAX_VALUE).stream()
+                    .anyMatch(m -> m.id().equals(next.messageId())));
+            independentAfterDenied(referenced);
             assertEquals(original.messageId(),db.queryForObject(
                     "SELECT source_id FROM conversation_feedback WHERE message_id=?",UUID.class,feedback.messageId()));
             assertEquals(1,db.queryForObject(
@@ -461,6 +499,8 @@ class NoticeAuthorizationDatabaseTest {
             var chat=sessions.create(OWNER);
             var request=request(chat,true);
             var scope=request.scope();
+            var action=context.getBean("channelAction",LocalTool.class);
+            assertTrue(action.available(scope));
             bindPrivate(request.message());
             assertTrue(notices.usesResult(OWNER,scope.turn().turnId(),request.operation()));
             var args=JSON.createObjectNode().put("target",target.toString()).put("mode","SEND").put("material","不可外发")
@@ -471,9 +511,16 @@ class NoticeAuthorizationDatabaseTest {
             assertEquals("SHARE_NOT_AUTHORIZED",result.reason());
             assertTrue(notices.list(OWNER,chat.id()).isEmpty());
 
-            conversations.settleTool(request.operation(),result.state(),result.reason(),null).orElseThrow();
+            assertEquals("NOT_SENT",result.receipt().path("state").asString());
+            assertEquals("LOCAL_AUTHORIZATION",result.receipt().path("stage").asString());
+            assertFalse(result.receipt().path("retryable").asBoolean(true));
+            conversations.settleTool(request.operation(),result.state(),result.reason(),result.receipt().toString()).orElseThrow();
+            assertFalse(proposal.available(scope));
+            assertFalse(action.available(scope));
             db.update("UPDATE conversation_turn SET state='COMPLETED' WHERE id=?",scope.turn().turnId());
             var derived=request(chat,true);
+            assertTrue(proposal.available(derived.scope()));
+            assertTrue(action.available(derived.scope()));
             assertFalse(notices.usesResult(OWNER,derived.scope().turn().turnId(),derived.operation()));
             db.update("UPDATE conversation_model_call SET source_message_ids=jsonb_build_array(?::text) WHERE turn_id=?",
                     request.message(),derived.scope().turn().turnId());
@@ -577,6 +624,72 @@ class NoticeAuthorizationDatabaseTest {
         });
     }
 
+    private UUID bindResult(Request request) {
+        var turn=request.scope().turn().turnId();
+        var result=UUID.randomUUID();
+        var operation=UUID.randomUUID();
+        conversations.insertTools(List.of(new ConversationMapper.ToolRow(request.source(),operation,turn,1,1,
+                "result","fixture_result",1,request.scope().grantVersion(),"fixture","PROPOSED",null,null)));
+        conversations.settleTool(operation,"SUCCEEDED",null,"{}").orElseThrow();
+        var assistant=db.queryForObject("""
+                SELECT assistant_message_id FROM conversation_model_call WHERE turn_id=? AND sequence=1
+                """,UUID.class,turn);
+        assertEquals(1,db.update("UPDATE conversation_message SET text='受限分析' WHERE id=?",assistant));
+        assertEquals(1,db.update("""
+                INSERT INTO conversation_result(owner_id,result_id,conversation_id,provider,head_rev,
+                    active_message,expires_at,creation_operation)
+                VALUES(?,?,?,'fixture',1,?,now()+interval '1 hour',?)
+                """,OWNER,result,request.source(),assistant,operation));
+        assertEquals(1,db.update("""
+                INSERT INTO conversation_result_binding(owner_id,result_id,turn_id,message_id,message_revision,
+                    bound_rev,rev,origin_message,origin_revision,operation_id)
+                SELECT owner_id,?,?,?,?,1,1,message_id,revision,? FROM conversation_web_input WHERE message_id=?
+                """,result,turn,assistant,Session.digest("受限分析"),operation,request.message()));
+        return result;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void ambientResultsDoNotBlockUnrelatedMessagesOrEnterTheirSummaries(boolean main) {
+        within(inbox -> {
+            var chat=main ? sessions.main(OWNER) : sessions.create(OWNER);
+            var ordinary=answer(chat.id(),submit(chat.id(),"明天几点开会？",null),"下午两点。");
+            var prior=request(chat,true);
+            var result=bindResult(prior);
+            conversations.settleTool(prior.operation(),"SKIPPED","NEW_INPUT",null).orElseThrow();
+            db.update("UPDATE conversation_turn SET state='COMPLETED' WHERE id=?",prior.scope().turn().turnId());
+            var local=db.queryForObject("SELECT message_id FROM conversation_result_binding WHERE result_id=?",UUID.class,result);
+            // Earlier clients included the card in passive history, including through compaction.
+            var previous=submit(chat.id(),"旧问题",null);
+            var derived=answer(chat.id(),previous,"旧回答");
+            db.update("UPDATE conversation_model_call SET source_message_ids=jsonb_build_array(?::text) WHERE turn_id=?",
+                    local,previous.turnId());
+            var privateInput=submit(chat.id(),"私密输入",null);
+            bindPrivate(privateInput.messageId());
+            var restricted=answer(chat.id(),privateInput,"仅供本人");
+            var choice=submit(chat.id(),"在本机打开这份结果",null);
+            db.update("INSERT INTO conversation_result_selection(message_id,owner_id,result_id,rev) VALUES(?,?,?,1)",
+                    choice.messageId(),OWNER,result);
+            var selected=answer(chat.id(),choice,"选中结果");
+            var input=submit(chat.id(),main ? "通知他们明天下午两点开会" : "把活动安排发给联系人，先给我看看",null);
+            var next=stage(chat.id(),input,chat.id(),input.messageId());
+            var messages=conversations.listModelContext(chat.id(),input.turnId(),Long.MAX_VALUE);
+            var prefix=messages.stream().filter(m -> !m.text().isEmpty()).toList();
+            var ids=prefix.stream().map(Session.Message::id).toList();
+            assertTrue(ids.containsAll(List.of(ordinary.messageId(),input.messageId())));
+            assertTrue(java.util.Collections.disjoint(ids,List.of(local,derived.messageId(),
+                    privateInput.messageId(),restricted.messageId(),choice.messageId(),selected.messageId())));
+            var guard=context.getBean(com.linkmind.conversation.context.InputGuard.class);
+            assertTrue(guard.current(next.scope().turn(),Long.MAX_VALUE,guard.versions(prefix),true));
+            db.update("UPDATE conversation_model_call SET message_ids=?::jsonb WHERE turn_id=?",
+                    JSON.writeValueAsString(ids),input.turnId());
+            assertFalse(notices.usesResult(OWNER,input.turnId(),next.operation()));
+            var notice=propose(next,!main,main ? "SEND" : "EXACT");
+            assertEquals(main,notices.automatic(notice.id(),1));
+            assertTrue(notices.outbox(OWNER,connection.id()).isEmpty());
+        });
+    }
+
     @Test void approvalWaitsForCommitAndDispatchRechecksTheResultBinding() {
         within(inbox -> {
             var request=request(sessions.create(OWNER),true);
@@ -593,25 +706,8 @@ class NoticeAuthorizationDatabaseTest {
             assertEquals("READY",ready.state());
             assertFalse(notices.usesResult(OWNER,turn,notice.id()));
 
-            var result=UUID.randomUUID();
-            var operation=UUID.randomUUID();
-            conversations.insertTools(List.of(new ConversationMapper.ToolRow(notice.mainId(),operation,turn,1,1,
-                    "result","fixture_result",1,request.scope().grantVersion(),"fixture","PROPOSED",null,null)));
-            conversations.settleTool(operation,"SUCCEEDED",null,"{}").orElseThrow();
-            var assistant=db.queryForObject("""
-                    SELECT assistant_message_id FROM conversation_model_call WHERE turn_id=? AND sequence=1
-                    """,UUID.class,turn);
-            assertEquals(1,db.update("UPDATE conversation_message SET text='受限分析' WHERE id=?",assistant));
-            assertEquals(1,db.update("""
-                    INSERT INTO conversation_result(owner_id,result_id,conversation_id,provider,head_rev,
-                        active_message,expires_at,creation_operation)
-                    VALUES(?,?,?,'fixture',1,?,now()+interval '1 hour',?)
-                    """,OWNER,result,notice.mainId(),assistant,operation));
-            assertEquals(1,db.update("""
-                    INSERT INTO conversation_result_binding(owner_id,result_id,turn_id,message_id,message_revision,
-                        bound_rev,rev,origin_message,origin_revision,operation_id)
-                    SELECT owner_id,?,?,?,?,1,1,message_id,revision,? FROM conversation_web_input WHERE message_id=?
-                    """,result,turn,assistant,Session.digest("受限分析"),operation,request.message()));
+            var result=bindResult(request);
+            var assistant=db.queryForObject("SELECT message_id FROM conversation_result_binding WHERE result_id=?",UUID.class,result);
             assertTrue(notices.usesResult(OWNER,turn,notice.id()));
             var activity=context.getBean(ActivityMapper.class);
             var row=activity.entry(OWNER,notice.id()).orElseThrow();

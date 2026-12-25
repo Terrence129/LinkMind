@@ -63,7 +63,7 @@
 
 ### 共享执行核心
 
-普通聊天 A、B 各有独立历史。基线中私人助手主会话长期存在，可接下持续委托。按 [D02 的接入契约](../finance/architecture.md#一个入口怎样承接已有会话)，本人 Web 可从 CHAT 原处委托并查收。MAIN 仍为后台事项归属，入口合并不扩大渠道或 Worker 权限。每件委托有独立的 Worker 会话。三者共享执行机制，各自获得允许使用的上下文和能力。外部消息先经过渠道身份、来源和授权校验，历史回补只入库。当前微信边界见[外部交互](../connector/external-interactions.md)和[Channel 与微信接入](../channel/README.md#微信接入现状)。
+普通聊天 A、B 各有独立历史。基线中私人助手主会话长期存在，可接下持续委托。按 [D02 的接入契约](../finance/architecture.md#私人助手与普通聊天怎样共享能力)，本人 Web 可从 CHAT 原处委托并查收。MAIN 仍为后台事项归属，共享能力不扩大渠道或 Worker 权限。每件委托有独立的 Worker 会话。三者共享执行机制，各自获得允许使用的上下文和能力。外部消息先经过渠道身份、来源和授权校验，历史回补只入库。当前微信边界见[外部交互](../connector/external-interactions.md)和[Channel 与微信接入](../channel/README.md#微信接入现状)。
 
 ```mermaid
 flowchart TD

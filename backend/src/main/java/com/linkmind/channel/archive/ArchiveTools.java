@@ -37,7 +37,7 @@ public final class ArchiveTools {
     private final HistoryWork history;
     private final ObjectMapper json;
     private final Map<String,ChannelArchive> archives;
-    private final Definition definition, localHistory, avatarOnly;
+    private final Definition definition, localHistory, avatarOnly, imageOnly;
     private final MediaReader reader;
     private final CollaborationSources observations;
 
@@ -87,6 +87,12 @@ public final class ArchiveTools {
         avatarOnly=new Definition(NAME,avatar+"Only describe an image you receive.",json.readTree("""
             {"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["AVATAR"]}},"required":["kind"]}
             """),1);
+        var pictures=parameters.deepCopy();
+        ((ObjectNode)pictures.path("properties").path("kind")).set("enum",json.createArrayNode().add("AVATAR").add("MEDIA"));
+        imageOnly=new Definition(NAME,avatar+"""
+            MEDIA reopens an image received in this conversation by message ID. No other history is available.
+            Use thread=null, offset=0 and null for unused fields. Only describe images supplied to you.
+            """,pictures,1);
         var local=parameters.deepCopy();
         var kinds=json.createArrayNode().add(Kind.AVATAR.name());
         for (Kind kind:Kind.values()) if (!kind.personal() && !kind.directory()) kinds.add(kind.name());
@@ -117,10 +123,11 @@ public final class ArchiveTools {
         return candidates.stream().filter(c -> c.enabled() && archives.containsKey(c.application())).toList();
     }
 
-    public Optional<Definition> definition(String owner,UUID conversation,String entry) {
+    public Optional<Definition> definition(String owner,UUID conversation,String entry,UUID turn) {
         if ("EXTERNAL".equals(entry))
             return routes(owner,conversation,entry).stream().findFirst().map(c ->
-                    mapper.available(owner,c.id(),entry,conversation) ? localHistory : avatarOnly);
+                    mapper.available(owner,c.id(),entry,conversation) ? localHistory
+                        : mapper.receivedImages(owner,turn,null).isEmpty() ? avatarOnly : imageOnly);
         boolean readable="MAIN".equals(entry) ? !routes(owner,conversation,entry).isEmpty() : available(owner,conversation,entry);
         return readable ? Optional.of(definition) : Optional.empty();
     }
@@ -161,6 +168,10 @@ public final class ArchiveTools {
     }
 
     public Grant resolve(String owner,UUID conversation,String entry,JsonNode args) {
+        return resolve(owner,conversation,entry,args,null);
+    }
+
+    public Grant resolve(String owner,UUID conversation,String entry,JsonNode args,UUID turn) {
         if (!args.isObject() || !Set.of("kind","thread","search","cursor","message","offset","author","from","until").containsAll(args.propertyNames()))
             throw new IllegalArgumentException();
         var kind=Kind.valueOf(args.path("kind").asString(""));
@@ -180,6 +191,10 @@ public final class ArchiveTools {
         if (offset<0 || offset>16_000_000 || detail!=(message!=null) || (!detail && kind!=Kind.STICKERS && offset!=0)
                 || ((detail || kind==Kind.STICKERS) && (cursor!=null || search!=null)) || (directory && thread!=null))
             throw new IllegalArgumentException();
+        if (turn!=null && kind==Kind.MEDIA && offset==0 && ("EXTERNAL".equals(entry) || "MAIN".equals(entry))) {
+            for (var image:mapper.receivedImages(owner,turn,message))
+                if (threadMatches(image,thread,conversation,entry)) return imageGrant(owner,image);
+        }
         var task="WORKER".equals(entry) ? history.progress(conversation).orElse(null) : null;
         UUID assigned=task==null ? null : mapper.historyTarget(conversation);
         boolean personal=kind.personal();
@@ -257,6 +272,19 @@ public final class ArchiveTools {
                 new Query(kind,thread,search,cursor,message,offset,author,from,until,"MAIN".equals(entry)),task);
     }
 
+    private boolean threadMatches(ArchiveMapper.Image image,String thread,UUID conversation,String entry) {
+        if ("EXTERNAL".equals(entry) && !image.resource().equals(conversation)) return false;
+        return thread==null || thread.equals(image.resource().toString())
+                || ("EXTERNAL".equals(entry) && thread.equals(image.thread()));
+    }
+
+    private Grant imageGrant(String owner,ArchiveMapper.Image image) {
+        var c=channels.connection(owner,image.connection()).filter(r->r.enabled() && r.version()==image.version())
+                .orElseThrow(AccessDenied::new);
+        var q=new Query(Kind.MEDIA,image.thread(),null,null,image.message(),0,null,null,null,false,image.sender());
+        return new Grant(c,c.id(),image.resource(),null,q,null);
+    }
+
     private static Instant instant(JsonNode args,String key) {
         String value=optional(args,key,64);
         try { return value==null ? null : java.time.OffsetDateTime.parse(value).toInstant(); }
@@ -305,6 +333,10 @@ public final class ArchiveTools {
                 : grant.resource()!=null && grant.query().privateAudience()
                 ? archives.get(grant.connection().application()).fetchForOwner(grant.connection(),grant.query())
                 : context(grant);
+        if (grant.query().receivedSender()!=null && data instanceof ObjectNode image) {
+            // Keep only the source and image evidence. No incidental text, quotes or other assets.
+            image.retain("threadId","id","kind","type","assets","fingerprint","unavailable");
+        }
         if (data instanceof ObjectNode result) {
             result.put("application",grant.connection().label());
             if (grant.resource()==null && (grant.query().kind()==Kind.AVATAR || grant.query().kind().social())) result.put("subject","SELF");
@@ -333,14 +365,44 @@ public final class ArchiveTools {
             return material.images();
         }
         if (grant.query().kind()!=Kind.MEDIA && grant.query().kind()!=Kind.POST_IMAGE) return List.of();
-        return archives.get(grant.connection().application()).inspect(grant.connection(),grant.query(),result,vision);
+        var images=archives.get(grant.connection().application()).inspect(grant.connection(),grant.query(),result,vision);
+        if (grant.query().receivedSender()!=null) {
+            result.remove("assets");
+            if (images.isEmpty() && !result.has("visual")) result.put("visual","IMAGE_UNAVAILABLE");
+        }
+        return images;
+    }
+
+    public record ReceivedImages(List<String> earlier,Optional<MediaReader.Result> current) {}
+
+    public ReceivedImages receivedImages(String owner,UUID turn,boolean vision) {
+        var images=mapper.receivedImages(owner,turn,null);
+        var earlier=images.stream().filter(i->!i.current()).map(ArchiveMapper.Image::message).toList();
+        var current=images.stream().filter(ArchiveMapper.Image::current).findFirst();
+        return new ReceivedImages(earlier,current.map(image->currentImage(owner,turn,image,vision)));
+    }
+
+    private MediaReader.Result currentImage(String owner,UUID turn,ArchiveMapper.Image image,boolean vision) {
+        if (!vision) return new MediaReader.Result(json.createObjectNode().put("visual","MODEL_DOES_NOT_SUPPORT_IMAGES"),List.of());
+        try {
+            var grant=imageGrant(owner,image);
+            var data=read(grant);
+            var images=inspect(grant,data,true);
+            if (!mapper.receivedImages(owner,turn,image.message()).contains(image)) throw new AccessDenied();
+            if (!images.isEmpty() && data.path("contentEvidence") instanceof ObjectNode evidence)
+                return new MediaReader.Result(evidence,images);
+        } catch (RuntimeException unavailable) {
+            org.slf4j.LoggerFactory.getLogger(ArchiveTools.class).debug("Image unavailable for turn {} ({})",
+                    turn,unavailable.getClass().getSimpleName());
+        }
+        return new MediaReader.Result(json.createObjectNode().put("visual","IMAGE_UNAVAILABLE"),List.of());
     }
 
     public Optional<MediaReader.Result> quotedMedia(String owner, UUID conversation, String entry, UUID turn, boolean vision) {
         var background=channels.background(turn).map(json::readTree).orElse(null);
         if (background==null || !background.hasNonNull("quote")) return Optional.empty();
         var origin=channels.mediaOrigin(turn).map(json::readTree).orElseThrow();
-        if (!origin.path("mediaAllowed").asBoolean(false)) return Optional.empty();
+        if (!origin.path("historyMediaAllowed").asBoolean(false)) return Optional.empty();
         var args=json.createObjectNode().put("kind","MEDIA").put("thread",origin.path("thread").asString())
                 .put("message",origin.path("message").asString());
         var grant=resolve(owner,conversation,entry,args);

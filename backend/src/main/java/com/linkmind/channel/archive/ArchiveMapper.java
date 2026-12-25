@@ -25,6 +25,29 @@ public interface ArchiveMapper {
         """)
     java.util.Optional<Contact> observableContact(ChannelMapper.Connection c, UUID resource);
 
+    record Image(UUID connection,long version,UUID resource,String thread,String message,String sender,boolean current) {}
+
+    // An image is addressable only from another admitted turn in the same audience.
+    @Select("""
+        SELECT c.id,c.version,h.conversation_id,i.thread_id,i.message_id,i.sender_id,i.id=e.id
+        FROM channel_event e JOIN channel_route c ON c.id=e.connection_id AND c.owner_id=#{owner}
+        JOIN channel_thread h ON h.connection_id=c.id AND h.thread_id=e.thread_id
+        JOIN channel_event i ON i.connection_id=c.id AND i.thread_id=e.thread_id AND i.owner_turn=e.owner_turn
+        JOIN channel_active_turn a ON a.id=i.turn_id AND a.owner_id=c.owner_id
+        WHERE (e.turn_id=#{turn} OR e.id=(SELECT event_id FROM channel_owner_origin WHERE turn_id=#{turn} AND initial))
+          AND c.enabled AND c.media_read AND c.version=e.grant_version AND h.available
+          AND e.send_state IS DISTINCT FROM 'CANCELLED' AND NOT channel_limited_contact(e.turn_id)
+          AND i.image_cursor IS NOT NULL AND i.received_at<=e.received_at AND i.send_state IS DISTINCT FROM 'CANCELLED'
+          AND (i.id=e.id OR (i.received_at<e.received_at AND i.decision IS DISTINCT FROM 'OBSERVE'
+              AND i.reception_id IS NOT DISTINCT FROM e.reception_id
+              AND (e.turn_id<>#{turn} OR NOT EXISTS(SELECT FROM channel_owner_origin o WHERE o.event_id=i.id))))
+          AND NOT EXISTS (SELECT FROM channel_source_change x WHERE x.connection_id=c.id AND x.thread_id=i.thread_id
+              AND x.message_id IN ('',i.message_id) AND x.event_cursor>i.image_cursor)
+          AND (CAST(#{message} AS text) IS NULL OR i.message_id=#{message})
+        ORDER BY i.received_at DESC LIMIT 10
+        """)
+    List<Image> receivedImages(String owner,UUID turn,String message);
+
     // The same route resolves recent discussion before admission and explicit reads before and after I/O.
     @Select(ChannelMapper.THREAD_ROUTE + """
         AND NOT EXISTS (SELECT FROM channel_thread h JOIN channel_current_reception r USING(connection_id,thread_id)

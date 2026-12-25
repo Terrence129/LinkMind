@@ -7,7 +7,7 @@ import {api, ApiError, bindOwner, errorMessage, post} from './api';
 import type {AvailableModel, Choice, Conversation} from './api';
 import {Chat, type ChatModelContext} from './Chat';
 import {HistorySearch} from './HistorySearch';
-import {AssistantStopped, useAssistantProfile} from './AssistantSettings';
+import {AssistantAvatar, AssistantStopped, useAssistantProfile} from './AssistantSettings';
 import {SettingsDialog, fontSizes, type Appearance, type SettingsSection} from './SettingsDialog';
 import {ActionMenu, Icon} from './WorkspaceControls';
 import {Activity, activityLocation, type ActivityLocation} from './Activity';
@@ -91,7 +91,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     const [focusRevision, setFocusRevision] = useState(0);
     const [revision, setRevision] = useState(0);
     const [error, setError] = useState('');
-    const [creating, setCreating] = useState(false);
+    const [creating, setCreating] = useState<'CHAT' | 'MAIN'>();
     const [dockedHidden, setDockedHidden] = useState(() => preference('sidebar-hidden') === 'true');
     const [sidebarWidth, setSidebarWidth] = useState(() => clampSidebar(Number(preference('sidebar-width')) || defaultSidebarWidth));
     const [isNarrow, setIsNarrow] = useState(() => matchMedia(overlayWidth).matches);
@@ -318,15 +318,25 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
         }
     }
 
-    async function create(replace = false, prompt?: string) {
+    const chats = conversations.filter(item => item.entry === 'CHAT');
+    const mainId = conversations.find(item => item.entry === 'MAIN')?.id ?? (activeModel?.main ? current : undefined);
+    const assistantName = assistant.profile?.displayName || '私人助手';
+
+    function openAssistant() {
+        if (mainId) navigate(mainId);
+        else if (stopped) openSettings('assistant');
+        else void create(false, undefined, 'MAIN');
+    }
+
+    async function create(replace = false, prompt?: string, entry: Conversation['entry'] = 'CHAT') {
         if (createLock.current) return;
         createLock.current = true;
-        setCreating(true);
+        setCreating(entry);
         setError('');
         const from = location.href;
         try {
-            const item = await post<Conversation>('/conversations');
-            setConversations(previous => [item, ...previous.filter(row => row.id !== item.id)]);
+            const item = await post<Conversation>(entry === 'MAIN' ? '/conversations/main' : '/conversations');
+            if (entry === 'CHAT') setConversations(previous => [item, ...previous.filter(row => row.id !== item.id)]);
             if (from !== location.href) return;
             if (prompt) setReleasePrompt({id: item.id, text: prompt});
             navigate(item.id, null, true, replace);
@@ -335,7 +345,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
             else setError(errorMessage(failure));
         } finally {
             createLock.current = false;
-            setCreating(false);
+            setCreating(undefined);
         }
     }
 
@@ -461,13 +471,19 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                     title={isNarrow ? '关闭侧栏' : `隐藏侧栏（${modifier}B）`} onClick={toggleSidebar}><Icon name="side"/></button>
             </div>
             <nav className="sidebar-primary" aria-label="工作区导航">
-                <button type="button" className="new-chat nav-action" onClick={() => void create()} disabled={creating}
+                <button type="button" className="new-chat nav-action" onClick={() => void create()} disabled={!!creating}
                     aria-keyshortcuts={mac ? 'Meta+N' : 'Control+N'}>
-                    <Icon name="plus"/>{creating ? '正在新建…' : '新建对话'}<kbd aria-hidden="true">{modifier}N</kbd>
+                    <Icon name="plus"/>{creating === 'CHAT' ? '正在新建…' : '新建对话'}<kbd aria-hidden="true">{modifier}N</kbd>
                 </button>
                 <button ref={quickSearch} type="button" className="nav-action" aria-haspopup="dialog" aria-expanded={showSearch}
                     aria-keyshortcuts={mac ? 'Meta+K' : 'Control+K'} onClick={() => setShowSearch(true)}>
                     <Icon name="search"/>搜索<kbd aria-hidden="true">{modifier}K</kbd></button>
+                {!assistant.profile?.deleted && <button type="button" className="nav-action assistant-link"
+                    data-conversation-id={mainId} aria-current={chatting && mainId && current === mainId ? 'page' : undefined}
+                    disabled={!!creating || (!assistant.profile && !assistant.error)} title={assistantName}
+                    onClick={openAssistant}><AssistantAvatar profile={assistant.profile}/>
+                    <span className="assistant-name">{assistantName}</span>{assistant.profile?.paused && <small>已暂停</small>}
+                </button>}
                 <button type="button" className="nav-action" aria-current={activity ? 'page' : undefined}
                     onClick={() => openActivity({tab: 'pending'})}>
                     <Icon name="activity"/>活动{pending > 0 && <span className="activity-count" aria-label={`${pending} 条待处理`}>
@@ -487,8 +503,8 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                         }}>对话<Icon name="chevron"/></button></h2>
                 </div>
                 <div id="conversation-history" hidden={!showConversations}>
-                    {conversations.length === 0 && <p className="session-empty">还没有对话</p>}
-                    {conversations.map(item => <div className="session-row" key={item.id}>
+                    {chats.length === 0 && <p className="session-empty">还没有对话</p>}
+                    {chats.map(item => <div className="session-row" key={item.id}>
                         <button type="button" title={item.title} data-conversation-id={item.id} className="session-link"
                             aria-current={chatting && current === item.id ? 'page' : undefined} onClick={() => navigate(item.id)}>
                             <span>{item.title}</span>
@@ -496,8 +512,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                         </button>
                         <ActionMenu label={`${item.title}的会话操作`} className="session-menu" actions={[
                             {label: '归档', icon: 'archive', run: () => void organize(item.id, 'archive')},
-                            ...(item.entry === 'CHAT' ? [{label: '删除对话', icon: 'trash' as const, danger: true,
-                                run: () => void organize(item.id, 'delete')}] : []),
+                            {label: '删除对话', icon: 'trash', danger: true, run: () => void organize(item.id, 'delete')},
                         ]}/>
                     </div>)}
                 </div>
@@ -568,11 +583,12 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
         <HistorySearch shown={showSearch} open={navigate} close={() => setShowSearch(false)} revision={revision}
             actions={[
                 {title: '新建对话', detail: '开始新话题', shortcut: `${modifier}N`, run: () => void create()},
+                ...(assistant.profile && !assistant.profile.deleted ? [{title: assistantName, detail: '打开私人助手', run: openAssistant}] : []),
                 {title: '活动', detail: '待处理的事项', run: () => openActivity({tab: 'pending'})},
                 {title: 'Channel', detail: '渠道会话', run: () => openChannel(lastChannel(owner))},
                 {title: '打开设置', detail: '通用设置', run: () => openSettings('general')},
             ]}
-            conversations={conversations}/>
+            conversations={chats}/>
         <SettingsDialog composerPreferences={composerPreferences} onComposerChange={value => {
             setComposerPreferences(value);
             remember('followUp', value.followUp);

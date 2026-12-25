@@ -26,7 +26,7 @@ record ChannelCapabilities(ChannelMapper channel, ChannelTools channels, Archive
             result.add(AgentTool.local(channels.decision(app,internal), Policy.CLOSE, operations::decideChannel));
             result.add(AgentTool.local(ChannelTools.QUESTION, Policy.CLOSE, operations::decideChannel));
         }
-        archives.definition(turn.owner(),turn.conversationId(),scope.entry()).ifPresent(read ->
+        archives.definition(turn.owner(),turn.conversationId(),scope.entry(),turn.turnId()).ifPresent(read ->
             result.add(new AgentTool(read, Policy.READ, c -> {
                 var request = operations.beginArchive(turn, c.step(), c.id(), c.arguments(), c.budget().stopped());
                 if (request.grant() == null) return request.status();

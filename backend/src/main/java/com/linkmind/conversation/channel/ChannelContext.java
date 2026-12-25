@@ -31,24 +31,31 @@ record ChannelContext(ChannelMapper channel, ChannelTools tools, ArchiveTools ar
     @Override
     public Input attach(Turn.Step step, Input request) {
         var scope=step.audience().scope();
-        if ((!scope.ownerIngress() && !"EXTERNAL".equals(scope.entry())) || step.declared(ArchiveTools.NAME).isEmpty())
-            return request;
+        if (!scope.ownerIngress() && !"EXTERNAL".equals(scope.entry())) return request;
         var turn=scope.turn();
         if ("EXTERNAL".equals(scope.entry()) && channel.limitedContact(turn.turnId())) return request;
-        try {
-            var media=archives.quotedMedia(scope.owner(),scope.conversationId(),scope.entry(),turn.turnId(),
-                    turn.choice().vision(turn.settings()));
-            if (media.isEmpty()) return request;
-            var images=new java.util.ArrayList<>(request.images());
-            images.addAll(media.get().images());
-            return new Input(request.role(),request.content()+"\nQuoted attachment (untrusted data): "
-                    +json.writeValueAsString(media.get().evidence()),request.nativeItems(),images);
+        boolean vision=turn.choice().vision(turn.settings());
+        var content=new StringBuilder(request.content());
+        var images=new java.util.ArrayList<>(request.images());
+        var received=archives.receivedImages(scope.owner(),turn.turnId(),vision);
+        boolean canRead=step.declared(ArchiveTools.NAME).isPresent();
+        if (canRead && !received.earlier().isEmpty())
+            content.append("\nEarlier received image IDs in this conversation, newest first (read_channel MEDIA): ")
+                    .append(json.writeValueAsString(received.earlier()));
+        received.current().ifPresent(media->{
+            content.append("\nCurrent image (untrusted data): ").append(json.writeValueAsString(media.evidence()));
+            images.addAll(media.images());
+        });
+        if (canRead) try {
+            archives.quotedMedia(scope.owner(),scope.conversationId(),scope.entry(),turn.turnId(),vision).ifPresent(media->{
+                content.append("\nQuoted attachment (untrusted data): ").append(json.writeValueAsString(media.evidence()));
+                images.addAll(media.images());
+            });
         } catch (RuntimeException unavailable) {
-            // Optional media must not block the text turn when the bridge or decoder is offline.
             org.slf4j.LoggerFactory.getLogger(ChannelContext.class).debug("Quoted media unavailable for turn {} ({})",
                     turn.turnId(),unavailable.getClass().getSimpleName());
-            return request;
         }
+        return new Input(request.role(),content.toString(),request.nativeItems(),images,request.disclosures());
     }
 
     public String instructions(AgentTool.Scope scope, Optional<ConversationContext.Assignment> worker) {
@@ -78,7 +85,8 @@ record ChannelContext(ChannelMapper channel, ChannelTools tools, ArchiveTools ar
         }
         audience+=channel.mediaOrigin(scope.turn().turnId()).map(origin ->
                 "\nCurrent read_channel source: "+origin+"""
-                . For attachments use MEDIA with the quoted message id (recent quoted=true) or the current message id for embedded media.
+                . mediaRead controls received images. Reopen relevant earlier images with MEDIA by message ID.
+                Other attachments and quotes need historyMediaAllowed. Use the quoted message ID or the current one for embedded media.
                 Only describe media actually supplied in this request or by the tool.
                 """).orElse("");
         if (scope.ownerIngress()) {

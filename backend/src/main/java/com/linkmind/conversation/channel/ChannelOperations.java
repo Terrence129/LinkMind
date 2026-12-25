@@ -60,7 +60,7 @@ public class ChannelOperations {
         if (!ArchiveTools.NAME.equals(row.tool())) denied="TOOL_CALL_CONFLICT";
         if (denied==null) {
             try {
-                var grant=archives.resolve(work.owner(),work.conversationId(),works.entry(work.conversationId()),args);
+                var grant=archives.resolve(work.owner(),work.conversationId(),works.entry(work.conversationId()),args,work.turnId());
                 if (!archives.eligible(work.turnId(),grant)) throw new IllegalArgumentException();
                 mapper.dispatchTool(row.operationId()).orElseThrow();
                 return new ArchiveRequest(grant,null);
@@ -83,7 +83,7 @@ public class ChannelOperations {
         String denial=guard.toolDenial(work,step,row,stop,false);
         if (denial==null) {
             try {
-                var fresh=archives.resolve(work.owner(),work.conversationId(),works.entry(work.conversationId()),args);
+                var fresh=archives.resolve(work.owner(),work.conversationId(),works.entry(work.conversationId()),args,work.turnId());
                 if (!archives.eligible(work.turnId(),fresh) || !fresh.binding().equals(grant.binding()) || !java.util.Objects.equals(fresh.resource(),grant.resource()) || fresh.connection().version()!=grant.connection().version()
                         || !java.util.Objects.equals(fresh.watch(),grant.watch()) || !java.util.Objects.equals(fresh.progress(),grant.progress()) || !fresh.query().equals(grant.query()))
                     denial="TOOL_ACCESS_CHANGED";

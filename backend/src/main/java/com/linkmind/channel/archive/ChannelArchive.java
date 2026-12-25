@@ -24,5 +24,10 @@ public interface ChannelArchive {
         public boolean social() { return this==PROFILE || this==POSTS || this==POST_IMAGE; }
     }
     record Query(Kind kind, String thread, String search, String cursor, String message, int offset, String author,
-                 java.time.Instant from, java.time.Instant until,boolean privateAudience) {}
+                 java.time.Instant from, java.time.Instant until,boolean privateAudience,String receivedSender) {
+        public Query(Kind kind,String thread,String search,String cursor,String message,int offset,String author,
+                     java.time.Instant from,java.time.Instant until,boolean privateAudience) {
+            this(kind,thread,search,cursor,message,offset,author,from,until,privateAudience,null);
+        }
+    }
 }

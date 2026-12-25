@@ -456,6 +456,61 @@ def exercise(root, port, replay):
         assert not sent()
         print('PASS direct profile through real adapter, simulated SDK, no history access or unsupported posts')
         return
+    if '--received-images' in sys.argv:
+        assert '--media' in sys.argv
+        assert not any(t.get('history') for t in req(dy)['overrides'])
+        def media(enabled,mid):
+            req('channel/permissions',req(dy)['permissions'] | dict(receiveReplies=True,mediaRead=enabled))
+            before=cursor()
+            push(mid,dict(text=token_hex(4)),group=True,sender='30003')
+            wait(lambda:cursor()>before,'bridge did not observe the new media grant')
+        media(True,200)
+        image=dict(origin_url_list=['https://test.douyinpic.com/pixel.png'])
+        def answer(mid):
+            wait(lambda:db(f"SELECT send_state FROM {schema}.channel_event WHERE message_id='{mid}'")=='ACCEPTED',f'answer {mid}')
+            return replay.records[-1]['request']
+        def picture(request):
+            return 'data:image/jpeg;base64,' in str(request['messages'])
+        def ask(mid,text,message):
+            tool(text,'read_channel',dict(kind='MEDIA',thread=None,search=None,cursor=None,message=message,
+                 offset=0,author=None,**{'from':None,'until':None}))
+            plan(text,'已答复')
+            push(mid,dict(text=text))
+            return answer(mid)
+        plan('[图片]','看到了')
+        push(201,image,type=27)
+        first=answer(201)
+        assert picture(first) and len(replay.records)==1 and 'Current image' in str(first)
+        assert db(f"SELECT count(*) FROM {schema}.conversation_tool_call")=='0'
+        assert picture(ask(202,'尊嘟假嘟','201'))
+        assert not picture(replay.records[-2]['request']) and 'Earlier received image IDs' in str(replay.records[-2]['request'])
+        assert db(f"SELECT count(*) FROM {schema}.conversation_tool_call WHERE state='SUCCEEDED' AND receipt->>'id'='201'")=='1'
+        plan('手打占位符','收到')
+        push(203,dict(text='手打占位符 [图片]'))
+        assert not picture(answer(203))
+        assert not picture(ask(204,'试读文字消息','203'))
+        plan('Current image','群内已收到')
+        push(205,image,type=27,group=True,mention=True,sender='30003')
+        assert picture(answer(205))
+        assert not picture(ask(206,'试读另一会话的图片','205'))
+        assert db(f"SELECT count(*) FROM {schema}.conversation_tool_call WHERE state='SKIPPED'")=='2'
+        plan('IMAGE_UNAVAILABLE','图片暂时取不到')
+        push(211,dict(origin_url_list=['https://invalid.example/pixel.png']),type=27)
+        unavailable=answer(211)
+        assert not picture(unavailable) and 'IMAGE_UNAVAILABLE' in str(unavailable)
+        before=cursor()
+        push(212,{},remove='211')
+        wait(lambda:cursor()>before,'image recall not processed')
+        assert not picture(ask(213,'回看已撤回的图片','211'))
+        assert db(f"SELECT state FROM {schema}.conversation_tool_call t JOIN {schema}.channel_event e ON t.turn_id=e.turn_id WHERE e.message_id='213'")=='SKIPPED'
+        media(False,210)
+        plan('[图片]','没有媒体权限')
+        push(207,image,type=27)
+        assert not picture(answer(207))
+        assert not picture(ask(208,'撤权后试读','201'))
+        assert not any(t.get('history') for t in req(dy)['overrides'])
+        print('PASS Douyin direct/group images, on-demand follow-up, fake placeholder, cross-thread denial, unavailable image, recall and revocation')
+        return
     challenge=req(dm+'/owner-link',{})
     push(101,dict(text=challenge['code']),group=True)
     wait(lambda:cursor()>=1,'ignored group code')

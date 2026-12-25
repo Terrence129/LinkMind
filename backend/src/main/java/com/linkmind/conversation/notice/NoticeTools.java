@@ -127,6 +127,7 @@ public final class NoticeTools implements LocalReadTool {
         });
         if (!enabled) return false;
         var turn=scope.turn().turnId();
+        if (notices.sharingDenied(turn) && (write || selection(scope).isPresent())) return false;
         if (scope.personal() && write) return notices.directTextInput(turn,null);
         if (!origins.current(scope.owner(),turn)) return false;
         if (scope.personal()) return scope.webOwner() || "MAIN".equals(scope.entry()) && channel.ownerTurnAllowed(turn);
@@ -406,7 +407,7 @@ public final class NoticeTools implements LocalReadTool {
             material=authority.sharing().flatMap(s -> s.prepare(work.owner(),work.turnId(),id,target,options)).orElse(null);
             if (!Session.validText(material,2000)) return denied();
         } else if (notices.usesResult(work.owner(),work.turnId(),id)) {
-            return denied();
+            return denied("This request depends on protected material. Sharing it requires separate authorization.");
         }
         int created = notices.propose(id,work.owner(),worker.map(WorkAccess.Item::originConversationId).orElse(work.conversationId()),
                 work.turnId(),origin.get(),worker.map(WorkAccess.Item::id).orElse(null),
@@ -419,7 +420,14 @@ public final class NoticeTools implements LocalReadTool {
     }
 
     private static Outcome denied() {
-        return new Outcome("SKIPPED","SHARE_NOT_AUTHORIZED",null);
+        return denied("Sharing the selected result with the named recipient was not authorized.");
+    }
+
+    private static Outcome denied(String detail) {
+        return new Outcome("SKIPPED","SHARE_NOT_AUTHORIZED",JsonNodeFactory.instance.objectNode()
+                .put("state","NOT_SENT").put("stage","LOCAL_AUTHORIZATION").put("retryable",false)
+                .put("detail",detail + " LinkMind blocked this locally before contacting the channel. "
+                        + "Do not infer a channel restriction, retry, or switch recipients."));
     }
 
     private static Outcome invalid() {

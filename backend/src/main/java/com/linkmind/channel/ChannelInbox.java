@@ -38,6 +38,7 @@ public class ChannelInbox {
         /** Stable within this connection. Omit when the adapter cannot verify cross-thread identity. */
         default boolean verifiedSender() { return false; }
         String text();
+        default boolean image() { return false; }
         default boolean spoken() { return false; }
         default ChannelEndpoint.Share share() { return null; }
         default String serverId() { return ""; }
@@ -245,6 +246,7 @@ public class ChannelInbox {
                         throw new IllegalStateException("Media arrival was invalidated");
                     return;
                 }
+                if (message.image()) content.put("medium","IMAGE");
                 if (message.spoken()) content.put("medium","VOICE");
                 content.put("messageId",message.id());
                 if (message.share()!=null) {
@@ -258,7 +260,8 @@ public class ChannelInbox {
                 mapper.admit(new Inbound(id,current.ownerId(),message.thread(),message.id(),message.sender(),
                         receipt==null ? null : receipt.turnId(),current.version(),message.text(),null,null,null,
                         null,null,null,null,privateEntry,primary==null ? null : primary.workId(),primary==null ? null : primary.id(),ownerAddressed,null,null,
-                        message.trigger(),message.referenceServerId(),null,current.id(),groupOwner),reviewOnly);
+                        message.trigger(),message.referenceServerId(),null,current.id(),groupOwner),reviewOnly,
+                        receipt!=null && message.image() && grants.mediaRead() ? cursor : null);
                 if (arrival!=null && audio.finish(arrival,"DONE",digest,message.spoken()?message.text():null,id)!=1)
                     throw new IllegalStateException("Media arrival was invalidated");
                 if (ownQuote && message.quote()!=null) content.put("quote",message.quote());

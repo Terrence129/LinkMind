@@ -1,23 +1,22 @@
 import assert from 'node:assert/strict';
 
-// Exercise a real MAIN through the same history and deep-link paths as a CHAT.
-// A new, empty MAIN is intentionally absent from the sidebar.
+// Empty MAINs also open through the pinned shortcut. Verify ownership via the session response.
 export async function openMain(page) {
     await page.locator('#chat-title').waitFor();
     const {origin} = new URL(page.url());
-    const response = await page.request.post(origin + '/api/conversations/main', {headers: {origin}});
-    assert.equal(response.status(), 200);
-    const main = await response.json();
-    assert.equal(main.entry, 'MAIN');
-    const row = page.locator(`[data-conversation-id="${main.id}"]`);
-    if (await row.isVisible()) await row.click();
-    else await page.goto(origin + '/?chat=' + main.id);
-    await page.waitForURL(url => url.searchParams.get('chat') === main.id && !url.searchParams.has('activity'));
+    const link = page.locator('.sidebar-primary .assistant-link');
+    const menu = page.getByRole('button', {name: /^(会话列表|显示侧栏)$/});
+    if (await menu.isVisible()) await menu.click();
+    await link.click();
+    await page.locator('.assistant-link[aria-current="page"][data-conversation-id]').waitFor({state:'attached'});
+    const id = await link.getAttribute('data-conversation-id');
+    assert.equal(new URL(page.url()).searchParams.get('chat'), id);
+    assert.equal(await page.locator('.session-list [data-conversation-id="' + id + '"]').count(), 0);
     await page.locator('#message').waitFor();
-    const view = await page.request.get(origin + '/api/conversations/' + main.id + '/messages');
+    const view = await page.request.get(origin + '/api/conversations/' + id + '/messages');
     assert.equal(view.status(), 200);
     const {conversation} = await view.json();
-    assert.equal(conversation.id, main.id);
+    assert.equal(conversation.id, id);
     assert.equal(conversation.entry, 'MAIN');
-    return main.id;
+    return id;
 }

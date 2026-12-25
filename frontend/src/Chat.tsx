@@ -261,7 +261,7 @@ function messageStatus(message: Message, turn?: Turn) {
     return '已收到 · 等待模型';
 }
 
-export type ChatModelContext = {conversationId: string; choice?: AvailableModel; locked: boolean};
+export type ChatModelContext = {conversationId: string; main: boolean; choice?: AvailableModel; locked: boolean};
 
 // The workspace supplies capabilities for the selected conversation. Only legacy
 // histories rely on the old entry defaults; the server rechecks every action.
@@ -397,8 +397,8 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const displayTitle = (mainEntry && assistant.profile?.displayName) || history?.conversation.title;
 
     useLayoutEffect(() => {
-        onModelContext({conversationId, choice: sendingChoice ?? choice, locked: isChoiceLocked});
-    }, [conversationId, choice, sendingChoice, isChoiceLocked, onModelContext]);
+        onModelContext({conversationId, main: mainEntry, choice: sendingChoice ?? choice, locked: isChoiceLocked});
+    }, [conversationId, mainEntry, choice, sendingChoice, isChoiceLocked, onModelContext]);
 
     useEffect(() => {
         if (organizationVersion) reload();

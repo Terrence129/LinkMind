@@ -4,7 +4,7 @@
 
 # 范围和技术基线
 
-**已定：** 前后端分离；按 [D02](product-decisions.md#决策台账)统一对话入口，既有会话类型继续共用一套 Java Runtime（[接入提案](finance/architecture.md)）；Spring Boot 后端；PostgreSQL 数据库；MyBatis 系列持久层；主配置使用 application.properties；DeepSeek 和 OpenAI 首版都接、可切换；本机运行；记忆模块优先，导入格式与来源后定；普通微信群真实代回复是 Demo 必选；外部交互共用应用连接、事件、委托订阅和动作边界，微信是首个接入场景。
+**已定：** 前后端分离；按 [D02](product-decisions.md#决策台账)保留私人助手独立入口，普通聊天与私人助手共用一套 Java Runtime（[接入提案](finance/architecture.md)）；Spring Boot 后端；PostgreSQL 数据库；MyBatis 系列持久层；主配置使用 application.properties；DeepSeek 和 OpenAI 首版都接、可切换；本机运行；记忆模块优先，导入格式与来源后定；普通微信群真实代回复是 Demo 必选；外部交互共用应用连接、事件、委托订阅和动作边界，微信是首个接入场景。
 
 **实际基线 `92de181`。** [后端构建](../backend/pom.xml)使用 Java 21、Spring Boot 4.1.2、MyBatis 3.5.19、mybatis-spring 4.1.0、Spring MVC 与 Flyway。[前端构建](../frontend/package.json)使用 React、TypeScript 与 Vite。早期 Spring Boot 4.2.x 与 Spring AI 2.1.x 是备选，不能作现有依赖。投资研究扩展沿用[单轮循环、来源权限与结果投影](finance/architecture.md)，实施前后分别核对实际版本。
 

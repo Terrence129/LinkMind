@@ -7,6 +7,8 @@ import {WechatBatch, type DirectoryThread} from './WechatBatch';
 
 import {DirectoryStatus, type Grants, type ResourceAccess, type ChannelThread, type ChannelStatus, type ChannelReplies} from './Channel';
 
+const receivedImages = '接待时直接看图，追问时可回看本会话已接待的图片，无需授权读取历史。';
+
 const statuses: Record<string, string> = {
     CONFLICT: 'Bot 正被其他程序使用，请停掉其他轮询或改用专属 Bot', ONLINE: '账号在线', UNAVAILABLE: '服务暂不可用', RECONNECTING: '正在重连', LOGIN_REQUIRED: '请重新登录',
     OFF: '已关闭', CONNECTING: '正在连接', LISTENING: '正在接收新消息', DISCONNECTED: '连接中断，正在重连',
@@ -219,9 +221,9 @@ export function ChannelSettings({models, threadId, account, directory, applicati
         {grants && <h3 className="channel-permissions">账号权限</h3>}
         {grants && <div className="settings-card">
             {wechat && grant('archiveRead', '读取账号全部聊天记录', '私人助手可按需查找此账号已保存的记录，包括接入前的消息。关闭后仍可逐个授权会话。')}
-            {telegram && grant("mediaRead", "读取附件和语音", "在已授权的历史中按需查阅图片和文档。开启云端语音后，可转写符合接待或观察权限的短语音。")}
-            {application==='douyin' && grant('mediaRead', '读取消息图片', '允许在已授权的抖音群聊中读取本机消息对应的可用图片。')}
-            {wechat && grant('mediaRead', '读取媒体和文章', '按授权读取聊天附件和文章。启用云端语音后，接待、事项观察和获准回查的语音可送往百炼转写。你主动查询的头像和朋友圈按账号可见范围读取。')}
+            {telegram && grant('mediaRead', '读取附件和语音', receivedImages + '文档按历史授权读取。开启云端语音后，可转写符合接待或观察权限的短语音。')}
+            {application==='douyin' && grant('mediaRead', '读取消息图片', receivedImages + '仅限本机缓存中仍可用的图片。')}
+            {wechat && grant('mediaRead', '读取媒体和文章', receivedImages + '其他附件和文章按历史授权读取。启用云端语音后，接待、事项观察和获准回查的语音可送往百炼转写。你主动查询的头像和朋友圈按账号可见范围读取。')}
             {grant('receiveReplies', wechat ? '接待新消息' : '自动回复新消息', wechat ? '接待好友私聊、群内 @ 和引用助手的消息。自然接话按群开启。本人配对和事项另按各自范围生效。' : '接待好友私信、群内原生 @ 和引用助手的消息。自然接话按群开启。本人配对与事项另按各自权限处理。')}
             {grant('canInitiate', '主动联系好友和群', '允许助手提出对外操作，默认每次由你核对。')}
             {grants.canInitiate && grant('directSend', '按本人指示直接执行', '你在私聊或已授权群里明确要求发文字时，助手直接发送，无需再次确认。要求先看稿时会等你审核。' +

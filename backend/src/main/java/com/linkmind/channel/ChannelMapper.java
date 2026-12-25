@@ -752,7 +752,7 @@ public interface ChannelMapper {
 
     @Select("""
         SELECT jsonb_build_object('thread',h.conversation_id,'message',e.message_id,
-            'mediaAllowed',c.media_read AND (h.history_allowed OR (c.archive_read AND (e.owner_turn OR e.turn_id<>#{turn}))))::text
+            'mediaRead',c.media_read,'historyMediaAllowed',c.media_read AND (h.history_allowed OR (c.archive_read AND (e.owner_turn OR e.turn_id<>#{turn}))))::text
         FROM channel_event e JOIN channel_thread h USING(connection_id,thread_id)
         JOIN channel_route c ON c.id=e.connection_id
         WHERE e.turn_id=#{turn} OR e.id=(SELECT event_id FROM channel_owner_origin WHERE turn_id=#{turn})
@@ -895,14 +895,14 @@ public interface ChannelMapper {
 
     @Insert("""
             INSERT INTO channel_event(id, owner_id, thread_id, message_id, sender_id, turn_id, grant_version, text,
-                owner_turn, reply_work_id, reply_subscription_id, owner_addressed, connection_id,trigger_kind,reference_server_id,review_only,verified_owner,reception_id)
+                owner_turn, reply_work_id, reply_subscription_id, owner_addressed, connection_id,trigger_kind,reference_server_id,review_only,verified_owner,image_cursor,reception_id)
             VALUES (#{event.id}, #{event.ownerId}, #{event.threadId}, #{event.messageId}, #{event.senderId}, #{event.turnId}, #{event.grantVersion}, #{event.text},
                 #{event.ownerTurn}, #{event.workId}, #{event.watchId}, #{event.ownerAddressed}, #{event.connectionId},
-                #{event.trigger},#{event.referenceServerId},#{reviewOnly},#{event.verifiedOwner},
+                #{event.trigger},#{event.referenceServerId},#{reviewOnly},#{event.verifiedOwner},#{imageCursor},
                 (SELECT operation FROM channel_current_reception WHERE connection_id=#{event.connectionId} AND thread_id=#{event.threadId}
                  AND NOT #{event.ownerTurn}))
             """)
-    void admit(@Param("event") Inbound event, @Param("reviewOnly") boolean reviewOnly);
+    void admit(Inbound event, boolean reviewOnly, Long imageCursor);
 
     @Update("""
             UPDATE channel_event SET decision=#{decision}, decision_text=#{text}, decision_at=now(),

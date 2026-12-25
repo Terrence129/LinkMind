@@ -6,7 +6,7 @@
 
 **审查结论。** 延伸现有 `finance` 业务包，保留一个 Agent 循环、一套会话与 Work 状态。独立的可审计事实、计算和研究版本是新增持久业务。生成式结果是横向展示能力。投资研究只是描述能力的名字，不需要注册一套 Domain Capability 框架。除明确标为基线外，本页的表、接口与行为均为实施契约，允许在保持验收行为的前提下精简。
 
-[架构比较](#为什么不单独做投资-agent) · [会话](#一个入口怎样承接已有会话) · [模块](#职责与最小接口) · [共享类型](#共享类型与写入权) · [私密输入](#私密输入与读版) · [数据库](#数据库契约) · [交互接口](#结果与交互接口) · [跟踪](#持续跟进与交付) · [安全与变化](#哪些约束不随模型变化)
+[架构比较](#为什么不单独做投资-agent) · [会话](#私人助手与普通聊天怎样共享能力) · [模块](#职责与最小接口) · [共享类型](#共享类型与写入权) · [私密输入](#私密输入与读版) · [数据库](#数据库契约) · [交互接口](#结果与交互接口) · [跟踪](#持续跟进与交付) · [安全与变化](#哪些约束不随模型变化)
 
 ## 为什么不单独做投资 Agent
 
@@ -21,13 +21,13 @@
 
 [Agent Skills 规范](https://agentskills.io/specification)描述技能的元数据和材料组织，不规定研究顺序。[Anthropic 的 Agent 设计经验](https://www.anthropic.com/research/building-effective-agents)和[多代理研究实测](https://www.anthropic.com/engineering/multi-agent-research-system)提供工程经验，[OpenAI Agents SDK 的编排模式](https://openai.github.io/openai-agents-python/multi_agent/)说明委派与移交的差异，均非 LinkMind 的依赖要求。[ChatGPT for Financial Services](https://help.openai.com/en/articles/20001517-chatgpt-for-financial-services)值得对照的是来源可核与可编辑分析，不能假设任意模型 API 自带相同数据。
 
-## 一个入口怎样承接已有会话
+## 私人助手与普通聊天怎样共享能力
 
 基线 `frontend/src/main.tsx:179–185,374,448–479` 分别装载 MAIN 和 CHAT，`SessionService.java:291,382` 限制部分分支与整理操作只适用 CHAT。`WorkTools.java:60–74` 仅向 MAIN 显示接单工具。一个入口不能靠隐藏切换按钮或把所有会话改成 MAIN 实现，后者也违反单账号活动 MAIN 唯一性及历史归属。
 
-**目标。** 一个「新对话」和一份会话历史，不再显示选择助手、工作或投资的入口。默认续接最近有权访问的本人会话，新话题保留独立 CHAT，历史 MAIN 与原消息仍按原 ID 可达。保留原搜索、定位、分支权限和设置，不把 MAIN 历史抄入新对话。后台持续助手归属现有 MAIN。普通问题在当前会话就地结束。暂停或删除持续助手后普通聊天可用，受托能力不可用，有需要时说明恢复条件。
+**入口。** 侧栏固定的私人助手打开 MAIN。普通聊天共享授权能力，工作和投资问题可以直接在当前话题提出。默认续接最近有权访问的本人会话，新话题保留独立 CHAT，历史 MAIN 与原消息仍按原 ID 可达。保留原搜索、定位、分支权限和设置，不把 MAIN 历史抄入新对话。后台持续助手归属现有 MAIN。普通问题在当前会话就地结束。暂停或删除持续助手后普通聊天可用，受托能力不可用，有需要时说明恢复条件。
 
-**入口必须一起接通。** `ConversationMapper.xml.listConversations` 已返回可用且未归档的 MAIN 和 CHAT，`main.tsx` 又过滤了 MAIN，`ChatHistoryMapper.search` 仅搜 CHAT。统一侧栏、快速搜索、消息定位、后退、归档恢复、发布提示和活动回链。保留 `conversation_available`、本人、非 Channel、排除撤回队列和原分页约束。已有 MAIN 按真实历史展示，空的内部 MAIN 不新增导航行。`?chat=&message=` 定位优先，失效则提示并回安全列表，不自动另投。无可用会话时在唯一输入框起新 CHAT，删除或暂停助手也能发。`Chat.tsx` 移除模式标签，按后端能力显示分支、回执、委托和确认，不用 `mainEntry` 代替授权。仍从原 Channel 进入的消息保留原渠道契约。
+**入口必须一起接通。** `ConversationMapper.xml.listConversations` 已返回可用且未归档的 MAIN 和 CHAT。主导航单列 MAIN，搜索可定位两类会话的历史消息。统一侧栏、快速搜索、消息定位、后退、归档恢复、发布提示和活动回链。保留 `conversation_available`、本人、非 Channel、排除撤回队列和原分页约束。私人助手入口在空会话时也可用，首次打开时按需获取 MAIN。删除后需本人明确重建。`?chat=&message=` 定位优先，失效则提示并回安全列表，不自动另投。无可用会话时在唯一输入框起新 CHAT，删除或暂停助手也能发。`Chat.tsx` 移除模式标签，按后端能力显示分支、回执、委托和确认，不用 `mainEntry` 代替授权。仍从原 Channel 进入的消息保留原渠道契约。
 
 **接单与回送。** 保持一份 `delegated_work`，通过同名 Work 工具接单。`WorkTools.forEntry / workCapabilities` 和 `WorkService.executeWorkTool` 对本人 Web CHAT 同时开放并重验可用的接单、读取与管理子集。不得放开 Worker 自接单或将 CHAT 强转 MAIN。`WorkService.workItems` 对 CHAT 目前返回空，改为按真实来源查。本人活动以 workId 汇总，在原话题回送，其他 CHAT 不自动拥有控制权或上下文。`WorkContext`、`WorkSearch`、`ActivitySearch`、`WorkInbox`、hand-back、等待问题与通知均按受众投影。即使同 owner 的渠道私聊，工具发现、最近事项、历史、标题、问题、搜索和回执也不得暴露 Web 私有研究。
 

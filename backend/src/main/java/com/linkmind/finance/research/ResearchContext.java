@@ -191,7 +191,7 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json, Researc
         var reason=ledger.lastReason(turn.turnId()).orElse("");
         if (SourceGap.CODES.contains(reason)) return SourceGap.valueOf(reason).message;
         return switch (reason) {
-            case "SHARE_NOT_AUTHORIZED" -> "当前版本或目标未获分享许可，未发送。";
+            case "SHARE_NOT_AUTHORIZED" -> "LinkMind 未能确认所选结果对指定收件人的分享授权，未提交到渠道。";
             case "RESEARCH_AMBIGUOUS" -> "找到多份研究，请用主题或选中的原结果指定一份。";
             case "RESEARCH_CONFLICT" -> "档案已有新版本，请核对变更后再提交。";
             case "RESEARCH_INVALID", "TOOL_ARGUMENTS" -> "这次没有保存。请核对论点、依据及复查条件。";

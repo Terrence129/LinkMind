@@ -50,6 +50,7 @@ try {
             }
             if (!pathname.startsWith('/api/')) return route.abort();
             const json = {'/api/session': {owner: 'preview'}, '/api/health': {status: 'up'}, '/api/models': [model],
+                '/api/assistant/profile': {displayName:'小林', paused:false, deleted:false, introduced:true, generation:1},
                 '/api/conversations/main': main, '/api/conversations': [chat, main], '/api/activity/attention': {pending: 0},
                 '/api/releases': {versions: [], readings: []}, [`/api/conversations/${conversation.id}/work`]: work,
                 [`/api/conversations/${conversation.id}/access`]: {send:true, fork:conversation === chat, organize:conversation === chat,
@@ -67,6 +68,10 @@ try {
         const summary = log.locator(':scope > summary');
         const reply = page.locator('article.assistant');
         await load(archive, [thought, ...empty], '最近的改动涉及记忆检索、会话权限和应用连接。\n\n本人私聊与普通群聊可用的工具不同，还需要分别验证授权范围。');
+        const pinned = page.locator('.sidebar-primary .assistant-link');
+        assert.equal(await pinned.textContent(), '小林');
+        assert.equal(await pinned.getAttribute('aria-current'), conversation === main ? 'page' : null);
+        assert.equal(await page.locator('.session-list [data-conversation-id="' + main.id + '"]').count(), 0);
         assert.equal(await log.count(), 1);
         assert.equal(await summary.innerText(), '查阅私人技术档案 · 9 次');
         assert.equal(await page.locator('.process-step:visible, .tool-status, .message-status').count(), 0);
@@ -195,8 +200,10 @@ try {
         assert.deepEqual((await request).postDataJSON().quote, {messageId: 'message-1', revision: '1', start, end: start + 4});
         await preview.waitFor({state: 'detached'});
         await load([call('resolve_instrument', 'SKIPPED', 'REQUIRES_SOLE_CALL'),
+            call('propose_message', 'SKIPPED', 'SHARE_NOT_AUTHORIZED'),
             call('stock_market', 'SUCCEEDED', 'STOCK_PARTIAL'), call('financial_data', 'FAILED', 'NO_FINANCIAL_DATA')]);
         await summary.click();
+        await log.getByText('提交消息请求未执行 · LinkMind 未确认受保护内容的分享授权，未提交到渠道').waitFor();
         await log.getByText('核对本地证券身份未执行 · 该工具需要单独调用').waitFor();
         await log.getByText('查询同花顺股票数据 · 仅取得部分数据').waitFor();
         await log.getByText('查询金融数据 · 未取得符合条件的数据').waitFor();

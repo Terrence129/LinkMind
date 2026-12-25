@@ -46,6 +46,11 @@ class TelegramDatabaseTest {
         final List<String> recordings=new CopyOnWriteArrayList<>();
         volatile boolean wrongTopic;
 
+        @Override byte[] download(ChannelMapper.Connection c,String file,int limit) {
+            assertEquals("fixture-photo",file);
+            return Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aZkAAAAASUVORK5CYII=");
+        }
+
         @Override JsonNode execute(HttpRequest request) {
             assertTrue(request.uri().getPath().endsWith("/sendVoice"));
             var subscriber=HttpResponse.BodySubscribers.ofByteArray();
@@ -129,6 +134,8 @@ class TelegramDatabaseTest {
     }
 
     @Test void fromSettingsToNativeReceipt() throws Exception {
+        boolean media="1".equals(System.getenv("LINKMIND_TELEGRAM_MEDIA"));
+        String modelId=media ? "deepseek-flash" : "fixture";
         String schema="tg_"+UUID.randomUUID().toString().replace("-","");
         String url="jdbc:postgresql://127.0.0.1:"+System.getenv().getOrDefault("LINKMIND_DB_PORT","5432")+"/linkmind_demo?currentSchema="+schema;
         var db=new JdbcTemplate(new DriverManagerDataSource(url,System.getenv().getOrDefault("LINKMIND_DB_USER",System.getProperty("user.name")),
@@ -179,7 +186,7 @@ class TelegramDatabaseTest {
         db.execute("CREATE SCHEMA "+schema);
         try (var context=new SpringApplicationBuilder(LinkMindApplication.class,Fixture.class).profiles("replay").run(
                 "--server.port="+port,"--spring.datasource.url="+url,"--linkmind.replay.password-a=test1","--linkmind.replay.password-b=test2",
-                "--LINKMIND_CONNECTOR_KEY="+Base64.getEncoder().encodeToString(new byte[32]),"--linkmind.model.primary.id=fixture",
+                "--LINKMIND_CONNECTOR_KEY="+Base64.getEncoder().encodeToString(new byte[32]),"--linkmind.model.primary.id="+modelId,
                 "--linkmind.model.primary.provider=fixture","--linkmind.model.primary.key=test","--linkmind.model.primary.protocol=deepseek-chat",
                 "--linkmind.model.primary.url=http://127.0.0.1:"+model.getAddress().getPort()+"/v1/chat/completions",
                 "--LINKMIND_CUSTOM_CONTEXT_WINDOW=131072","--LINKMIND_CUSTOM_MAX_OUTPUT=16384","--LINKMIND_TELEGRAM_OWNER=replay-a",
@@ -197,7 +204,7 @@ class TelegramDatabaseTest {
             var id=UUID.fromString(bound.path("connection").asString());
             assertNotEquals(token,context.getBean(TelegramStore.class).cipher(id));
             var enabled=request("channel/enable?app=telegram",Map.of("application","telegram","connection",id,"version",1,
-                    "provider","fixture","model","fixture"));
+                    "provider","fixture","model",modelId));
             assertTrue(enabled.path("enabled").asBoolean());
             bot.update(101,71,"你好");
             await(()->channels.thread("replay-a",id,"71").isPresent());
@@ -293,6 +300,23 @@ class TelegramDatabaseTest {
             assertTrue(requests.getLast().path("messages").toString().contains("下周的会议安排"));
             assertFalse(requests.getLast().path("tools").toString().contains("connector_search"));
             assertFalse(requests.getLast().path("messages").toString().contains("允许本人在本群使用私人助手"));
+            if (media) {
+                var permissions=(ObjectNode)request("channel?app=telegram",null).path("permissions");
+                request("channel/permissions?app=telegram",permissions.put("mediaRead",true));
+                assertFalse(channels.access("replay-a",UUID.fromString(thread)).orElseThrow().history());
+                var update=bot.incoming(115,71,"");
+                var photo=(ObjectNode)update.path("message");
+                photo.remove("text");
+                photo.put("caption","本轮照片").putArray("photo").addObject().put("file_id","fixture-photo");
+                bot.updates.add(update);
+                await(()->channels.message("replay-a",id,"71","115").filter(e->"ACCEPTED".equals(e.sendState())).isPresent());
+                var input=requests.getLast().path("messages");
+                var current=input.get(input.size()-1).path("content");
+                assertTrue(current.toString().contains("本轮照片"));
+                assertTrue(current.path(1).at("/image_url/url").asString("").startsWith("data:image/jpeg;base64,"));
+                assertFalse(input.toString().contains("fixture-photo"));
+            }
+
             var control="channel/telegram/threads/"+thread+"/actions";
             var revision=request(control+"/control",null).path("status").path("control").path("revision").asLong();
             assertEquals("ACCEPTED",request(control,Map.of("kind","TEXT","target",thread,"confirmed",true,
@@ -307,7 +331,7 @@ class TelegramDatabaseTest {
                         .put("material",material).put("review",false).putNull("replyTo")
                         .set("mentions",json.createArrayNode()).toString());
                 var turn=request("conversations/"+main+"/turns",Map.of("clientMessageId",UUID.randomUUID(),
-                        "provider","fixture","model","fixture","text","发布测试 "+mode)).path("turnId").asString();
+                        "provider","fixture","model",modelId,"text","发布测试 "+mode)).path("turnId").asString();
                 var expected=mode.equals("SEND") ? "周六\n\n下午三点集合。" : material;
                 await(()->db.queryForObject("SELECT count(*) FROM conversation_notice n JOIN conversation_message m ON m.id=n.reply_id "+
                         "WHERE n.state='ACCEPTED' AND n.source_turn=? AND n.dispatch_payload->>'text'=? AND m.text=? AND m.conversation_id=?",
@@ -326,7 +350,7 @@ class TelegramDatabaseTest {
                     .put("material","请代拟通知").put("review",true).putNull("replyTo")
                     .set("mentions",json.createArrayNode()).toString());
             var old=UUID.fromString(request("conversations/"+main+"/turns",Map.of("clientMessageId",UUID.randomUUID(),
-                    "provider","fixture","model","fixture","text","发布测试 旧委托")).path("turnId").asString());
+                    "provider","fixture","model",modelId,"text","发布测试 旧委托")).path("turnId").asString());
             await(()->db.queryForObject("SELECT count(*) FROM conversation_turn WHERE id=? AND state='COMPLETED'",Integer.class,old)==1);
             assertEquals(1,db.update("UPDATE conversation_tool_call SET definition_version=2 WHERE turn_id=? AND tool='propose_message'",old));
             var legacy=db.queryForMap("SELECT id,version FROM conversation_notice WHERE source_turn=? AND state='REVIEW'",old);

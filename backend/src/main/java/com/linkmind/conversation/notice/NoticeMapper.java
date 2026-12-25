@@ -82,6 +82,17 @@ public interface NoticeMapper {
             """)
     boolean currentSpeech(String owner, UUID event);
 
+    // Stop the whole outbound family for this input. Wording, review mode and another
+    // destination cannot change a local disclosure decision. A new instruction can.
+    @Select("""
+            SELECT EXISTS(SELECT FROM conversation_tool_call op
+                JOIN conversation_model_call mc ON mc.turn_id=op.turn_id AND mc.sequence=op.step
+                WHERE op.turn_id=#{turn} AND op.state='SKIPPED' AND op.reason='SHARE_NOT_AUTHORIZED'
+                  AND NOT EXISTS(SELECT FROM conversation_message later WHERE later.turn_id=op.turn_id
+                      AND later.role='user' AND later.sequence>mc.input_cutoff))
+            """)
+    boolean sharingDenied(UUID turn);
+
     // Restrict the tool schema before the model call. ResultSharing rechecks the exact origin,
     // revision, directory and provider permission inside the proposal transaction.
     @Select("""

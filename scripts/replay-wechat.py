@@ -2628,19 +2628,29 @@ def run(backend, fixture, web, restart):
             return
         if "--media" in sys.argv and not live:
             grant(mediaRead=True,receiveReplies=True)
-            access=req("/api/channel/resource-access",dict(permissions=access,access=dict(id=peer,history=True,observeAll=False)))["permissions"]
+            grant(archiveRead=False)
+            assert not any(t.get("history") for t in req("/api/channel")["overrides"] if t["id"]==peer)
             args=read(thread=peer,kind="MEDIA",message="pic-1")
-            tool("[图片]","read_channel",args)
             reply("[图片]","已看到图片")
             event("friend","pic-1","test")
             messages["pic-1"].update(type=3)
             wait(lambda:item("friend","[图片]",sendState="ACCEPTED"),"missing image reply")
             records=req("/control/records",side=True)
-            assert len(sends)==1 and len(records)==2, (len(sends),len(records),str(records)[-1300:])
+            assert len(sends)==1 and len(records)==1, (len(sends),len(records))
             last=records[-1]["request"]["messages"]
-            assert last[-1]["content"][-1]["image_url"]["url"].startswith("data:image/jpeg;base64,"),str(last)[-1300:]
+            assert last[-1]["content"][-1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
             assert "base64" not in json.dumps(last[:-1])
-            assert prior_receipt("[图片]","read_channel")["contentEvidence"]["imagesProvided"]==1
+            print("PASS WeChat current image on first request without history or tool call")
+            follow="再看下刚才的图片"
+            tool(follow,"read_channel",args)
+            reply(follow,"已复核")
+            event("friend","pic-follow",follow)
+            wait(lambda:item("friend",follow,sendState="ACCEPTED"),"missing image follow-up")
+            records=req("/control/records",side=True)
+            assert "base64" not in json.dumps(records[-2]["request"]["messages"])
+            assert records[-1]["request"]["messages"][-1]["content"][-1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+            assert prior_receipt(follow,"read_channel")["contentEvidence"]["imagesProvided"]==1
+            grant(archiveRead=True)
             portrait=read(thread=target,kind="AVATAR",author="wang")
             def avatar(label,query,state):
                 tool(label,"read_channel",query)
@@ -2674,7 +2684,7 @@ def run(backend, fixture, web, restart):
             result=web_turn("send-summary",main)
             assert result["tools"][0]["state"]=="SUCCEEDED",result
             pending=req(path+"?main="+main)[0]
-            assert pending["state"]=="REVIEW" and not outbox and len(sends)==1
+            assert pending["state"]=="REVIEW" and not outbox and len(sends)==2
             approve(pending)
             current(pending,"ACCEPTED")
             assert outbox==[doc["name"]] and sends[-1]==dict(threadId="group-a",kind="file",sourceId="generated-file")

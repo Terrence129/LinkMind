@@ -58,6 +58,8 @@ record DouyinArchive(DouyinProcess child, ObjectMapper json, com.linkmind.media.
             case MEDIA -> {
                 var anchor=read(c,q,null,false).path("anchor");
                 if (!q.message().equals(anchor.path("id").asString("")) || !q.thread().equals(anchor.path("thread").asString(""))
+                        || (q.receivedSender()!=null && (!q.receivedSender().equals(anchor.path("sender").asString(""))
+                            || anchor.path("outgoing").asBoolean(true)))
                         || !"image".equals(anchor.path("media").asString("")) || q.offset()!=0) throw new IllegalArgumentException();
                 yield json.createObjectNode().put("threadId",q.thread()).put("id",q.message()).put("kind","image");
             }

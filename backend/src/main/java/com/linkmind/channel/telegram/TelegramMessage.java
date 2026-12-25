@@ -14,6 +14,7 @@ import java.util.Map;
 record TelegramMessage(String thread,String kind,String title,String id,String sender,String senderName,
                        String text,OffsetDateTime occurredAt,Trigger trigger,String referenceServerId,
                        Quote reply,boolean mentionsOthers,Map<String,Long> targets,String media,String file,boolean spoken) implements ChannelInbox.Incoming {
+    public boolean image() { return file!=null && media!=null && com.linkmind.media.MediaReader.IMAGES.contains(media); }
     public boolean verifiedSender() { return true; }
     public String quote() { return reply==null ? null : reply.text(); }
     public String serverId() { return id; }

@@ -73,7 +73,7 @@
 2. [评估会话](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/assessment.ts#L231)只接受它已列出的编号。[飞书适配器](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/sources/feishu-image.ts#L22)核对原消息与图片键，检查当前模型视觉能力，再下载、校验并保存到 DSH。
 3. [工具返回](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/sessions.ts#L205)包含文字和图片引用，当前模型继续判断。[测试](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/tests/feishu-image.spec.ts#L46)要求伪造编号或模型不支持时不下载。缺证据时报告无法评估，不能据此断言请求不符合接单规则。
 
-**LinkMind 建议。** 用户主动提交的小图直接看，历史和渠道图片先给引用、按需取，工具已产生的页图直接回给模型。三条路径共用图片引用和协议编码。验收时核对无关群图未下载、错配消息被拒、渲染后无需重复读图。上述链路未展示原生音视频理解或生图，不能据此认定已覆盖 A、B、C 全部能力。
+**LinkMind 建议。** 用户主动提交的小图和接待时收到的图片直接看，历史图片先给引用、按需取，工具已产生的页图直接回给模型。三条路径共用图片引用和协议编码。验收时核对无关群图未下载、错配消息被拒、渲染后无需重复读图。上述链路未展示原生音视频理解或生图，不能据此认定已覆盖 A、B、C 全部能力。
 
 ### 其他项目只按需借鉴
 
@@ -99,11 +99,13 @@
 | [读取工具](../../backend/src/main/java/com/linkmind/media/MediaTools.java) | read_material 支持图片、PDF、Word、Excel、PPT、TXT、Markdown、CSV、录音和录屏。PDF 按页返回文字与页图，Office 提取正文、单元格或幻灯片文字 | offset 从 0 起。音视频从指定秒开始，最多 30 秒音频，按 0、5、10 秒取可用帧。Web 音轨转写沿用已有语音开关。未进行整段逐帧分析 |
 | [执行与制作](../../backend/media/process.py) | run_python 可使用指定附件的字节、计算数据、裁图并把 PIL 图片交给模型检查。create_document 可制作并重新打开 DOCX、XLSX、PPTX，支持 Word、PPT 图片封面，Excel 数值和 SUM 区间 | 代码输出仅用于当轮分析。暂未接入 Office 页面渲染、复杂公式重算和版式自动检查 |
 | [生图与编辑](../../backend/src/main/java/com/linkmind/media/ImageCreation.java) | 配置后可生成 PNG，或将指定图片的标准化预览作为编辑来源，保存为新文件 | 默认关闭。未实测云端生图，未接入选区编辑。生成费用另计 |
-| [Channel](../../backend/src/main/java/com/linkmind/channel/wechat/WechatArchive.java) | 所有参与者都可对已授权的会话附件提问。微信引用图片时保留随消息附带的图片线索，近期记录用同会话原消息标识匹配。抖音引用保留原消息 ID。read_channel 的 MEDIA 在历史与媒体读取授权内按需读取，检查账号、线程、消息、资产及摘要。已有原生微信语音仍走独立转写 | 一次读取首个支持的可用资产，渠道视频仅取画面。所有参与者可以使用隔离计算、文档和图片创作。抖音已授权群的缓存图片按需读取，限受支持的图片域名及格式。抖音文件、语音、视频原件尚未接通 |
+| [Channel](../../backend/src/main/java/com/linkmind/channel/wechat/WechatArchive.java) | 微信、抖音和 Telegram 开启媒体读取后，接待轮次直接把当前图片交给视觉模型，无需读取历史。后续提问可用 read_channel 的 MEDIA 按消息 ID 重读同一会话已接待的图片。微信引用图片时保留随消息附带的图片线索，近期记录用同会话原消息标识匹配。抖音引用保留原消息 ID。未接待的历史图片、引用原件和其他附件仍需历史与媒体读取授权。已有原生微信语音仍走独立转写 | 一次读取首个支持的可用资产，渠道视频仅取画面。所有参与者可以使用隔离计算、文档和图片创作。抖音私信和群聊只读本机缓存的图片，限受支持的图片域名及格式。抖音文件、语音、视频原件尚未接通 |
 | [个人头像](../channel/README.md#个人头像) | 微信和抖音共用 read_channel 的 AVATAR。好友按私聊定位，群成员按群和成员 ID 定位 | 参与者可询问当前渠道助手的头像，无需历史授权。本人和其他联系人头像、微信朋友圈图文仍只接受已授权的本人请求 |
 | 渠道交付 | 微信、抖音本人和普通接待共用创作工具。本轮成功生成的一份图片或文档替代文字回复，走原会话发送队列，派发前复核来源与权限 | 群里交付全群可见。另发到其他会话仍走原有提案与审批。平台受理不证明对端实收 |
 
-### 运行与验证
+#**接待图片的范围。** [V135](../../backend/src/main/resources/db/migration/V135__received_images.sql) 起，收件时依据渠道原生类型记录获准接待的图片位置。手打的「[图片]」和迁移前的占位文本不会取得额外权限。模型看到最近最多 10 张的消息 ID，追问时按需重读。读取前后核对连接、会话、原消息、发送人和授权，撤回或编辑后原引用失效。图片数据仅随本次模型请求传递，不写入工具回执。关闭媒体读取后不再提供图片。
+
+## 运行与验证
 
 本地开发启动时自动检查媒体镜像，缺失且存在构建目录时后台构建，运行中按需复查。也可在仓库根目录手工构建。后端启动时需要能找到 Docker 命令和本机引擎。缺失时本地计算与文档工具不可用，云端生图仍可交付原图。图片生成和编辑共用 quality，支持 auto、low、medium、high，GPT Image 2.5 和 2.6 系列还可选 xhigh、max。生图和改图共用 [OpenAI Images API](https://developers.openai.com/api/docs/guides/image-generation)。设置 `LINKMIND_IMAGE_MODEL` 后默认复用 `OPENAI_API_KEY`，非空的 `LINKMIND_IMAGE_KEY` 优先。模型名或有效配置的密钥缺失时不提供工具。
 
@@ -112,7 +114,9 @@ docker build -t linkmind-media:1 backend/media
 (cd backend && JAVA_HOME=$(/usr/libexec/java_home -v 21) ./mvnw -o package)
 (cd frontend && npm run build)
 LINKMIND_REPLAY_CASE=media sh scripts/run-conversation-replay.sh --tools
-python3 scripts/replay-wechat.py --channel --media
+python3 scripts/replay-wechat.py --channel --media --isolated
+python3 scripts/replay-douyin.py --received-images --media
+(cd backend && LINKMIND_CONCURRENCY_TESTS=1 LINKMIND_TELEGRAM_MEDIA=1 ./mvnw -Dtest=TelegramDatabaseTest test)
 python3 scripts/replay-wechat.py --owner --media
 docker run --rm -i --network=none --read-only --user=65534:65534 --cap-drop=ALL \
   --security-opt=no-new-privileges --pids-limit=32 --cpus=1 --memory=768m --memory-swap=768m \

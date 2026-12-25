@@ -468,9 +468,44 @@
                 WHERE jsonb_exists(mc.message_ids, e.id::text) OR jsonb_exists(mc.source_message_ids, e.id::text)
                 UNION ALL SELECT message_id FROM reply_links WHERE source_id=e.id
             ) dependent
+        ), lineage AS (
+            SELECT CAST(#{conversationId} AS uuid) AS id
+            UNION ALL SELECT source_id FROM conversation_fork_guard WHERE child_id=#{conversationId}
+        ), local_history(id) AS (
+            <!-- Traverse the notice dependency graph forward. A result card or a derived
+                 answer in passive history must not turn an unrelated request into a share. -->
+            SELECT m.id FROM lineage l JOIN conversation_message m ON m.conversation_id=l.id
+            WHERE m.turn_id &lt;&gt; #{turnId} AND (
+                EXISTS (SELECT FROM conversation_result_binding b WHERE b.message_id=m.id)
+                OR EXISTS (SELECT FROM conversation_result_selection s WHERE s.message_id=m.id)
+                OR EXISTS (SELECT FROM finance_private_binding b WHERE b.message_id=m.id)
+                OR EXISTS (SELECT FROM finance_model_dispatch d JOIN conversation_model_call mc
+                    ON mc.turn_id=d.turn_id AND mc.sequence=d.step
+                    WHERE d.turn_id=m.turn_id AND mc.assistant_message_id=m.id
+                      AND mc.accepted_at IS NOT NULL AND jsonb_array_length(d.fields)>0))
+            UNION
+            SELECT dependent.id FROM local_history h JOIN conversation_message src ON src.id=h.id
+            CROSS JOIN LATERAL (
+                SELECT mc.assistant_message_id AS id FROM conversation_turn t JOIN conversation_model_call mc ON mc.turn_id=t.id
+                WHERE t.conversation_id=src.conversation_id AND mc.assistant_message_id IS NOT NULL
+                  AND (jsonb_exists(mc.message_ids,h.id::text) OR jsonb_exists(mc.source_message_ids,h.id::text))
+                UNION ALL SELECT message_id FROM conversation_quote WHERE source_id=h.id
+                UNION ALL SELECT message_id FROM conversation_feedback WHERE source_id=h.id
+                UNION ALL SELECT id FROM conversation_message WHERE fork_source_id=h.id
+                UNION ALL SELECT m.id FROM conversation_fork f JOIN conversation_message m ON m.conversation_id=f.child_id
+                    WHERE f.source_message_id=h.id AND (m.client_message_id=f.operation_id OR
+                        (m.role='assistant' AND m.turn_id=(SELECT id FROM conversation_turn WHERE conversation_id=f.child_id
+                            AND reason IS DISTINCT FROM 'FORK_SEED' ORDER BY first_sequence LIMIT 1)))
+                UNION ALL SELECT m.id FROM (<include refid="recoveryEdges"/>) r JOIN conversation_message m ON m.turn_id=r.successor
+                    WHERE r.source=src.turn_id
+                UNION ALL SELECT m.id FROM conversation_tool_call op JOIN conversation_message m ON m.required_tool_result=op.operation_id
+                    WHERE op.turn_id=src.turn_id
+            ) dependent JOIN conversation_message dst ON dst.id=dependent.id JOIN lineage l ON l.id=dst.conversation_id
         )
         SELECT m.id, m.turn_id, m.sequence, m.role, m.text, m.model_step, m.client_message_id
         FROM eligible m WHERE NOT EXISTS (SELECT FROM excluded_message e WHERE e.id=m.id)
+          <!-- Explicit references stay in this turn and still require full notice authorization. -->
+          AND (m.turn_id=#{turnId} OR NOT EXISTS (SELECT FROM local_history h WHERE h.id=m.id))
         ORDER BY m.turn_order, m.sequence
     </sql>
 

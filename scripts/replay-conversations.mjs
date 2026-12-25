@@ -94,7 +94,7 @@ async function signIn(page, origin, username, password) {
     await page.locator('#chat-title').waitFor();
     if (page.viewportSize().width <= 1000) await page.getByRole('button', {name: '会话列表'}).click();
     assert.equal(await page.locator('.sidebar-primary').getByRole('button', {name: /新建对话/}).count(), 1);
-    assert.equal(await page.locator('.sidebar-primary .assistant-name').count(), 0);
+    assert.equal(await page.locator('.sidebar-primary .assistant-name').count(), 1);
     assert.equal((await json(await page.request.get(`${origin}/api/health`))).status, 'up');
     assert.equal(await page.getByText('连接正常', {exact: true}).count(), 0);
 }
@@ -164,6 +164,7 @@ async function main() {
     const ownerMain = await json(await page.request.post(web + '/api/conversations/main', {headers}));
     const otherMain = await json(await other.request.post(web + '/api/conversations/main', {headers}));
     assert.notEqual(ownerMain.id, otherMain.id);
+    assert.equal(await openMain(page), ownerMain.id);
     assert.equal((await json(await page.request.post(web + '/api/conversations/main', {headers}))).id, ownerMain.id);
 
     if (process.env.LINKMIND_REPLAY_PEER_HTTP) {
@@ -447,7 +448,7 @@ async function checkEntry(page, origin, chat, chatMessage) {
     assert.equal(await page.locator('#message').count(), 0);
     await page.goto(origin + '/?chat=' + main);
     await page.locator('#message').waitFor();
-    console.log('PASS one history, MAIN discovery, search focus, back, invalid deep link denies submission');
+    console.log('PASS pinned MAIN, shared history, search focus, back, invalid deep link denies submission');
 
     await settings();
     const before = await get('/assistant/profile');
@@ -455,6 +456,7 @@ async function checkEntry(page, origin, chat, chatMessage) {
     await button('恢复私人助手').waitFor();
     const paused = await get('/assistant/profile');
     assert(paused.paused && paused.generation > before.generation);
+    assert.match(await page.locator('.assistant-link').textContent(), /已暂停/);
     assert.equal((await post('/conversations/main')).status(), 409);
     assert.equal((await post('/assistant/profile/resume', {revision: before.revision})).status(), 409);
     assert.equal((await get('/conversations/' + main + '/access')).send, false);
@@ -492,9 +494,11 @@ async function checkEntry(page, origin, chat, chatMessage) {
     await page.locator('#message').waitFor();
     assert.equal((await page.request.get(origin + '/api/conversations/' + main + '/messages')).status(), 404);
     assert.equal((await post('/conversations/main')).status(), 409);
+    assert.equal(await page.locator('.assistant-link').count(), 0);
     await settings();
     await button('重新创建私人助手').click();
     await button('暂停私人助手').waitFor();
+    await page.locator('.assistant-link').waitFor({state: 'attached'});
     assert.notEqual((await json(await post('/conversations/main'))).id, main);
     assert.equal((await get('/conversations/' + chat + '/messages')).messages[0].id, chatMessage);
     console.log('PASS reset cancelled, deletion retires MAIN, recreation explicit, CHAT preserved');

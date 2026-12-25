@@ -608,7 +608,7 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
                 case "audio/wav" -> "wav";
                 default -> name.substring(name.lastIndexOf('.')+1).toLowerCase(java.util.Locale.ROOT);
             };
-            if (!MediaReader.TYPES.contains(kind)) continue;
+            if (!(q.receivedSender()==null ? MediaReader.TYPES : MediaReader.IMAGES).contains(kind)) continue;
             if (!vision && (MediaReader.IMAGES.contains(kind) || Set.of("mp4","mov","webm").contains(kind))) {
                 result.put("visual","MODEL_DOES_NOT_SUPPORT_IMAGES");
                 return List.of();
@@ -636,12 +636,15 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         var out=message(row,true);
         if (out.path("unavailable").asBoolean(false)) return out;
         if (q.kind()==Kind.MEDIA) {
+            if (q.receivedSender()!=null && (row.path("type").asInt(0)!=3 || !"incoming".equals(field(row,"direction"))
+                    || !q.receivedSender().equals(field(row,"senderId")))) throw new IllegalArgumentException();
             var media=client.read(account,path+"/media");
             var assets=out.putArray("assets");
             if (!media.path("items").isArray()) throw new IllegalArgumentException();
             for (var asset:media.path("items")) {
                 if (!account.equals(field(asset,"accountId")) || !q.message().equals(field(asset,"messageId")))
                     throw new IllegalArgumentException();
+                if (q.receivedSender()!=null && !field(asset,"contentType").startsWith("image/")) continue;
                 var preview=fields(asset,"id","filename","kind","contentType","state","byteLength","actualVariant","reason","sha256");
                 if (field(asset,"contentType").startsWith("text/") && "available".equals(field(asset,"state"))
                         && !field(asset,"id").isBlank()) {
