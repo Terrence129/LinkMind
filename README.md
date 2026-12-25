@@ -2,9 +2,9 @@
 
 [文档导航](docs/README.md) · [产品决策](docs/product-decisions.md) · [跨模块验收](docs/acceptance.md) · [Dots 能力清单与技术调研](docs/agent/dots.md)
 
-当前版本 [1.5.0 · 在 Telegram 接着聊](backend/src/main/resources/releases/1.5.0/whats-new.md)。侧栏 **What's New** 提供产品更新和创建者技术档案。参见[版本维护与验收](docs/releases.md)。
+当前版本 [1.6.0 · 利润涨了，现金跟上了吗？](backend/src/main/resources/releases/1.6.0/whats-new.md)。侧栏 **What's New** 提供产品更新和创建者技术档案。参见[版本维护与验收](docs/releases.md)。
 
-LinkMind 本机工作区支持固定的私人助手会话和独立的普通对话。页面通过 Vite 同源代理访问 Spring Boot，消息、轮次、工具回执和可重放的流事件保存在 PostgreSQL。登录后可选择模型、发送消息，在生成期间补充要求，从历史中继续对话。`GET /api/health` 继续用 MyBatis 检查 PostgreSQL 连通性。
+LinkMind 本机工作区使用统一的对话入口，原有私人助手和普通对话可从同一份历史列表继续。页面通过 Vite 同源代理访问 Spring Boot，消息、轮次、工具回执和可重放的流事件保存在 PostgreSQL。登录后可选择模型、发送消息，在生成期间补充要求，从历史中继续对话。`GET /api/health` 继续用 MyBatis 检查 PostgreSQL 连通性。
 
 后端的启动、登录、一次模型调用及各文件的方法解释见[后端源码走读](docs/backend-walkthrough/README.md)。
 
