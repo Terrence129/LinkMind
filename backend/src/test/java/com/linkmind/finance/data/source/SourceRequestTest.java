@@ -17,8 +17,25 @@ class SourceRequestTest {
                 json.readTree(body),now);
     }
 
+    private SourceTools sources(boolean local,boolean fx) {
+        var db=(RightsMapper)java.lang.reflect.Proxy.newProxyInstance(RightsMapper.class.getClassLoader(),
+                new Class<?>[]{RightsMapper.class},(proxy,method,args)->switch (method.getName()) {
+                    case "hasIdentities" -> local;
+                    case "sources" -> fx ? Collections.singletonList(null) : List.of();
+                    default -> throw new AssertionError(method);
+                });
+        return new SourceTools(null,null,null,null,null,null,null,new SourceRights(db,json),null,null,json);
+    }
+
+    @Test void emptyIdentityStoreDoesNotAdvertiseAnUnusableTerminalLookup() {
+        var scope=new AgentTool.Scope(new Turn(UUID.randomUUID(),UUID.randomUUID(),"fixture",null,null,null),
+                "CHAT",1,false,true,false);
+        assertEquals(List.of(EVIDENCE),sources(false,false).tools(scope).stream().map(t->t.definition().name()).toList());
+        assertEquals(List.of(DATA,EVIDENCE),sources(false,true).tools(scope).stream().map(t->t.definition().name()).toList());
+    }
+
     @Test void onlyOwnerWebSeesToolsAndNeverModelPayloads() {
-        var tools=new SourceTools(null,null,null,null,null,null,null,null,null,null,json);
+        var tools=sources(true,false);
         var turn=new Turn(UUID.randomUUID(),UUID.randomUUID(),"fixture",null,null,null);
         for (String entry:List.of("MAIN","CHAT","WORKER","CHANNEL")) {
             for (boolean ingress:List.of(true,false)) for (boolean allowed:List.of(true,false)) {

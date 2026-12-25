@@ -11,6 +11,7 @@ import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.model.ModelDisclosure;
 import com.linkmind.finance.data.source.Access;
 import com.linkmind.finance.data.source.SourceRights;
+import com.linkmind.finance.data.source.SourceGap;
 import org.apache.ibatis.annotations.*;
 import org.springframework.context.annotation.Bean;
 import org.springframework.stereotype.Component;
@@ -86,7 +87,7 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json, Researc
         var scope = step.audience().scope();
         if (!scope.webOwner() || !scope.allowed() || !scope.turn().turnId().equals(raw.turnId()))
             return new ToolProgress(raw.operationId(), raw.turnId(), raw.step(), raw.tool(), "SKIPPED", "TOOL_ACCESS_CHANGED", null);
-        String reason = raw.reason() == null || REASONS.contains(raw.reason()) ? raw.reason() : "MATERIAL_UNAVAILABLE";
+        String reason = raw.reason() == null || REASONS.contains(raw.reason()) || SourceGap.CODES.contains(raw.reason()) ? raw.reason() : "MATERIAL_UNAVAILABLE";
         String state = switch (raw.state()) {
             case "SUCCEEDED", "FAILED", "SKIPPED" -> raw.state();
             default -> "UNKNOWN";
@@ -187,7 +188,9 @@ record ResearchContext(ResearchContext.Ledger ledger, ObjectMapper json, Researc
         // The final binding, if any, replaces this neutral fallback under the same conversation lock.
         var turn = call.audience().scope().turn();
         if (ledger.pendingReview(turn.owner(),turn.turnId())) return "分享草稿已提交本人审核，尚未发送。";
-        return switch (ledger.lastReason(turn.turnId()).orElse("")) {
+        var reason=ledger.lastReason(turn.turnId()).orElse("");
+        if (SourceGap.CODES.contains(reason)) return SourceGap.valueOf(reason).message;
+        return switch (reason) {
             case "SHARE_NOT_AUTHORIZED" -> "当前版本或目标未获分享许可，未发送。";
             case "RESEARCH_AMBIGUOUS" -> "找到多份研究，请用主题或选中的原结果指定一份。";
             case "RESEARCH_CONFLICT" -> "档案已有新版本，请核对变更后再提交。";

@@ -4,6 +4,14 @@
 
 **结论**　产品代码 `d6382e4517e4ca127d3fa1b90cd3356365542637` 可作为本机合成数据的内部验收候选。第四轮 Mac 验收共 33 个场景、87 条记录，21 条通过，36 条部分验证，30 条未运行，0 条已判失败。还有 66 条未完整验证，暂不能签收完整产品或据此开放正式服务。以下数字只涉及匿名样本。
 
+## 公开 A 股对话复验
+
+2026-12-24 在本机工作区使用真实 DeepSeek Flash High 和已连接的同花顺 MCP。普通聊天中只给出股票简称和分析请求，模型调用 [stock_market](../../backend/src/main/java/com/linkmind/connector/finance/StockMarket.java)，完成证券检索、行情、估值、利润表、经营现金流、资产负债表和未复权日线读取，并继续生成分析。自动搜索模式补充了网页资料。限定同花顺时另从 Chrome 发送问题，核对七项读取状态、回答中的来源、期间、估值、现金流及快照时点，桌面和窄屏均正常展示。在私人助手的原对话中复问，证券检索、行情、估值、利润表及现金流量表均有返回，最终正文包含两年对比。换标的验证了部分字段缺失。无匹配代码只查身份，最终回复说明缺口，无空白基准卡。
+
+年度同比、利润率和现金流比率复用[报表计算](../../backend/src/main/java/com/linkmind/finance/calculation/StatementMetrics.java)。[字段测试](../../backend/src/test/java/com/linkmind/connector/finance/StockRowsTest.java)用合成值独立检查代码、时间、单位和报表字段。[数据库测试](../../backend/src/test/java/com/linkmind/conversation/ConversationMapperDatabaseTest.java)在临时库检查任一连接停用或版本变化使整次读取失效，并保持旧通用回执不可用。时间显示回放覆盖 320、390、760、761 和 1440 像素五种宽度。
+
+本次复验仅覆盖上述路径，未核个股实时延迟、供应商费用、每条模型推论或跨市场覆盖，不改变下方合成数据验收的统计。
+
 ## 四次实机检查
 
 | 产品版本 | 通过 | 失败 | 部分 | 未运行 | 本轮观察和后续处理 |

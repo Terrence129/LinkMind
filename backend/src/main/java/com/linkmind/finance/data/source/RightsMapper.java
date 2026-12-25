@@ -10,6 +10,12 @@ public interface RightsMapper {
                  String region, String policyVersion, UUID connectionId, Long connectionVersion,
                  Instant validFrom, Instant expiresAt, String policy) {}
 
+    @Select("""
+            SELECT EXISTS(SELECT FROM finance_instrument_version v JOIN finance_current_rights r
+              ON r.owner_id=v.owner_id AND r.id=v.rights_ref WHERE v.owner_id=#{owner})
+            """)
+    boolean hasIdentities(String owner);
+
     String CURRENT = """
             SELECT owner_id, id, rights_version, source_family, protocol, market, dataset, region, policy_version,
                    connection_id, connection_version, valid_from, expires_at, policy::text
