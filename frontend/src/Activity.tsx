@@ -1,3 +1,4 @@
+import {formatDateTime} from './dateTime';
 import {NewObservation, ObservationSettings, WorkSchedules} from './WorkSchedules';
 import {reasons} from './turnReasons';
 import {useContext, useLayoutEffect, useRef, useState} from 'react';
@@ -44,7 +45,6 @@ type Filters = {
     work: {id: string; title: string}[];
 };
 
-const timeFormat = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'medium', timeStyle: 'short'});
 const workRecordLabels: Record<string, string> = {QUESTION: '事项请示', RESULT: '事项结果', REPLY: '你的答复', HAND_BACK: '交回原对话'};
 
 function isOpen(item: WorkItem) {
@@ -303,7 +303,7 @@ function RecordMeta({record}: {record: ActivityRecord}) {
     return <span className="activity-meta">
         <span>{record.threadId !== null ? `${record.label} · ${record.threadKind === 'group' ? '群聊' : '好友'} · ${record.threadTitle}` : '私人助手'}</span>
         {record.workTitle && <span>{record.workTitle}</span>}
-        <time dateTime={record.receivedAt}>{timeFormat.format(new Date(record.receivedAt))}</time>
+        <time dateTime={record.receivedAt}>{formatDateTime(record.receivedAt)}</time>
     </span>;
 }
 

@@ -296,6 +296,10 @@ async function widths(browser) {
                 const p = version(n);
                 await loadPage(p);
                 await result.getByText(p.summaryMarkdown, {exact: true}).waitFor();
+                const stamp = result.locator('.result-meta time');
+                assert.equal(await stamp.getAttribute('datetime'), p.asOf);
+                assert(await stamp.evaluate(el => el.textContent === new Date(el.dateTime)
+                    .toLocaleString('zh-CN', {dateStyle: 'medium', timeStyle: 'short'})));
                 await layout();
                 assert.equal(await button(result, '结束模拟').count(), n === 2 ? 1 : 0);
                 assert((await result.innerText()).includes(n === 4 ? '48.14%' : '47.37%'));

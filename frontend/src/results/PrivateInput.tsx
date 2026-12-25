@@ -1,3 +1,4 @@
+import {formatDateTime} from '../dateTime';
 import {useEffect, useRef, useState} from 'react';
 import {api, ApiError, post} from '../api';
 import {ResultDialog} from './Data';
@@ -96,7 +97,7 @@ export default function PrivateInput({path, dropped, attach, close, remove}: {
 
     const groups = [...new Set(sources?.map(row => row.groupRef))];
     function sourceName(row: Series) {
-        return '第 ' + (groups.indexOf(row.groupRef) + 1) + ' 组 · ' + new Date(row.confirmedAt).toLocaleString('zh-CN');
+        return '第 ' + (groups.indexOf(row.groupRef) + 1) + ' 组 · ' + formatDateTime(row.confirmedAt);
     }
     function resetGrants() {
         persist(false); allow(false); permit(false); link(undefined);
@@ -188,7 +189,7 @@ export default function PrivateInput({path, dropped, attach, close, remove}: {
         {sources?.length ? <ul className="result-sources">
             {sources.map(item => <li key={item.privateInputRef}>
                 <strong>{sourceName(item)} 确认</strong>
-                <div className="result-meta">{new Date(item.expiresAt).toLocaleString('zh-CN')} 到期</div>
+                <div className="result-meta">{formatDateTime(item.expiresAt)} 到期</div>
                 {withdrawal === item ? <div className="result-actions">
                     <button type="button" disabled={working} onClick={() => withdraw(undefined)}>保留</button>
                     <button type="button" disabled={working} onClick={() => void revoke(item)}>确认撤销并删除</button>
@@ -248,10 +249,10 @@ export default function PrivateInput({path, dropped, attach, close, remove}: {
         </> : <>
             <strong>{kinds[kind]} · 待确认</strong>
             {observe && <p>确认后允许本机观察本表。{previous ?
-                '将与 ' + new Date(previous.confirmedAt).toLocaleString('zh-CN') + ' 确认的表格关联。' : '将新建一组。'}</p>}
+                '将与 ' + formatDateTime(previous.confirmedAt) + ' 确认的表格关联。' : '将新建一组。'}</p>}
             {allowExport && <p>你已选择允许本人导出获准结果。</p>}
             {pending.checks.map((line, i) => <p key={i}>{line}</p>)}
-            <p>请于 {new Date(pending.expiresAt).toLocaleString()} 前确认。{saved ? '确认后按授权期限保存，最长 30 天。' : '仅当前登录可用。'}</p>
+            <p>请于 {formatDateTime(pending.expiresAt)} 前确认。{saved ? '确认后按授权期限保存，最长 30 天。' : '仅当前登录可用。'}</p>
         </>}
         {error && <p role="alert" className="result-error">{error}</p>}
         <div className="result-actions">

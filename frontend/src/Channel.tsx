@@ -1,3 +1,4 @@
+import {formatDateTime} from './dateTime';
 import {useRef, useState} from 'react';
 import {errorMessage, post} from './api';
 
@@ -96,6 +97,6 @@ export function ChannelTime({iso, full = false}: {iso?: string; full?: boolean})
     if (!iso || !Number.isFinite(Date.parse(iso))) return null;
     const date = new Date(iso);
     const today = date.toDateString() === new Date().toDateString();
-    const label = today ? time.format(date) : full ? date.toLocaleString('zh-CN', {dateStyle: 'medium', timeStyle: 'short'}) : day.format(date);
+    const label = today ? time.format(date) : full ? formatDateTime(iso) : day.format(date);
     return <time dateTime={iso} title={date.toLocaleString('zh-CN')}>{label}</time>;
 }

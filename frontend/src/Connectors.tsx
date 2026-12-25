@@ -1,6 +1,7 @@
 import {lazy, Suspense, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {ReactNode, Ref} from 'react';
 import {api, errorMessage} from './api';
+import {formatDateTime} from './dateTime';
 import {usePolling} from './usePolling';
 import type {App, Bundle, Change, Confirmation, Connection, Request, Snapshot} from './connector';
 import {dateTime, frequency, logStatus, requestTitle, status} from './connector';
@@ -374,18 +375,18 @@ function FinancialSources({connections, submit}: {
     }}>
         <summary>金融数据与用途授权</summary>
         {open && <div className="cx-stack">
-            <small>连接账号后，还需确认数据用途。授权不会开启自动关注。撤回后，依赖该授权的结果也会失效。</small>
+            <small>本人在对话中查询公开 A 股时，同花顺可按已授权的工具和操作确认设置，将股票简称或代码用于查询，并将所选公开字段交给当前模型分析。下列专项授权单独管理，授权不会开启自动关注。</small>
             {notice && <p role="status">{notice}</p>}
             {error && <p role="alert">{error} <button type="button" className="settings-button" onClick={refresh}>重试</button></p>}
             {!data && !error && <p role="status">正在核对数据来源…</p>}
-            {data?.length === 0 && <small>暂无已核许可。仍可在原对话中导入本人编写的表格。</small>}
+            {data?.length === 0 && <small>暂无专项授权。仍可在对话中导入本地表格。</small>}
             {data?.map(o => <details key={o.version} className="settings-disclosure">
                 <summary>{o.attribution} · {o.market} · {datasets[o.dataset] ?? o.dataset}
                     {o.rightsRef ? ' · 已授权' : o.available ? ' · 待确认' : ' · 已失效'}</summary>
                 <div className="cx-stack">
                     <small>{o.family} · {o.protocol} · {o.region}
                         {o.connectionId && ' · ' + (connections.find(c => c.id === o.connectionId)?.account ?? '连接不可用')}</small>
-                    <small>{o.basis} · 有效至 {dateTime(o.expiresAt)}</small>
+                    <small>{o.basis} · 有效至 {formatDateTime(o.expiresAt)}</small>
                     <span>{o.fields.join('、')}</span>
                     <ul>{o.uses.map(use => {
                         const [action,target] = use.split(' · ');

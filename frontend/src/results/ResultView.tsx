@@ -1,3 +1,4 @@
+import {formatDateTime} from '../dateTime';
 import {Component, lazy, Suspense, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
 import {resultApi, type Command, type Projection, type ResultNode} from '../api';
 import {ResultMarkdown} from '../MessageMarkdown';
@@ -205,17 +206,13 @@ export function ResultView({loaded, busy, canSelect, onSelect, execute}: ViewPro
     const body = plan && render(nodes.get(plan.root)!);
     const tables = Object.entries(displayed).filter(([id]) => !presented.has(id))
         .map(([id, data]) => <DataTable key={id} name={id} data={data} inspect={select}/>);
-    const time = new Date(view.asOf);
-    const date = time.toLocaleString('zh-CN', {year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit',
-        minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZoneName: 'shortOffset'});
-
     return <div className="result-stack" tabIndex={-1} ref={editor} onKeyDown={keydown}>
         <header>
             <div className="result-summary"><ResultMarkdown text={view.summaryMarkdown}/></div>
             <div className="result-meta">
                 <strong>{preview.preview ? '预览 · 未应用' : states[link.status]}</strong>
                 <span>第 {link.rev} 版{!link.active && ' · 历史'}</span>
-                <time dateTime={view.asOf}>{date}</time>
+                <time dateTime={view.asOf} title={new Date(view.asOf).toLocaleString('zh-CN')}>{formatDateTime(view.asOf)}</time>
                 <span>{view.freshness}</span>
                 {view.hidden && <span><Icon name="eyeOff"/> 金额已隐藏</span>}
             </div>
