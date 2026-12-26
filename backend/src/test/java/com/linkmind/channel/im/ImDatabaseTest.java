@@ -164,9 +164,12 @@ class ImDatabaseTest {
         assertEquals(1,im.search(b,true,null,"one",50).size());
         assertEquals(2,im.search(a,false,null,"NEEDLE",50).size());
         assertEquals(1,im.search(a,false,reply.id(),"needle",50).size());
-        var request = new Forward("copy",List.of(source.id(),reply.id()),true);
+        var request = new Forward("copy",List.of(source.id(),reply.id()),true,null);
         var copy = im.forward(b,group,request).getFirst();
         assertEquals(2,copy.items().size());
+        assertTrue(copy.forwarded());
+        assertTrue(copy.items().stream().allMatch(Message::forwarded));
+        assertFalse(source.forwarded());
         assertFalse(copy.items().getFirst().favorite());
         assertNull(copy.items().getLast().reply());
         assertEquals(copy.id(),im.forward(b,group,request).getFirst().id());
@@ -177,7 +180,7 @@ class ImDatabaseTest {
         assertTrue(im.search(b,true,null,"",50).isEmpty());
         assertTrue(im.history(a,room,null,null,"needle-one",50).isEmpty());
         assertEquals("needle-one",im.message(a,copy.id()).items().getFirst().text());
-        assertThrows(ResponseStatusException.class,()->im.forward(b,group,new Forward("again",List.of(source.id()),false)));
+        assertThrows(ResponseStatusException.class,()->im.forward(b,group,new Forward("again",List.of(source.id()),false,null)));
         assertThrows(ResponseStatusException.class,()->im.message(c,copy.id()));
     }
 
@@ -222,7 +225,7 @@ class ImDatabaseTest {
         assertArrayEquals(bytes,media.read(b,UUID.fromString(message.id()),file.id()));
         assertThrows(ResponseStatusException.class,()->media.read(c,UUID.fromString(message.id()),file.id()));
         assertThrows(ResponseStatusException.class,()->im.send(b,bc,input));
-        var merged = im.forward(b,bc,new Forward("digest",List.of(message.id()),true)).getFirst();
+        var merged = im.forward(b,bc,new Forward("digest",List.of(message.id()),true,null)).getFirst();
         assertArrayEquals(bytes,media.read(c,UUID.fromString(merged.id()),file.id()));
         im.recall(a,message.id());
         assertThrows(ResponseStatusException.class,()->media.read(b,UUID.fromString(message.id()),file.id()));
@@ -243,7 +246,7 @@ class ImDatabaseTest {
         assertEquals("AGENT",im.send(a,room,new Send("7","CARD","",null,null,null,null,a,"AGENT",null)).cardKind());
         assertEquals("🙂",im.send(a,room,new Send("8","EMOJI","🙂",null,null,null,null,null,null,null)).text());
         var originals = im.history(a,room,null,null,"",10).stream().map(Message::id).toList();
-        var request = new Forward("individual",originals,false);
+        var request = new Forward("individual",originals,false,null);
         var result = im.forward(b,room,request);
         assertEquals(List.of("LINK","LOCATION","CARD","EMOJI"),result.stream().map(Message::kind).toList());
         assertEquals(result,im.forward(b,room,request));
@@ -252,19 +255,20 @@ class ImDatabaseTest {
     @Test void agentIsSeparateAndExplicitAddressIsNotForwarded() {
         String room = im.direct(a,b).id();
         String group = im.group(a,new Group("small",List.of(b),"ALL")).id();
-        var directed = new Send("ask","TEXT","please",null,null,null,null,null,null,null,b);
+        var directed = new Send("ask","TEXT","please",null,null,null,null,null,null,null,b,null);
         assertThrows(ResponseStatusException.class,()->im.send(a,room,directed));
         assertThrows(ResponseStatusException.class,()->tx.execute(status->im.sendAgent(b,room,1,plain("no"))));
         db.update("INSERT INTO im_agent_grant(room_id,owner,mode,media,from_seq,version) VALUES(?::uuid,?::uuid,'ACTIVE',false,1,1)",room,b);
         var file = media.ingest(a,"note.txt",new byte[]{1,2,3});
-        var deniedMedia = new Send("ask-file","FILE","",file.id(),null,null,null,null,null,null,b);
+        var deniedMedia = new Send("ask-file","FILE","",file.id(),null,null,null,null,null,null,b,null);
         assertThrows(ResponseStatusException.class,()->im.send(a,room,deniedMedia));
         var request = im.send(a,room,directed);
         assertEquals(1,db.queryForObject("SELECT count(*) FROM im_address WHERE message_id=?::uuid",Integer.class,request.id()));
         assertEquals(b,request.agentOwner());
         assertEquals("",im.message(b,request.id()).clientId());
-        var copies = im.forward(b,group,new Forward("forward",List.of(request.id()),false));
+        var copies = im.forward(b,group,new Forward("forward",List.of(request.id()),false,null));
         assertNull(copies.getFirst().agentOwner());
+        assertTrue(copies.getFirst().forwarded());
         Message response = tx.execute(status->im.sendAgent(b,room,1,plain("answer")));
         assertNotNull(response);
         assertEquals("AGENT",response.senderKind());
@@ -274,5 +278,21 @@ class ImDatabaseTest {
         im.contact(a,b,new Relationship("BLOCK",null,null));
         assertEquals("OFF",db.queryForObject("SELECT mode FROM im_agent_grant WHERE room_id=?::uuid",String.class,room));
         assertThrows(ResponseStatusException.class,()->tx.execute(status->im.sendAgent(b,room,1,plain("late"))));
+    }
+
+    @Test void clientKeysAreScopedAndOfflineSendsCannotReviveEarlierMembership() {
+        String room = im.direct(a,b).id();
+        var group = im.group(a,new Group("One",List.of(b),null));
+        var text = msg("same","one",null);
+        var first = im.send(a,room,text);
+        var second = im.send(a,group.id(),text);
+        assertNotEquals(first.id(),second.id());
+        assertNotEquals(first.id(),im.send(b,room,text).id());
+        var queued = new Send("later","TEXT","private",null,null,null,null,null,null,null,null,group.epoch());
+        im.update(a,group.id(),change("ROLE",b,"ADMIN"));
+        assertThrows(ResponseStatusException.class,()->im.send(a,group.id(),queued));
+        assertThrows(ResponseStatusException.class,()->im.forward(a,group.id(),
+                new Forward("resume",List.of(first.id()),false,group.epoch())));
+        assertTrue(im.sent(a,group.id(),"later").isEmpty());
     }
 }

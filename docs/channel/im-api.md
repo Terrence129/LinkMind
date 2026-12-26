@@ -19,7 +19,7 @@ type Message = {
   clientId:string, kind:'TEXT'|'IMAGE'|'VIDEO'|'VOICE'|'FILE'|'EMOJI'|'LINK'|'LOCATION'|'CARD'|'BUNDLE'|'SYSTEM',
   text:string, attachment:{id:string,name:string,mime:string,bytes:number,thumbnail:boolean}|null,
   url:string, latitude:number|null, longitude:number|null, card:Person|null, cardKind:Identity|null,
-  items:Message[], reply:Message|null, favorite:boolean, createdAt:string, recalledAt:string|null, agentOwner:string|null
+  items:Message[], reply:Message|null, favorite:boolean, createdAt:string, recalledAt:string|null, agentOwner:string|null, forwarded:boolean
 }
 ```
 
@@ -44,11 +44,11 @@ type Message = {
 | GET /messages/{id} | 返回当前有权查看的 Message，包括已经撤回的占位消息 |
 | GET /rooms/{id}/messages | ?before=seq 或 ?after=seq（不含游标），可加 q 和 limit（默认 50，最多 100）。返回 Message[] 升序，默认最近一页，after 为从游标往后第一页面 |
 | GET /rooms/{id}/sent/{clientId} | 断线或重启后按请求号查本人 HUMAN 发出的消息，返回 Message[]，尚未发出或已不可见返回 [] |
-| POST /rooms/{id}/messages | {clientId,kind,text?,attachmentId?,url?,latitude?,longitude?,cardOwner?,cardKind?,replyId?,agentOwner?} 返回 Message。TEXT、EMOJI 需要文本，IMAGE、VIDEO、VOICE、FILE 需要本人上传的附件，LINK 需要 http(s) 地址，LOCATION 需要经纬度，CARD 需要 owner 和身份类型。可附正文最多 10000 字和同会话 replyId。明确点名已授权助手用 agentOwner，转发不继承点名。不能伪造发言身份或发送 SYSTEM、BUNDLE。重试复用相同 clientId，其他账号看不到这个请求号 |
-| POST /rooms/{id}/forward | {clientId:string,messageIds:string[],merged:boolean} 返回 Message[]。路径为目标房间。选 1–50 条同一来源会话、可见且未撤回的消息，合并发出一条 BUNDLE，逐条按所选顺序发出。禁止套娃合并 |
+| POST /rooms/{id}/messages | {clientId,kind,text?,attachmentId?,url?,latitude?,longitude?,cardOwner?,cardKind?,replyId?,agentOwner?,epoch?} 返回 Message。TEXT、EMOJI 需要文本，IMAGE、VIDEO、VOICE、FILE 需要本人上传的附件，LINK 需要 http(s) 地址，LOCATION 需要经纬度，CARD 需要 owner 和身份类型。可附正文最多 10000 字和同会话 replyId。明确点名已授权助手用 agentOwner，转发不继承点名。不能伪造发言身份或发送 SYSTEM、BUNDLE。重试复用相同 clientId，其他账号看不到这个请求号 |
+| POST /rooms/{id}/forward | {clientId:string,messageIds:string[],merged:boolean,epoch?:number} 返回 Message[]。路径为目标房间。选 1–50 条同一来源会话、可见且未撤回的消息，合并发出一条 BUNDLE，逐条按所选顺序发出。禁止套娃合并 |
 | POST /messages/{id}/recall | 空请求，返回 204。本人可在 2 分钟内撤回本人发送的人类消息。撤回后正文清空，引用只能显示撤回状态 |
 | PUT /messages/{id}/favorite | {favorite:boolean} 返回 204 |
 | GET /favorites | ?before=上页末条消息 UUID，可加 q 和 limit，返回 Message[]，按收藏时间倒序 |
 | GET /search | ?q=关键词，before 与 limit 同收藏。返回所有可见会话内 Message[]，按消息时间倒序 |
 
-GET /events 只提示失效。重连、回到前台和收到变更后重取状态并刷新可见会话，跨页用 seq 补收，按 id 去重，删除退出的会话缓存。好友关系失效后私聊保留历史且 canSend=false。新成员从加入时可见，离群后不可再读。转发是使用者主动发送的独立副本，按发送当时的内容保存，引用和收藏随原消息撤回失效。
+GET /events 只提示失效。重连、回到前台和收到变更后重取状态并刷新可见会话，跨页用 seq 补收，按 id 去重，删除退出的会话缓存。好友关系失效后私聊保留历史且 canSend=false。新成员从加入时可见，离群后不可再读。发送和转发携带目标会话的 epoch。重试沿用原值，成员或权限已变化则返回 409，需要重新核对。转发由服务器标记 forwarded=true，是使用者主动发送的独立副本，按发送当时的内容保存，引用和收藏随原消息撤回失效。

@@ -27,12 +27,13 @@ public class ImService {
     public record Message(String id, String roomId, long seq, String owner, String senderKind, Card sender,
                           String clientId, String kind, String text, ImMedia.Descriptor attachment, String url,
                           Double latitude, Double longitude, Person card, String cardKind, List<Message> items,
-                          Message reply, boolean favorite, Instant createdAt, Instant recalledAt, String agentOwner) {}
+                          Message reply, boolean favorite, Instant createdAt, Instant recalledAt, String agentOwner,
+                          boolean forwarded) {}
     public record Send(String clientId, String kind, String text, String attachmentId, String url, Double latitude,
-                       Double longitude, String cardOwner, String cardKind, String replyId, String agentOwner) {
+                       Double longitude, String cardOwner, String cardKind, String replyId, String agentOwner, Long epoch) {
         public Send(String clientId, String kind, String text, String attachmentId, String url, Double latitude,
                     Double longitude, String cardOwner, String cardKind, String replyId) {
-            this(clientId,kind,text,attachmentId,url,latitude,longitude,cardOwner,cardKind,replyId,null);
+            this(clientId,kind,text,attachmentId,url,latitude,longitude,cardOwner,cardKind,replyId,null,null);
         }
     }
     record Contact(Person peer, String status, String note, String greeting, boolean blocked) {}
@@ -43,7 +44,7 @@ public class ImService {
     record Update(String action, String title, String announcement, String invitePolicy,
                   List<String> members, String peer, String role) {}
     record Preferences(Boolean pinned, Boolean muted, Long readSeq, String draft, Long draftVersion) {}
-    record Forward(String clientId, List<String> messageIds, boolean merged) {}
+    record Forward(String clientId, List<String> messageIds, boolean merged, Long epoch) {}
 
     private final ImMapper db;
     private final ImMessages messages;
@@ -265,7 +266,8 @@ public class ImService {
     }
 
     Message send(String owner, String room, Send input) {
-        lockRoom(owner,room);
+        var access = lockRoom(owner,room);
+        checkAudience(access,input.epoch);
         return messages.send(owner,room,"HUMAN",input);
     }
 
@@ -296,9 +298,14 @@ public class ImService {
         String source = messages.source(owner,input);
         // Acquire both locks in stable order. A simultaneous recall or removal cannot race the copy.
         if (source.compareTo(id(room))<0) db.lock(source);
-        lockRoom(owner,room);
+        checkAudience(lockRoom(owner,room),input.epoch);
         if (source.compareTo(room)>0) db.lock(source);
         return messages.forward(owner,source,room,input);
+    }
+
+    private static void checkAudience(RoomAccess room, Long epoch) {
+        if (epoch!=null && epoch!=room.epoch)
+            throw new ResponseStatusException(CONFLICT,"会话成员或权限已变化，请核对后重新发送");
     }
 
     void favorite(String owner, String message, boolean favorite) {

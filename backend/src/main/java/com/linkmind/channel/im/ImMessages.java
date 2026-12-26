@@ -29,19 +29,19 @@ final class ImMessages {
     }
 
     private record Body(String text, ImMedia.Descriptor attachment, String url, Double latitude, Double longitude,
-                        Person card, String cardKind, List<Message> items, String agentOwner) {
+                        Person card, String cardKind, List<Message> items, String agentOwner, boolean forwarded) {
         Body(String text, ImMedia.Descriptor attachment, String url, Double latitude, Double longitude,
              Person card, String cardKind, List<Message> items) {
-            this(text,attachment,url,latitude,longitude,card,cardKind,items,null);
+            this(text,attachment,url,latitude,longitude,card,cardKind,items,null,false);
         }
         Body addressedTo(String owner) {
-            return new Body(text,attachment,url,latitude,longitude,card,cardKind,items,owner);
+            return new Body(text,attachment,url,latitude,longitude,card,cardKind,items,owner,false);
         }
 
         static Body plain(String text) { return new Body(text,null,"",null,null,null,null,List.of()); }
         static Body copy(Message source) {
             return new Body(source.text(),source.attachment(),source.url(),source.latitude(),source.longitude(),
-                    source.card(),source.cardKind(),source.items());
+                    source.card(),source.cardKind(),source.items(),null,true);
         }
 
         String search() {
@@ -106,7 +106,7 @@ final class ImMessages {
         Body body = row.recalledAt()==null ? json.readValue(row.body(),Body.class) : Body.plain("");
         return new Message(row.id(),row.roomId(),row.seq(),row.owner(),row.senderKind(),sender,row.clientId(),
                 row.kind(),body.text,body.attachment,body.url,body.latitude,body.longitude,body.card,body.cardKind,
-                body.items,reply,row.favorite() && row.recalledAt()==null,row.createdAt(),row.recalledAt(),body.agentOwner);
+                body.items,reply,row.favorite() && row.recalledAt()==null,row.createdAt(),row.recalledAt(),body.agentOwner,body.forwarded);
     }
 
     Message send(String owner, String room, String senderKind, Send input) {
@@ -220,7 +220,7 @@ final class ImMessages {
         var selected = input.messageIds().stream().map(found::get).toList();
         if (input.merged()) {
             var items = selected.stream().map(ImMessages::snapshot).toList();
-            Body body = new Body("",null,"",null,null,null,null,items);
+            Body body = new Body("",null,"",null,null,null,null,items,null,true);
             append(owner,room,"HUMAN",client,0,hash,"BUNDLE",body,null);
         } else {
             int index = 0;
@@ -234,7 +234,7 @@ final class ImMessages {
     // Deliberately omit source room identifiers, private favorite state and unselected quotes.
     private static Message snapshot(Message m) {
         return new Message(UUID.randomUUID().toString(),"",0,m.owner(),m.senderKind(),m.sender(),"",m.kind(),m.text(),
-                m.attachment(),m.url(),m.latitude(),m.longitude(),m.card(),m.cardKind(),List.of(),null,false,m.createdAt(),null,null);
+                m.attachment(),m.url(),m.latitude(),m.longitude(),m.card(),m.cardKind(),List.of(),null,false,m.createdAt(),null,null,true);
     }
 
     void favorite(String owner, String message, boolean favorite) {

@@ -131,8 +131,11 @@ interface ImMapper {
     List<MemberRow> members(String owner, String id);
 
     @Select("""
-        SELECT count(*) FROM im_contact c JOIN user_account u ON u.id=c.peer AND u.enabled
-        WHERE c.owner=#{owner}::uuid AND c.status='FRIEND' AND c.peer=ANY(string_to_array(#{ids},',')::uuid[])
+        SELECT count(*) FROM (
+            SELECT c.peer FROM im_contact c JOIN user_account u ON u.id=c.peer AND u.enabled
+            WHERE c.owner=#{owner}::uuid AND c.status='FRIEND' AND c.peer=ANY(string_to_array(#{ids},',')::uuid[])
+            ORDER BY c.peer FOR SHARE OF c,u
+        ) friends
         """)
     int friends(String owner, String ids);
 
