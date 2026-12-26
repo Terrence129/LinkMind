@@ -101,6 +101,8 @@ class AgentRooms {
         if (access.epoch()!=request.epoch()) throw changed();
         active(owner,room);
         active(request.peer(),room);
+        if (!db.reservePair(owner,request.peer())) throw changed();
+        if (db.blocked(owner,request.peer())) throw denied();
         var now=tasks.now();
         require(request.expiresAt()!=null && request.expiresAt().isAfter(now)
                 && !request.expiresAt().isAfter(now.plus(Duration.ofDays(90))),"请设置 90 天内的截止时间");
@@ -120,6 +122,7 @@ class AgentRooms {
         if (request.action()!=Action.CANCEL) {
             active(owner,room);
             active(task.other(owner),room);
+            if (db.blocked(owner,task.other(owner))) throw denied();
         }
         var now=tasks.now();
         Free other=null;
@@ -128,15 +131,13 @@ class AgentRooms {
             if (record!=null) other=json.readValue(record,Free.class);
         }
         var next=task.transition(owner,request,now,other);
-        if (request.action()==Action.AVAILABILITY)
-            dbWindow(owner,id,request);
+        if (request.action()==Action.AVAILABILITY) {
+            if (other==null) tasks.window(id,owner,request.minutes(),json.writeValueAsString(request.windows()));
+            else tasks.forgetWindows(id); // Also consume a non-match. A peer must not probe repeatedly.
+        }
         if (tasks.apply(owner,task,request.action(),next,next.confirmedBy().contains(task.initiator()),
                 next.confirmedBy().contains(task.peer()))!=1) throw changed();
         return tasks.lock(owner,room,id).view();
-    }
-
-    private void dbWindow(UUID owner,UUID id,Change request) {
-        tasks.window(id,owner,request.minutes(),json.writeValueAsString(request.windows()));
     }
 
     @Transactional
@@ -148,7 +149,12 @@ class AgentRooms {
 
     @Transactional
     public void review(UUID owner,UUID room,UUID id,boolean approve) {
+        var sources=new TreeSet<String>();
+        if (approve) db.sources(owner,room,id).forEach(source->sources.add(source.toString()));
+        // Same canonical ordering as cross-room forwarding, including the actual recipient.
+        for (var source:sources.headSet(room.toString())) rooms.lockRoom(owner.toString(),source);
         var access=rooms.lockRoom(owner.toString(),room.toString());
+        for (var source:sources.tailSet(room.toString(),false)) rooms.lockRoom(owner.toString(),source);
         var draft=db.take(owner,room,id,approve);
         if (draft==null) throw changed();
         if (approve) {
@@ -158,8 +164,12 @@ class AgentRooms {
             if (grant.version()!=draft.version() || access.epoch()!=draft.epoch()) throw changed();
             JsonNode command=json.readTree(draft.command());
             switch (command.path("kind").asString("")) {
-                case "DELEGATE" -> submit(owner,room,json.treeToValue(command.path("create"),Create.class));
-                case "PROPOSE" -> update(owner,room,UUID.fromString(command.path("id").asString()),
+                case "DELEGATE" -> {
+                    var request=json.treeToValue(command.path("create"),Create.class);
+                    if (active(request.peer(),room).version()!=command.path("peerVersion").asLong(-1)) throw changed();
+                    submit(owner,room,request);
+                }
+                case "PROPOSE", "AVAILABILITY", "CANCEL" -> update(owner,room,UUID.fromString(command.path("id").asString()),
                         json.treeToValue(command.path("change"),Change.class));
                 case "MESSAGE" -> {
                     String attachment=Objects.toString(draft.attachmentId(),null);

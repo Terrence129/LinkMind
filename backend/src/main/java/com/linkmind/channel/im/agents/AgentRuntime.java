@@ -26,7 +26,7 @@ import static com.linkmind.channel.im.agents.Delegation.*;
 
 /** Only verified Web submissions can use the owner's private tools. An addressed room turn never sees these. */
 @Component
-record AgentRuntime(AgentMapper db, AgentRooms agents, ImService im, ImMedia files, MediaMapper generated,
+record AgentRuntime(AgentMapper db, DelegationMapper delegations, AgentRooms agents, ImService im, ImMedia files, MediaMapper generated,
                     MediaReader reader, ToolExecution actions, InputGuard guard, OriginMapper origins,
                     TransactionTemplate tx, ObjectMapper json) implements Provider {
     @Override public List<AgentTool> tools(Scope scope) {
@@ -47,18 +47,20 @@ record AgentRuntime(AgentMapper db, AgentRooms agents, ImService im, ImMedia fil
                 permission in that room's Agent panel. LEAVE revokes participation. MESSAGE prepares a review for
                 the entire room with text and optionally a generated file ID from this turn. DELEGATE prepares an
                 invitation to one participating agent (peer owner ID) with text as goal, scope, expiresAt. PROPOSE
-                prepares a result for task id and taskVersion with text and optional startAt and endAt. Times are
-                ISO-8601 instants. Only include the minimum approved disclosure. Drafts need owner's explicit
+                prepares a result for task id and taskVersion with text and optional startAt and endAt. For that
+                task AVAILABILITY offers a single private matching window (startAt, endAt, minutes); CANCEL
+                proposes withdrawal. Neither confirms a proposal. Times are ISO-8601 instants.
+                Only include the minimum approved disclosure. Drafts need owner's explicit
                 approval in the room and are never proof of delivery, confirmation or a booking. Null unused fields.
-                """, List.of("REQUEST_JOIN","LEAVE","MESSAGE","DELEGATE","PROPOSE"),
-                "action","room","epoch","version","text","attachment","peer","scope","expiresAt","task","taskVersion","startAt","endAt"));
+                """, List.of("REQUEST_JOIN","LEAVE","MESSAGE","DELEGATE","PROPOSE","AVAILABILITY","CANCEL"),
+                "action","room","epoch","version","text","attachment","peer","scope","expiresAt","task","taskVersion","startAt","endAt","minutes"));
     }
 
     private AgentTool tool(String name,Policy policy,String description,List<String> options,String... keys) {
         Definition definition=AgentTool.define(name,description,key->switch (key) {
             case "action" -> json.createObjectNode().put("type","string").set("enum",json.valueToTree(options));
             case "offset","version","epoch" -> json.createObjectNode().put("type","integer").put("minimum",0);
-            case "before","taskVersion" -> json.readTree("{\"type\":[\"integer\",\"null\"],\"minimum\":1}");
+            case "before","taskVersion","minutes" -> json.readTree("{\"type\":[\"integer\",\"null\"],\"minimum\":1}");
             default -> json.readTree("{\"type\":[\"string\",\"null\"]}");
         },keys);
         return new AgentTool(definition,policy,c->execute(c,definition,!policy.read()));
@@ -124,8 +126,8 @@ record AgentRuntime(AgentMapper db, AgentRooms agents, ImService im, ImMedia fil
             }
             evidence.put("fromSeq",grant.fromSeq()).put("morePossible",rows.size()==16);
         } else if (action.equals("AGENTS")) {
-            var state=agents.snapshot(owner,room);
-            var participants=state.grants().stream().filter(g->g.mode()==Mode.ACTIVE)
+            delegations.expire(room);
+            var participants=db.grants(owner,room).stream().filter(g->g.mode()==Mode.ACTIVE)
                     .map(g->g.owner().toString()).collect(Collectors.toSet());
             var cards=evidence.putArray("agents");
             for (var member:im.members(owner.toString(),room.toString())) {
@@ -134,7 +136,8 @@ record AgentRuntime(AgentMapper db, AgentRooms agents, ImService im, ImMedia fil
                     cards.addObject().put("owner",person.owner()).put("name",person.agent().name()).put("bio",person.agent().bio());
             }
             var tasks=evidence.putArray("tasks");
-            for (var task:state.tasks().stream().limit(12).toList()) {
+            for (var row:delegations.forAgent(owner,room)) {
+                var task=row.view();
                 revisions.put(task.id().toString(),task.version());
                 tasks.add(json.valueToTree(task));
             }
@@ -206,25 +209,43 @@ record AgentRuntime(AgentMapper db, AgentRooms agents, ImService im, ImMedia fil
             case "DELEGATE" -> {
                 var peer=uuid(input,"peer");
                 if (peer.equals(owner)) throw denied();
-                agents.active(peer,room);
+                if (db.blocked(owner,peer)) throw denied();
+                command.put("peerVersion",agents.active(peer,room).version());
                 var goal=text(content,500);
                 var scope=text(input.path("scope").asString(""),1000);
                 var expires=Instant.parse(input.path("expiresAt").asString(""));
+                var now=delegations.now();
+                require(expires.isAfter(now) && !expires.isAfter(now.plus(Duration.ofDays(90))),"请设置有效截止时间");
                 var target=im.members(owner.toString(),room.toString()).stream()
                         .filter(m->m.person().owner().equals(peer.toString())).findFirst().orElseThrow(Delegation::denied);
                 command.set("create",json.valueToTree(new Create(UUID.randomUUID(),access.epoch(),peer,goal,scope,expires,null,null)));
                 content="邀请 @"+target.person().username()+" 的助手协作\n目标  "+goal+"\n范围  "+scope+"\n截止  "+expires;
             }
-            case "PROPOSE" -> {
+            case "PROPOSE", "AVAILABILITY", "CANCEL" -> {
                 var id=uuid(input,"task");
-                var task=agents.snapshot(owner,room).tasks().stream().filter(t->id.equals(t.id())
+                var task=delegations.forAgent(owner,room).stream().map(DelegationMapper.Stored::view).filter(t->id.equals(t.id())
                         && t.version()==input.path("taskVersion").asLong(-1)).findFirst().orElseThrow(Delegation::changed);
-                var change=new Change(task.version(),Action.PROPOSE,text(content,2000),instant(input,"startAt"),
-                        instant(input,"endAt"),null,null);
-                task.transition(owner,change,Instant.now(),null);
+                var other=task.other(owner);
+                var person=im.members(owner.toString(),room.toString()).stream()
+                        .filter(m->m.person().owner().equals(other.toString())).findFirst().orElseThrow(Delegation::denied);
+                var target="与 @"+person.person().username()+" 的协作 · "+task.goal()+" · 第 "+task.version()+" 版";
+                Change change;
+                if (action.equals("CANCEL")) {
+                    change=new Change(task.version(),Action.CANCEL,null,null,null,null,null);
+                    content="撤销"+target;
+                } else if (action.equals("AVAILABILITY")) {
+                    var window=new Window(instant(input,"startAt"),instant(input,"endAt"));
+                    change=new Change(task.version(),Action.AVAILABILITY,null,null,null,List.of(window),input.path("minutes").asInt(0));
+                    content="仅供本轮匹配，向对方展示共同时间\n"+target+"\n"+window.startAt()+" – "+window.endAt()
+                            +" · "+change.minutes()+" 分钟";
+                } else {
+                    change=new Change(task.version(),Action.PROPOSE,text(content,2000),instant(input,"startAt"),
+                            instant(input,"endAt"),null,null);
+                    content="提交方案给协作对方\n"+target+"\n"+change.text()
+                            +(change.startAt()==null ? "" : "\n"+change.startAt()+" – "+change.endAt());
+                }
+                task.transition(owner,change,delegations.now(),null);
                 command.put("id",id.toString()).set("change",json.valueToTree(change));
-                content="提交方案给协作对方\n事项  "+task.goal()+"\n"+change.text()
-                        +(change.startAt()==null ? "" : "\n"+change.startAt()+" – "+change.endAt());
             }
             default -> throw denied();
         }

@@ -143,6 +143,28 @@ class DelegationDatabaseTest {
         assertThrows(ResponseStatusException.class,()->change(b,next,Action.ACCEPT));
     }
 
+    @Test void noMatchConsumesPrivateWindowsAndBlockingInsideAGroupEndsThePair() {
+        var task=change(b,submit(create()),Action.ACCEPT);
+        var time=Instant.now().plusSeconds(7200);
+        var first=schedule(a,task,new Window(time,time.plusSeconds(1800)));
+        var second=schedule(b,first,new Window(time.plusSeconds(2000),time.plusSeconds(4000)));
+        assertEquals(State.WORKING,second.state());
+        assertEquals(0,sql.queryForObject("SELECT count(*) FROM im_free_window WHERE task_id=?",Integer.class,task.id()));
+        var probe=schedule(b,second,new Window(time,time.plusSeconds(1800)));
+        assertNull(probe.startAt());
+        assertEquals(State.WORKING,probe.state());
+        sql.update("INSERT INTO im_contact(owner,peer,status,blocked) VALUES(?,?,'NONE',true)",a,b);
+        try {
+            assertEquals(State.CANCELED,view(a).state());
+            assertThrows(ResponseStatusException.class,()->submit(create()));
+        } finally {
+            sql.update("DELETE FROM im_contact WHERE owner=? AND peer=?",a,b);
+        }
+        assertEquals(State.CANCELED,view(b).state());
+        assertTrue(call(()->agents.events(a,room,task.id(),0)).stream()
+                .allMatch(e->e.path("artifact_digest").asString("").length()==64));
+    }
+
     @Test void expiredTaskNeverRevivesAndDuplicateResponseWinsOnlyOnce() throws Exception {
         var expired=submit(create());
         sql.update("UPDATE im_delegation SET expires_at=now()-interval '1 minute',version=version+1 WHERE id=?",expired.id());

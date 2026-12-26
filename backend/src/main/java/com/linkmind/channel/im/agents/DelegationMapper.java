@@ -33,6 +33,12 @@ interface DelegationMapper {
     @Select(SELECT+" ORDER BY state IN ('SUBMITTED','WORKING','INPUT_REQUIRED') DESC, updated_at DESC LIMIT 100")
     List<Stored> tasks(UUID owner,UUID room);
 
+    @Select(SELECT+"""
+        AND updated_at >= (SELECT granted_at FROM im_agent_grant WHERE room_id=#{room} AND owner=#{owner} AND mode='ACTIVE')
+        ORDER BY updated_at DESC LIMIT 12
+        """)
+    List<Stored> forAgent(UUID owner,UUID room);
+
     @Select("""
         SELECT row_to_json(e)::text FROM im_delegation_event e JOIN im_delegation t ON t.id=e.task_id
         WHERE e.task_id=#{id} AND t.room_id=#{room} AND #{owner} IN (t.initiator,t.peer) AND e.version>#{after}
@@ -55,6 +61,7 @@ interface DelegationMapper {
             updated_at=clock_timestamp(),actor=#{owner},action=#{action}
         WHERE id=#{task.id} AND version=#{task.version} AND #{owner} IN (initiator,peer)
           AND (expires_at>clock_timestamp() OR (state='COMPLETED' AND #{action}='CANCEL'))
+          AND (state='COMPLETED' OR start_at IS NULL OR start_at>clock_timestamp())
           AND (#{t.startAt}::timestamptz IS NULL OR #{t.startAt}>clock_timestamp())
         """)
     int apply(UUID owner,Task task,Action action,Transition t,boolean a,boolean b);
@@ -65,6 +72,9 @@ interface DelegationMapper {
         DO UPDATE SET minutes=excluded.minutes,windows=excluded.windows
         """)
     void window(UUID id,UUID owner,int minutes,String windows);
+
+    @Delete("DELETE FROM im_free_window WHERE task_id=#{id}")
+    void forgetWindows(UUID id);
 
     @Select("SELECT jsonb_build_object('minutes',minutes,'windows',windows)::text FROM im_free_window WHERE task_id=#{id} AND owner=#{owner}")
     String windowFor(UUID id,UUID owner);

@@ -44,7 +44,10 @@ class AgentRuntimeDatabaseTest {
     private ConversationMapper conversations;
     private AgentRooms agents;
 
-    @BeforeAll void start() {
+    private PrivateAssistantFixture fixture;
+
+    @BeforeAll void start() throws Exception {
+        fixture=new PrivateAssistantFixture();
         var env=System.getenv();
         String url="jdbc:postgresql://127.0.0.1:"+env.getOrDefault("LINKMIND_DB_PORT","15763")+"/linkmind_im_agents?currentSchema="+schema;
         bootstrap=new JdbcTemplate(new DriverManagerDataSource(url,env.getOrDefault("LINKMIND_DB_USER",System.getProperty("user.name")),
@@ -54,7 +57,7 @@ class AgentRuntimeDatabaseTest {
                 "--server.port=0","--server.address=127.0.0.1","--spring.datasource.url="+url,
                 "--linkmind.model.primary.provider=fixture","--linkmind.model.primary.id=fixture",
                 "--linkmind.model.primary.protocol=deepseek-chat","--linkmind.model.primary.key=fixture",
-                "--linkmind.model.primary.url=http://127.0.0.1:1/unused","--linkmind.memory.dreaming-enabled=false",
+                "--linkmind.model.primary.url="+fixture.url(),"--linkmind.web.origin=http://127.0.0.1:5173","--linkmind.memory.dreaming-enabled=false",
                 "--linkmind.model.secondary.url=","--linkmind.model.openai-key=","--linkmind.model.deepseek-key=",
                 "--linkmind.voice.key=","--LINKMIND_INITIAL_ADMIN_PASSWORD=","--linkmind.douyin.owner=",
                 "--LINKMIND_CUSTOM_CONTEXT_WINDOW=131072","--LINKMIND_CUSTOM_MAX_OUTPUT=16384");
@@ -68,7 +71,12 @@ class AgentRuntimeDatabaseTest {
 
     @AfterAll void close() {
         if (app!=null) app.close();
+        if (fixture!=null) fixture.close();
         if (bootstrap!=null) bootstrap.execute("DROP SCHEMA IF EXISTS "+schema+" CASCADE");
+    }
+
+    @Test void realOwnerLoginPrivateAssistantStreamReviewAndAgentSend() throws Exception {
+        fixture.exercise(app.getEnvironment().getProperty("local.server.port"));
     }
 
     private void setup() {
@@ -127,13 +135,13 @@ class AgentRuntimeDatabaseTest {
                     invocation.turn(),"EXTERNAL",1,false,true,false)).isEmpty());
             var receipt=execute(invocation);
             assertEquals("PENDING_OWNER_REVIEW",receipt.receipt().path("status").asString());
-            assertEquals(0,db.queryForObject("SELECT count(*) FROM im_message",Integer.class));
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM im_message WHERE room_id=?",Integer.class,room));
             assertTrue(agents.snapshot(b,room).pending().isEmpty());
             UUID draft=agents.snapshot(a,room).pending().getFirst().id();
             assertEquals(invocation.operation(),draft);
             agents.review(a,room,draft,true);
-            assertEquals("AGENT",db.queryForObject("SELECT sender_kind FROM im_message",String.class));
-            assertEquals(a,db.queryForObject("SELECT owner FROM im_message",UUID.class));
+            assertEquals("AGENT",db.queryForObject("SELECT sender_kind FROM im_message WHERE room_id=?",String.class,room));
+            assertEquals(a,db.queryForObject("SELECT owner FROM im_message WHERE room_id=?",UUID.class,room));
             assertThrows(ResponseStatusException.class,()->agents.review(a,room,draft,true));
         });
     }
@@ -163,6 +171,85 @@ class AgentRuntimeDatabaseTest {
             execute(proposal("linkmind_im_review",Map.of("action","REQUEST_JOIN","room",room,"epoch",1,"version",2)));
             assertEquals(AgentMapper.Mode.REQUESTED,app.getBean(AgentMapper.class).grant(a,room).mode());
             assertFalse(guard.currentOperations(later.turn(),List.of(later.operation())));
+        });
+    }
+
+    @Test void generatedAttachmentRequiresRealOutputAndOwnerApproval() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            setup();
+            var id=UUID.randomUUID();
+            var invocation=proposal("linkmind_im_review",Map.of("action","MESSAGE","room",room,"epoch",1,"version",1,
+                    "text","请核对图片","attachment",id));
+            var media=app.getBean(com.linkmind.media.MediaMapper.class);
+            byte[] png=Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+            var turn=invocation.turn();
+            media.save(id,turn.conversationId(),"result.png","png",png,null);
+            assertEquals(1,media.bind(id,turn.conversationId(),invocation.call().step().assistant().id(),0));
+            var ledger=app.getBean(AgentMapper.class);
+            assertFalse(ledger.generated(turn.conversationId(),turn.turnId(),id));
+            db.update("""
+                INSERT INTO conversation_tool_call(turn_id,step,batch_index,call_id,tool,definition_version,
+                    access_version,argument_hash,operation_id,state,receipt)
+                VALUES(?,1,1,'result','create_image',1,1,'synthetic',gen_random_uuid(),'SUCCEEDED',
+                    jsonb_build_object('id',?::text,'delivery','WEB_ONLY'))
+                """,turn.turnId(),id);
+            assertTrue(ledger.generated(turn.conversationId(),turn.turnId(),id));
+            execute(invocation);
+            var draft=agents.snapshot(a,room).pending().getFirst();
+            assertNotNull(draft.attachmentId());
+            assertNotEquals(id,draft.attachmentId());
+            assertTrue(agents.snapshot(b,room).pending().isEmpty());
+            agents.review(a,room,draft.id(),true);
+            var sent=app.getBean(com.linkmind.channel.im.ImService.class).history(b.toString(),room.toString(),null,null,null,10).getFirst();
+            assertEquals("AGENT",sent.senderKind());
+            assertEquals("IMAGE",sent.kind());
+            assertArrayEquals(png,app.getBean(com.linkmind.channel.im.media.ImMedia.class)
+                    .read(b.toString(),UUID.fromString(sent.id()),sent.attachment().id()));
+        });
+    }
+
+    @Test void delegationAndPrivateMatchingAreReviewedSeparatelyAndCannotConfirmForEitherParty() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            setup();
+            var start=Instant.now().plusSeconds(7200).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+            var command=proposal("linkmind_im_review",Map.of("action","DELEGATE","room",room,"epoch",1,"version",1,
+                    "peer",b,"text","协商会面","scope","只分享重叠时间","expiresAt",start.minusSeconds(3600).toString()));
+            execute(command);
+            assertTrue(agents.snapshot(b,room).tasks().isEmpty());
+            agents.review(a,room,command.operation(),true);
+            var task=agents.snapshot(b,room).tasks().getFirst();
+            var accepted=agents.update(b,room,task.id(),new Change(task.version(),Action.ACCEPT,null,null,null,null,null));
+            var window=proposal("linkmind_im_review",Map.of("action","AVAILABILITY","room",room,"epoch",1,"version",1,
+                    "task",task.id(),"taskVersion",accepted.version(),"startAt",start.toString(),
+                    "endAt",start.plusSeconds(3600).toString(),"minutes",20));
+            execute(window);
+            assertEquals(accepted,agents.snapshot(b,room).tasks().getFirst());
+            agents.review(a,room,window.operation(),true);
+            var available=agents.snapshot(b,room).tasks().getFirst();
+            assertNull(available.startAt());
+            var result=agents.update(b,room,task.id(),new Change(available.version(),Action.AVAILABILITY,null,null,null,
+                    List.of(new Window(start.plusSeconds(900),start.plusSeconds(3000))),20));
+            assertEquals(State.INPUT_REQUIRED,result.state());
+            assertTrue(result.confirmedBy().isEmpty());
+            assertEquals(start.plusSeconds(900),result.startAt());
+            var statusRead=execute(proposal("read_linkmind_im",Map.of("action","AGENTS","room",room,"offset",0)));
+            assertEquals("INPUT_REQUIRED",statusRead.receipt().at("/tasks/0/state").asString());
+            assertFalse(statusRead.receipt().toString().contains(start.toString()));
+        });
+    }
+
+    @Test void correctionBeforeReviewCannotDispatchOldDraft() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            setup();
+            var draft=proposal("linkmind_im_review",Map.of(
+                    "action","MESSAGE","room",room,"epoch",1,"version",1,"text","旧内容"));
+            execute(draft);
+            execute(proposal("read_linkmind_im",Map.of("action","ROOMS","offset",0)));
+            assertThrows(ResponseStatusException.class,()->agents.review(a,room,draft.operation(),true));
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM im_message WHERE room_id=?",Integer.class,room));
         });
     }
 

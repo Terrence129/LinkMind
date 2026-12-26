@@ -43,10 +43,23 @@ interface AgentMapper {
         INSERT INTO im_agent_grant(room_id,owner,mode,media,from_seq,version)
         VALUES(#{room},#{owner},#{mode},#{media},#{first},1)
         ON CONFLICT(room_id,owner) DO UPDATE SET mode=excluded.mode,media=excluded.media,
-            from_seq=excluded.from_seq,version=im_agent_grant.version+1
+            from_seq=excluded.from_seq,version=im_agent_grant.version+1,granted_at=clock_timestamp()
         WHERE im_agent_grant.version=#{version}
         """)
     int changeGrant(UUID owner,UUID room,Mode mode,boolean media,long first,long version);
+
+    // Match the contact transaction's pair key. Never wait behind a block which may hold the direct room lock.
+    @Select("""
+        SELECT pg_try_advisory_xact_lock(hashtextextended(
+            least(#{owner}::text,#{peer}::text)||':'||greatest(#{owner}::text,#{peer}::text),170))
+        """)
+    boolean reservePair(UUID owner,UUID peer);
+
+    @Select("""
+        SELECT EXISTS(SELECT FROM im_contact WHERE blocked AND
+            ((owner=#{owner} AND peer=#{peer}) OR (owner=#{peer} AND peer=#{owner})))
+        """)
+    boolean blocked(UUID owner,UUID peer);
 
     @Select("SELECT count(pg_notify('linkmind_im',owner::text)) FROM im_member WHERE room_id=#{room}")
     int notifyRoom(UUID room);
@@ -66,11 +79,23 @@ interface AgentMapper {
         """)
     List<Draft> drafts(UUID owner,UUID room);
 
+    @Select("""
+        SELECT DISTINCT r.room_id FROM im_agent_draft d JOIN conversation_tool_call t ON t.turn_id=d.turn_id
+        JOIN im_agent_read r USING(operation_id) WHERE d.id=#{id} AND d.owner=#{owner} AND d.room_id=#{room}
+        """)
+    List<UUID> sources(UUID owner,UUID room,UUID id);
+
     @Select(value="""
         DELETE FROM im_agent_draft d WHERE id=#{id} AND owner=#{owner} AND room_id=#{room}
-          AND expires_at>clock_timestamp() AND (NOT #{approve} OR NOT EXISTS (
+          AND expires_at>clock_timestamp() AND (NOT #{approve} OR (EXISTS (
+            SELECT FROM conversation_turn t JOIN conversation_tool_call op ON t.id=op.turn_id
+            JOIN conversation_model_call mc ON mc.turn_id=t.id AND mc.sequence=op.step
+            WHERE t.id=d.turn_id AND op.operation_id=d.id AND op.state='SUCCEEDED' AND t.state='COMPLETED'
+            AND NOT EXISTS(SELECT FROM conversation_message m JOIN conversation_web_input u ON u.message_id=m.id
+                WHERE m.conversation_id=t.conversation_id AND m.sequence>mc.input_cutoff))
+          AND NOT EXISTS (
             SELECT FROM conversation_tool_call c JOIN im_agent_stale_read s USING(operation_id)
-            WHERE c.turn_id=d.turn_id))
+            WHERE c.turn_id=d.turn_id)))
         RETURNING id,epoch,grant_version,text,attachment_id,command::text,turn_id,
             (SELECT conversation_id FROM conversation_turn WHERE id=d.turn_id)
         """, affectData=true)
@@ -109,7 +134,7 @@ interface AgentMapper {
     @Select("""
         SELECT jsonb_build_object('id',x.id,'seq',x.seq,'owner',x.owner,'identity',x.sender_kind,
             'name',p.card->lower(x.sender_kind)->>'name','kind',x.kind,'createdAt',x.created_at,
-            'text',left(x.body->>'text',2000),'truncated',length(x.body->>'text')>2000,
+            'forwarded',x.body->'forwarded','text',left(x.body->>'text',2000),'truncated',length(x.body->>'text')>2000,
             'url',x.body->>'url','latitude',x.body->'latitude','longitude',x.body->'longitude',
             'attachment',CASE WHEN g.media THEN x.body->'attachment' END)::text
         FROM im_agent_grant g JOIN im_member m USING(room_id,owner) JOIN im_message x USING(room_id)

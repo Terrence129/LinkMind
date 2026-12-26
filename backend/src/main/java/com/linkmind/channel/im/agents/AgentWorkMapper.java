@@ -12,6 +12,7 @@ interface AgentWorkMapper {
     @Select("""
         SELECT id,title,version FROM work_authorized w WHERE owner_id=#{owner}::text
           AND destination_kind='OWNER_WEB' AND scope_grant_id IS NULL AND state='WAITING' AND question IS NULL
+          AND NOT EXISTS(SELECT FROM finance_followup f WHERE f.work_id=w.id AND f.owner_id=w.owner_id)
         ORDER BY updated_at DESC LIMIT 100
         """)
     List<Choice> choices(UUID owner);

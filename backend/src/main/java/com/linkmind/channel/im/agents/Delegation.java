@@ -63,7 +63,7 @@ final class Delegation {
             if (state==State.COMPLETED && action==Action.CANCEL)
                 return Transition.closed(State.CANCELED,"已撤销双方确认的方案，未操作外部日历");
             if ((!state.pending() && !(state==State.COMPLETED && action==Action.PROPOSE))
-                    || !expiresAt.isAfter(now)) throw changed();
+                    || !expiresAt.isAfter(now) || state.pending() && startAt!=null && !startAt.isAfter(now)) throw changed();
             if (action==Action.CANCEL) return Transition.closed(State.CANCELED,"已取消协作");
             if (state==State.SUBMITTED) {
                 if (!owner.equals(peer)) throw denied();
