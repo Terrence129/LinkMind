@@ -265,14 +265,20 @@ public class ChannelInbox {
                 if (arrival!=null && audio.finish(arrival,"DONE",digest,message.spoken()?message.text():null,id)!=1)
                     throw new IllegalStateException("Media arrival was invalidated");
                 if (ownQuote && message.quote()!=null) content.put("quote",message.quote());
-                if (!watches.isEmpty() && message.verifiedSender()) mapper.verifySender(id);
+                if (!watches.isEmpty()) {
+                    if (message.verifiedSender()) mapper.verifySender(id);
+                    if (message.occurredAt()!=null) content.put("sentAt",message.occurredAt().toString());
+                    if (recorded!=null) content.put("recordedAt",recorded.toString());
+                    // Persist the fan-out with the inbound cursor. Revalidate each work under its own lock below.
+                    for (int start=0; start<watches.size(); start+=256)
+                        mapper.deliver(id,watches.subList(start,Math.min(start+256,watches.size())));
+                }
                 boolean accepted = watches.isEmpty();
                 String event = watches.isEmpty() ? null : json.writeValueAsString(content.put("application",current.application())
                         .put("conversation",selected.title()).put("conversationKind",selected.kind()).put("replyHandledInChannel",mayRespond)
                         .put("eventId",id.toString()).put("target",selected.conversationId().toString())
                         .put("verifiedSender",message.verifiedSender()));
                 for (var watch : watches) {
-                    mapper.deliver(id,watch.workId(),watch.id());
                     boolean watching=watch.accountId().equals(current.accountId()) && channels.receiveWatchedChannel(
                             current.ownerId(),watch,id,event);
                     if (watch==reply && watching) accepted=true;

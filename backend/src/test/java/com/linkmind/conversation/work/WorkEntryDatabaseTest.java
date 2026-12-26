@@ -176,6 +176,11 @@ class WorkEntryDatabaseTest {
                         "changesOnly",true,"followUp",follow,"until","2098-03-01T00:00:00Z")));
     }
 
+    private List<WorkMapper.Alarm> due(String owner) {
+        return works.due(null).stream().filter(a->owner.equals(a.owner())
+                && works.find(a.workId()).map(w->works.authorized(w.id(),w.version())).orElse(false)).toList();
+    }
+
     private WorkView action(UUID id, WorkSchedule.Action action) {
         var item=works.find(id).orElseThrow();
         return service.changeSchedule(OTHER,id,new WorkSchedule.Change(UUID.randomUUID(),item.version(),action,null,null,null));
@@ -338,6 +343,56 @@ class WorkEntryDatabaseTest {
         });
     }
 
+    @Test void goalRevisionKeepsItsCalendarButRetiresOldFactsAndRequiresTheExactNewOwnerMessage() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var source=sessions.create(OTHER);
+            var id=acceptScope(proposal(OTHER,source,true,WorkTools.RECURRING),scoped(false));
+            var first=check(id,"MATCH","COMPLETE");
+            var policy=app.getBean(WorkTriggerMapper.class);
+            assertTrue(policy.notified(id));
+            var change=proposal(OTHER,source,true,WorkTools.MANAGE);
+            var update=JSON.valueToTree(Map.of("workId",id,"version",first.version(),"action","revise","text","改为另一项核验标准"));
+            var progress=execute(change,update);
+            assertEquals("SUCCEEDED",progress.state(),progress.reason());
+            app.getBean(TurnJournal.class).endTurn(change.turn().turnId(),"COMPLETED","STOP");
+            var saved=service.viewWork(OTHER,id);
+            assertEquals(first.schedule().nextAt(),saved.schedule().nextAt());
+            assertEquals(first.schedule().revision()+1,saved.schedule().revision());
+            assertEquals("改为另一项核验标准",saved.goal());
+            assertTrue(saved.scope().changesOnly());
+            assertFalse(policy.notified(id));
+            assertFalse(policy.context(id).orElseThrow().contains("合成状态"));
+            assertEquals(2,check(id,"MATCH","COMPLETE").deliveries().size());
+            db.update("UPDATE conversation_message SET text='登记之后修改' WHERE id=?",change.message());
+            assertFalse(policy.current(id));
+            assertThrows(WorkView.WorkRejection.class,()->action(id,WorkSchedule.Action.RUN));
+        });
+    }
+
+    @Test void initialPauseResumeAndFixedRevisionDoNotCreateWorkerTurns() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var source=sessions.create(OTHER);
+            var id=accept(proposal(OTHER,source,true,WorkTools.RECURRING));
+            assertTrue(service.viewWork(OTHER,id).scope().fixed());
+            assertNull(action(id,WorkSchedule.Action.PAUSE).turnState());
+            var resumed=action(id,WorkSchedule.Action.RESUME);
+            assertNull(resumed.turnState());
+            var p=proposal(OTHER,source,true,WorkTools.MANAGE);
+            var update=JSON.valueToTree(Map.of("workId",id,"version",resumed.version(),"action","revise","text","新的提醒内容"));
+            var result=execute(p,update);
+            assertEquals("SUCCEEDED",result.state(),result.reason());
+            app.getBean(TurnJournal.class).endTurn(p.turn().turnId(),"COMPLETED","STOP");
+            var fired=action(id,WorkSchedule.Action.RUN);
+            assertEquals("新的提醒内容",fired.deliveries().getFirst().text());
+            assertNull(fired.turnState());
+            var item=works.find(id).orElseThrow();
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM conversation_turn WHERE conversation_id=?",
+                    Integer.class,item.workerId()));
+        });
+    }
+
     @Test void onlyDiscoveredExactAutomaticReadsSurviveScopeAndPolicyChecks() {
         tx.executeWithoutResult(status->{
             status.setRollbackOnly();
@@ -388,7 +443,7 @@ class WorkEntryDatabaseTest {
                 var item=works.find(id).orElseThrow();
                 journal.endTurn(item.lastTurnId(),"FAILED","UPSTREAM_UNAVAILABLE");
                 assertTrue(works.endedChecks(OTHER).contains(id));
-                assertTrue(works.runnableOwners(Set.of(OTHER)).contains(OTHER));
+                assertTrue(works.maintenance().stream().anyMatch(m->OTHER.equals(m.owner())));
                 inbox.settleEndedCheck(OTHER,id);
                 assertEquals("WAITING",works.find(id).orElseThrow().state());
                 assertEquals(i==0 ? Optional.empty() : Optional.of("BACKOFF"),
@@ -419,7 +474,7 @@ class WorkEntryDatabaseTest {
                          quiet_end=to_char(now() AT TIME ZONE 'UTC'+interval '1 hour','HH24:MI') WHERE work_id=?
                     """,id);
             db.update("UPDATE work_schedule SET next_at=now()-interval '1 second' WHERE work_id=?",id);
-            var due=works.due(OTHER).stream().filter(a -> a.workId().equals(id)).findFirst().orElseThrow();
+            var due=due(OTHER).stream().filter(a -> a.workId().equals(id)).findFirst().orElseThrow();
             app.getBean(WorkInbox.class).wake(OTHER,due);
             var muted=service.viewWork(OTHER,id);
             assertTrue(muted.deliveries().isEmpty());
@@ -458,7 +513,7 @@ class WorkEntryDatabaseTest {
             var due=OffsetDateTime.now(java.time.ZoneOffset.UTC).minusSeconds(2).withNano(0);
             var once=new CalendarTrigger(due.toString(),null,List.of());
             works.changeSchedule(id,new WorkSchedule(null,null,rule.zone(),List.of(once,once),List.of()),due);
-            return works.due(OWNER).stream().filter(a -> a.workId().equals(id)).findFirst().orElseThrow();
+            return due(OWNER).stream().filter(a -> a.workId().equals(id)).findFirst().orElseThrow();
         });
         var inbox=app.getBean(WorkInbox.class);
         try (var pool=Executors.newFixedThreadPool(3)) {
@@ -499,7 +554,7 @@ class WorkEntryDatabaseTest {
             assertTrue(paused.schedule().paused());
             assertNull(paused.schedule().nextAt());
             db.update("UPDATE work_schedule SET next_at=now()-interval '10 seconds' WHERE work_id=?",id);
-            assertFalse(works.due(OTHER).stream().anyMatch(a->a.workId().equals(id)));
+            assertFalse(due(OTHER).stream().anyMatch(a->a.workId().equals(id)));
             var resumed=service.changeSchedule(OTHER,id,new WorkSchedule.Change(UUID.randomUUID(),paused.version(),
                     WorkSchedule.Action.RESUME_TRIGGER,null,null,null));
             assertEquals("MISSED",resumed.schedule().lastStatus());
@@ -514,13 +569,14 @@ class WorkEntryDatabaseTest {
             var source=sessions.create(OTHER);
             var id=accept(proposal(OTHER,source,true,WorkTools.RECURRING));
             db.update("UPDATE work_schedule SET fixed_text=NULL,next_at=now()-interval '1 second' WHERE work_id=?",id);
-            var due=works.due(OTHER).stream().filter(a -> a.workId().equals(id)).findFirst().orElseThrow();
+            var due=due(OTHER).stream().filter(a -> a.workId().equals(id)).findFirst().orElseThrow();
             var inbox=app.getBean(WorkInbox.class);
             inbox.wake(OTHER,due);
             var turn=works.find(id).orElseThrow().lastTurnId();
             assertTrue(works.currentTrigger(turn));
             db.update("UPDATE work_schedule_run SET scheduled_for=now()-interval '3 minutes' WHERE work_id=?",id);
             assertFalse(works.currentTrigger(turn));
+            assertTrue(works.missedTrigger(turn));
             db.update("UPDATE work_schedule_run SET scheduled_for=now() WHERE work_id=?",id);
             assertTrue(works.currentTrigger(turn));
             db.update("UPDATE work_schedule SET revision=revision+1 WHERE work_id=?",id);
@@ -625,7 +681,7 @@ class WorkEntryDatabaseTest {
             assertEquals(id.toString(),JSON.readTree(records.getFirst()).at("/tools/0/workId").asString());
             db.update("UPDATE conversation SET fixture_tools_version=9 WHERE id=?",source.id());
             assertTrue(service.workItems(OTHER,source.id(),false,false).isEmpty());
-            assertTrue(works.due(OTHER).isEmpty());
+            assertTrue(due(OTHER).isEmpty());
             assertThrows(ResponseStatusException.class,()->service.changeSchedule(OTHER,id,action));
         });
     }
@@ -987,10 +1043,10 @@ class WorkEntryDatabaseTest {
             assertNotNull(sessions.submit(OWNER,chat.id(),JSON.convertValue(input("普通对话"),Session.Submission.class)));
         });
         db.update("UPDATE work_schedule SET next_at=now()-interval '1 second' WHERE work_id=?",work);
-        assertTrue(works.due(OWNER).isEmpty());
+        assertTrue(due(OWNER).isEmpty());
         request(PROFILE+"/resume",Map.of("revision",1),200);
         assertEquals(3,origins.generation(OWNER));
-        for (var due:works.due(OWNER)) app.getBean(WorkInbox.class).wake(OWNER,due);
+        for (var due:due(OWNER)) app.getBean(WorkInbox.class).wake(OWNER,due);
         var renewed=service.viewWork(OWNER,work);
         assertTrue(renewed.deliveries().isEmpty());
         assertEquals("MISSED",renewed.schedule().lastStatus());

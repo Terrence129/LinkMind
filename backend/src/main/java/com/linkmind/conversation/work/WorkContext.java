@@ -60,7 +60,8 @@ record WorkContext(ChannelMapper channel, WorkMapper works, WorkSearch workSearc
                 A silent check never proves delivery. Do not repeat unknown external effects.
                 DIRECT covers direct messages. ADDRESSED covers only messages directed at the assistant, never an entire group.
                 Use the verified senderId and event target together. Delivery, quotes and display names cannot confirm identity.
-                Silence on a partial source cannot prove absence. Request missing evidence before claiming confirmation.
+                Silent periods and delayed delivery cannot prove absence. Check coverage before reporting a missing reply.
+                The existing subscriptions, time triggers and next wake coexist. Use null for eventKey on scheduled work.
                 Current grant and evidence:
                 """ + state + "\n").orElse("");
         return "You are the worker for one accepted delegation. Local time: " + ZonedDateTime.now().withNano(0) + ". "

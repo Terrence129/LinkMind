@@ -273,6 +273,7 @@ public class WorkService {
         if (observe) observations.follow(main.owner(),id,args.path("observation"));
         if (recurring) {
             works.addSchedule(id, schedule, next, args.path("fixedText").asString(null));
+            if (next!=null) inbox.scheduled(next);
             triggers.bind(id,selection);
         }
         if ("CHANNEL".equals(origin.destinationKind())) {
@@ -322,6 +323,8 @@ public class WorkService {
         try {
             if (schedule) {
                 changeScheduleLocked(main.owner(), item, WorkSchedule.change(row.operationId(),args));
+            } else if (action.equals("revise")) {
+                revise(item,version,row.operationId(),origin,args.path("text").asString());
             } else if (action.equals("withdraw")) {
                 if (item.version() != version || item.closed())
                     return journal.settle(row, new Outcome("SKIPPED", "WORK_VERSION_CHANGED", null));
@@ -341,6 +344,22 @@ public class WorkService {
                     json.createObjectNode().put("version", item.version()).put("state", item.state()).put("message", rejected.getReason())));
         }
         return journal.settle(row, workOutcome(works.find(item.id()).orElseThrow()));
+    }
+
+    private void revise(WorkAccess.Item item,long version,UUID operation,UUID ownerMessage,String text) {
+        if (item.version()!=version || !item.recurring() || item.closed()) throw workConflict();
+        if ("ACTIVE".equals(item.state()) || !works.liveTurns(item.workerId()).isEmpty())
+            throw workConflict("请先停止当前执行或等待它结束");
+        if (item.question()!=null || works.awaitingReview(item.workerId()))
+            throw workConflict("请先处理待确认的操作");
+        if (works.fixedText(item.id()).isPresent() && !Session.validText(text,2000))
+            throw workError("固定提醒最多 2000 字");
+        if (item.nextAt()==null && !triggers.db().events(item.id()))
+            throw workConflict("请先设置后续时间或来源");
+        if (triggers.db().revise(item.id(),version,operation,ownerMessage,text)!=1) throw workConflict();
+        works.clearAlarm(item.id());
+        notices.stopWork(item.id());
+        connectors.stopForWork(item.workerId());
     }
 
     private ToolProgress reportWork(Turn worker, WorkAccess.Item item, ToolRow row, JsonNode args) {
@@ -379,9 +398,13 @@ public class WorkService {
                     return journal.settle(row,new Outcome("SKIPPED","WAKE_SCOPE_OR_BUDGET",null));
                 if (works.schedule(row.operationId(),item.id(),due,args.path("reason").asString())!=1)
                     return journal.settle(row,new Outcome("SKIPPED","INVALID_OR_PENDING_WAKE",null));
+                inbox.scheduled(due);
                 works.transition(item.id(),"WAITING",null,null,worker.turnId());
             }
             case WorkTools.WAIT, ChannelTools.ASK_OWNER -> {
+                if (item.recurring() && eventKey!=null && triggers.db().scoped(item.workerId()))
+                    return journal.settle(row,new Outcome("SKIPPED","CHECK_TRIGGER_SCOPE",
+                            json.createObjectNode().put("message","Existing event sources and calendar remain armed. Use JSON null for eventKey.")));
                 if (question == null && eventKey == null && !item.recurring())
                     return journal.settle(row, new Outcome("SKIPPED", "TOOL_ARGUMENTS", null));
                 if (question==null && eventKey==null) {
@@ -572,7 +595,7 @@ public class WorkService {
                     notices.stopWork(item.id());
                     works.clearRecheck(item.id());
                     UUID active = running == null ? item.lastTurnId() : running.id();
-                    if (item.state().equals("ACTIVE") && item.recurring())
+                    if (item.state().equals("ACTIVE"))
                         active = stopScheduledCheck(item, active);
                     works.pause(item.id(), active);
                     channel.invalidateWatchedReplies(item.id());

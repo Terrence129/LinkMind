@@ -34,6 +34,26 @@ public interface WorkTriggerMapper {
         """)
     Map<UUID,Scope> scopes(List<WorkAccess.Item> items);
 
+    @Update("""
+        WITH previous AS (
+            INSERT INTO work_goal_revision(work_id,revision,operation_id,message_id,message_revision,prior_goal,prior_fixed)
+            SELECT w.id,s.revision,op.operation_id,m.id,encode(sha256(convert_to(m.text,'UTF8')),'hex'),w.goal,s.fixed_text
+            FROM delegated_work w JOIN work_schedule s ON s.work_id=w.id
+            JOIN conversation_message m ON m.id=#{message} AND m.conversation_id=w.origin_conversation_id AND m.role='user'
+            JOIN conversation_tool_call op ON op.operation_id=#{operation} AND op.turn_id=m.turn_id
+                AND op.access_version=w.origin_grant_version
+            WHERE w.id=#{work} AND w.version=#{version} AND w.state IN ('WAITING','PAUSED')
+            RETURNING work_id
+        ), current_plan AS (
+            UPDATE work_schedule s SET revision=s.revision+1,
+                fixed_text=CASE WHEN s.fixed_text IS NOT NULL THEN #{text} END
+            FROM previous p WHERE p.work_id=s.work_id RETURNING s.work_id
+        )
+        UPDATE delegated_work w SET goal=#{text},version=w.version+1,updated_at=now(),event_key=NULL
+        FROM current_plan p WHERE w.id=p.work_id
+        """)
+    int revise(UUID work,long version,UUID operation,UUID message,String text);
+
     @Insert("""
         INSERT INTO work_trigger_policy(work_id,web,follow_up,expires_at,changes_only,quiet_start,quiet_end)
         VALUES(#{work},#{scope.web},#{scope.followUp},#{scope.until},#{scope.changesOnly},#{scope.quietStart},#{scope.quietEnd})

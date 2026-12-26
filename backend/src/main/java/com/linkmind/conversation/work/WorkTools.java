@@ -58,8 +58,12 @@ public class WorkTools {
             tool(json, HISTORY, "Delegate a long review of one authorized thread. Use target UUID from find_conversations as thread. ISO offsets, from inclusive, "
                     + "until exclusive. Include exact delivery audience and limits. No subscription.",
                     "title", "goal", "thread", "from", "until"),
-            tool(json, MANAGE, "Control one assignment at its current version. reply steers, queue waits, interrupt_and_send replaces the "
-                    + "run, withdraw ends it. Only pause/resume allow empty text.",
+            tool(json, MANAGE, """
+                    Control one assignment at its current version. reply answers or steers. queue waits. interrupt_and_send
+                    replaces the run. withdraw ends the assignment. Only pause and resume allow empty text.
+                    revise replaces an idle scheduled assignment's full goal or exact fixed reminder text. It resets old
+                    confirmations but keeps calendar, source and recipient limits. Use manage_schedule for timing alone.
+                    """,
                     "workId", "version", "action", "text"),
             tool(json, READ, "Read current questions, results, schedule and receipts for one assignment.", "workId"));
         worker = List.of(
@@ -68,7 +72,8 @@ public class WorkTools {
             tool(json, SCHEDULE, "Wait once until a future ISO time with UTC offset. Give the reason to resume.", "at", "reason"),
             WorkCheck.definition(json),
             ChannelTools.QUESTION,
-            tool(json, WAIT, "Await an eventKey. Null skips a quiet recurring check. Set question only when an event must also be buffered while awaiting an owner decision.", "question", "eventKey"),
+            tool(json, WAIT, "Use JSON null for eventKey on scheduled work. Every existing source remains subscribed. "
+                    + "Other assignments may wait for a request ID. Set question only when awaiting an owner decision.", "question", "eventKey"),
             tool(json, REPORT, "Send this run's requested reminder or result to the owner. Closes non-recurring work.", "text"),
             tool(json, UPDATE, "Report a material change and its evidence to the owner. Keeps work open.", "text"),
             tool(json, HAND_BACK, "Return the latest out-of-scope human input to the main assistant with a brief reason.", "text"));
@@ -141,7 +146,7 @@ public class WorkTools {
         return switch (action) {
             case "pause", "resume" -> args.path("text").isString()
                     && (args.path("text").asString().isBlank() || validText(args, "text", 6000));
-            case "reply", "queue", "interrupt_and_send", "withdraw" -> validText(args, "text", 6000);
+            case "reply", "queue", "interrupt_and_send", "withdraw", "revise" -> validText(args, "text", 6000);
             default -> false;
         };
     }
@@ -187,10 +192,10 @@ public class WorkTools {
             if ("days".equals(key)) field.putObject("items").put("type", "integer").put("minimum", 1).put("maximum", 7);
             if ("action".equals(key)) field.set("enum", json.valueToTree(edit
                     ? List.of(WorkSchedule.Action.values())
-                    : List.of("reply", "queue", "pause", "resume", "interrupt_and_send", "withdraw")));
+                    : List.of("reply", "queue", "pause", "resume", "interrupt_and_send", "withdraw", "revise")));
             return field;
         }, keys);
-        return WAIT.equals(name) || ACCEPT.equals(name) || scheduleTool(name) ? new Definition(name,description,definition.parameters(),2) : definition;
+        return WAIT.equals(name) || ACCEPT.equals(name) || MANAGE.equals(name) || scheduleTool(name) ? new Definition(name,description,definition.parameters(),2) : definition;
     }
 
     @Bean

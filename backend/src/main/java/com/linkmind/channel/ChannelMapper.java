@@ -268,8 +268,15 @@ public interface ChannelMapper {
     @Select(WATCHES + " AND work_id=#{work}")
     Optional<Watch> watch(UUID conversation, UUID work);
 
-    @Insert("INSERT INTO channel_delivery(event_id,work_id,subscription_id) VALUES(#{event},#{work},#{watch})")
-    void deliver(UUID event, UUID work, UUID watch);
+    @Insert("""
+            <script>
+            INSERT INTO channel_delivery(event_id,work_id,subscription_id) VALUES
+            <foreach collection="watches" item="watch" separator=",">
+                (#{event},#{watch.workId},#{watch.id})
+            </foreach>
+            </script>
+            """)
+    void deliver(UUID event,List<Watch> watches);
 
     @Select("""
             <script>
@@ -287,10 +294,16 @@ public interface ChannelMapper {
     List<WatchSource> watchSources(List<UUID> ids);
 
     @Insert("""
-            INSERT INTO channel_subscription (id, work_id, conversation_id, account_id, reply_scope)
-            SELECT #{id}, #{workId}, #{conversationId}, #{accountId}, #{replyScope}
-            WHERE NOT EXISTS(SELECT FROM channel_history_work WHERE work_id=#{workId})
-            ON CONFLICT (work_id,conversation_id) DO UPDATE SET id=excluded.id, reply_scope=excluded.reply_scope, bound_version=NULL
+            INSERT INTO channel_subscription (id, work_id, conversation_id, account_id, reply_scope, bound_version)
+            SELECT #{id},#{workId},#{conversationId},#{accountId},#{replyScope},
+                   CASE WHEN p.work_id IS NOT NULL THEN c.version END
+            FROM channel_thread h JOIN channel_route c ON c.id=h.connection_id
+            LEFT JOIN work_trigger_policy p ON p.work_id=#{workId}
+            WHERE h.conversation_id=#{conversationId} AND c.account_id=#{accountId} AND h.available AND c.enabled
+              AND (p.work_id IS NULL OR h.observe_all OR c.receive_replies)
+              AND NOT EXISTS(SELECT FROM channel_history_work WHERE work_id=#{workId})
+            ON CONFLICT (work_id,conversation_id) DO UPDATE
+            SET id=excluded.id, reply_scope=excluded.reply_scope, bound_version=excluded.bound_version
             WHERE channel_subscription.work_id=excluded.work_id
               AND channel_subscription.account_id=excluded.account_id
             """)

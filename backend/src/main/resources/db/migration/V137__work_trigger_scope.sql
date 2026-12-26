@@ -16,6 +16,17 @@ CREATE TABLE work_trigger_policy (
     expires_at timestamptz
 );
 CREATE INDEX work_trigger_expiry ON work_trigger_policy(expires_at, work_id) WHERE expires_at IS NOT NULL;
+-- The current goal is authoritative on delegated_work. A superseded goal retains its owner proof.
+CREATE TABLE work_goal_revision (
+    work_id uuid NOT NULL REFERENCES delegated_work(id) ON DELETE CASCADE,
+    revision bigint NOT NULL,
+    operation_id uuid UNIQUE NOT NULL REFERENCES conversation_tool_call(operation_id),
+    message_id uuid NOT NULL REFERENCES conversation_message(id),
+    message_revision text NOT NULL,
+    prior_goal text NOT NULL,
+    prior_fixed text,
+    PRIMARY KEY(work_id,revision)
+);
 CREATE TABLE work_read_grant (
     work_id uuid NOT NULL REFERENCES work_trigger_policy(work_id) ON DELETE CASCADE,
     connection_id uuid NOT NULL REFERENCES app_connection(id),
@@ -30,6 +41,10 @@ CREATE TABLE work_read_grant (
 ALTER TABLE channel_subscription ADD COLUMN bound_version bigint;
 ALTER TABLE channel_event ADD COLUMN sender_verified boolean NOT NULL DEFAULT false;
 ALTER TABLE delegated_work_input ADD COLUMN trigger_revision bigint;
+-- Legacy scheduled events lack a provable plan revision. Retain their receipts but never count
+-- them as current confirmations. Ordinary unscheduled work keeps its original delivery contract.
+UPDATE delegated_work_input i SET trigger_revision=0 FROM work_schedule s
+    WHERE s.work_id=i.work_id AND i.source='channel';
 CREATE FUNCTION stamp_work_event_revision() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     NEW.trigger_revision := (SELECT revision FROM work_schedule WHERE work_id=NEW.work_id);
@@ -37,7 +52,7 @@ BEGIN
 END $$;
 CREATE TRIGGER work_event_revision BEFORE INSERT ON delegated_work_input
     FOR EACH ROW WHEN (NEW.source='channel') EXECUTE FUNCTION stamp_work_event_revision();
-CREATE INDEX work_channel_input ON delegated_work_input(turn_id, message_id) WHERE source='channel';
+CREATE INDEX work_channel_input ON delegated_work_input(message_id) WHERE source='channel';
 
 -- Never let a paused or withdrawn subscription consume an ordinary incoming message.
 CREATE VIEW work_active_subscription AS
@@ -58,6 +73,14 @@ WHERE w.state IN ('ACTIVE','WAITING') AND h.available AND c.enabled
 
 CREATE FUNCTION work_sources_current(job uuid) RETURNS boolean LANGUAGE sql STABLE AS $$
     SELECT NOT EXISTS (SELECT FROM work_trigger_policy p WHERE p.work_id=job AND p.expires_at<=now())
+      AND NOT EXISTS (
+        SELECT FROM (SELECT * FROM work_goal_revision WHERE work_id=job ORDER BY revision DESC LIMIT 1) latest
+        WHERE NOT EXISTS (
+           SELECT FROM conversation_tool_call op JOIN conversation_message m ON m.turn_id=op.turn_id
+           JOIN conversation_turn t ON t.id=m.turn_id
+           WHERE op.operation_id=latest.operation_id AND m.id=latest.message_id
+             AND t.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN'
+             AND latest.message_revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')))
       AND NOT EXISTS (
         SELECT FROM work_read_grant g JOIN delegated_work w ON w.id=g.work_id
         WHERE g.work_id=job AND NOT EXISTS (
@@ -108,8 +131,8 @@ CREATE FUNCTION work_inputs_current(run uuid) RETURNS boolean LANGUAGE sql STABL
         AND NOT EXISTS (SELECT FROM conversation_turn t
             JOIN delegated_work w ON w.worker_id=t.conversation_id
             JOIN conversation_model_call mc ON mc.turn_id=t.id
-            JOIN work_stale_channel_input i ON i.work_id=w.id
-               AND (mc.message_ids ? i.message_id::text OR mc.source_message_ids ? i.message_id::text)
+            CROSS JOIN LATERAL jsonb_array_elements_text(mc.message_ids || mc.source_message_ids) used(id)
+            JOIN work_stale_channel_input i ON i.work_id=w.id AND i.message_id=used.id::uuid
             WHERE t.id=run AND mc.accepted_at IS NOT NULL)
         AND NOT EXISTS (SELECT FROM connector_stale_read r JOIN conversation_tool_call op USING(operation_id)
             WHERE op.turn_id=run)
