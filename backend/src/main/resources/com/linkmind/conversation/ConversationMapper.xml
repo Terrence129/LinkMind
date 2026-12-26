@@ -185,7 +185,7 @@
             ) scope
             WHERE conversation_id = #{conversationId} AND state IN ('QUEUED', 'RUNNING')
               AND (state = 'RUNNING' OR NOT deferred OR scope.guarded)
-              AND NOT EXISTS (SELECT 1 FROM channel_owner_entry w WHERE w.turn_id=pending.id)
+              AND NOT channel_owner_ingress(pending.id)
             ORDER BY first_sequence DESC LIMIT 1
         ) t
         <!-- A deferred private turn still blocks appending to an earlier one. Never stamp
@@ -268,7 +268,7 @@
                t.queue_version, m.text, t.provider, t.model, t.configuration-&gt;&gt;'reasoningEffort' AS reasoning_effort
         FROM conversation_turn t JOIN conversation_message m ON m.turn_id = t.id
         WHERE t.conversation_id IN <include refid="conversationIds"/> AND t.state = 'QUEUED' AND t.deferred AND m.role = 'user'
-          AND NOT EXISTS (SELECT FROM channel_owner_entry e WHERE e.turn_id=t.id)
+          AND NOT channel_owner_ingress(t.id)
         ORDER BY position
     </select>
 
@@ -313,20 +313,8 @@
     <!-- A paired DM shares MAIN ownership, never the Web transcript. Check the source
          route at read time, including links recorded before recovery was audience-scoped. -->
     <sql id="ownerHistory">
-        (t.id=#{turnId} OR NOT EXISTS (SELECT FROM channel_owner_entry WHERE turn_id=#{turnId})
-         OR t.id IN (
-            SELECT previous.turn_id FROM channel_event dest JOIN channel_event previous
-                ON previous.connection_id=dest.connection_id AND previous.thread_id=dest.thread_id
-                AND previous.sender_id=dest.sender_id AND previous.grant_version=dest.grant_version
-            JOIN channel_owner_entry src ON src.turn_id=previous.turn_id AND src.allowed
-            WHERE dest.turn_id=#{turnId} AND dest.owner_turn AND previous.owner_turn
-            UNION ALL
-            SELECT previous.turn_id FROM channel_owner_origin target JOIN channel_event dest ON dest.id=target.event_id
-            JOIN channel_event src ON src.connection_id=dest.connection_id AND src.thread_id=dest.thread_id
-                AND src.grant_version=dest.grant_version
-            JOIN channel_owner_origin previous ON previous.event_id=src.id
-            WHERE target.turn_id=#{turnId} AND EXISTS(SELECT FROM channel_owner_request r WHERE r.id=src.id)
-         ))
+        (t.id=#{turnId} OR NOT channel_owner_ingress(#{turnId})
+         OR t.id IN (SELECT * FROM channel_owner_history(#{turnId})))
     </sql>
 
     <!-- One visibility rule for generation, in-flight checks, source reads and summary publication. -->
@@ -451,7 +439,7 @@
             UNION
             SELECT m.id FROM required r JOIN conversation_message m ON m.id=r.id
             JOIN conversation c ON c.id=m.conversation_id WHERE c.id=#{conversationId} AND (
-                (c.entry='WORKER' AND EXISTS(SELECT FROM work_stale_channel_input i WHERE i.message_id=m.id))
+                (c.entry='WORKER' AND work_stale_input(m.id))
                 OR EXISTS (SELECT FROM necessary_background b JOIN invalid_background v USING(owner_id,item_id,revision)
                     WHERE b.message_id=m.id)
                 OR EXISTS (SELECT FROM material d JOIN invalid_operations op ON op.id=d.operation_id
@@ -565,7 +553,7 @@
                     AND EXISTS (SELECT FROM channel_activity a WHERE a.id=e.id AND a.reply_allowed)
                     AND NOT EXISTS (SELECT FROM channel_source_change s WHERE s.connection_id=e.connection_id
                         AND s.thread_id=e.thread_id AND s.message_id IN ('',e.message_id,e.server_id))
-                    AND NOT EXISTS (SELECT FROM channel_owner_entry u WHERE u.turn_id=t.id AND NOT u.allowed)))
+                    AND NOT channel_owner_denied(t.id)))
               AND (active.entry!='EXTERNAL' OR EXISTS (
                     SELECT FROM channel_event incoming WHERE incoming.turn_id=active.id
                       AND incoming.connection_id=e.connection_id AND incoming.thread_id=e.thread_id
@@ -644,7 +632,7 @@
                 FROM (<include refid="recoveryEdges"/>) edge JOIN conversation_turn next ON next.id=edge.successor
                 LEFT JOIN requests a ON a.id=next.id
                 WHERE NOT p.transcript AND edge.source=p.id AND next.conversation_id=#{conversationId}
-                  AND (a.id IS NOT NULL OR (NOT EXISTS (SELECT FROM channel_owner_entry WHERE turn_id=#{turnId})
+                  AND (a.id IS NOT NULL OR (NOT channel_owner_ingress(#{turnId})
                       AND NOT EXISTS (SELECT FROM conversation_message x WHERE x.turn_id=next.id AND x.role='user'))))
         ))::text
         FROM page p
@@ -730,7 +718,7 @@
     <!-- Read a fresh scope at each boundary, never across a network call or lock acquisition. -->
     <select id="turnAccess">
         SELECT c.entry, c.last_sequence, c.fixture_tools_version, c.fixture_tools_allowed,
-               EXISTS (SELECT FROM channel_owner_entry WHERE turn_id=t.id) AS owner_ingress,
+               channel_owner_ingress(t.id) AS owner_ingress,
                EXISTS (SELECT FROM conversation_turn WHERE conversation_id=c.id AND state='QUEUED' AND NOT deferred) AS queued,
                EXISTS (SELECT FROM conversation_available WHERE id=c.id) AS available,
                CASE WHEN t.state='RUNNING' AND t.worker_until > now() THEN t.steer_through END AS cursor
@@ -973,8 +961,8 @@
           AND t.assistant_generation=active.assistant_generation
           AND active.assistant_generation=coalesce(prefs.generation,1)
           AND (session.entry='CHAT' OR NOT coalesce(prefs.paused OR prefs.deleted,false))
-          AND (EXISTS(SELECT FROM channel_owner_entry e WHERE e.turn_id=t.id)) =
-              (EXISTS(SELECT FROM channel_owner_entry e WHERE e.turn_id=active.id))
+          AND (channel_owner_ingress(t.id)) =
+              (channel_owner_ingress(active.id))
           AND NOT EXISTS(SELECT FROM finance_guarded_turn g WHERE g.turn_id=t.id)
           AND NOT EXISTS(SELECT FROM conversation_message m JOIN conversation_web_input w ON w.message_id=m.id
               WHERE m.turn_id=t.id AND (w.assistant_generation!=t.assistant_generation
@@ -984,7 +972,7 @@
           AND NOT EXISTS (SELECT FROM (<include refid="recoveryEdges"/>) edge WHERE edge.source=t.id)
           AND ((a.id IS NULL AND b.id IS NULL) OR
                (a.connection_id=b.connection_id AND a.thread_id=b.thread_id AND a.grant_version=b.grant_version))
-          AND NOT EXISTS (SELECT FROM channel_owner_entry e WHERE e.turn_id=t.id AND NOT e.allowed)
+          AND NOT channel_owner_denied(t.id)
         ORDER BY t.first_sequence DESC LIMIT 5
     </select>
 

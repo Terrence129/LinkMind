@@ -38,17 +38,55 @@ BEGIN
             OR NOT channel_group_memory_current(d.operation_id)));
 END $$;
 
--- Keep the channel authorization plan out of the hot private-Web grant query. V66 represents
--- paired turns, private turns and continuations. Any matching row still requires the full live view.
+-- Do not expand the channel grant graph in every visibleMessages and recovery plan.
+-- These predicates are STABLE only within one statement, never cached across transactions.
+CREATE FUNCTION work_stale_input(message uuid) RETURNS boolean LANGUAGE plpgsql STABLE
+    SET join_collapse_limit=1 SET from_collapse_limit=1 AS $$
+BEGIN
+    IF NOT EXISTS(SELECT FROM delegated_work_input i WHERE i.message_id=message AND i.source='channel')
+    THEN RETURN false; END IF;
+    RETURN EXISTS(SELECT FROM work_stale_channel_input i WHERE i.message_id=message);
+END $$;
+
+-- V66 represents paired turns, private turns and continuations. Any matching row
+-- still requires the full live view. An unauthorized channel entry is never a Web entry.
+CREATE FUNCTION channel_owner_ingress(source_turn uuid) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    IF NOT EXISTS(SELECT FROM channel_event WHERE turn_id=source_turn)
+            AND NOT EXISTS(SELECT FROM channel_event WHERE private_turn_id=source_turn)
+            AND NOT EXISTS(SELECT FROM channel_owner_origin WHERE turn_id=source_turn)
+    THEN RETURN false; END IF;
+    RETURN EXISTS(SELECT FROM channel_owner_entry e WHERE e.turn_id=source_turn);
+END $$;
+
 CREATE FUNCTION work_owner_entry_current(source_turn uuid, from_channel boolean)
 RETURNS boolean LANGUAGE plpgsql STABLE AS $$
 BEGIN
-    IF NOT from_channel AND NOT EXISTS(SELECT FROM channel_event WHERE turn_id=source_turn)
-            AND NOT EXISTS(SELECT FROM channel_event WHERE private_turn_id=source_turn)
-            AND NOT EXISTS(SELECT FROM channel_owner_origin WHERE turn_id=source_turn)
-    THEN RETURN true; END IF;
-    RETURN (SELECT (count(*)>0)=from_channel AND count(*) FILTER (WHERE NOT e.allowed)=0
+    IF NOT from_channel THEN RETURN NOT channel_owner_ingress(source_turn); END IF;
+    RETURN (SELECT count(*)>0 AND count(*) FILTER (WHERE NOT e.allowed)=0
             FROM channel_owner_entry e WHERE e.turn_id=source_turn);
+END $$;
+
+CREATE FUNCTION channel_owner_denied(source_turn uuid) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    IF NOT channel_owner_ingress(source_turn) THEN RETURN false; END IF;
+    RETURN EXISTS(SELECT FROM channel_owner_entry e WHERE e.turn_id=source_turn AND NOT e.allowed);
+END $$;
+
+CREATE FUNCTION channel_owner_history(source_turn uuid) RETURNS SETOF uuid LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN QUERY
+            SELECT previous.turn_id FROM channel_event dest JOIN channel_event previous
+                ON previous.connection_id=dest.connection_id AND previous.thread_id=dest.thread_id
+                AND previous.sender_id=dest.sender_id AND previous.grant_version=dest.grant_version
+            JOIN channel_owner_entry src ON src.turn_id=previous.turn_id AND src.allowed
+            WHERE dest.turn_id=source_turn AND dest.owner_turn AND previous.owner_turn
+            UNION ALL
+            SELECT previous.turn_id FROM channel_owner_origin target JOIN channel_event dest ON dest.id=target.event_id
+            JOIN channel_event src ON src.connection_id=dest.connection_id AND src.thread_id=dest.thread_id
+                AND src.grant_version=dest.grant_version
+            JOIN channel_owner_origin previous ON previous.event_id=src.id
+            WHERE target.turn_id=source_turn AND EXISTS(SELECT FROM channel_owner_request r WHERE r.id=src.id);
 END $$;
 
 -- The plan is reusable, the answer is evaluated against this statement's snapshot on every call.

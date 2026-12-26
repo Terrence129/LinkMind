@@ -531,7 +531,7 @@ public interface ChannelMapper {
             """)
     List<String> ownerExchangeMessages(UUID connection, String thread, String references);
 
-    @Select("SELECT EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=#{turn})")
+    @Select("SELECT channel_owner_ingress(#{turn})")
     boolean ownerIngress(UUID turn);
 
     record ToolStatus(int step,String tool,String state,String status) {}
