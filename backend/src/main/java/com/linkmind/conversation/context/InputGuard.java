@@ -30,7 +30,9 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
     /** Provider-owned source references may expire independently of the conversation's grant. */
     public interface Materials {
         default Set<UUID> stale(Turn work, Collection<UUID> operations) { return Set.of(); }
-        default boolean externalCurrent(Turn work) { return true; }
+        default boolean workerCurrent(Turn work) { return true; }
+        /** Empty means another adapter owns the turn. Local room replies have no tool authority. */
+        default java.util.Optional<Boolean> externalCurrent(Turn work) { return java.util.Optional.empty(); }
     }
 
     @Autowired
@@ -62,7 +64,8 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
 
     private boolean sourcesCurrent(Turn work, Step step) {
         var scope = step.audience().scope();
-        if ("WORKER".equals(scope.entry()) && !channel.readingCurrent(work.conversationId())) return false;
+        if ("WORKER".equals(scope.entry()) && (!channel.readingCurrent(work.conversationId())
+                || materials.stream().anyMatch(provider -> !provider.workerCurrent(work)))) return false;
         if ("EXTERNAL".equals(scope.entry()) && !externalInputCurrent(work)) return false;
         return step.background().facts().isEmpty() || dependencies.backgroundCurrent(work.owner(), step.background().references(json));
     }
@@ -165,8 +168,17 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
         return works.authorized(work.id(),work.version());
     }
 
+    public java.util.Optional<Boolean> localAudience(Turn work) {
+        for (var provider : materials) {
+            var verdict = provider.externalCurrent(work);
+            if (verdict.isPresent()) return verdict;
+        }
+        return java.util.Optional.empty();
+    }
+
     public boolean externalInputCurrent(Turn work) {
-        for (var provider : materials) if (!provider.externalCurrent(work)) return false;
+        var local = localAudience(work);
+        if (local.isPresent()) return local.get();
         if (!notices.internal(work.turnId()))
             return channel.turn(work.turnId()).map(channel::mayReply).orElse(false);
         return notices.running(work.turnId()).filter(n -> n.target().equals(work.conversationId())

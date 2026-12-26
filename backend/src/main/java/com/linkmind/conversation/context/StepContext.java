@@ -60,7 +60,8 @@ public record StepContext(ConversationMapper mapper, WorkAccess works, SessionAc
             journal.endTurn(work.turnId(), "CANCELLED", "EXTERNAL_ACCESS_CHANGED");
             return Optional.empty();
         }
-        var available = registry.snapshot(scope);
+        var available = external && guard.localAudience(work).isPresent()
+                ? new ToolRegistry.Snapshot(Map.of()) : registry.snapshot(scope);
         var required = Set.copyOf(mapper.listRequiredToolResults(work.turnId()));
         boolean includeHistory = access.allowed() && !reusable.isEmpty();
         var history = includeHistory ? mapper.listTools(List.of(work.conversationId()))

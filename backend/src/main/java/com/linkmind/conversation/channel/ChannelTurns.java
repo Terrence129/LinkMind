@@ -41,10 +41,16 @@ public class ChannelTurns {
     private final InputGuard guard;
     private final WorkInbox inbox;
     private final OriginMapper origins;
+    private final java.util.List<LocalReply> localReplies;
+
+    public interface LocalReply {
+        boolean deliver(Turn turn, String text);
+    }
 
     ChannelTurns(ConversationMapper mapper, ChannelMapper channel, ChannelTools tools, NoticeMapper notices,
                  TurnJournal journal, SessionService sessions, InputGuard guard, WorkInbox inbox, ChannelReplies replies,
-                 OriginMapper origins) {
+                 OriginMapper origins, java.util.List<LocalReply> localReplies) {
+        this.localReplies = java.util.List.copyOf(localReplies);
         this.origins=origins;
         this.replies = replies;
         this.mapper = mapper;
@@ -204,6 +210,18 @@ public class ChannelTurns {
                 return false;
             }
             return true;
+        }
+        if (connection == null && guard.localAudience(work).isPresent()) {
+            String text = mapper.listReplies(work.turnId()).stream()
+                    .filter(reply -> reply.id().equals(step.assistant().id()))
+                    .map(Message::text).findFirst().orElse("").strip();
+            if (!Session.validText(text, 10000)) {
+                journal.endTurn(work.turnId(), "FAILED", "EXTERNAL_REPLY_INVALID");
+                return false;
+            }
+            if (guard.callInputsCurrent(work, step) && localReplies.stream().anyMatch(r -> r.deliver(work, text))) return true;
+            journal.endTurn(work.turnId(), "CANCELLED", "EXTERNAL_ACCESS_CHANGED");
+            return false;
         }
         var inbound = channel.turn(work.turnId());
         if (inbound.isEmpty() || connection == null || !connection.enabled()

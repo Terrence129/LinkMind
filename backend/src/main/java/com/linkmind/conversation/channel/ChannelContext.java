@@ -173,7 +173,8 @@ record ChannelContext(ChannelMapper channel, ChannelTools tools, ArchiveTools ar
             }).orElse("");
         }
         if ("EXTERNAL".equals(entry)) {
-            var thread = channel.ownedThread(work.owner(), work.conversationId()).orElseThrow();
+            var thread = channel.ownedThread(work.owner(), work.conversationId()).orElse(null);
+            if (thread == null) return ""; // A local channel supplies its own participant context.
             if (notices.internal(work.turnId())) {
                 return """
                         This is an internal owner instruction for this conversation, not a participant message.
