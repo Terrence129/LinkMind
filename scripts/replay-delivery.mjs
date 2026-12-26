@@ -10,6 +10,8 @@ import {setTimeout as sleep} from 'node:timers/promises';
 const require = createRequire(new URL('../frontend/package.json', import.meta.url));
 const {chromium} = require(process.env.LINKMIND_PLAYWRIGHT || 'playwright-core');
 const live = process.argv[2] === '--delivery-live';
+const perf = process.env.LINKMIND_REPLAY_PART === 'automation-perf'
+    ? await import('./replay-automation-perf.mjs') : undefined;
 const web = process.env.LINKMIND_REPLAY_WEB;
 const fixture = process.env.LINKMIND_REPLAY_FIXTURE;
 const key = process.env.LINKMIND_REPLAY_CONTROL_KEY;
@@ -1058,6 +1060,12 @@ try {
             await automation(page, model, tag, {live, models, web, owner, main, choose, createChat, freshPage,
                 control, tool, text, sendComplete, works, waitFor, sql, restart, report});
             console.log(JSON.stringify(report.filter(row => row.model === model.model)));
+            await page.context().close();
+            continue;
+        }
+        if (perf) {
+            await perf.benchmark(page, model, tag, {main, createChat, sendComplete, send, control, done,
+                works, sql, waitFor, match, text, tool, freshPage});
             await page.context().close();
             continue;
         }
