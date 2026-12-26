@@ -127,6 +127,10 @@ class ImDatabaseTest {
             for (var request : futures) ids.add(request.get().id());
             assertEquals(1,ids.size());
         }
+        assertEquals(1,im.sent(a,room,first.clientId()).size());
+        assertTrue(im.sent(b,room,first.clientId()).isEmpty());
+        assertTrue(im.sent(a,room,"not-sent").isEmpty());
+        assertThrows(ResponseStatusException.class,()->im.sent(c,room,first.clientId()));
         assertThrows(ResponseStatusException.class,()->im.send(a,room,msg(first.clientId(),"changed",null)));
         im.send(a,room,plain("second"));
         im.send(a,room,plain("third"));

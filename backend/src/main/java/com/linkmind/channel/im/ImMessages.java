@@ -190,9 +190,9 @@ final class ImMessages {
         return result;
     }
 
-    private List<Message> sent(String owner, String room, String senderKind, String client, String hash) {
+    List<Message> sent(String owner, String room, String senderKind, String client, String hash) {
         var existing = db.sent(owner,room,senderKind,client);
-        if (!existing.isEmpty() && !hash.equals(existing.getFirst().requestHash())) throw stale();
+        if (hash!=null && !existing.isEmpty() && !hash.equals(existing.getFirst().requestHash())) throw stale();
         return project(owner,existing);
     }
 

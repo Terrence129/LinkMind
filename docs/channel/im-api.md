@@ -43,6 +43,7 @@ type Message = {
 |---|---|
 | GET /messages/{id} | 返回当前有权查看的 Message，包括已经撤回的占位消息 |
 | GET /rooms/{id}/messages | ?before=seq 或 ?after=seq（不含游标），可加 q 和 limit（默认 50，最多 100）。返回 Message[] 升序，默认最近一页，after 为从游标往后第一页面 |
+| GET /rooms/{id}/sent/{clientId} | 断线或重启后按请求号查本人 HUMAN 发出的消息，返回 Message[]，尚未发出或已不可见返回 [] |
 | POST /rooms/{id}/messages | {clientId,kind,text?,attachmentId?,url?,latitude?,longitude?,cardOwner?,cardKind?,replyId?,agentOwner?} 返回 Message。TEXT、EMOJI 需要文本，IMAGE、VIDEO、VOICE、FILE 需要本人上传的附件，LINK 需要 http(s) 地址，LOCATION 需要经纬度，CARD 需要 owner 和身份类型。可附正文最多 10000 字和同会话 replyId。明确点名已授权助手用 agentOwner，转发不继承点名。不能伪造发言身份或发送 SYSTEM、BUNDLE。重试复用相同 clientId，其他账号看不到这个请求号 |
 | POST /rooms/{id}/forward | {clientId:string,messageIds:string[],merged:boolean} 返回 Message[]。路径为目标房间。选 1–50 条同一来源会话、可见且未撤回的消息，合并发出一条 BUNDLE，逐条按所选顺序发出。禁止套娃合并 |
 | POST /messages/{id}/recall | 空请求，返回 204。本人可在 2 分钟内撤回本人发送的人类消息。撤回后正文清空，引用只能显示撤回状态 |

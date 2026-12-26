@@ -75,6 +75,11 @@ record ImController(AccountAccess accounts, ImService im) {
         return im.message(accounts.requireWorkspace(request),id);
     }
 
+    @GetMapping("/rooms/{room}/sent/{clientId}")
+    List<Message> sent(HttpServletRequest request, @PathVariable String room, @PathVariable String clientId) {
+        return im.sent(accounts.requireWorkspace(request),room,clientId);
+    }
+
     @PostMapping("/rooms/{room}/messages")
     Message send(HttpServletRequest request, @PathVariable String room, @RequestBody Send input) {
         return im.send(accounts.requireWorkspace(request),room,input);

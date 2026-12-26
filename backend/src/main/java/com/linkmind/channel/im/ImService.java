@@ -258,6 +258,12 @@ public class ImService {
         return access;
     }
 
+    @Transactional(readOnly=true, isolation=Isolation.REPEATABLE_READ)
+    List<Message> sent(String owner, String room, String clientId) {
+        if (db.role(id(room),owner)==null) throw denied();
+        return messages.sent(owner,room,"HUMAN",required(clientId,100),null);
+    }
+
     Message send(String owner, String room, Send input) {
         lockRoom(owner,room);
         return messages.send(owner,room,"HUMAN",input);
