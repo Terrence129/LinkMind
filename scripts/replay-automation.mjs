@@ -28,10 +28,10 @@ export async function automation(page, model, tag, {
             await plan(m, tool(m,name,args));
             await plan(m, text(m,'已处理 ' + tag));
         }
-        const {view} = await sendComplete(page,input);
+        const {view,reply} = await sendComplete(page,input);
         assert(view.tools.some(t=>t.tool===name && t.state==='SUCCEEDED'),
             JSON.stringify({model:m.model, tools:view.tools.map(t=>[t.tool,t.state,t.reason]), reply:view.replies?.at(-1)?.text}));
-        return view;
+        return {...view,sourceMessageId:reply.messageId};
     }
     if (process.env.LINKMIND_REPLAY_PART==='automation-memory') {
         assert(!live);
@@ -41,11 +41,20 @@ export async function automation(page, model, tag, {
         }
         const unaffected='偏好的纸张是米白色 '+tag;
         const kept=await store(unaffected);
-        const old='旧的提醒内容 '+tag;
-        const source=await store(old);
+        const revised=process.env.LINKMIND_REPLAY_REVISE==='1';
+        const old=(revised?'原定周四核对书单 ':'旧的提醒内容 ')+tag;
+        const saved=await request(model,old,'memory_save',{statement:old,quote:old,fields:[]});
+        const source=saved.tools.find(t=>t.tool==='memory_save').receipt.itemId;
+        const replacement=(revised?'主人改到周二核对书单 ':'新内容独立确认 ')+tag;
+        const weekday=day=>{
+            const date=new Date();
+            date.setUTCDate(date.getUTCDate()+7+day-date.getUTCDay());
+            date.setUTCHours(9,0,0,0);
+            return date.toISOString().split('.')[0]+'Z';
+        };
         const origin=await createChat(page,model);
         await plan(model,tool(model,'memory_get',{itemId:source}));
-        const original=new Date(Date.now()+14000).toISOString().split('.')[0]+'Z';
+        const original=revised?weekday(4):new Date(Date.now()+14000).toISOString().split('.')[0]+'Z';
         const receipt=await request(model,'用刚才保存的提醒内容，'+original+' 提醒我一次。',
             'accept_recurring_work',{title:old,goal:old,zone:'UTC',
                 triggers:[{start:original,rrule:null,except:[]}],fixedText:old,scope:null});
@@ -66,9 +75,14 @@ export async function automation(page, model, tag, {
         const edit=async(at)=>request(model,'这项安排改到 '+at,'manage_schedule',
             {workId:id,version:(await read()).version,action:'EDIT',zone:'UTC',
                 triggers:[{start:at,rrule:null,except:[]}],targetAt:null,moveTo:null});
-        await edit(new Date(Date.now()+86400000).toISOString().split('.')[0]+'Z');
+        await edit(revised?weekday(2):new Date(Date.now()+86400000).toISOString().split('.')[0]+'Z');
         await createChat(page,model);
-        await request(model,'忘掉旧的提醒内容。','memory_forget',{itemId:source});
+        if (revised) {
+            await request(model,replacement,'memory_revise',{itemId:source,expectedRevision:1,
+                statement:replacement,quote:replacement});
+            await request(model,'撤回原定安排的消息作为来源。','memory_revoke_source',{sourceId:saved.sourceMessageId});
+            assert.equal(sql(`SELECT revision FROM memory_supported_revision WHERE item_id='${source}'`),'2');
+        } else await request(model,'忘掉旧的提醒内容。','memory_forget',{itemId:source});
         assert.equal(current(),'f','a timing change must not reauthorize revoked material');
         assert(!JSON.stringify(await read()).includes(old),'do not expose the old title or goal');
         const denied={...stale,operationId:randomUUID(),version:(await read()).version};
@@ -76,12 +90,16 @@ export async function automation(page, model, tag, {
         await page.goto(web+'/?chat='+origin);
         await page.locator('#chat-title').waitFor();
         await choose(page,model);
-        const replacement='新内容独立确认 '+tag;
         await request(model,'改为只提醒这句话：'+replacement,'manage_work',
             {workId:id,version:(await read()).version,action:'revise',text:replacement});
         assert.equal(current(),'f','a new goal must not restore the earlier clock');
-        const at=new Date(Math.max(Date.now()+13500,Date.parse(original)+4000)).toISOString().split('.')[0]+'Z';
-        await edit(at);
+        const at=new Date(Math.max(Date.now()+13500,revised?0:Date.parse(original)+4000)).toISOString().split('.')[0]+'Z';
+        await edit(revised?weekday(2):at);
+        if (revised) {
+            assert.equal(new Date((await read()).schedule.nextAt).getUTCDay(),2);
+            // Advance the isolated due slot, keeping the actual calendar, revision and delivery path intact.
+            sql(`UPDATE work_schedule SET next_at='${at}' WHERE work_id='${id}'`);
+        }
         assert.equal(current(),'t','replacement needs fresh evidence for both goal and clock');
         assert(!JSON.stringify(await read()).includes(old),'old title must stay hidden after the replacement');
         await page.context().close();
@@ -102,8 +120,16 @@ export async function automation(page, model, tag, {
             // The owner's UI intentionally masks a memory read receipt. Inspect just the synthetic step.
             assert.equal(sql(`SELECT receipt#>>'{revisions,0,statement}' FROM conversation_tool_call
                 WHERE turn_id='${other.turn.id}' AND tool='memory_get' AND state='SUCCEEDED'`),unaffected);
-            report.push({check:'revoked memory, retime, replace, restart, late duplicates, unrelated fact',
-                model:model.model,id});
+            assert.equal(sql(`SELECT count(*) FROM delegated_work w JOIN conversation_turn t ON t.conversation_id=w.worker_id
+                WHERE w.id='${id}'`),'0','fixed tasks must never queue a model turn');
+            if (revised) {
+                assert.equal(sql(`SELECT statement FROM memory_supported_revision WHERE item_id='${source}'`),replacement);
+                assert.equal(sql(`SELECT count(*) FROM work_schedule_run WHERE work_id='${id}'
+                    AND scheduled_for='${at}' AND recorded_at>=scheduled_for`),'1');
+            }
+            report.push({check:revised?'Thursday to Tuesday, source withdrawn, restart, late duplicates, unrelated fact':
+                'revoked memory, retime, replace, restart, late duplicates, unrelated fact',
+                model:model.model,id,oldDeliveries:0,newDeliveries:1,workerTurns:0});
         } finally {
             await resumed.context().close();
         }
