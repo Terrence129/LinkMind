@@ -614,7 +614,7 @@ public interface ChannelMapper {
     @Select("""
             SELECT CASE
                 WHEN EXISTS (SELECT FROM channel_work_origin WHERE work_id=#{work}) THEN 'GROUP'
-                WHEN EXISTS (SELECT FROM channel_current_work_destination WHERE work_id=#{work}) THEN 'PRIVATE'
+                WHEN work_channel_current(#{work}) THEN 'PRIVATE'
             END
             """)
     Optional<WorkAudience> workAudience(UUID work);
@@ -1007,7 +1007,7 @@ public interface ChannelMapper {
     @Select("""
             SELECT work_sources_current(#{work}) AND
                 (EXISTS(SELECT FROM delegated_work WHERE id=#{work} AND destination_kind='OWNER_WEB')
-                OR EXISTS(SELECT FROM channel_current_work_destination WHERE work_id=#{work}))
+                OR work_channel_current(#{work}))
             """)
     boolean workDestinationCurrent(UUID work);
 

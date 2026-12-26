@@ -71,8 +71,9 @@ WHERE w.state IN ('ACTIVE','WAITING') AND h.available AND c.enabled
         AND main.fixture_tools_allowed AND main.deleted_at IS NULL AND main.fixture_tools_version=w.grant_version
         AND src.fixture_tools_version=w.origin_grant_version);
 
-CREATE FUNCTION work_sources_current(job uuid) RETURNS boolean LANGUAGE sql STABLE AS $$
-    SELECT NOT EXISTS (SELECT FROM work_trigger_policy p WHERE p.work_id=job AND p.expires_at<=now())
+CREATE FUNCTION work_sources_current(job uuid) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN NOT EXISTS (SELECT FROM work_trigger_policy p WHERE p.work_id=job AND p.expires_at<=now())
       AND NOT EXISTS (
         SELECT FROM (SELECT * FROM work_goal_revision WHERE work_id=job ORDER BY revision DESC LIMIT 1) latest
         WHERE NOT EXISTS (
@@ -98,8 +99,8 @@ CREATE FUNCTION work_sources_current(job uuid) RETURNS boolean LANGUAGE sql STAB
             WHERE h.owner_id=w.owner_id AND h.conversation_id=s.conversation_id AND h.available
               AND c.enabled AND c.account_id=s.account_id AND c.version=s.bound_version
               AND (h.observe_all OR c.receive_replies)
-              AND NOT EXISTS(SELECT FROM channel_owner_link o WHERE o.connection_id=h.connection_id AND o.thread_id=h.thread_id)))
-$$;
+              AND NOT EXISTS(SELECT FROM channel_owner_link o WHERE o.connection_id=h.connection_id AND o.thread_id=h.thread_id)));
+END $$;
 
 CREATE FUNCTION work_waits_for_events(job uuid) RETURNS boolean LANGUAGE sql STABLE AS $$
     SELECT EXISTS (SELECT FROM channel_subscription WHERE work_id=job)
@@ -126,17 +127,31 @@ WHERE i.source='channel' AND NOT EXISTS (
        AND NOT EXISTS (SELECT FROM channel_source_change x WHERE x.connection_id=e.connection_id
             AND x.thread_id=e.thread_id AND x.message_id=e.message_id));
 
-CREATE FUNCTION work_inputs_current(run uuid) RETURNS boolean LANGUAGE sql STABLE AS $$
-    SELECT NOT EXISTS (SELECT FROM work_stale_channel_input i WHERE i.turn_id=run)
-        AND NOT EXISTS (SELECT FROM conversation_turn t
+CREATE FUNCTION work_inputs_current(run uuid) RETURNS boolean LANGUAGE plpgsql STABLE
+    -- Follow the indexed path from this turn to its evidence, even with nested route views.
+    SET join_collapse_limit = 1 SET from_collapse_limit = 1 AS $$
+BEGIN
+    -- Look for inputs, not subscriptions. Revocation can remove a subscription while an
+    -- accepted model step still depends on the corresponding historical message.
+    IF EXISTS (SELECT FROM delegated_work_input i WHERE i.turn_id=run AND i.source='channel') THEN
+        IF EXISTS (SELECT FROM work_stale_channel_input i WHERE i.turn_id=run) THEN
+            RETURN false;
+        END IF;
+    END IF;
+    IF EXISTS (SELECT FROM conversation_turn t JOIN delegated_work w ON w.worker_id=t.conversation_id
+               JOIN delegated_work_input i ON i.work_id=w.id AND i.source='channel' WHERE t.id=run) THEN
+        IF EXISTS (SELECT FROM conversation_turn t
             JOIN delegated_work w ON w.worker_id=t.conversation_id
             JOIN conversation_model_call mc ON mc.turn_id=t.id
             CROSS JOIN LATERAL jsonb_array_elements_text(mc.message_ids || mc.source_message_ids) used(id)
             JOIN work_stale_channel_input i ON i.work_id=w.id AND i.message_id=used.id::uuid
-            WHERE t.id=run AND mc.accepted_at IS NOT NULL)
-        AND NOT EXISTS (SELECT FROM connector_stale_read r JOIN conversation_tool_call op USING(operation_id)
-            WHERE op.turn_id=run)
-$$;
+            WHERE t.id=run AND mc.accepted_at IS NOT NULL) THEN
+            RETURN false;
+        END IF;
+    END IF;
+    RETURN NOT EXISTS (SELECT FROM connector_stale_read r JOIN conversation_tool_call op USING(operation_id)
+            WHERE op.turn_id=run);
+END $$;
 
 -- A quiet check can update a private comparison note. Its basis must remain current.
 CREATE TABLE work_check_note (
