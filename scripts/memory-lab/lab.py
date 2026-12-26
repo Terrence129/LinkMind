@@ -36,6 +36,7 @@ def inputs(splits, seed):
     events.sort(key=lambda row: row[0])
     queries.sort(key=lambda row: row[0])
     steps = []
+    last = {owner: at for at, _, owner, *_ in events}
     for at, key, owner, text, *action in events:
         row = dict(at=at, owner=owner, text=text, source=source(seed, key), **(action or [{}])[0])
         for ref in ("revoke", "revise"):
@@ -45,7 +46,8 @@ def inputs(splits, seed):
     for at, _, owner, question, *historical in queries:
         target = (historical or [at])[0]
         until = (date.fromisoformat(target) + timedelta(days=1)).isoformat()
-        steps.append(dict(at=at, owner=owner, query=question, date=target, until=until))
+        steps.append(dict(at=at, owner=owner, query=question, date=target, until=until,
+                          terminal=not historical and at >= last[owner]))
     steps.sort(key=lambda row: row["at"])
     return events, queries, steps
 
@@ -96,6 +98,10 @@ def compare(path, report):
             print(group, "before", previous["scores"][group], "after", stats)
     for kind in ("latency", "scale", "hardFailures", "errors"):
         print(kind, "before", previous[kind], "after", report[kind])
+    before = {row["id"]: row for row in previous["details"]}
+    changed = [row["id"] for row in report["details"] if before[row["id"]] != row]
+    print("Changed rankings", changed)
+    print("End state", previous["endState"]["coverage"], "->", report["endState"]["coverage"])
 
 
 def main():
@@ -125,10 +131,11 @@ def main():
             build(home, db)
             observed = json.loads((home / "observed.json").read_text())
             print("Checking normal chat API and process restart", flush=True)
-            http_checks, requests = smoke(home, db)
+            http_checks, requests = smoke(home, db, sql)
         observed["checks"].update(http_checks)
         report.update({key: observed[key] for key in ("jdk", "schema", "pgvector", "wallDate")})
-        report["usage"] = usage(home, model, len(observed["writes"]) + len(queries), requests)
+        probes = len(queries) + sum(s.get("terminal", False) for s in steps)
+        report["usage"] = usage(home, model, len(observed["writes"]) + probes, requests)
         ids = {source(args.seed, e[1]): e[1] for e in events}
         report.update(judge(splits, events, queries, ids, observed))
         report["seconds"] = round(time.monotonic() - start, 2)
@@ -140,7 +147,7 @@ def main():
     print("Checks", report["checks"], "hard", report["hardFailures"], "errors", report["errors"][:8])
     print("Revision", report["scores"]["revisions/all"], "\nHistory", report["scores"]["history/all"])
     print("Latency", report["latency"], "scale", report["scale"])
-    print("Usage", report["usage"])
+    print("Usage", report["usage"], "end state", report["endState"]["coverage"])
     if args.compare:
         compare(args.compare, report)
     if report["hardFailures"] or report["errors"]:

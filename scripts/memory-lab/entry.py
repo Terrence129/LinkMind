@@ -114,7 +114,7 @@ def backend(home, db, fixture):
         yield a, b
 
 
-def smoke(home, db):
+def smoke(home, db, sql):
     checks = {}
     with HTTPServer((HOST, 0), Fixture) as server:
         server.requests, server.pending, server.invalid = [], [], 0
@@ -137,7 +137,13 @@ def smoke(home, db):
                 other = b.http("memory/overview?view=notes")
                 checks["http/settings"] = [r["statement"] for r in mine["revisions"]] == [second]
                 checks["owner/settings"] = other["revisions"] == [] and other["background"] == []
-                a.turn("请撤回地点变更的原话。", "revoke_source", sourceId=current["revisions"][0]["sourceId"])
+                original = current["revisions"][0]["sourceId"]
+                copy, _ = a.turn(second, "support", itemId=item, expectedRevision=2, quote=second)
+                checks["duplicate/another-source"] = copy["sourceId"] != original and copy["revision"] == 2
+                a.turn("只撤回第二次重复的说明。", "revoke_source", sourceId=copy["sourceId"])
+                kept, _ = a.turn("重查工具柜。", "get", itemId=item)
+                checks["duplicate/keep-original"] = [r["sourceId"] for r in kept["revisions"]] == [original]
+                a.turn("请撤回地点变更的原话。", "revoke_source", sourceId=original)
             # Same cluster, new JVM and login. Inspect tool receipts as well as actual model payloads.
             with backend(home, db, server) as (a, _):
                 after, transcript = a.turn("再核对现在的柜子位置。", "get", itemId=item)
@@ -145,6 +151,13 @@ def smoke(home, db):
                 past, _ = a.turn("年初的原记录还在吗？", "get", itemId=item, asOf="2025-01-20")
                 checks["http/independent-history"] = [r["statement"] for r in past["revisions"]] == [first]
             require(server.invalid == 0 and not server.pending, "Unexpected model requests")
+            require(int(sql("select count(*) from conversation_model_call")) == len(server.requests),
+                    "Model journal differs from the local fixture")
+            endpoint = f"http://{HOST}:{server.server_port}/chat/completions"
+            require(sql(f"""select count(*) from conversation_model_call m join conversation_turn t on t.id=m.turn_id
+                        where t.provider <> 'fixture' or t.model <> 'lab'
+                           or (t.configuration->>'url') is distinct from '{endpoint}'""") == "0",
+                    "Unexpected model route")
             return checks, len(server.requests)
         finally:
             server.shutdown()

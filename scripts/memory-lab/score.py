@@ -74,6 +74,7 @@ def judge(splits, events, queries, ids, observed):
             if (author != owner or arrival > at or withdrawn.get(k, "9999-12-31") <= at) and quote in text:
                 visible(k, owner, at, label)
 
+    terminal = []
     for question, result in zip(queries, observed["reads"], strict=True):
         at, qid, owner, _, *as_of = question
         target = (as_of or [at])[0]
@@ -136,6 +137,20 @@ def judge(splits, events, queries, ids, observed):
                 else:
                     stats["negative"] += 1
                     stats["empty"] += not hits
+        if "default" in result:
+            # Only current questions after the last arrival for this owner qualify. No answer-based selection.
+            wall = observed["wallDate"]
+            require(not as_of and all(k[0] <= at for k in sources.values() if k[1] == owner)
+                    and expected == {k for k in facts if active(k, owner, wall, wall)}, "Unstable end state")
+            receipt = result["default"]
+            rows = receipt.get("revisions", []) + receipt.get("history", [])
+            available = {evidence(row, qid + "/default") for row in rows}
+            for row in rows:
+                available.update(evidence(child, qid + "/default", True)
+                                 for child in row.get("laterApplicableRevisions", []))
+            background = {by_item.get((f["itemId"], f["revision"])) for f in observed["background"][owner]["facts"]}
+            terminal.append(dict(id=qid, targets=wanted, default=sorted(available - {None}),
+                                 background=sorted(background - {None})))
         details.append(detail)
 
     wall = observed["wallDate"]
@@ -162,6 +177,12 @@ def judge(splits, events, queries, ids, observed):
     fields = {"r1": ("hit1", "gold"), "r3": ("hit3", "gold"), "all3": ("complete", "positive"),
               "empty": ("empty", "negative"), "stale3": ("stale", "probes"), "evidence": ("valid", "rows")}
     scores = {group: {k: [v[n], v[d]] for k, (n, d) in fields.items() if v[d]} for group, v in sorted(counters.items())}
+    positives = [case for case in terminal if case["targets"]]
+    coverage = {}
+    for arm in ("search", "searchAndBackground"):
+        found = [set(q["default"] + (q["background"] if arm == "searchAndBackground" else [])) for q in positives]
+        coverage[arm] = [sum(set(q["targets"]) <= hits for q, hits in zip(positives, found)), len(positives)]
     return dict(checks=grouped(checks), hardFailures=hard, errors=errors, scores=scores, details=details,
+                endState=dict(coverage=coverage, details=terminal),
                 latency={k: latency(v) for k, v in times.items()},
                 scale=[dict(size=r["size"], correct=r["correct"], **latency(r["times"])) for r in observed["scale"]])

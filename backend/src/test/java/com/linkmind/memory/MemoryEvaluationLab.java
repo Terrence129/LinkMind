@@ -185,6 +185,13 @@ class MemoryEvaluationLab {
             assertEquals("SUCCEEDED",result.path("status").asString(),result::toString);
             output.set(kind,result.path(kind));
         }
+        // Post-hoc ablation on unchanged end states. The normal private query has no kind or date selector.
+        if (step.path("terminal").asBoolean()) {
+            var args=json.createObjectNode().put("query",step.get("query").asString()).put("subject","owner");
+            var ordinary=invoke(s,UUID.randomUUID(),"search",args);
+            assertEquals("SUCCEEDED",ordinary.path("status").asString(),ordinary::toString);
+            output.set("default",ordinary);
+        }
         reads.add(output);
     }
 
