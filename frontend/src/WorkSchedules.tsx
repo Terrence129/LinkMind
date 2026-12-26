@@ -25,7 +25,7 @@ const outcomes: Record<string, string> = {
     DELIVERY_FAILED: '结果已生成，发送失败', TOO_CLOSE: '间隔过短，未重复检查',
     BACKOFF: '连续失败，稍后再查', BUDGET: '今日自动检查已达上限',
 };
-const sources: Record<string, string> = {schedule: '定时', manual: '手动', alarm: '主动跟进', channel: '会话事件',
+const sources: Record<string, string> = {schedule: '定时', recheck: '漏检后复核', manual: '手动', alarm: '主动跟进', channel: '会话事件',
     connector: '应用变化', notice: '通知回执', event: '事件'};
 
 function outcome(status: string) {

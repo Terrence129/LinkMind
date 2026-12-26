@@ -264,15 +264,22 @@ export function WorkCard({item, model, update, openActivity, openChat, results, 
     </article>;
 }
 
-export function WorkItems({owner, conversationId, models, openActivity, focusDelivery, focusRevision, onLocate, amend}: {
+export function WorkItems({owner, conversationId, models, openActivity, focusDelivery, focusRevision, onLocate, amend, reference, invalidate}: {
     owner: string; conversationId: string; models: AvailableModel[]; openActivity: (workId: string) => void;
     amend: (target: WorkTarget) => void;
     focusDelivery: string | null; focusRevision: number; onLocate: () => void;
+    reference?: WorkTarget; invalidate: () => void;
 }) {
     const {data: items = [], setData: setItems, error, refresh} = usePolling<WorkItem[]>(
         `/conversations/${conversationId}/work`, true, 1000);
     const section = useRef<HTMLElement>(null);
     const located = useRef<number | null>(null);
+    // Ignore an older in-flight list. A new version cannot silently replace the user's selection.
+    const selected = reference && items.find(item => item.id === reference.workId);
+    useLayoutEffect(() => {
+        if (reference && selected && (selected.version > reference.version ||
+                selected.state === 'WITHDRAWN' || selected.state === 'COMPLETED')) invalidate();
+    }, [reference, selected, invalidate]);
     const [all, showAll] = useState(false);
     const linked = !error && items.some(item => item.originConversationId === conversationId &&
         item.deliveries.some(d => d.result && validLink(d.result)));

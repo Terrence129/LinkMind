@@ -184,6 +184,16 @@ async function replay(width) {
     assert.equal(await editor.inputValue(), '保留原草稿');
     assert(await editor.evaluate(node => document.activeElement === node));
     await take(page, 'reference-' + width);
+    if (width === 390) {
+        item.version++;
+        item.state = 'WITHDRAWN';
+        await page.getByText('任务已更新或结束，请重新选择。').waitFor();
+        assert.equal(await editor.inputValue(), '保留原草稿');
+        assert(await button(page, '发送').isDisabled());
+        item.version--;
+        item.state = 'WAITING';
+        await button(card, '管理任务 ' + item.title).waitFor();
+    }
     await button(reference, '移除任务引用').click();
     assert.equal(await reference.count(), 0);
     assert(await editor.evaluate(node => document.activeElement === node));

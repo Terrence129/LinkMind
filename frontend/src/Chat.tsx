@@ -292,7 +292,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const [selectedRange, setSelectedRange] = useState<{start: number; end: number}>();
     const [draftReader, setDraftReader] = useState('');
     const [quote, setQuote] = useState<Quote | null>(pending?.quote ?? null);
-    const [reference, setReference] = useState<WorkTarget | undefined>(() => pending?.workReference &&
+    const [reference, setReference] = useState<(WorkTarget & {stale?: boolean}) | undefined>(() => pending?.workReference &&
         {...pending.workReference, title: '原任务', conversationId});
     const [editing, setEditing] = useState<{message: Message; text: string} | null>(null);
     const [forking, setForking] = useState(false);
@@ -383,7 +383,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const selection = chosen && history?.results?.some(link => validLink(link) && link.resultId === chosen.resultId
         && link.rev === chosen.rev && link.status !== 'expired' && Date.parse(link.expiresAt) > Date.now()) ? chosen : undefined;
     const localConflict = media.privateRefs && (media.ids || quote || reference || requiredToolResult || selectedRange && draftReader.trim());
-    const hasInput = !localConflict && (draft.trim() || !media.privateRefs && media.has);
+    const hasInput = !reference?.stale && !localConflict && (draft.trim() || !media.privateRefs && media.has);
     const canChooseDelivery = Boolean(hasInput && choice && !pending && !pendingStop && !sending);
     const {followUp, enter} = composerPreferences;
     const canSteer = !reference && !selection && !media.has && running && !externalRunning && steerChoice && running.webSearch === webMode;
@@ -399,6 +399,12 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const isChoiceLocked = pending !== null;
     const outbound = useNotices(conversationId, allowed.notices, openReceipt);
     const displayTitle = (mainEntry && assistant.profile?.displayName) || history?.conversation.title;
+
+    function invalidateReference() {
+        if (pending || !reference || reference.stale) return;
+        setReference(draft || media.has ? {...reference, stale: true} : undefined);
+        setFeedback('任务已更新或结束，请重新选择。');
+    }
 
     function amend(target: WorkTarget) {
         if (target.conversationId !== conversationId || !allowed.send) return;
@@ -540,7 +546,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
 
     async function send(delivery?: Delivery,note?: Transcript) {
         const model = delivery === 'STEER' ? steerChoice : choice;
-        if (!allowed.send || media.blocked || (!pending && media.privateRefs && (localConflict || note)) || submitLock.current || pendingStop || (recording && !note) || (!pending && (!(note?.text || hasInput) || !model))) return;
+        if (!allowed.send || media.blocked || (!pending && reference?.stale) || (!pending && media.privateRefs && (localConflict || note)) || submitLock.current || pendingStop || (recording && !note) || (!pending && (!(note?.text || hasInput) || !model))) return;
         if ((delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND') && !running) return;
         const targetTurnId = delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND' ? running?.id : undefined;
         const snapshot = rendered.current;
@@ -830,6 +836,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
                     {allowed.send && !active.length && !draft && releaseIntro}
                     {allowed.work && <WorkItems owner={owner} conversationId={conversationId} models={models} amend={amend}
+                        reference={reference?.stale ? undefined : reference} invalidate={invalidateReference}
                         openActivity={openWorkActivity} focusDelivery={focusDelivery} focusRevision={focusRevision}
                         onLocate={() => {followTail.current = false;}}/>}
                     {allowed.notices && outbound.prompts}
@@ -869,11 +876,11 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                 {releasePrompt && (pending || draft.trim()) && <p className="muted">
                     已保留原消息。清空后可填入版本问题。 <button onClick={clearPrompt}>取消填入</button></p>}
                 {reference && <div className="quote-preview" role="group" aria-label="引用任务">
-                    <Icon name="activity"/><blockquote>{reference.title}</blockquote>
+                    <Icon name="activity"/><blockquote>{reference.stale && '已失效 · '}{reference.title}</blockquote>
                     <button type="button" disabled={!!pending} className="work-activity-link"
                         onClick={() => openWorkActivity(reference.workId)}>查看任务</button>
                     <button type="button" className="icon-button" disabled={!!pending} aria-label="移除任务引用"
-                        onClick={() => {setReference(undefined); focusComposer();}}><Icon name="close"/></button>
+                        onClick={() => {setReference(undefined); setFeedback(''); focusComposer();}}><Icon name="close"/></button>
                 </div>}
                 {quote && <div className="quote-preview" role="group" aria-label={quote.feedback ? '纠正回复' : '引用内容'}>
                     <Icon name="quote"/>
@@ -895,7 +902,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                         请将本机材料与普通附件、文字或任务引用、回执和对外草稿分开发送。
                     </p>}
                     <label htmlFor="message" className="sr-only">消息</label>
-                    <textarea id="message" ref={editor} placeholder={reference ? '想怎么调整这项任务？' : quote?.feedback ? '这次怎么改？以后也要这样吗？' :
+                    <textarea id="message" ref={editor} placeholder={reference?.stale ? '请移除或重新选择任务' : reference ? '想怎么调整这项任务？' : quote?.feedback ? '这次怎么改？以后也要这样吗？' :
                         media.privateRefs ? '想用这份材料核对什么？' : '输入消息…'} value={draft} maxLength={20000} rows={1} enterKeyHint="send"
                         onKeyDown={composerShortcut}
                         onSelect={event => {
