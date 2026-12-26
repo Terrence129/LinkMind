@@ -677,6 +677,57 @@ class WorkEntryDatabaseTest {
         });
     }
 
+    // Count only statement preparation on the test thread. No SQL, argument or result capture.
+    @org.apache.ibatis.plugin.Intercepts(@org.apache.ibatis.plugin.Signature(
+            type=org.apache.ibatis.executor.statement.StatementHandler.class,method="prepare",
+            args={java.sql.Connection.class,Integer.class}))
+    private static final class Statements implements org.apache.ibatis.plugin.Interceptor {
+        final Thread measured=Thread.currentThread();
+        int count;
+        public Object intercept(org.apache.ibatis.plugin.Invocation call) throws Throwable {
+            if (Thread.currentThread()==measured) count++;
+            return call.proceed();
+        }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named="LINKMIND_WAKEUP_BENCHMARK",matches="1")
+    void countStatementsForSingleOwnerClaimsWithoutRunningAModel() {
+        var statements=new Statements();
+        app.getBean(org.apache.ibatis.session.SqlSessionFactory.class).getConfiguration().addInterceptor(statements);
+        var inbox=app.getBean(WorkInbox.class);
+        for (boolean fixed:new boolean[]{true,false}) {
+            var times=new ArrayList<Long>();
+            var queries=new TreeSet<Integer>();
+            var sweep=new TreeSet<Integer>();
+            for (int round=0;round<25;round++) {
+                tx.executeWithoutResult(status -> {
+                    status.setRollbackOnly();
+                    UUID id=observe(fixed ? weekly() : scoped(false));
+                    db.update("UPDATE work_schedule SET next_at=now()-interval '1 second' WHERE work_id=?",id);
+                    statements.count=0;
+                    works.maintenance();
+                    var alarm=works.due(null).stream().filter(slot->slot.workId().equals(id)).findFirst().orElseThrow();
+                    sweep.add(statements.count);
+                    statements.count=0;
+                    long start=System.nanoTime();
+                    assertTrue(inbox.wake(OTHER,alarm));
+                    times.add(System.nanoTime()-start);
+                    queries.add(statements.count);
+                    assertEquals(1,db.queryForObject("SELECT count(*) FROM work_schedule_run WHERE work_id=?",Integer.class,id));
+                    assertEquals(fixed?1:0,db.queryForObject("SELECT count(*) FROM delegated_work_message WHERE work_id=?",Integer.class,id));
+                    assertEquals(fixed?0:1,db.queryForObject("SELECT count(*) FROM delegated_work_input WHERE work_id=?",Integer.class,id));
+                });
+            }
+            times.subList(0,5).clear();
+            times.sort(Long::compare);
+            assertEquals(Set.of(2),sweep);
+            assertTrue(queries.first()>0);
+            System.out.printf("WAKE_CLAIM fixed=%s sweepSql=%s claimSql=%s n=20 p50Ms=%.3f p95Ms=%.3f%n",
+                    fixed,sweep,queries,times.get(9)/1e6,times.get(18)/1e6);
+        }
+    }
+
     @Test void queuedAutomaticInputExpiresAndScopeChangesWithItsRevision() {
         tx.executeWithoutResult(status -> {
             status.setRollbackOnly();
