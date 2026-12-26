@@ -41,7 +41,7 @@ try {
                 window.copied = text;
             }}});
         });
-        let history, work = [];
+        let history, work = [], media = [];
         await page.route('**/*', async route => {
             const {pathname} = new URL(route.request().url());
             if (pathname === '/' || pathname.startsWith('/assets/')) {
@@ -53,6 +53,7 @@ try {
                 '/api/assistant/profile': {displayName:'小林', paused:false, deleted:false, introduced:true, generation:1},
                 '/api/conversations/main': main, '/api/conversations': [chat, main], '/api/activity/attention': {pending: 0},
                 '/api/releases': {versions: [], readings: []}, [`/api/conversations/${conversation.id}/work`]: work,
+                [`/api/conversations/${conversation.id}/media`]: media,
                 [`/api/conversations/${conversation.id}/access`]: {send:true, fork:conversation === chat, organize:conversation === chat,
                     work:conversation === main, notices:conversation === main},
                 [`/api/voice/web/${conversation.id}`]: {messages: [], choice: {enabled: false, mode: 'TEXT'}},
@@ -238,6 +239,33 @@ try {
         if (conversation === main) {
             await page.locator('.work-item .reasoning-details summary').click();
             await page.locator('.work-item').getByText(thought.text).waitFor();
+            // A work read can affect both a later answer and a generated attachment.
+            const safe = {id: 'private', version: 0, kind: 'RESULT', text: '独立交付'};
+            work[0].deliveries = [safe, {id: 'group', version: 1, kind: 'RESULT', text: '已读取的测试群材料'}];
+            media = [{id: 'generated', kind: 'pdf', name: '群材料摘要.pdf', messageId: 'message-1', turnId: 'sample', generated: true}];
+            await load([call('read_work')], [], '基于群材料的测试答复');
+            await page.getByText('已读取的测试群材料').waitFor();
+            await page.getByText('群材料摘要.pdf').waitFor();
+            await reply.getByRole('button', {name: '纠正这条回复'}).click();
+            const quoteGroup = page.getByRole('group', {name: '纠正回复'});
+            await quoteGroup.getByText('基于群材料的测试答复').waitFor();
+            await editor.fill('保留用户自己的草稿');
+            const fresh = page.waitForResponse(response => response.url().endsWith('/messages'));
+            history.messages = history.messages.slice(0, 1);
+            history.tools[0].reason = hidden;
+            media = [];
+            work[0].deliveries = [safe];
+            await fresh;
+            await page.getByText('已读取的测试群材料').waitFor({state: 'detached'});
+            await page.getByText('独立交付').waitFor();
+            await quoteGroup.getByText('引用原文暂不可用').waitFor();
+            assert.equal(await page.getByText('基于群材料的测试答复').count(), 0);
+            assert.equal(await page.getByText('群材料摘要.pdf').count(), 0);
+            assert.equal(await editor.inputValue(), '保留用户自己的草稿');
+            assert(await page.getByRole('button', {name: '发送', exact: true}).isDisabled());
+            await page.getByText(history.messages[0].text, {exact: true}).waitFor();
+            await summary.click();
+            await log.getByText('查看事项 · 详情目前不可查看').waitFor();
         }
         work = [];
         // Deliver actual SSE framing after the empty start marker. Ignore a replayed operation.

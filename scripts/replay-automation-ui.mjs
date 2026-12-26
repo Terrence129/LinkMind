@@ -18,6 +18,7 @@ const fixtures = {
     '/api/conversations/main': main, '/api/conversations': [chat, main], '/api/activity/attention': {pending: 0},
     '/api/releases': {versions: [], readings: []}, '/api/activity/records': {entries: [], next: null},
     '/api/connectors/activity': {connections: [], watches: [], history: []},
+    '/api/channel/accounts': [{label: '合成账户', enabled: true, overrides: [], threads: []}],
     [`/api/conversations/${chat.id}/access`]: {send: true, fork: true, organize: true, work: true, notices: true},
     [`/api/voice/web/${chat.id}`]: {messages: [], choice: {enabled: false, mode: 'TEXT'}},
     [`/api/conversations/${chat.id}/messages`]: {conversation: chat, turns: [], messages: [], tools: []},
@@ -141,6 +142,11 @@ async function replay(width) {
         await button(page, '移除任务引用').click();
         await card.getByText('直接控制执行').click();
         await card.getByLabel('补充事项要求').fill('只在直接控制时显示');
+        await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+        await card.waitFor({state: 'detached'});
+        await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
+        await card.getByText('直接控制执行').click();
+        assert.equal(await card.getByLabel('补充事项要求').inputValue(), '只在直接控制时显示');
         Object.assign(item, {schedule, scope, deliveries});
         await page.reload();
     } else await page.goto(startAt);
@@ -385,11 +391,106 @@ async function replay(width) {
             'p50', Math.round(timings[9]), 'ms, p95', Math.round(timings[18]), 'ms');
     }
     assert.equal(details, start, 'rows must use the list snapshot');
+    if (width === 1440 || width === 390) {
+        const safe = {id: crypto.randomUUID(), version: 1, kind: 'RESULT', text: '独立私人报告仍可用', createdAt: scheduledFor};
+        const source = {threadId: crypto.randomUUID(), kind: 'group', label: '合成账户', title: '确认群', available: true};
+        const approvals = ['成员甲', '成员乙'].map(senderId => ({senderId, thread: source.threadId}));
+        Object.assign(item, {title, state: 'WAITING', turnState: null, destinationKind: 'OWNER_WEB', sources: [source],
+            runs: [{...run, status: 'RESULT'}], deliveries: [safe, delivery]});
+        Object.assign(item.scope, {current: true, confirmations: approvals, remindIfMissing: true});
+        delivery.result = link();
+        rows = [item];
+        await page.goto(startAt);
+        await card.locator('.result-summary').waitFor();
+        await editor.fill('保留新的草稿');
+        await button(card, '管理任务 ' + title).click();
+        await page.getByRole('menuitem', {name: '在对话中修改'}).click();
+        await reference.getByText(title).waitFor();
+        const version = item.version;
+        // The server filters affected deliveries while retaining authorized history. No version bump.
+        function revoke() {
+            source.available = false;
+            item.scope.current = false;
+            item.scope.confirmations = [];
+            item.deliveries = [safe];
+        }
+        revoke();
+        await reference.getByText('已失效 · 原任务').waitFor();
+        assert(await button(page, '发送').isDisabled());
+        await card.getByText(safe.text).waitFor();
+        assert.equal(await card.locator('.message-result').count(), 0);
+        assert.equal(await card.getByText('最新进展').count(), 0);
+        assert.equal(await editor.inputValue(), '保留新的草稿');
+        assert.equal(item.version, version);
+        // Explicit re-delegation is still reachable, without quoting revoked content.
+        await button(card, '管理任务 ' + title).click();
+        await page.getByRole('menuitem', {name: '在对话中修改'}).click();
+        await reference.getByText('重新委托原任务').waitFor();
+        assert(await button(page, '发送').isEnabled());
+        await button(reference, '移除任务引用').click();
+        await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+        await card.waitFor({state: 'detached'});
+        await page.evaluate(() => window.dispatchEvent(new Event('online')));
+        await card.getByText(safe.text).waitFor();
+        await button(card, '在活动中查看').click();
+        await activity.getByText(safe.text).waitFor();
+        assert.equal(await card.count(), 0, '后台面板已清除敏感快照');
+        assert.equal(await activity.locator('.work-delivery').count(), 1);
+        assert.equal(await activity.getByText(/成员甲|成员乙/).count(), 0);
+        assert.doesNotMatch(await activity.innerText(), /允许联网|可自行安排跟进|已订阅来源变化/);
+        assert.equal(await button(activity, '在原对话中查看结果').count(), 0);
+        await take(page, 'revoked-' + width);
+
+        // Hold an authorized response until a same-version detail poll has removed the report.
+        source.available = true;
+        item.scope.current = true;
+        item.scope.confirmations = approvals;
+        item.deliveries = [safe, delivery];
+        await page.reload();
+        await activity.getByText('确认群 · 成员甲').waitFor();
+        await activity.getByText('确认群 · 成员乙').waitFor();
+        await activity.getByText(/到期时若仍未收齐可核实的回复/).waitFor();
+        await button(activity, '添加来源').click();
+        const reply = activity.getByLabel('处理方式');
+        await reply.waitFor();
+        assert(await reply.isDisabled());
+        assert.equal(await reply.inputValue(), 'watch');
+        await button(activity, '取消').click();
+        await button(activity, '查看先前交付').click();
+        await activity.getByText(safe.text).waitFor();
+        await activity.getByText('最新进展').waitFor();
+        delayed = {received: Promise.withResolvers(), release: Promise.withResolvers()};
+        await act('立即运行');
+        await delayed.received.promise;
+        const posted = item.version;
+        revoke();
+        await activity.getByText('最新进展').waitFor({state: 'detached'});
+        await page.evaluate(() => {
+            window.exposed = false;
+            new MutationObserver(entries => {
+                if (entries.some(entry => [...entry.addedNodes].some(node => node.textContent.includes('最新进展'))))
+                    window.exposed = true;
+            }).observe(document.body, {subtree: true, childList: true});
+        });
+        const afterPost = page.waitForResponse(response => response.url().endsWith('/work/' + item.id));
+        delayed.release.resolve();
+        await menu.waitFor();
+        await afterPost;
+        assert.equal(item.version, posted);
+        assert.equal(await page.evaluate(() => window.exposed), false, '同版本迟到回执不能恢复已移除的交付');
+        await activity.getByText(safe.text).waitFor();
+        await activity.getByText('最近运行 · 1 次').waitFor();
+        await page.reload();
+        await activity.getByText(safe.text).waitFor();
+        assert.equal(await activity.getByText('最新进展').count(), 0);
+        assert.equal(await button(activity, '在原对话中查看结果').count(), 0);
+    }
     assert.deepEqual(external, []);
     assert.deepEqual(errors, []);
     await page.close();
     console.log('PASS automation', width, 'Markdown, result, drafts, revocation, reference, zone, keyboard, MOVE, replay, conflict, pause, stop, unknown',
-        width === 1440 || width === 390 ? 'ordinary work, DST, event-only' : '', width === 1440 ? 'late response' : '');
+        width === 1440 || width === 390 ? 'ordinary work, DST, event-only, same-version revocation, independent history, required members' : '',
+        width === 1440 ? 'late response' : '');
 }
 
 try {
