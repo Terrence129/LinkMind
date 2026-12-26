@@ -144,8 +144,14 @@ final class ImEvents {
             } catch (IOException | RuntimeException disconnected) {
                 // The browser reconnects with current credentials and gets an immediate refresh.
             } finally {
+                boolean complete = !closed;
                 close();
-                emitter.complete();
+                // A simultaneous tab close can invalidate Tomcat's async context
+                // between the final poll and complete(). It is already detached.
+                if (complete) {
+                    try { emitter.complete(); }
+                    catch (IllegalStateException disconnected) { /* Container finished first. */ }
+                }
             }
         }
     }
