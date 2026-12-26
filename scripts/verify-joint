@@ -99,8 +99,13 @@ def serve():
                 connection.close()
             time.sleep(.25)
         else: raise RuntimeError('Local preview not ready')
+        stopping=False
+        def stop(*_):
+            nonlocal stopping
+            stopping=True
+        signal.signal(signal.SIGTERM,stop)
         print('Local preview',origin,http,flush=True)
-        while backend.poll() is None and frontend.poll() is None: time.sleep(1)
+        while not stopping and backend.poll() is None and frontend.poll() is None: time.sleep(.5)
 
 with tempfile.TemporaryDirectory(prefix='lmj-',dir='/tmp') as temp:
     home=Path(temp)
