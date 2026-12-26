@@ -14,7 +14,7 @@
     "state": [74, 74],
     "withdrawn": [9, 9]
   },
-  "commit": "3b58103c82803644688583dc95ccb71cc5321805",
+  "commit": "3b5d5a519b66d31e5cf1d0b998024f7acfa7d43a",
   "config": {
     "clock": "Asia/Singapore",
     "corpus": "v1",
@@ -23,7 +23,7 @@
     "models": {"packages": {"numpy": "2.5.5", "onnxruntime": "1.32.0", "tokenizers": "0.23.3"}, "weights": {"e5/model_quantized.onnx": "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193", "e5/tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39", "rerank/model_qint8_arm64.onnx": "1825907d6c1a9001ff78124780bbde20a614a8c3df3b63409cf3c72c6fe5c8b4", "rerank/tokenizer.json": "62c24cdc13d4c9952d63718d6c9fa4c287974249e16b7ade6d5a85e7bbb75626"}},
     "seed": 1218,
     "splits": ["dev", "holdout"],
-    "suite": "12eb7fb9717e966d0b587d1f59018a25b3316aa7b2f424bf50610c2426ece8cd"
+    "suite": "87cdc6c9c5214c3d142bc581916ae9567c69356cdc24830b546c2f84b4e09a8e"
   },
   "details": [
     {"category": "direct", "history": ["e01"], "id": "q01", "revisions": ["e01"], "split": "dev", "targets": ["e01"]},
@@ -126,12 +126,12 @@
   "errors": [],
   "hardFailures": [],
   "jdk": "27.0.1.0.3",
-  "latency": {"history": {"n": 74, "p50_ms": 12.31, "p95_ms": 36.87}, "revisions": {"n": 74, "p50_ms": 30.85, "p95_ms": 48.83}},
+  "latency": {"history": {"n": 74, "p50_ms": 12.08, "p95_ms": 41.66}, "revisions": {"n": 74, "p50_ms": 30.66, "p95_ms": 54.46}},
   "os": "Darwin 26.7.3 arm64",
   "pgvector": "1.0.0",
   "postgres": "18.7 (Homebrew)",
   "python": "3.15.2",
-  "scale": [{"correct": 20, "n": 20, "p50_ms": 2.66, "p95_ms": 22.62, "size": 1000}, {"correct": 20, "n": 20, "p50_ms": 14.57, "p95_ms": 15.26, "size": 10000}, {"correct": 20, "n": 20, "p50_ms": 159.3, "p95_ms": 180.75, "size": 100000}],
+  "scale": [{"correct": 20, "n": 20, "p50_ms": 2.77, "p95_ms": 22.29, "size": 1000}, {"correct": 20, "n": 20, "p50_ms": 14.64, "p95_ms": 15.31, "size": 10000}, {"correct": 20, "n": 20, "p50_ms": 138.7, "p95_ms": 146.94, "size": 100000}],
   "schema": "135",
   "scores": {
     "history/absent": {"empty": [4, 7], "evidence": [6, 6], "stale3": [0, 7]},
@@ -167,7 +167,7 @@
     "revisions/updated": {"all3": [6, 6], "evidence": [6, 6], "r1": [6, 6], "r3": [6, 6], "stale3": [0, 6]},
     "revisions/withdrawn": {"empty": [4, 6], "evidence": [2, 2], "stale3": [0, 6]}
   },
-  "seconds": 47.12,
+  "seconds": 47.37,
   "usage": {
     "embed": {"batches": 126, "requests": 126, "samples": 126, "tokens": 2036},
     "fixtureHttp": 24,
