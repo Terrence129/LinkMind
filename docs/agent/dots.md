@@ -113,7 +113,7 @@
 | C05 有尚未兑现的承诺吗 | 谁对谁说了什么、期限、变更和完成证据 | 仅讨论可能性、后来有人接手、本人已答复 |
 | C06 有值得推荐的机会吗 | 当前有效偏好、条件、候选来源与采集时间 | 价格未含必需费用、机会已失效、本人明确不再关注 |
 
-这些是验收问题。运行时不内置“冲突、承诺、机票”分类。合理的后续可以是继续等、补查、问本人或给建议。公开联网另核实事项对外查询权。当前 [WebTools](../../backend/src/main/java/com/linkmind/conversation/web/WebTools.java)和[对应测试](../../backend/src/test/java/com/linkmind/conversation/web/WebToolsTest.java#L33)的入口规则不向 Worker 开放。建议仅在有对应授权的事项中按轮装配搜索与读取，同时传递联网选择，派发前重查。搜索词只用可公开资料。私密行程、联系人、订单号和带签名的地址不能直接外发。无可用授权时标出覆盖缺口。
+这些是验收问题。运行时不内置“冲突、承诺、机票”分类。合理的后续可以是继续等、补查、问本人或给建议。公开联网另核实事项对外查询权。[WebTools](../../backend/src/main/java/com/linkmind/conversation/web/WebTools.java)按已绑定的公开研究范围和联网选择向获准事项开放。私密行程、联系人、订单号和带签名的地址不能直接外发。无可用授权时标出覆盖缺口。
 
 **C07、C08 何时打扰。** 助手根据影响、时效、用户指示和上一次反馈提出“不提醒、稍后汇总、现在私下提醒或请示”。服务端落实可用渠道、免打扰时段、本人设置的频率与额度。建议只追加到活动记录作为默认低打扰路径。相同事项、发现和证据版本只投递一次，内容未变的重复推送不会再提醒。提醒应说清变化、影响、证据和需要本人决定的那一点。过了静默期先复核，已经解决就取消。明确的“这次不用”“同类放到日报”“停止关注”分别作用于本次、通知偏好和原授权。复用[事项回报](../../backend/src/main/java/com/linkmind/conversation/work/WorkService.java)并在写入可见进展和调用 `queueWorkNotice` 前区分内部记录与需投递的结果，不能发完再隐藏。
 
@@ -127,13 +127,7 @@
 
 **C01、C23。** [周期任务](README.md#怎样按日历重复执行)与 [单次闹钟](../../backend/src/main/resources/db/migration/V54__conversation_instructions.sql#L37)共用事项收件箱。主助手通过 `accept_recurring_work` 建立持续委托，`manage_schedule` 修改日程。Worker 的 `schedule_work` 仍只安排一次唤醒。Web 委托只在网页内回报。渠道委托绑定发起会话，群里发起的结果也对群成员可见。
 
-**当前行为。** 模型提议星期、当地时刻和 IANA 时区。[日程和实例](../../backend/src/main/resources/db/migration/V82__work_schedules.sql)按事项、修订和计划时刻去重。修改、仅改下次、跳过、立即检查、暂停和恢复都在“活动 → 正在关注 → 周期任务”操作。取消会撤回整项委托并停止关联关注。详见[操作与并发规则](README.md#怎样按日历重复执行)。
-
-[WorkWakeups](../../backend/src/main/java/com/linkmind/conversation/work/WorkWakeups.java)在重启未就绪时每 30 秒探测活动日程，有日程就尝试初始化。就绪后每两秒检查到期事项。[WorkInbox](../../backend/src/main/java/com/linkmind/conversation/work/WorkInbox.java)先锁主会话再锁事项会话，重读日程和授权，在同一事务登记结果、推进下次时间和按需入队。入队与实际交付分开核对。模型和远程调用在事务外执行。
-
-[当地日历计算](../../backend/src/main/java/com/linkmind/conversation/work/WorkSchedule.java)按 [Java ZoneRules](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/time/zone/ZoneRules.html)处理夏令时，缺失时刻顺延至首个有效时刻，重复时刻只执行一次。关机期间不执行。延迟至少两分钟、忙碌或待本人答复时登记原因并跳过。连续漏跑只记最早一次，直接推到未来时刻。
-
-**待扩展。** 加入起止日期、任意间隔或节假日时，在保存前展示时区、下个时刻与例外。没有假日数据时只承诺具体星期。后续接入其他通知渠道时，须按本人指定的接收范围重新核对权限。
+**当前行为。** [日历与持续事项](automation.md)区分固定时长和当地日历。多条日程和授权事件可以唤醒同一事项。服务端按计划位置、来源、修订和原受众核验。跳过、改期、停止运行、暂停时间触发、暂停整项与撤回各有独立语义。旧日程保留原时区解释。冷启动按已安装工作区与账号归属恢复，不依赖打开页面。
 
 **参考。** OpenClaw [日程计算](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/src/cron/schedule.ts#L209)区分固定时刻、间隔和事件，[重启测试](https://github.com/openclaw/openclaw/blob/3882f42d261398e1fd45d8eb3f14b9480a7626d5/src/cron/service.restart-catchup.test.ts#L248)覆盖长任务和删除竞争。Hermes [漏跑处理](https://github.com/NousResearch/hermes-agent/blob/de69cdd79603bfeebed126d87c546e09e6011066/cron/missed_runs.py#L25)和[实例识别](https://github.com/NousResearch/hermes-agent/blob/de69cdd79603bfeebed126d87c546e09e6011066/cron/occurrences.py#L9)保留计划时刻。DSH [投递前再次确认任务仍有效](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/executor/dsh.ts#L329-L343)。这里移植判定和测试到 Java，继续用原事务边界。
 

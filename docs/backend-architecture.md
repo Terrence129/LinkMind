@@ -163,9 +163,11 @@ OpenAI 走 [Responses](https://developers.openai.com/api/docs/guides/function-ca
 
 [V64](../backend/src/main/resources/db/migration/V64__history_work.sql) 在已有委托上附加一个授权窗口。范围位于 `channel_history_work`，批次、游标、工具操作引用和累计笔记位于 `channel_history_batch`。只允许一个未提交批次。失效检查沿原始本人入口、连接版本、来源变更和默认地址版本回查，审批和实际派发共用检查。读取和保存分别见 [ArchiveTools](../backend/src/main/java/com/linkmind/channel/archive/ArchiveTools.java) 与 [WorkService](../backend/src/main/java/com/linkmind/conversation/work/WorkService.java)。
 
-[ConnectorInbox](../backend/src/main/java/com/linkmind/conversation/connector/ConnectorInbox.java) 在原操作的所有权、会话和授权检查后，按会话与轮次读取源执行。公开 Web 查询由 [WebTools](../backend/src/main/java/com/linkmind/conversation/web/WebTools.java) 核对当前会话与渠道授权，Worker 不开放。Worker 的回执进入原事项，重复审批不重复派发。详见[跨应用用例](connector/external-interactions.md#一次性跨应用委托)。
+[ConnectorInbox](../backend/src/main/java/com/linkmind/conversation/connector/ConnectorInbox.java) 在原操作的所有权、会话和授权检查后，按会话与轮次读取源执行。公开 Web 查询由 [WebTools](../backend/src/main/java/com/linkmind/conversation/web/WebTools.java) 核对当前会话与渠道授权。仅在本人从 Web 显式授予公开研究范围、来源仍有效且允许联网时向相应 Worker 开放。Worker 的回执进入原事项，重复审批不重复派发。详见[跨应用用例](connector/external-interactions.md#一次性跨应用委托)。
 
 ## 持续助手与事项 Worker
+
+[自动化与持续跟进](agent/automation.md)采用 PostgreSQL 领域事务和原有 Agent 循环。计划、等待、判断与交付各有独立证据。提交轮次后以不含内容的本机信号触发领取，持久队列负责最终恢复。待时和待事件的事项释放执行资源。固定提醒不生成模型轮次。
 
 私人主会话与每个事项独立的内部 Worker 会话使用同一 Java 执行器和 PostgreSQL 事务。主助手负责对话、接单和无明确归属的输入，Worker 在事项授权内执行。保存委托与首轮排队后才确认接单。等待状态在事项上持久化，定向回复和已绑定事项的授权事件直接投递。后台输出从事项的可见交付读取，内部会话排除在普通历史、搜索和轮次接口之外。同一会话一次执行一轮。[领取事务](channel/concurrency.md#执行容量和用户隔离)按有效租约在同一业务 schema 内共享 8 个位置，优先选择占用较少的用户，最后一个位置留给前台。[设计与验收](agent/README.md#5-long-running-agent)
 
