@@ -922,6 +922,93 @@ class WorkEntryDatabaseTest {
         });
     }
 
+    private JsonNode workerGrant(UUID work,Proposal worker) {
+        return JSON.readTree(app.getBean(WorkTriggerMapper.class).workerContext(work,worker.turn().turnId()).orElseThrow());
+    }
+
+    private void draftFromContext(Proposal worker,String marker) {
+        UUID turn=worker.turn().turnId();
+        assertTrue(mapper.appendMessageText(turn,worker.step().cutoff(),worker.step().assistant().id(),"草稿"+marker));
+        assertTrue(mapper.appendReasoning(turn,worker.step().cutoff(),1,"context","推演"+marker));
+    }
+
+    private void assertDraft(UUID work,Proposal worker,String marker,boolean visible) {
+        UUID turn=worker.turn().turnId();
+        var view=service.viewWork(OTHER,work);
+        assertEquals(visible,view.activity().stream().anyMatch(a->turn.equals(a.turnId()) && a.text().equals("草稿"+marker)));
+        assertEquals(visible,view.reasoning().stream().anyMatch(r->turn.equals(r.turnId()) && r.text().equals("推演"+marker)));
+        assertEquals(!visible,works.restrictedTurns(List.of(works.find(work).orElseThrow())).contains(turn));
+    }
+
+    @Test void previousCheckCarriesRevocationAcrossAnEmptyBasisAndAnOtherwiseValidLaterReport() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var g=new ConfirmationGroup();
+            var id=watch(g.room,true);
+            var independent=g.message(g.room,"member","earlier");
+            assertEquals("SUCCEEDED",execute(worker(id,WorkTools.CHECK),
+                    finding("MATCH","COMPLETE",List.of(independent)).put("text","independent64")).state());
+            var a=g.message(g.room,"member","revoked");
+            var first=worker(id,WorkTools.CHECK);
+            assertEquals("SUCCEEDED",execute(first,finding("CLEAR","COMPLETE",List.of(a)).put("note","sourceNote64")).state());
+
+            action(id,WorkSchedule.Action.RUN);
+            var manual=worker(id,WorkTools.CHECK);
+            var previous=workerGrant(id,manual).path("previousCheck");
+            assertEquals("sourceNote64",previous.path("note").asString());
+            assertEquals(a.get("eventId").toString(),previous.path("basis").path(0).path("eventId").asString());
+            draftFromContext(manual,previous.path("note").asString());
+            assertEquals("SUCCEEDED",execute(manual,finding("CLEAR","COMPLETE",List.of()).put("note","copiedNote64")).state());
+            assertDraft(id,manual,"sourceNote64",true);
+
+            var b=g.message(g.room,"member","surviving");
+            var later=worker(id,WorkTools.CHECK);
+            var carried=workerGrant(id,later).path("previousCheck");
+            assertEquals("copiedNote64",carried.path("note").asString());
+            assertTrue(carried.path("basis").isEmpty());
+            assertEquals("SUCCEEDED",execute(later,finding("MATCH","COMPLETE",List.of(b))
+                    .put("note","derivedNote64").put("text","derivedReport64")).state());
+            assertEquals(2,service.viewWork(OTHER,id).deliveries().size());
+            var copy=completedSummary(id,"derivedReport64");
+            app.getBean(ChannelInbox.class).changed(g.connection,g.cursor,++g.cursor,g.room.toString(),List.of("revoked"));
+
+            assertTrue(db.queryForObject("SELECT work_event_readable(?,?)",Boolean.class,id,b.get("eventId")));
+            assertDraft(id,manual,"sourceNote64",false);
+            checkSummary(copy,false,false);
+            var remaining=service.viewWork(OTHER,id).deliveries();
+            assertEquals(List.of("independent64"),remaining.stream().map(WorkView.Delivery::text).toList());
+            var next=g.context(id).path("previousCheck");
+            assertFalse(Set.of("sourceNote64","copiedNote64","derivedNote64").contains(next.path("note").asString("")));
+        });
+    }
+
+    @Test void workerContextAloneCanCarryAMemberIdentityBeforeAnyMessageArrives() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var g=new ConfirmationGroup();
+            var registration=proposal(OTHER,sessions.create(OTHER),true,WorkTools.RECURRING);
+            var marker="pendingMember64";
+            var id=acceptScope(registration,g.registration(registration,false,g.second,marker));
+            action(id,WorkSchedule.Action.RUN);
+            var p=worker(id,WorkTools.WAIT);
+            var members=workerGrant(id,p).path("confirmations");
+            var identity=members.valueStream().filter(m->g.second.toString().equals(m.path("thread").asString()))
+                    .findFirst().orElseThrow().path("senderId").asString();
+            assertEquals(marker,identity);
+            draftFromContext(p,identity);
+            assertEquals("SUCCEEDED",execute(p,JSON.createObjectNode().putNull("question").putNull("eventKey")).state());
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM channel_event WHERE connection_id=?",Integer.class,g.connection.id()));
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM work_check_note WHERE work_id=?",Integer.class,id));
+            assertDraft(id,p,marker,true);
+            app.getBean(ChannelInbox.class).disable(OTHER,g.connection.id(),g.connection.version());
+            assertDraft(id,p,marker,false);
+            var channels=app.getBean(ChannelMapper.class);
+            assertEquals(1,channels.enable(channels.connection(OTHER,g.connection.id()).orElseThrow()));
+            assertDraft(id,p,marker,false);
+            assertFalse(JSON.writeValueAsString(service.viewWork(OTHER,id)).contains(marker));
+        });
+    }
+
     @Test void aReplyRotationOrDateChangePreservesPublicationButSourceEditsAndResubscriptionCannotRestoreIt() {
         tx.executeWithoutResult(status->{
             status.setRollbackOnly();
