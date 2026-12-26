@@ -153,6 +153,62 @@ class WorkEntryDatabaseTest {
         return UUID.fromString(result.receipt().path("workId").asString());
     }
 
+    @Test void ownerReferenceSurvivesRetryButCannotSelectAnotherAssignmentOrStaleRevision() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            var source=sessions.create(OTHER);
+            var id=accept(proposal(OTHER,source,true,WorkTools.RECURRING));
+            var version=works.find(id).orElseThrow().version();
+            var ref=new WorkReferences.Reference(id,version);
+            var data=new java.util.HashMap<>(input("明天先别提醒"));
+            data.put("workReference",ref);
+            var send=JSON.convertValue(data,Session.Submission.class);
+            var receipt=sessions.submit(OTHER,source.id(),send);
+            assertEquals(receipt,sessions.submit(OTHER,source.id(),send));
+            var selected=app.getBean(WorkReferences.class);
+            var turn=new Turn(receipt.turnId(),source.id(),OTHER,CHOICE,
+                    app.getBean(ModelCatalog.class).settings(CHOICE),null);
+            assertTrue(selected.matches(turn,id));
+            assertFalse(selected.matches(turn,UUID.randomUUID()));
+            assertFalse(selected.context(new AgentTool.Scope(turn,"CHAT",1,false,true,false)).isEmpty());
+            assertTrue(selected.context(new AgentTool.Scope(turn,"CHAT",1,true,true,false)).isEmpty());
+            assertThrows(WorkView.WorkRejection.class,()->selected.bind(OWNER,source.id(),receipt.messageId(),ref));
+            works.touch(id);
+            assertFalse(selected.matches(turn,id));
+            data.put("clientMessageId",UUID.randomUUID());
+            assertThrows(WorkView.WorkRejection.class,()->sessions.submit(OTHER,source.id(),
+                    JSON.convertValue(data,Session.Submission.class)));
+        });
+    }
+
+    @Test void mutingStoresOneFreshCheckWithoutRecordingOrDispatchingStaleContent() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            var source=sessions.create(OTHER);
+            var proposal=proposal(OTHER,source,true,WorkTools.RECURRING);
+            var id=accept(proposal);
+            var item=works.find(id).orElseThrow();
+            db.update("""
+                    INSERT INTO work_trigger_policy(work_id,web,follow_up,changes_only,quiet_start,quiet_end)
+                    VALUES(?,false,false,false,to_char(now() AT TIME ZONE 'UTC' - interval '1 hour','HH24:MI'),
+                        to_char(now() AT TIME ZONE 'UTC' + interval '1 hour','HH24:MI'))
+                    ON CONFLICT(work_id) DO UPDATE SET quiet_start=excluded.quiet_start,quiet_end=excluded.quiet_end
+                    """,id);
+            var delivery=app.getBean(WorkDelivery.class);
+            assertTrue(delivery.quiet(id));
+            UUID op=UUID.randomUUID();
+            assertFalse(delivery.publish(item,proposal.turn(),op,"不可补发旧内容"));
+            assertFalse(delivery.publish(item,proposal.turn(),UUID.randomUUID(),"不可补发旧内容"));
+            assertEquals(1,db.queryForObject("SELECT count(*) FROM work_alarm WHERE work_id=? AND NOT consumed",Integer.class,id));
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM delegated_work_message WHERE work_id=?",Integer.class,id));
+            assertTrue(delivery.currentAlarm(op));
+            db.update("UPDATE work_schedule SET revision=revision+1 WHERE work_id=?",id);
+            assertFalse(delivery.currentAlarm(op));
+            assertFalse(delivery.repeatedEffect(UUID.randomUUID()));
+            assertFalse(app.getBean(WorkDeliveryMapper.class).reported(id,proposal.turn().turnId(),"not delivered"));
+        });
+    }
+
     @Test void explicitChatAuthorizationUsesBothVersionsAndReturnsOnlyToThatChat() {
         tx.executeWithoutResult(status -> {
             status.setRollbackOnly();
