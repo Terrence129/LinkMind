@@ -205,6 +205,7 @@ try {
     await reopen(q);
     await shown(q,'双方已确认');
     assert.equal(await button(q,'修改方案').count(),0);
+    await shown(q,'这条记录仅供查看。若要继续协商，请发起新协作。');
     await shot(q,'prior-participant');
     await shown(p,'发起协作');
     assert.equal(await p.getByText('周日早上九点集合',{exact:true}).count(),0);

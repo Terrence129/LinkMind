@@ -138,7 +138,7 @@ function TaskView({session,task:t,name,epoch,authorized}:{session:Session;task:T
         {t.startAt && t.endAt && <div>{formatDateTime(t.startAt)} 至 {formatDateTime(t.endAt)}</div>}
         {t.confirmedBy.length>0 && <small>已确认 · {t.confirmedBy.map(name).join('、')}</small>}
         <Failure error={error}/>
-        {!t.canRevise && <small>成员已退出，这条协作仅保留操作记录。</small>}
+        {!t.canRevise && <small>这条记录仅供查看。若要继续协商，请发起新协作。</small>}
         {edit ? <form className="im-stack" onSubmit={submit}>
             {availability ? <>
                 <small>时段仅供本轮匹配。对方只会看到双方共同的时间提议，双方填写的时长应一致。</small>
