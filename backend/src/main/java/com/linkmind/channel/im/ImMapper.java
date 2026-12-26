@@ -72,8 +72,12 @@ interface ImMapper {
         """, affectData=true)
     String create(String kind, String pair, String title, String policy);
 
-    @Select("SELECT id::text FROM im_room WHERE id=#{id}::uuid FOR UPDATE")
-    String lock(String id);
+    @Select("""
+        SELECT r.id::text FROM im_room r WHERE r.id=#{id}::uuid
+          AND EXISTS(SELECT FROM im_member m WHERE m.room_id=r.id AND m.owner=#{owner}::uuid)
+        FOR UPDATE OF r
+        """)
+    String lock(String owner, String id);
 
     String ALLOWED = """
         (r.kind='GROUP' OR EXISTS(
@@ -85,9 +89,9 @@ interface ImMapper {
         """;
     @Select("SELECT m.role,r.membership_epoch,m.first_seq,r.latest_seq,r.kind " + """
         FROM im_room r JOIN im_member m ON m.room_id=r.id JOIN user_account u ON u.id=m.owner AND u.enabled
-        WHERE r.id=#{id}::uuid AND m.owner=#{owner}::uuid AND
-        """ + ALLOWED)
-    ImService.RoomAccess access(String owner, String id);
+        WHERE r.id=#{id}::uuid AND m.owner=#{owner}::uuid AND (NOT #{writing} OR
+        """ + ALLOWED + ")")
+    ImService.RoomAccess access(String owner, String id, boolean writing);
 
     @Select("""
         SELECT EXISTS(SELECT FROM im_agent_grant g JOIN im_member m USING(room_id,owner)

@@ -17,7 +17,9 @@ import tools.jackson.databind.json.JsonMapper;
 
 import javax.sql.DataSource;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static com.linkmind.channel.im.ImService.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -104,6 +106,9 @@ class ImDatabaseTest {
         im.contact(a,b,new Relationship("BLOCK",null,null));
         assertFalse(im.rooms(b).getFirst().canSend());
         assertTrue(im.find(b,card.username()).isEmpty());
+        assertNotNull(tx.execute(status->im.lockHistory(b,room.id())));
+        assertThrows(ResponseStatusException.class,()->tx.execute(status->im.lockHistory(c,room.id())));
+        assertThrows(ResponseStatusException.class,()->tx.execute(status->im.lockRoom(b,room.id())));
         assertThrows(ResponseStatusException.class,()->im.contact(b,a,new Relationship("REQUEST",null,null)));
         assertThrows(ResponseStatusException.class,()->im.send(b,room.id(),plain("no")));
         assertEquals("keep this",im.history(b,room.id(),null,null,null,50).getFirst().text());
@@ -294,5 +299,38 @@ class ImDatabaseTest {
         assertThrows(ResponseStatusException.class,()->im.forward(a,group.id(),
                 new Forward("resume",List.of(first.id()),false,group.epoch())));
         assertTrue(im.sent(a,group.id(),"later").isEmpty());
+    }
+
+    @Test void queuedSenderRechecksAfterConcurrentUnfriendAndRejoinHidesOldRetries() throws Exception {
+        String room = im.direct(a,b).id();
+        CountDownLatch holding = new CountDownLatch(1), attempted = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var removal = pool.submit(()->tx.executeWithoutResult(status->{
+                im.lockRoom(a,room);
+                holding.countDown();
+                try {
+                    assertTrue(attempted.await(5,TimeUnit.SECONDS));
+                } catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+                im.contact(a,b,new Relationship("REMOVE",null,null));
+            }));
+            assertTrue(holding.await(5,TimeUnit.SECONDS));
+            var sending = pool.submit(()->{
+                attempted.countDown();
+                assertThrows(ResponseStatusException.class,()->im.send(b,room,plain("late")));
+            });
+            removal.get(10,TimeUnit.SECONDS);
+            sending.get(10,TimeUnit.SECONDS);
+        }
+        assertTrue(im.history(a,room,null,null,null,20).isEmpty());
+        friends(a,b);
+        var group = im.group(a,new Group("renew",List.of(b),null));
+        Send earlier = plain("prior membership");
+        im.send(b,group.id(),earlier);
+        im.update(b,group.id(),change("LEAVE",null,null));
+        im.update(a,group.id(),new Update("INVITE",null,null,null,List.of(b),null,null));
+        assertTrue(im.sent(b,group.id(),earlier.clientId()).isEmpty());
+        long before = im.rooms(b).stream().filter(r->r.id().equals(group.id())).findFirst().orElseThrow().latestSeq();
+        assertThrows(ResponseStatusException.class,()->im.send(b,group.id(),earlier));
+        assertEquals(before+1,im.send(b,group.id(),plain("fresh")).seq());
     }
 }

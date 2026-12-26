@@ -247,7 +247,7 @@ final class ImMessages {
     void recall(String owner, String message) {
         String room = db.room(owner,message);
         if (room==null) throw missing();
-        rooms.lock(room);
+        if (rooms.lock(owner,room)==null) throw missing();
         if (db.recall(owner,message)!=1) throw bad("仅可在两分钟内撤回本人发送的消息");
         rooms.roomChanged(room);
     }

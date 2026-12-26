@@ -250,11 +250,21 @@ public class ImService {
         }).toList();
     }
 
-    // Resolve current access after acquiring the row, never from a pre-lock snapshot.
     @Transactional(propagation=Propagation.MANDATORY)
     public RoomAccess lockRoom(String owner, String room) {
-        if (db.lock(id(room))==null) throw denied();
-        var access = db.access(owner,room);
+        return lock(owner,room,true);
+    }
+
+    /** A blocked direct room still has a visible history. This never authorizes sending or a new grant. */
+    @Transactional(propagation=Propagation.MANDATORY)
+    public RoomAccess lockHistory(String owner, String room) {
+        return lock(owner,room,false);
+    }
+
+    // Resolve current access after acquiring the row, never from a pre-lock snapshot.
+    private RoomAccess lock(String owner, String room, boolean writing) {
+        if (db.lock(owner,id(room))==null) throw denied();
+        var access = db.access(owner,room,writing);
         if (access==null) throw denied();
         return access;
     }
@@ -297,9 +307,9 @@ public class ImService {
     List<Message> forward(String owner, String room, Forward input) {
         String source = messages.source(owner,input);
         // Acquire both locks in stable order. A simultaneous recall or removal cannot race the copy.
-        if (source.compareTo(id(room))<0) db.lock(source);
+        if (source.compareTo(id(room))<0) lockHistory(owner,source);
         checkAudience(lockRoom(owner,room),input.epoch);
-        if (source.compareTo(room)>0) db.lock(source);
+        if (source.compareTo(room)>0) lockHistory(owner,source);
         return messages.forward(owner,source,room,input);
     }
 
