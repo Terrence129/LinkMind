@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+# Darwin runner. No unsandboxed or inherited-environment fallback.
+exec /usr/bin/env -i LC_ALL=en_US.UTF-8 /usr/bin/sandbox-exec \
+  -p '(version 1) (allow default) (deny network-outbound) (allow network-outbound (remote ip "localhost:*"))' \
+  /opt/homebrew/bin/python3 -ISB -c \
+  'import sys; sys.path.insert(0,sys.argv.pop(1)); import lab; lab.main()' \
+  "$(/usr/bin/dirname "$0")" "$@"
