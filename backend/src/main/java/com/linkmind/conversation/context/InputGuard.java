@@ -14,6 +14,7 @@ import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.model.ModelFailure;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
@@ -25,7 +26,22 @@ import java.util.UUID;
 @Service
 public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAccess works, OriginMapper origins,
                          ConversationMemoryMapper dependencies, ChannelMapper channel, NoticeMapper notices, TurnJournal journal,
-                         AccountAccess accounts) {
+                         AccountAccess accounts, List<Materials> materials) {
+    /** Provider-owned source references may expire independently of the conversation's grant. */
+    public interface Materials {
+        default Set<UUID> stale(Turn work, Collection<UUID> operations) { return Set.of(); }
+        default boolean externalCurrent(Turn work) { return true; }
+    }
+
+    @Autowired
+    public InputGuard { materials = List.copyOf(materials); }
+
+    public InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAccess works, OriginMapper origins,
+                      ConversationMemoryMapper dependencies, ChannelMapper channel, NoticeMapper notices, TurnJournal journal,
+                      AccountAccess accounts) {
+        this(mapper,json,works,origins,dependencies,channel,notices,journal,accounts,List.of());
+    }
+
     public void recordReplyDependencies(UUID reply, Collection<UUID> messages, Step step) {
         String inputs = json.writeValueAsString(messages);
         String toolsUsed = json.writeValueAsString(step.operations());
@@ -38,7 +54,10 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
     }
 
     public Set<UUID> staleOperations(Turn work, Collection<UUID> operations) {
-        return operations.isEmpty() ? Set.of() : dependencies.staleOperations(work.conversationId(), json.writeValueAsString(operations));
+        if (operations.isEmpty()) return Set.of();
+        var stale = new java.util.HashSet<>(dependencies.staleOperations(work.conversationId(),json.writeValueAsString(operations)));
+        for (var provider : materials) stale.addAll(provider.stale(work,operations));
+        return stale;
     }
 
     private boolean sourcesCurrent(Turn work, Step step) {
@@ -147,6 +166,7 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
     }
 
     public boolean externalInputCurrent(Turn work) {
+        for (var provider : materials) if (!provider.externalCurrent(work)) return false;
         if (!notices.internal(work.turnId()))
             return channel.turn(work.turnId()).map(channel::mayReply).orElse(false);
         return notices.running(work.turnId()).filter(n -> n.target().equals(work.conversationId())
