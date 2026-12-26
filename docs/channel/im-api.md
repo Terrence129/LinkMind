@@ -1,6 +1,6 @@
 # LinkMind 消息接口
 
-沿用登录会话、Origin 与 X-LinkMind-Owner 校验。以下路径相对 `/api/im`。写接口使用 JSON。标识符是 UUID 字符串，客户端请求号 clientId 是 1–100 字符的随机串，时间为 ISO 8601 UTC。除明确标出可空、可选的字段外，空文本为 ""，空集合为 []。失败保留 HTTP 状态码，返回 `{message}`。
+沿用登录会话、Origin 与 X-LinkMind-Owner 校验。以下路径相对 `/api/im`。除附件上传外，写接口使用 JSON。标识符是 UUID 字符串，客户端请求号 clientId 是 1–100 字符的随机串，时间为 ISO 8601 UTC。除明确标出可空、可选的字段外，空文本为 ""，空集合为 []。失败保留 HTTP 状态码，返回 `{message}`。
 
 ```ts
 type Card = {name:string, bio:string, avatar:string} // 头像是短文字或表情
@@ -52,3 +52,26 @@ type Message = {
 | GET /search | ?q=关键词，before 与 limit 同收藏。返回所有可见会话内 Message[]，按消息时间倒序 |
 
 GET /events 只提示失效。重连、回到前台和收到变更后重取状态并刷新可见会话，跨页用 seq 补收，按 id 去重，删除退出的会话缓存。好友关系失效后私聊保留历史且 canSend=false。新成员从加入时可见，离群后不可再读。发送和转发携带目标会话的 epoch。重试沿用原值，成员或权限已变化则返回 409，需要重新核对。转发由服务器标记 forwarded=true，是使用者主动发送的独立副本，按发送当时的内容保存，引用和收藏随原消息撤回失效。
+
+## 目录、通知和附件
+
+Channel 标签通过 `GET /api/channel/apps` 取得外部应用目录。前端独立加入 LinkMind 标签并以 `app=im` 选择原生会话。原生聊天不申请外部应用控制权。以下路径仍相对 `/api/im`。
+
+| 方法和路径 | 请求与响应 |
+|---|---|
+| GET /events | 同源 SSE。事件名 sync、固定数据 1，不带消息或成员。连接超时 30 分钟，客户端自动重连。每账号每节点最多 16 个打开的流 |
+| POST /media | multipart/form-data 的 file 字段，1 字节至 100 MiB。返回 Message.attachment 描述。未绑定的上传仅本人可取，24 小时后回收 |
+| GET /media/{id} | 读取原件。可带 download=true 强制下载。支持单段 Range、If-None-Match 和私有缓存再验证，越权或失效均返回 404 |
+| GET /media/{id}/thumbnail | 描述中 thumbnail=true 时可用，返回 JPEG。与原件使用不同的 ETag，同样验证当前权限 |
+| GET /translation | 返回 {available:boolean}，表示已配置本地翻译端口 |
+| POST /translation | {messageId,target} 返回 {text}，仅翻译单条可见正文。target 支持 zh、en、ja、es、fr、de、ko。实际支持取决于本地语言包 |
+
+## 私人来源与 Agent
+
+| 方法和路径 | 请求与响应 |
+|---|---|
+| GET /rooms/{room}/memory | 本人在此会话中仍有效的记忆来源消息 ID 列表 |
+| PUT /messages/{id}/memory | {enabled:boolean} 返回 204。主动选择仅接受当前可读的真人原创文字。私聊被阻止后仍可撤销选择 |
+| GET /rooms/{room}/addresses | 当前账号作为点名发件人或目标 Agent 所属人可见的最近 100 项，含 messageId、agentOwner 与 state。状态有 QUEUED、RUNNING、SENT、UNAVAILABLE、CANCELED、FAILED。仅表示定向请求处理状态 |
+
+授权、审核草稿、委托事件、双方确认、取消及事项订阅见[私人助手与协作接口](im-agents.md#接口与并发行为)。[完整流程和运行条件](im.md)包含入口、服务和测试库设置。

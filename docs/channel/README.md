@@ -1,4 +1,4 @@
-# Channel｜对话入口与微信通信能力
+# Channel｜对话入口与即时通信
 
 [文档首页](../README.md) · [外部交互总览](../connector/external-interactions.md) · [记忆](../memory/README.md) · [Agent Runtime](../agent/README.md) · [后端边界](../backend-architecture.md#外部应用交互) · [微信当前操作](#本机启动和回复) · [微信助手待解决问题](wechat-issues.md)
 
@@ -12,6 +12,7 @@
 
 | 从哪里读起 | 解决的问题 |
 | --- | --- |
+| [LinkMind 原生消息](im.md) · [界面截图与验收](im-ui.md) | 本人直接使用好友、群聊和多媒体，独立授权私人 Agent，双边协作和撤销 |
 | [内置微信客户端设计与验收](wechat-client.md) | 在 LinkMind 登录、查看消息和手动发送，接管当前会话后怎样阻止助手重复发言 |
 | [并发控制与多连接验收](concurrency.md) | 同一用户多会话、不同用户和多个后端如何并行，微信与抖音如何同时在线，跨应用回送和换绑如何核对 |
 | [抖音接入实现与验收](douyin.md) | 构建内置服务、回放私信和群内收发，核实作品卡片、断线缺口与真实接入条件 |
