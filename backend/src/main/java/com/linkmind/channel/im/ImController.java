@@ -6,7 +6,6 @@ import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
-import java.util.Map;
 
 import static com.linkmind.channel.im.ImService.*;
 
@@ -59,8 +58,8 @@ record ImController(AccountAccess accounts, ImService im) {
     }
 
     @PatchMapping("/rooms/{room}")
-    Map<String,Long> preferences(HttpServletRequest request, @PathVariable String room, @RequestBody Preferences input) {
-        return Map.of("draftVersion",im.preferences(accounts.requireWorkspace(request),room,input));
+    DraftReceipt preferences(HttpServletRequest request, @PathVariable String room, @RequestBody Preferences input) {
+        return im.preferences(accounts.requireWorkspace(request),room,input);
     }
 
     @GetMapping("/rooms/{room}/messages")

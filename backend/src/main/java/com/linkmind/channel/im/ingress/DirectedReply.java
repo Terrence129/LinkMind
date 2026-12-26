@@ -72,6 +72,7 @@ record DirectedReply(DirectedMapper db, ImService rooms, ImMedia files, MediaRea
         // In the model completion transaction. Recheck after the room and grant locks; a late result
         // cannot resurrect a recalled source, a previous audience or a paused agent.
         if (rooms.lockRoom(turn.owner(), target.room()).epoch() != target.epoch()) return false;
+        if (!rooms.lockAgentAudience(target.room(), turn.owner())) return false;
         db.lockGrant(target);
         if (!Boolean.TRUE.equals(db.current(turn.turnId(), turn.owner()))) return false;
         var send = new ImService.Send("reply-" + target.messageId(), "TEXT", text, null, null,

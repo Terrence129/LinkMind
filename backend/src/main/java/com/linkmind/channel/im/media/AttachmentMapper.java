@@ -19,16 +19,19 @@ interface AttachmentMapper {
     // Consume once under the sending transaction. im_first_attachment marks it bound on publication.
     // Lock exclusively so two rooms cannot both publish the same staged upload.
     @Select(INFO + """
-        WHERE f.id=#{id} AND f.owner=#{owner} AND NOT f.bound
+        WHERE f.id=#{id} AND f.owner=#{owner} AND NOT f.bound AND f.generated=#{generated}
+          AND f.staged_room IS NOT DISTINCT FROM #{room}::uuid AND f.staged_epoch IS NOT DISTINCT FROM #{epoch}::bigint
           AND f.created_at>clock_timestamp()-interval '1 day'
         FOR UPDATE
         """)
-    ImMedia.Descriptor owned(UUID owner, UUID id);
+    ImMedia.Descriptor owned(UUID owner, UUID id, UUID room, Long epoch, boolean generated);
 
     @Select(INFO + """
         WHERE f.id=#{id} AND (
           (f.owner=#{owner} AND f.created_at>now()-interval '1 day'
-            AND NOT f.bound)
+            AND NOT f.bound AND (f.generated OR EXISTS (
+                SELECT FROM im_member m JOIN im_room r ON r.id=m.room_id WHERE m.owner=f.owner
+                  AND r.id=f.staged_room AND r.membership_epoch=f.staged_epoch)))
             OR
         """ + VISIBLE + "))")
     ImMedia.Descriptor visible(UUID owner, UUID id);
@@ -51,8 +54,11 @@ interface AttachmentMapper {
     @Select("SELECT thumbnail FROM im_attachment WHERE id=#{id}")
     Chunk thumbnail(UUID id);
 
-    @Insert("INSERT INTO im_attachment(id,owner,name,mime,bytes,thumbnail) VALUES (#{id},#{owner},#{name},#{mime},#{bytes},#{thumb})")
-    void save(UUID id, UUID owner, String name, String mime, long bytes, byte[] thumb);
+    @Insert("""
+        INSERT INTO im_attachment(id,owner,name,mime,bytes,thumbnail,staged_room,staged_epoch,generated)
+        VALUES (#{id},#{owner},#{name},#{mime},#{bytes},#{thumb},#{room},#{epoch},#{generated})
+        """)
+    void save(UUID id, UUID owner, String name, String mime, long bytes, byte[] thumb, UUID room, Long epoch, boolean generated);
 
     @Insert("INSERT INTO im_attachment_part(id,part,data) VALUES (#{id},#{part},#{data})")
     void append(UUID id, int part, byte[] data);

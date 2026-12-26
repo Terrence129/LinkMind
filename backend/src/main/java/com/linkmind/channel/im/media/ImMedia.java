@@ -1,5 +1,6 @@
 package com.linkmind.channel.im.media;
 
+import com.linkmind.channel.im.ImMapper;
 import com.linkmind.conversation.ConversationSchema;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -17,12 +18,14 @@ import java.util.stream.Collectors;
 public class ImMedia {
     static final int PART = 1024 * 1024;
     private final AttachmentMapper mapper;
+    private final ImMapper rooms;
     private final ConversationSchema schema;
     private final TransactionTemplate tx;
 
     public record Descriptor(String id, String name, String mime, long bytes, boolean thumbnail) {}
 
-    ImMedia(AttachmentMapper mapper, ConversationSchema schema, TransactionTemplate tx) {
+    ImMedia(AttachmentMapper mapper, ImMapper rooms, ConversationSchema schema, TransactionTemplate tx) {
+        this.rooms = rooms;
         this.tx = tx;
         this.mapper = mapper;
         this.schema = schema;
@@ -35,7 +38,11 @@ public class ImMedia {
 
     /** Only a fresh, unpublished upload is bindable. Forward published files by visible message ID. */
     public Descriptor requireOwned(String owner, String id) {
-        return require(mapper.owned(uuid(owner), uuid(id)));
+        return require(mapper.owned(uuid(owner), uuid(id), null, null, true));
+    }
+
+    public Descriptor requireUpload(String owner, String id, String room, long epoch) {
+        return require(mapper.owned(uuid(owner), uuid(id), uuid(room), epoch, false));
     }
 
     public Descriptor describe(String id) {
@@ -82,21 +89,29 @@ public class ImMedia {
         return payload;
     }
 
-    public Descriptor upload(String owner, MultipartFile file) throws IOException {
+    public Descriptor upload(String owner, UUID room, long epoch, MultipartFile file) throws IOException {
         try (var in = new BufferedInputStream(file.getInputStream())) {
-            return save(owner, file.getOriginalFilename(), file.getContentType(), file.getSize(), in);
+            checkUpload(owner, room, epoch);
+            return save(owner, room, epoch, file.getOriginalFilename(), file.getContentType(), file.getSize(), in);
         }
     }
 
     public Descriptor ingest(String owner, String name, byte[] payload) {
         try {
-            return save(owner, name, "", payload.length, new ByteArrayInputStream(payload));
+            return save(owner, null, null, name, "", payload.length, new ByteArrayInputStream(payload));
         } catch (IOException invalid) {
             throw new UncheckedIOException(invalid);
         }
     }
 
-    private Descriptor save(String owner, String name, String mime, long size, InputStream in) throws IOException {
+    private void checkUpload(String owner, UUID room, long epoch) {
+        var member = rooms.access(owner, room.toString(), true);
+        if (member == null) throw missing();
+        if (member.epoch() != epoch || member.draftRequiresReview())
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "请先核对附件收件人");
+    }
+
+    private Descriptor save(String owner, UUID room, Long epoch, String name, String mime, long size, InputStream in) throws IOException {
         if (size < 1 || size > 100L * PART || name == null || name.isBlank() || name.length() > 200
                 || name.contains("/") || name.contains("\\") || name.equals(".") || name.equals("..")
                 || name.codePoints().anyMatch(c -> Character.isISOControl(c) || Character.getType(c) == Character.FORMAT)) {
@@ -116,13 +131,19 @@ public class ImMedia {
         byte[] thumb = thumbnail;
         InputStream stream = in;
         tx.executeWithoutResult(status -> {
-            mapper.save(id, uuid(owner), name, type, size, thumb);
+            mapper.save(id, uuid(owner), name, type, size, thumb, room, epoch, room == null);
             try {
                 for (int offset = 0; offset < size; offset += PART) {
                     int length = (int) Math.min(PART, size - offset);
                     byte[] data = stream.readNBytes(length);
                     if (data.length != length) throw new EOFException("Incomplete upload");
                     mapper.append(id, offset / PART, data);
+                }
+                // Do not hold the room during decoding or chunk I/O. Fence the
+                // upload at commit, then recheck this same scope at publication.
+                if (room != null) {
+                    if (rooms.lock(owner, room.toString()) == null) throw missing();
+                    checkUpload(owner, room, epoch);
                 }
             } catch (IOException invalid) {
                 throw new UncheckedIOException(invalid);

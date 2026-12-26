@@ -16,8 +16,9 @@ import java.util.UUID;
 @RequestMapping("/api/im/media")
 record ImFiles(AccountAccess access, ImMedia media, AttachmentMapper mapper) {
     @PostMapping
-    ImMedia.Descriptor upload(HttpServletRequest request, @RequestParam MultipartFile file) throws IOException {
-        return media.upload(access.requireWorkspace(request), file);
+    ImMedia.Descriptor upload(HttpServletRequest request, @RequestParam UUID roomId, @RequestParam long epoch,
+                              @RequestParam MultipartFile file) throws IOException {
+        return media.upload(access.requireWorkspace(request), roomId, epoch, file);
     }
 
     @GetMapping({"/{id}", "/{id}/{variant:thumbnail}"})

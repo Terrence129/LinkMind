@@ -6,7 +6,7 @@ import java.time.Instant;
 import java.util.List;
 
 @Mapper
-interface ImMapper {
+public interface ImMapper {
     @Select("SELECT card::text FROM im_person WHERE owner=#{owner}::uuid AND enabled")
     String person(String owner);
 
@@ -87,27 +87,35 @@ interface ImMapper {
             WHERE other.room_id=r.id AND other.owner<>m.owner AND c.status='FRIEND' AND b.status='FRIEND'
         ))
         """;
-    @Select("SELECT m.role,r.membership_epoch,m.first_seq,r.latest_seq,r.kind " + """
+    @Select("SELECT m.role,r.membership_epoch,m.first_seq,r.latest_seq,r.kind, " + """
+        m.draft<>'' AND m.draft_epoch IS DISTINCT FROM r.membership_epoch AS draft_requires_review
         FROM im_room r JOIN im_member m ON m.room_id=r.id JOIN user_account u ON u.id=m.owner AND u.enabled
         WHERE r.id=#{id}::uuid AND m.owner=#{owner}::uuid AND (NOT #{writing} OR
         """ + ALLOWED + ")")
     ImService.RoomAccess access(String owner, String id, boolean writing);
 
+    record AddressGrant(long version, long audienceRevision) {}
     @Select("""
-        SELECT g.version FROM im_agent_grant g JOIN im_member m USING(room_id,owner)
+        SELECT im_effective_grant(#{sender}::uuid,g.owner,g.version),im_audience_revision(g.room_id,g.owner)
+        FROM im_agent_grant g JOIN im_member m USING(room_id,owner)
           JOIN user_account u ON u.id=g.owner AND u.enabled
           WHERE g.room_id=#{room}::uuid AND g.owner=#{owner}::uuid AND g.mode='ACTIVE'
             AND (NOT #{media} OR g.media)
-            AND NOT EXISTS (SELECT FROM im_contact c WHERE c.blocked AND
-              ((c.owner=g.owner AND c.peer=#{sender}::uuid) OR (c.peer=g.owner AND c.owner=#{sender}::uuid)))
+            AND NOT EXISTS (SELECT FROM im_member p WHERE p.room_id=g.room_id AND im_pair_blocked(g.owner,p.owner))
           FOR SHARE OF g
         """)
-    Long activeGrant(String room, String owner, String sender, boolean media);
+    AddressGrant activeGrant(String room, String owner, String sender, boolean media);
+
+    @Select("""
+        SELECT bool_and(im_try_lock_pair(#{agent}::uuid,owner))
+        FROM im_member WHERE room_id=#{room}::uuid
+        """)
+    boolean lockAudience(String room, String agent);
 
     record RoomRow(String id, String kind, String peer, String title, String announcement, String policy,
                    String role, int count, long latest, long read, long unread, boolean pinned,
                    boolean muted, String draft, long version, Instant updated, long epoch, boolean canSend,
-                   long membershipVersion, long settingsVersion) {}
+                   long membershipVersion, long settingsVersion, Long draftEpoch) {}
     @Select("""
         SELECT r.id::text,r.kind,
           (SELECT p.card::text FROM im_member o JOIN im_person p ON p.owner=o.owner
@@ -120,7 +128,7 @@ interface ImMapper {
                 AND x.kind<>'SYSTEM' AND (x.owner<>m.owner OR x.sender_kind='AGENT')) END AS unread,
           m.pinned,m.muted,m.draft,m.draft_version,r.updated_at,r.membership_epoch,
         """ + ALLOWED + """
-          AS can_send, m.first_seq AS membership_version, r.settings_version
+          AS can_send, m.first_seq AS membership_version, r.settings_version, m.draft_epoch
           FROM im_room r JOIN im_member m ON m.room_id=r.id
           WHERE m.owner=#{owner}::uuid AND (#{id}::uuid IS NULL OR r.id=#{id}::uuid)
           ORDER BY m.pinned DESC,r.updated_at DESC,r.id
@@ -184,11 +192,17 @@ interface ImMapper {
     @Select(value="""
         UPDATE im_member m SET pinned=coalesce(#{p.pinned},pinned), muted=coalesce(#{p.muted},muted),
           read_seq=greatest(read_seq,least(coalesce(#{p.readSeq},read_seq),r.latest_seq)),
-          draft=coalesce(#{p.draft},draft), draft_version=draft_version+(#{p.draft}::text IS NOT NULL)::int
+          draft=coalesce(#{p.draft},draft), draft_version=draft_version+(#{p.draft}::text IS NOT NULL)::int,
+          draft_epoch=CASE WHEN #{p.draft}::text IS NULL THEN draft_epoch
+                           WHEN #{p.draft}='' THEN NULL ELSE #{p.draftEpoch} END
         FROM im_room r WHERE m.room_id=r.id AND m.owner=#{owner}::uuid AND r.id=#{id}::uuid
           AND m.first_seq=#{p.membershipVersion}
-          AND (#{p.draft}::text IS NULL OR m.draft_version=#{p.draftVersion})
-        RETURNING m.draft_version
+          AND (#{p.draft}::text IS NULL OR (m.draft_version=#{p.draftVersion} AND (
+            #{p.draft}='' OR
+            CASE WHEN #{p.confirmAudience} THEN #{p.draftEpoch}=r.membership_epoch
+                 WHEN #{p.draftEpoch}::bigint IS NULL OR #{p.draftEpoch} BETWEEN 1 AND r.membership_epoch-1 THEN true
+                 ELSE #{p.draftEpoch}=r.membership_epoch AND (m.draft='' OR m.draft_epoch=r.membership_epoch) END)))
+        RETURNING m.draft_version,m.draft_epoch
         """, affectData=true)
-    Long preferences(String owner, String id, ImService.Preferences p);
+    ImService.DraftReceipt preferences(String owner, String id, ImService.Preferences p);
 }

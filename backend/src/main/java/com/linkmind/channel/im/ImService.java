@@ -20,11 +20,11 @@ public class ImService {
     public record Card(String name, String bio, String avatar) {}
     public record Person(String owner, String username, Card human, Card agent) {}
     public record Member(Person person, String role) {}
-    public record RoomAccess(String role, long epoch, long firstSeq, long latestSeq, String kind) {}
+    public record RoomAccess(String role, long epoch, long firstSeq, long latestSeq, String kind, boolean draftRequiresReview) {}
     public record Room(String id, String kind, Person peer, String title, String announcement, String invitePolicy,
                        String role, int memberCount, long latestSeq, long readSeq, long unread, boolean pinned,
                        boolean muted, String draft, long draftVersion, Instant updatedAt, Message last,
-                       long epoch, boolean canSend, long membershipVersion, long settingsVersion) {}
+                       long epoch, boolean canSend, long membershipVersion, long settingsVersion, Long draftEpoch) {}
     public record Message(String id, String roomId, long seq, String owner, String senderKind, Card sender,
                           String clientId, String kind, String text, ImMedia.Descriptor attachment, String url,
                           Double latitude, Double longitude, Person card, String cardKind, List<Message> items,
@@ -32,7 +32,14 @@ public class ImService {
                           boolean forwarded) {}
     public record Send(String clientId, String kind, String text, String attachmentId, String url, Double latitude,
                        Double longitude, String cardOwner, String cardKind, String replyId, String agentOwner, Long epoch,
-                       @JsonInclude(JsonInclude.Include.NON_NULL) Long agentGrantVersion) {
+                       @JsonInclude(JsonInclude.Include.NON_NULL) Long agentGrantVersion,
+                       @JsonInclude(JsonInclude.Include.NON_NULL) Long agentAudienceRevision) {
+        public Send(String clientId, String kind, String text, String attachmentId, String url, Double latitude,
+                    Double longitude, String cardOwner, String cardKind, String replyId, String agentOwner, Long epoch,
+                    Long agentGrantVersion) {
+            this(clientId,kind,text,attachmentId,url,latitude,longitude,cardOwner,cardKind,replyId,agentOwner,epoch,
+                    agentGrantVersion,null);
+        }
         public Send(String clientId, String kind, String text, String attachmentId, String url, Double latitude,
                     Double longitude, String cardOwner, String cardKind, String replyId) {
             this(clientId,kind,text,attachmentId,url,latitude,longitude,cardOwner,cardKind,replyId,null,null,null);
@@ -45,8 +52,9 @@ public class ImService {
     record Group(String title, List<String> members, String invitePolicy) {}
     record Update(String action, String title, String announcement, String invitePolicy,
                   List<String> members, String peer, String role, Long epoch, Long settingsVersion) {}
-    record Preferences(Boolean pinned, Boolean muted, Long readSeq, String draft, Long draftVersion,
-                       Long membershipVersion) {}
+    public record Preferences(Boolean pinned, Boolean muted, Long readSeq, String draft, Long draftVersion,
+                       Long membershipVersion, Long draftEpoch, Boolean confirmAudience) {}
+    public record DraftReceipt(long draftVersion, Long draftEpoch) {}
     record Forward(String clientId, List<String> messageIds, boolean merged, Long epoch) {}
 
     private final ImMapper db;
@@ -229,13 +237,16 @@ public class ImService {
         db.roomChanged(room);
     }
 
-    long preferences(String owner, String room, Preferences input) {
+    DraftReceipt preferences(String owner, String room, Preferences input) {
         if (input.membershipVersion==null) throw bad("请提供本次加入会话的版本");
         if (input.draft!=null) {
             text(input.draft,10000);
             if (input.draftVersion==null) throw bad("请提供草稿版本");
+            // Lock before reading membership_epoch. A late edit may retain its
+            // original audience, but confirmation must describe the current one.
+            lockHistory(owner,room);
         }
-        Long result = db.preferences(owner,id(room),input);
+        var result = db.preferences(owner,id(room),input);
         if (result==null) throw stale();
         db.changed(owner);
         return result;
@@ -254,7 +265,7 @@ public class ImService {
             return new Room(r.id(),r.kind(),peer,peer==null ? r.title() : peer.human.name,
                     r.announcement(),r.policy(),r.role(),r.count(),r.latest(),r.read(),r.unread(),
                     r.pinned(),r.muted(),r.draft(),r.version(),r.updated(),latest.get(r.id()),r.epoch(),r.canSend(),
-                    r.membershipVersion(),r.settingsVersion());
+                    r.membershipVersion(),r.settingsVersion(),r.draftEpoch());
         }).toList();
     }
 
@@ -286,7 +297,14 @@ public class ImService {
     Message send(String owner, String room, Send input) {
         var access = lockRoom(owner,room);
         checkAudience(access,input.epoch);
+        if (access.draftRequiresReview()) throw new ResponseStatusException(CONFLICT,"请先核对草稿收件人");
         return messages.send(owner,room,"HUMAN",input);
+    }
+
+    /** Pair locks are shared by readers and conflict with either direction of a block. */
+    @Transactional(propagation=Propagation.MANDATORY)
+    public boolean lockAgentAudience(String room, String agent) {
+        return db.lockAudience(room,agent);
     }
 
     /** Only the approved agent dispatch path may call this, under its grant and audience lock. */

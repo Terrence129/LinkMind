@@ -115,15 +115,19 @@ final class ImMessages {
         var sent = sent(owner,room,senderKind,client,hash);
         if (!sent.isEmpty()) return sent.getFirst();
         String kind = required(input.kind(),16);
-        Body body = admit(owner,kind,input);
+        Body body = admit(owner,room,senderKind,kind,input);
         if (input.agentOwner()!=null) {
             if (!senderKind.equals("HUMAN")) throw denied();
-            if (input.agentGrantVersion()==null) throw bad("请提供所选助手的授权版本");
-            Long current = rooms.activeGrant(room,id(input.agentOwner()),owner,body.attachment()!=null);
+            if (input.agentGrantVersion()==null || input.agentAudienceRevision()==null)
+                throw bad("请提供所选助手的授权与收件人版本");
+            String agent = id(input.agentOwner());
+            if (!rooms.lockAudience(room,agent)) throw stale();
+            var current = rooms.activeGrant(room,agent,owner,body.attachment()!=null);
             if (current==null) throw denied();
-            if (!current.equals(input.agentGrantVersion())) throw stale();
+            if (current.version()!=input.agentGrantVersion() || current.audienceRevision()!=input.agentAudienceRevision())
+                throw stale();
             body = body.addressedTo(input.agentOwner());
-        } else if (input.agentGrantVersion()!=null) throw bad("请指定要提醒的助手");
+        } else if (input.agentGrantVersion()!=null || input.agentAudienceRevision()!=null) throw bad("请指定要提醒的助手");
         if (input.replyId()!=null) {
             var parent = one(owner,id(input.replyId()));
             if (!parent.roomId().equals(room) || parent.recalledAt()!=null) throw missing();
@@ -137,7 +141,7 @@ final class ImMessages {
         append(owner,room,"HUMAN",UUID.randomUUID().toString(),0,"","SYSTEM",Body.plain(text),null);
     }
 
-    private Body admit(String owner, String kind, Send input) {
+    private Body admit(String owner, String room, String senderKind, String kind, Send input) {
         String text = text(input.text(),10000);
         return switch (kind) {
             case "TEXT", "EMOJI" -> {
@@ -145,7 +149,9 @@ final class ImMessages {
                 yield Body.plain(text);
             }
             case "IMAGE", "VIDEO", "VOICE", "FILE" -> {
-                var file = media.requireOwned(owner,id(input.attachmentId()));
+                var file = senderKind.equals("HUMAN")
+                        ? media.requireUpload(owner,id(input.attachmentId()),room,input.epoch())
+                        : media.requireOwned(owner,id(input.attachmentId()));
                 String expected = switch (kind) {
                     case "IMAGE" -> "image/";
                     case "VIDEO" -> "video/";

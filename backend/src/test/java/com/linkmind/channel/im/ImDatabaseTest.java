@@ -8,6 +8,7 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.function.Executable;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.web.multipart.MultipartFile;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
@@ -161,9 +162,9 @@ class ImDatabaseTest {
         assertEquals("second",im.history(b,room,null,1L,null,1).getFirst().text());
         assertEquals(3,im.state(b).rooms().getFirst().unread());
         assertEquals(0,im.state(a).rooms().getFirst().unread());
-        assertEquals(1,im.preferences(b,room,new Preferences(true,true,2L,"draft",0L,1L)));
-        assertThrows(ResponseStatusException.class,()->im.preferences(b,room,new Preferences(null,null,null,"old",0L,1L)));
-        im.preferences(b,room,new Preferences(null,null,1L,null,null,1L));
+        assertEquals(1,im.preferences(b,room,new Preferences(true,true,2L,"draft",0L,1L,1L,false)).draftVersion());
+        assertThrows(ResponseStatusException.class,()->im.preferences(b,room,new Preferences(null,null,null,"old",0L,1L,1L,false)));
+        im.preferences(b,room,new Preferences(null,null,1L,null,null,1L,null,false));
         var view = im.state(b).rooms().getFirst();
         assertEquals(1,view.unread());
         assertEquals("draft",view.draft());
@@ -234,11 +235,24 @@ class ImDatabaseTest {
         assertTrue(im.rooms(c).isEmpty());
     }
 
-    @Test void mediaOwnershipForwardAuthorizationAndCopies() {
+    private ImMedia.Descriptor upload(String owner, String room, long epoch, byte[] bytes) throws Exception {
+        return media.upload(owner,UUID.fromString(room),epoch,new MultipartFile() {
+            public String getName() {return "file";}
+            public String getOriginalFilename() {return "notes.txt";}
+            public String getContentType() {return "text/plain";}
+            public boolean isEmpty() {return bytes.length==0;}
+            public long getSize() {return bytes.length;}
+            public byte[] getBytes() {return bytes;}
+            public java.io.InputStream getInputStream() {return new java.io.ByteArrayInputStream(bytes);}
+            public void transferTo(java.io.File target) {throw new UnsupportedOperationException();}
+        });
+    }
+
+    @Test void mediaOwnershipForwardAuthorizationAndCopies() throws Exception {
         friends(b,c);
         String ab = im.direct(a,b).id(), bc = im.direct(b,c).id();
         byte[] bytes = "Synthetic notes".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        var file = media.ingest(a,"notes.txt",bytes);
+        var file = upload(a,ab,1,bytes);
         var input = new Send("file","FILE","",file.id(),null,null,null,null,null,null,null,1L,null);
         assertThrows(ResponseStatusException.class,()->im.send(b,ab,input));
         rejects(400,()->im.send(a,ab,new Send("bad","IMAGE","",file.id(),null,null,null,null,null,null,null,1L,null)));
@@ -277,15 +291,15 @@ class ImDatabaseTest {
         assertEquals(result,im.forward(b,room,request));
     }
 
-    @Test void agentIsSeparateAndExplicitAddressIsNotForwarded() {
+    @Test void agentIsSeparateAndExplicitAddressIsNotForwarded() throws Exception {
         String room = im.direct(a,b).id();
         String group = im.group(a,new Group("small",List.of(b),"ALL")).id();
-        var directed = new Send("ask","TEXT","please",null,null,null,null,null,null,null,b,1L,1L);
+        var directed = new Send("ask","TEXT","please",null,null,null,null,null,null,null,b,1L,1L,0L);
         assertThrows(ResponseStatusException.class,()->im.send(a,room,directed));
         assertThrows(ResponseStatusException.class,()->tx.execute(status->im.sendAgent(b,room,1,plain("no"))));
         db.update("INSERT INTO im_agent_grant(room_id,owner,mode,media,from_seq,version) VALUES(?::uuid,?::uuid,'ACTIVE',false,1,1)",room,b);
-        var file = media.ingest(a,"note.txt",new byte[]{1,2,3});
-        var deniedMedia = new Send("ask-file","FILE","",file.id(),null,null,null,null,null,null,b,1L,1L);
+        var file = upload(a,room,1,new byte[]{1,2,3});
+        var deniedMedia = new Send("ask-file","FILE","",file.id(),null,null,null,null,null,null,b,1L,1L,0L);
         assertThrows(ResponseStatusException.class,()->im.send(a,room,deniedMedia));
         var request = im.send(a,room,directed);
         assertEquals(1,db.queryForObject("SELECT count(*) FROM im_address WHERE message_id=?::uuid",Integer.class,request.id()));
@@ -348,7 +362,7 @@ class ImDatabaseTest {
         var group = im.group(a,new Group("Join",List.of(b),null));
         var room = group.id();
         var initial = view(b,room);
-        var oldDraft = new Preferences(true,true,99L,"before leaving",initial.draftVersion(),initial.membershipVersion());
+        var oldDraft = new Preferences(true,true,99L,"before leaving",initial.draftVersion(),initial.membershipVersion(),initial.epoch(),false);
         var oldRole = change(group,"ROLE",b,"ADMIN");
         im.update(b,room,change(initial,"LEAVE",null,null));
         im.update(a,room,invite(view(a,room),b));
@@ -356,18 +370,18 @@ class ImDatabaseTest {
         assertEquals(initial.draftVersion(),now.draftVersion());
         assertTrue(now.membershipVersion()>initial.membershipVersion());
         rejects(409,()->im.preferences(b,room,oldDraft));
-        rejects(409,()->im.preferences(b,room,new Preferences(true,true,99L,null,null,initial.membershipVersion())));
-        rejects(400,()->im.preferences(b,room,new Preferences(null,null,null,"old",0L,null)));
+        rejects(409,()->im.preferences(b,room,new Preferences(true,true,99L,null,null,initial.membershipVersion(),null,false)));
+        rejects(400,()->im.preferences(b,room,new Preferences(null,null,null,"old",0L,null,1L,false)));
         rejects(409,()->im.update(a,room,oldRole));
         assertEquals(now,view(b,room));
-        var draft = new Preferences(false,false,null,"fresh",now.draftVersion(),now.membershipVersion());
-        assertEquals(1,im.preferences(b,room,draft));
+        var draft = new Preferences(false,false,null,"fresh",now.draftVersion(),now.membershipVersion(),now.epoch(),false);
+        assertEquals(1,im.preferences(b,room,draft).draftVersion());
         rejects(409,()->im.preferences(b,room,draft));
         assertEquals("fresh",view(b,room).draft());
         // Other people joining the room should not break this member's existing editor.
         friends(a,c);
         im.update(a,room,invite(view(a,room),c));
-        assertEquals(2,im.preferences(b,room,new Preferences(null,null,null,"new",1L,now.membershipVersion())));
+        assertEquals(2,im.preferences(b,room,new Preferences(null,null,null,"new",1L,now.membershipVersion(),now.epoch(),false)).draftVersion());
     }
 
     @Test void staleGroupEditsCannotOverwriteNewerAnnouncementsOrReviveInvitations() {
@@ -395,7 +409,7 @@ class ImDatabaseTest {
         String room = im.direct(a,b).id();
         db.update("INSERT INTO im_agent_grant(room_id,owner,mode,media,from_seq,version) VALUES(?::uuid,?::uuid,'ACTIVE',false,1,1)",room,b);
         var previous = tx.execute(status->im.sendAgent(b,room,1,plain("answer")));
-        var old = new Send("old","TEXT","address",null,null,null,null,null,null,null,b,1L,1L);
+        var old = new Send("old","TEXT","address",null,null,null,null,null,null,null,b,1L,1L,0L);
         db.update("UPDATE im_agent_grant SET mode='OFF',version=2 WHERE room_id=?::uuid",room);
         rejects(403,()->im.send(a,room,old));
         db.update("UPDATE im_agent_grant SET mode='ACTIVE',version=3,from_seq=2 WHERE room_id=?::uuid",room);
@@ -405,7 +419,7 @@ class ImDatabaseTest {
         var reply = im.send(a,room,msg("comment","human reply",previous.id()));
         assertEquals(previous.id(),reply.reply().id());
         assertEquals(0,db.queryForObject("SELECT count(*) FROM im_address WHERE agent_owner=?::uuid",Integer.class,b));
-        var current = im.send(a,room,new Send("new","TEXT","new request",null,null,null,null,null,null,null,b,1L,3L));
+        var current = im.send(a,room,new Send("new","TEXT","new request",null,null,null,null,null,null,null,b,1L,3L,0L));
         assertEquals(3,db.queryForObject("SELECT grant_version FROM im_address WHERE message_id=?::uuid",Long.class,current.id()));
     }
 

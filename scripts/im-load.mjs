@@ -210,6 +210,8 @@ async function attachments(test,sample) {
     const reader=test.readers[0];
     const contents=Buffer.alloc(256*1024,42);
     const body=new FormData();
+    body.set("roomId",test.room);
+    body.set("epoch",String(test.epoch));
     body.set('file',new Blob([contents]),'synth.bin');
     const start=now();
     const file=await request(test.sender,'/im/media',body);
