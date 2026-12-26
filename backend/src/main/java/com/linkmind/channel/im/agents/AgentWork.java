@@ -84,7 +84,8 @@ record AgentWork(AccountAccess accounts, AgentRooms agents, ImService rooms, Del
 
     boolean next() {
         var event=db.take();
-        if (event==null) return false;
+        // Leave a busy pair pending. The next poll rechecks both grants and the latest event.
+        if (event==null || !notifications.reservePair(event.owner(),event.peer())) return false;
         String owner=event.owner().toString();
         var item=inbox.lockOwnedWork(owner,event.work()).orElse(null);
         if (eligible(item,event.workVersion()) && db.deliver(event)==1) {

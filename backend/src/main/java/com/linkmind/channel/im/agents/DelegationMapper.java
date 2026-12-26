@@ -32,9 +32,10 @@ interface DelegationMapper {
     String SELECT="""
         SELECT id,episode,room_id,initiator,peer,goal,scope,state,version,progress,result,start_at,end_at,
             initiator_confirmed,peer_confirmed,expires_at,updated_at,request_hash,action,
-            mine.grant_version,coalesce(other.grant_version,0)
+            mine.grant_version,coalesce(im_effective_grant(mine.owner,other.owner,other.grant_version),0)
         FROM im_delegation d JOIN im_task_access mine ON mine.task_id=d.id AND mine.owner=#{owner}
         LEFT JOIN im_task_access other ON other.task_id=d.id AND other.owner<>mine.owner
+            AND NOT im_pair_blocked(mine.owner,other.owner)
         WHERE d.room_id=#{room} AND #{owner} IN (d.initiator,d.peer)
         """;
 
@@ -45,7 +46,9 @@ interface DelegationMapper {
     List<Stored> tasks(UUID owner,UUID room);
 
     @Select(SELECT+"""
-        AND other.owner IS NOT NULL AND updated_at >= (SELECT granted_at FROM im_agent_grant WHERE room_id=#{room} AND owner=#{owner} AND mode='ACTIVE')
+        AND other.owner IS NOT NULL
+          AND EXISTS (SELECT FROM im_agent_grant p WHERE p.room_id=d.room_id AND p.owner=other.owner AND p.mode='ACTIVE')
+          AND updated_at >= (SELECT granted_at FROM im_agent_grant WHERE room_id=#{room} AND owner=#{owner} AND mode='ACTIVE')
         ORDER BY updated_at DESC LIMIT 12
         """)
     List<Stored> forAgent(UUID owner,UUID room);

@@ -7,7 +7,7 @@ import java.util.UUID;
 @Mapper
 interface AgentWorkMapper {
     record Choice(UUID id,String title,long version) {}
-    record Event(UUID subscription,UUID id,UUID task,UUID owner,UUID work,long version,long workVersion,String state) {}
+    record Event(UUID subscription,UUID id,UUID task,UUID owner,UUID peer,UUID work,long version,long workVersion,String state) {}
 
     @Select("""
         SELECT id,title,version FROM work_authorized w WHERE owner_id=#{owner}::text
@@ -46,12 +46,16 @@ interface AgentWorkMapper {
 
     // Only the latest revision is actionable, even if this process was down across several changes.
     @Select("""
-        SELECT s.id,e.id AS event,s.task_id,s.owner,s.work_id,e.version,s.work_version,e.state
+        SELECT s.id,e.id AS event,s.task_id,s.owner,CASE WHEN d.initiator=s.owner THEN d.peer ELSE d.initiator END,
+               s.work_id,e.version,s.work_version,e.state
         FROM im_work_subscription s JOIN im_delegation d ON d.id=s.task_id
+        JOIN im_room r ON r.id=d.room_id
+        JOIN im_agent_grant a ON a.room_id=d.room_id AND a.owner=d.initiator
+        JOIN im_agent_grant b ON b.room_id=d.room_id AND b.owner=d.peer
         JOIN im_delegation_event e ON e.task_id=d.id AND e.version=d.version
         WHERE s.stopped_at IS NULL AND s.event_id IS NULL AND d.version>s.after_version
           AND d.state IN ('INPUT_REQUIRED','COMPLETED','FAILED','REJECTED','EXPIRED','CANCELED')
-        ORDER BY e.at,s.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED
+        ORDER BY e.at,s.id LIMIT 1 FOR UPDATE OF r,d,a,b,s SKIP LOCKED
         """)
     Event take();
 
@@ -61,12 +65,28 @@ interface AgentWorkMapper {
         """)
     int deliver(Event event);
 
+    // The worker already owns conversation locks. Never wait for a task held by
+    // a room transaction which may in turn need those conversation locks.
+    @Select("""
+        SELECT NOT EXISTS(
+            SELECT FROM delegated_work_input i WHERE i.turn_id=#{turn} AND i.source='a2a'
+            AND NOT EXISTS (
+                SELECT FROM im_work_subscription s JOIN im_delegation_event e ON e.id=s.event_id
+                JOIN im_delegation d ON d.id=s.task_id AND d.id=e.task_id
+                JOIN im_agent_grant a ON a.room_id=d.room_id AND a.owner=d.initiator
+                JOIN im_agent_grant b ON b.room_id=d.room_id AND b.owner=d.peer
+                WHERE s.work_id=i.work_id AND e.id::text=i.source_id AND s.owner::text=#{owner}
+                  AND im_try_lock_pair(d.initiator,d.peer)
+                FOR SHARE OF d,a,b,s SKIP LOCKED))
+        """)
+    boolean reserveInput(UUID turn,String owner);
+
     @Select("""
         SELECT NOT EXISTS(
             SELECT FROM delegated_work_input i WHERE i.turn_id=#{turn} AND i.source='a2a'
             AND NOT EXISTS (
                 SELECT FROM im_work_current s JOIN im_delegation_event e ON e.id=s.event_id
-                WHERE s.work_id=i.work_id AND e.id::text=i.source_id AND s.task_version=e.version
+                WHERE s.work_id=i.work_id AND e.id::text=i.source_id AND s.task_id=e.task_id AND s.task_version=e.version
                   AND s.owner::text=#{owner}))
         """)
     boolean current(UUID turn,String owner);

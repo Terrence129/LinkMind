@@ -29,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class DelegationDatabaseTest {
     private final String schema="im_agents_"+UUID.randomUUID().toString().replace("-","");
     private final AnnotationConfigApplicationContext context=new AnnotationConfigApplicationContext();
-    private final UUID a=UUID.randomUUID(), b=UUID.randomUUID(), c=UUID.randomUUID();
+    private UUID a,b,c;
     private UUID room;
     private AgentRooms agents;
     private AgentMapper db;
@@ -54,8 +54,6 @@ class DelegationDatabaseTest {
         context.refresh();
         agents=context.getBean(AgentRooms.class);
         db=context.getBean(AgentMapper.class);
-        for (var owner:List.of(a,b,c))
-            sql.update("INSERT INTO user_account(id,username,password_hash) VALUES(?,?,?)",owner,"s"+owner.toString().substring(0,8),"synthetic");
     }
 
     @AfterAll void cleanup() {
@@ -64,6 +62,12 @@ class DelegationDatabaseTest {
     }
 
     @BeforeEach void room() {
+        // Pair revisions intentionally span rooms. Each test therefore uses its own accounts.
+        a=UUID.randomUUID();
+        b=UUID.randomUUID();
+        c=UUID.randomUUID();
+        for (var owner:List.of(a,b,c))
+            sql.update("INSERT INTO user_account(id,username,password_hash) VALUES(?,?,?)",owner,"s"+owner.toString().substring(0,8),"synthetic");
         room=UUID.randomUUID();
         sql.update("INSERT INTO im_room(id,kind,title,latest_seq) VALUES(?,'GROUP','合成测试',7)",room);
         for (var owner:List.of(a,b,c))
@@ -142,6 +146,90 @@ class DelegationDatabaseTest {
         var fresh=new Change(visible.version(),Action.PROPOSE,"新批准",null,null,null,null,
                 1,visible.myGrantVersion(),visible.peerGrantVersion());
         assertEquals(6,call(()->agents.update(a,room,complete.id(),fresh)).version());
+    }
+
+    private void block(UUID owner,UUID peer,boolean value) {
+        sql.update("""
+                INSERT INTO im_contact(owner,peer,status,blocked) VALUES(?,?,'NONE',?)
+                ON CONFLICT(owner,peer) DO UPDATE SET blocked=excluded.blocked
+                """,owner,peer,value);
+    }
+
+    @Test void pairRevisionRejectsSingleDelayedRequestsInBothDirectionsAndPreservesThirdParty() {
+        authorize(c,Mode.ACTIVE,0);
+        var completed=agreement();
+        var delayed=create();
+        var reverse=new Create(UUID.randomUUID(),1,a,"乙邀请甲","只提供交集",delayed.expiresAt(),null,null,1,1);
+        var unrelated=new Create(UUID.randomUUID(),1,c,"甲邀请丙","只提供交集",delayed.expiresAt(),null,null,1,1);
+        block(b,a,true);
+        for (var g:call(()->agents.snapshot(c,room)).grants()) {
+            assertEquals(g.owner().equals(c),g.canAddress());
+            assertEquals(1,g.version());
+        }
+        assertFalse(view(a).canRevise());
+        assertEquals(0,view(b).peerGrantVersion());
+        assertTrue(call(()->agents.snapshot(a,room)).grants().stream().noneMatch(g->g.owner().equals(b)));
+        assertEquals(403,assertThrows(ResponseStatusException.class,()->submit(new Create(UUID.randomUUID(),1,b,
+                "阻止期间","只提供交集",delayed.expiresAt(),null,null,1,1))).getStatusCode().value());
+        block(b,a,false);
+        assertEquals(409,assertThrows(ResponseStatusException.class,()->submit(delayed)).getStatusCode().value());
+        assertThrows(ResponseStatusException.class,()->call(()->agents.submit(b,room,reverse)));
+        for (UUID actor:List.of(a,b)) {
+            assertThrows(ResponseStatusException.class,()->change(actor,completed,Action.PROPOSE));
+            assertThrows(ResponseStatusException.class,()->change(actor,completed,Action.CANCEL));
+            var current=view(actor);
+            assertEquals(State.COMPLETED,current.state());
+            assertEquals(5,current.version());
+            assertEquals(1,current.myGrantVersion());
+            assertEquals(3,current.peerGrantVersion());
+            assertEquals(5,call(()->agents.events(actor,room,completed.id(),0)).size());
+            assertEquals(1,call(()->agents.snapshot(actor,room)).tasks().size());
+        }
+        var third=call(()->agents.snapshot(c,room));
+        for (var g:third.grants()) {
+            assertEquals(1,g.version()); // C still has an unchanged relationship with both A and B.
+            assertEquals(g.owner().equals(c) ? 0 : 2,g.audienceRevision());
+            assertTrue(g.canAddress());
+        }
+        var fresh=new Change(5,Action.PROPOSE,"重新批准",null,null,null,null,1,1,3);
+        assertEquals(6,call(()->agents.update(a,room,completed.id(),fresh)).version());
+        var event=call(()->agents.events(b,room,completed.id(),5)).getFirst();
+        assertEquals(2,event.path("pair_revision").asLong());
+        assertEquals(1,event.path("peer_grant_version").asLong());
+        var duplicate=create();
+        var approved=submit(duplicate);
+        assertEquals(approved,submit(duplicate));
+        block(a,b,true);
+        block(a,b,false);
+        assertThrows(ResponseStatusException.class,()->submit(duplicate));
+        assertEquals(5,create().peerGrantVersion());
+        assertEquals(1,submit(unrelated).peerGrantVersion());
+        assertEquals(List.of(unrelated.id()),call(()->agents.snapshot(c,room)).tasks().stream().map(Task::id).toList());
+    }
+
+    @Test void concurrentPairMutationCannotSlipBetweenScopeValidationAndCommit() throws Exception {
+        var pending=create();
+        var acquired=new CountDownLatch(1);
+        var release=new CountDownLatch(1);
+        try (var executor=Executors.newVirtualThreadPerTaskExecutor()) {
+            var mutation=executor.submit(()->call(()->{
+                assertTrue(db.reservePair(b,a));
+                block(b,a,true);
+                acquired.countDown();
+                try { assertTrue(release.await(5,TimeUnit.SECONDS)); }
+                catch (InterruptedException ex) { throw new AssertionError(ex); }
+                return true;
+            }));
+            try {
+                assertTrue(acquired.await(5,TimeUnit.SECONDS));
+                assertEquals(409,assertThrows(ResponseStatusException.class,()->submit(pending)).getStatusCode().value());
+            } finally { release.countDown(); }
+            assertTrue(mutation.get(5,TimeUnit.SECONDS));
+        }
+        block(b,a,false);
+        assertThrows(ResponseStatusException.class,()->submit(pending));
+        assertTrue(call(()->agents.snapshot(b,room)).tasks().isEmpty());
+        assertEquals(State.SUBMITTED,submit(create()).state());
     }
 
     @Test void repeatedMembershipCannotReadOrReopenOldHistoryFromEitherSide() {
@@ -253,10 +341,11 @@ class DelegationDatabaseTest {
         var probe=schedule(b,second,new Window(time,time.plusSeconds(1800)));
         assertNull(probe.startAt());
         assertEquals(State.WORKING,probe.state());
+        var attempt=create();
         sql.update("INSERT INTO im_contact(owner,peer,status,blocked) VALUES(?,?,'NONE',true)",a,b);
         try {
             assertEquals(State.CANCELED,view(a).state());
-            assertThrows(ResponseStatusException.class,()->submit(create()));
+            assertThrows(ResponseStatusException.class,()->submit(attempt));
         } finally {
             sql.update("DELETE FROM im_contact WHERE owner=? AND peer=?",a,b);
         }

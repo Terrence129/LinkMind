@@ -45,7 +45,9 @@ record AgentRuntime(AgentMapper db, DelegationMapper delegations, AgentRooms age
             tool("linkmind_im_review",Policy.ALONE,"""
                 Control the owner's own agent, using room, epoch and grant version from ROOMS. REQUEST_JOIN asks for
                 permission in that room's Agent panel. LEAVE revokes participation. MESSAGE prepares a review for
-                the entire room with text and optionally a generated file ID from this turn. DELEGATE prepares an
+                the entire room with text and optionally a generated file ID from this turn. For MESSAGE copy
+                audienceRevision from ROOMS or the latest room read. Never retry across a scope change.
+                DELEGATE prepares an
                 invitation to one participating agent (peer owner ID) with text as goal, scope, expiresAt.
                 For DELEGATE, PROPOSE, AVAILABILITY or CANCEL, provide the peerGrantVersion from AGENTS. PROPOSE
                 prepares a result for task id and taskVersion with text and optional startAt and endAt. For that
@@ -54,13 +56,14 @@ record AgentRuntime(AgentMapper db, DelegationMapper delegations, AgentRooms age
                 Only include the minimum approved disclosure. Drafts need owner's explicit
                 approval in the room and are never proof of delivery, confirmation or a booking. Null unused fields.
                 """, List.of("REQUEST_JOIN","LEAVE","MESSAGE","DELEGATE","PROPOSE","AVAILABILITY","CANCEL"),
-                "action","room","epoch","version","text","attachment","peer","scope","expiresAt","task","taskVersion","peerGrantVersion","startAt","endAt","minutes"));
+                "action","room","epoch","version","audienceRevision","text","attachment","peer","scope","expiresAt","task","taskVersion","peerGrantVersion","startAt","endAt","minutes"));
     }
 
     private AgentTool tool(String name,Policy policy,String description,List<String> options,String... keys) {
         Definition definition=AgentTool.define(name,description,key->switch (key) {
             case "action" -> json.createObjectNode().put("type","string").set("enum",json.valueToTree(options));
             case "offset","version","epoch" -> json.createObjectNode().put("type","integer").put("minimum",0);
+            case "audienceRevision" -> json.readTree("{\"type\":[\"integer\",\"null\"],\"minimum\":0}");
             case "before","taskVersion","minutes","peerGrantVersion" -> json.readTree("{\"type\":[\"integer\",\"null\"],\"minimum\":1}");
             default -> json.readTree("{\"type\":[\"string\",\"null\"]}");
         },keys);
@@ -113,7 +116,9 @@ record AgentRuntime(AgentMapper db, DelegationMapper delegations, AgentRooms age
 
     private ToolProgress read(Call call, UUID operation, UUID owner, UUID room, String action) {
         Grant grant=agents.active(owner,room);
-        var evidence=json.createObjectNode().put("room",room.toString()).put("version",grant.version());
+        var evidence=json.createObjectNode().put("room",room.toString()).put("version",grant.version())
+                .put("audienceRevision",grant.audienceRevision());
+        var peers=json.createObjectNode();
         var revisions=json.createObjectNode();
         var grants=json.createObjectNode();
         var messages=new ArrayList<String>();
@@ -122,7 +127,8 @@ record AgentRuntime(AgentMapper db, DelegationMapper delegations, AgentRooms age
             var rows=db.messages(owner,room,grant.version(),before.isIntegralNumber() ? before.asLong() : null);
             var items=evidence.putArray("items");
             for (var row:rows) {
-                var message=json.readTree(row);
+                var message=json.readTree(row.payload());
+                peers.put(row.sender().toString(),row.pairRevision());
                 items.add(message);
                 messages.add(message.path("id").asString());
             }
@@ -144,11 +150,14 @@ record AgentRuntime(AgentMapper db, DelegationMapper delegations, AgentRooms age
             var tasks=evidence.putArray("tasks");
             for (var row:delegations.forAgent(owner,room)) {
                 var task=row.view();
+                if (grants.path(task.other(owner).toString()).asLong(-1)!=task.peerGrantVersion()) throw changed();
                 revisions.put(task.id().toString(),task.version());
                 tasks.add(json.valueToTree(task));
             }
         } else throw denied();
-        db.source(operation,owner,room,grant.version(),String.join(",",messages),json.writeValueAsString(revisions),json.writeValueAsString(grants));
+        db.source(operation,owner,room,grant.version(),String.join(",",messages),json.writeValueAsString(revisions),
+                json.writeValueAsString(grants),json.writeValueAsString(peers),null);
+        if (!db.stale(operation.toString()).isEmpty()) throw changed();
         return temporary(call,evidence,List.of());
     }
 
@@ -159,8 +168,11 @@ record AgentRuntime(AgentMapper db, DelegationMapper delegations, AgentRooms age
         Grant grant=tx.execute(status->{
             im.lockRoom(turn.owner(),room.toString());
             Grant active=agents.active(owner,room);
-            if (!active.media() || !db.attachment(room,active.fromSeq(),message,attachment)) throw denied();
-            db.source(operation,owner,room,active.version(),message.toString(),"{}","{}");
+            if (!active.media()) throw denied();
+            var sender=db.attachment(owner,room,active.fromSeq(),message,attachment);
+            if (sender==null) throw denied();
+            db.source(operation,owner,room,active.version(),message.toString(),"{}","{}",
+                    json.writeValueAsString(Map.of(sender.owner(),sender.pairRevision())),null);
             return active;
         });
         byte[] bytes=files.read(turn.owner(),message,attachment.toString());
@@ -185,7 +197,8 @@ record AgentRuntime(AgentMapper db, DelegationMapper delegations, AgentRooms age
             var access=im.lockRoom(turn.owner(),room.toString());
             var grant=agents.active(owner,room);
             if (!grant.media() || access.epoch()!=call.arguments().path("epoch").asLong(-1)
-                    || grant.version()!=call.arguments().path("version").asLong(-1)) throw changed();
+                    || grant.version()!=call.arguments().path("version").asLong(-1)
+                    || grant.audienceRevision()!=call.arguments().path("audienceRevision").asLong(0)) throw changed();
         });
         var info=generated.list(turn.conversationId()).stream().filter(i->id.equals(i.id()) && i.generated()
                 && turn.turnId().equals(i.turnId())).findFirst().orElseThrow(Delegation::denied);
@@ -211,6 +224,8 @@ record AgentRuntime(AgentMapper db, DelegationMapper delegations, AgentRooms age
         switch (action) {
             case "MESSAGE" -> {
                 if (attachment!=null && !grant.media()) throw denied();
+                // No revision on an older tool call can only match an untouched set of recipient pairs.
+                db.source(operation,owner,room,version,"","{}","{}","{}",input.path("audienceRevision").asLong(0));
                 if (attachment==null || !content.isBlank()) content=text(content,10000);
             }
             case "DELEGATE" -> {
@@ -224,7 +239,7 @@ record AgentRuntime(AgentMapper db, DelegationMapper delegations, AgentRooms age
                 require(expires.isAfter(now) && !expires.isAfter(now.plus(Duration.ofDays(90))),"请设置有效截止时间");
                 var target=im.members(owner.toString(),room.toString()).stream()
                         .filter(m->m.person().owner().equals(peer.toString())).findFirst().orElseThrow(Delegation::denied);
-                db.source(operation,owner,room,version,"","{}",json.writeValueAsString(Map.of(peer,peerVersion)));
+                db.source(operation,owner,room,version,"","{}",json.writeValueAsString(Map.of(peer,peerVersion)),"{}",null);
                 var create=new Create(UUID.randomUUID(),access.epoch(),peer,goal,scope,expires,null,null,version,peerVersion);
                 command.set("create",json.valueToTree(create));
                 content="邀请 @"+target.person().username()+" 的助手协作\n目标  "+goal+"\n范围  "+scope+"\n截止  "+expires;
@@ -255,11 +270,12 @@ record AgentRuntime(AgentMapper db, DelegationMapper delegations, AgentRooms age
                 }
                 task.transition(owner,change,delegations.now(),null);
                 db.source(operation,owner,room,version,"",json.writeValueAsString(Map.of(id,task.version())),
-                        json.writeValueAsString(Map.of(other,peerVersion)));
+                        json.writeValueAsString(Map.of(other,peerVersion)),"{}",null);
                 command.put("id",id.toString()).set("change",json.valueToTree(change));
             }
             default -> throw denied();
         }
+        if (!db.stale(operation.toString()).isEmpty()) throw changed();
         db.draft(operation,room,owner,version,access.epoch(),call.turn().turnId(),content,attachment,json.writeValueAsString(command));
         db.notifyOwner(owner);
         return json.createObjectNode().put("status","PENDING_OWNER_REVIEW").put("room",room.toString()).put("id",operation.toString());

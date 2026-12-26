@@ -91,10 +91,11 @@ class AgentRooms {
     void checkScope(UUID owner,UUID peer,UUID room,long currentEpoch,long epoch,long mine,long theirs,boolean cancel) {
         if (epoch!=currentEpoch || mine<=0 || theirs<=0) throw changed();
         if (!db.reservePair(owner,peer)) throw changed();
+        // Start a fresh statement snapshot after taking the same pair lock as BLOCK and UNBLOCK.
+        if (db.blocked(owner,peer)) throw denied();
         var a=cancel ? db.grant(owner,room) : active(owner,room);
         var b=cancel ? db.grant(peer,room) : active(peer,room);
-        if (a==null || b==null || a.version()!=mine || b.version()!=theirs) throw changed();
-        if (!cancel && db.blocked(owner,peer)) throw denied();
+        if (a==null || b==null || a.version()!=mine || db.effectiveGrant(owner,peer,b.version())!=theirs) throw changed();
     }
 
     @Transactional
@@ -161,6 +162,11 @@ class AgentRooms {
         for (var source:sources.headSet(room.toString())) rooms.lockRoom(owner.toString(),source);
         var access=rooms.lockRoom(owner.toString(),room.toString());
         for (var source:sources.tailSet(room.toString(),false)) rooms.lockRoom(owner.toString(),source);
+        if (approve) {
+            if (!db.reserveDraft(owner,room,id)) throw changed();
+            db.lockSourceGrants(owner,room,id);
+            db.lockSourceTasks(owner,room,id);
+        }
         var draft=db.take(owner,room,id,approve);
         if (draft==null) throw changed();
         if (approve) {

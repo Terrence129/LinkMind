@@ -264,6 +264,132 @@ class AgentRuntimeDatabaseTest {
         });
     }
 
+    private void block(boolean value) {
+        db.update("""
+                INSERT INTO im_contact(owner,peer,status,blocked) VALUES(?,?,'NONE',?)
+                ON CONFLICT(owner,peer) DO UPDATE SET blocked=excluded.blocked
+                """,b,a,value);
+    }
+
+    @Test void pairChangeInvalidatesRoomReviewAndEachReadWithoutGrantOrMembershipChange() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            setup();
+            db.update("""
+                INSERT INTO im_message(room_id,seq,owner,sender_kind,client_id,request_hash,kind,body,search_text)
+                VALUES(?,3,?,'HUMAN','test','x','TEXT',jsonb_build_object('text','test'),'')
+                """,room,b);
+            db.update("UPDATE im_room SET latest_seq=3 WHERE id=?",room);
+            var cards=proposal("read_linkmind_im",Map.of("action","AGENTS","room",room,"offset",0));
+            assertEquals(2,execute(cards).receipt().path("agents").size());
+            var source=proposal("read_linkmind_im",Map.of("action","MESSAGES","room",room,"offset",0));
+            assertEquals(1,execute(source).receipt().path("items").size());
+            var draft=proposal("linkmind_im_review",Map.of("action","MESSAGE","room",room,
+                    "version",1,"epoch",1,"audienceRevision",0,"text","旧稿"));
+            execute(draft);
+            var guard=app.getBean(InputGuard.class);
+            assertEquals(1,agents.snapshot(a,room).pending().size());
+            assertTrue(guard.currentOperations(source.turn(),List.of(source.operation())));
+            block(true);
+            assertTrue(agents.snapshot(a,room).pending().isEmpty());
+            assertEquals(0,execute(proposal("read_linkmind_im",Map.of("action","MESSAGES","room",room,
+                    "offset",0))).receipt().path("items").size());
+            block(false);
+            assertFalse(guard.currentOperations(source.turn(),List.of(source.operation())));
+            assertFalse(guard.currentOperations(cards.turn(),List.of(cards.operation())));
+            assertFalse(guard.currentOperations(draft.turn(),List.of(draft.operation())));
+            assertTrue(agents.snapshot(a,room).pending().isEmpty());
+            assertThrows(ResponseStatusException.class,()->agents.review(a,room,draft.operation(),true));
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM im_message WHERE room_id=? AND sender_kind='AGENT'",Integer.class,room));
+            var fresh=execute(proposal("read_linkmind_im",Map.of("action","AGENTS","room",room,"offset",0)));
+            assertEquals(2,fresh.receipt().path("audienceRevision").asLong());
+            var current=proposal("linkmind_im_review",Map.of("action","MESSAGE","room",room,
+                    "version",1,"epoch",1,"audienceRevision",2,"text","新稿"));
+            execute(current);
+            agents.review(a,room,current.operation(),true);
+            assertEquals(1,db.queryForObject("SELECT count(*) FROM im_message WHERE room_id=? AND sender_kind='AGENT'",Integer.class,room));
+        });
+    }
+
+    @Test void lateRoomDraftCannotAcquireTheAudienceAfterAnUnblock() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            setup();
+            var stale=proposal("linkmind_im_review",Map.of("action","MESSAGE","room",room,
+                    "version",1,"epoch",1,"audienceRevision",0,"text","模型迟到的消息"));
+            block(true);
+            block(false);
+            assertEquals("SKIPPED",stale.tool().handler().execute(stale.call()).state());
+            assertTrue(agents.snapshot(a,room).pending().isEmpty());
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM im_message WHERE room_id=?",Integer.class,room));
+        });
+    }
+
+    @Test void approvedTaskAmendmentCannotCrossABlockEvenWithUnchangedVersion() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            setup();
+            var task=agents.submit(a,room,new Create(UUID.randomUUID(),1,b,"原目标","原范围",
+                    Instant.now().plusSeconds(3600),null,null,1,1));
+            agents.update(b,room,task.id(),new Change(1,Action.ACCEPT,null,null,null,null,null,1,1,1));
+            agents.update(a,room,task.id(),new Change(2,Action.PROPOSE,"原方案",null,null,null,null,1,1,1));
+            agents.update(a,room,task.id(),new Change(3,Action.CONFIRM,null,null,null,null,null,1,1,1));
+            agents.update(b,room,task.id(),new Change(4,Action.CONFIRM,null,null,null,null,null,1,1,1));
+            var stale=proposal("linkmind_im_review",Map.of("action","PROPOSE","room",room,
+                    "version",1,"epoch",1,"peerGrantVersion",1,"task",task.id(),"taskVersion",5,"text","改期"));
+            execute(stale);
+            assertEquals(1,agents.snapshot(a,room).pending().size());
+            block(true);
+            block(false);
+            assertTrue(agents.snapshot(a,room).pending().isEmpty());
+            assertThrows(ResponseStatusException.class,()->agents.review(a,room,stale.operation(),true));
+            assertEquals(State.COMPLETED,agents.snapshot(b,room).tasks().getFirst().state());
+            assertEquals(5,agents.events(b,room,task.id(),0).size());
+            var fresh=proposal("linkmind_im_review",Map.of("action","PROPOSE","room",room,
+                    "version",1,"epoch",1,"peerGrantVersion",3,"task",task.id(),"taskVersion",5,"text","新改期"));
+            execute(fresh);
+            agents.review(a,room,fresh.operation(),true);
+            assertEquals(6,agents.snapshot(b,room).tasks().getFirst().version());
+        });
+    }
+
+    @Test void completedSubscriptionCannotBeRevivedByUnblockingEvenWithoutTaskChanges() {
+        for (boolean received:List.of(false,true)) tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            setup();
+            var command=proposal("accept_recurring_work", Map.of("title","核对","goal","核对变化","days",List.of(1),
+                    "time","11:00","zone","UTC","fixedText","复核到期"));
+            execute(command);
+            var mapper=app.getBean(AgentWorkMapper.class);
+            var choice=mapper.choices(a).getFirst();
+            block(true);
+            block(false);
+            var task=agents.submit(a,room,new Create(UUID.randomUUID(),1,b,"合成会面","范围",
+                    Instant.now().plusSeconds(3600),null,null,1,3));
+            mapper.subscribe(a,task.id(),1,1,3,choice.id(),choice.version());
+            assertEquals(choice.id(),mapper.selected(a,task.id()));
+            agents.update(b,room,task.id(),new Change(1,Action.ACCEPT,null,null,null,null,null,1,1,3));
+            agents.update(a,room,task.id(),new Change(2,Action.PROPOSE,"方案",null,null,null,null,1,1,3));
+            agents.update(a,room,task.id(),new Change(3,Action.CONFIRM,null,null,null,null,null,1,1,3));
+            agents.update(b,room,task.id(),new Change(4,Action.CONFIRM,null,null,null,null,null,1,1,3));
+            var bridge=app.getBean(AgentWork.class);
+            UUID turn=null;
+            if (received) {
+                assertTrue(bridge.next());
+                turn=db.queryForObject("SELECT turn_id FROM delegated_work_input WHERE source='a2a'",UUID.class);
+                assertTrue(mapper.reserveInput(turn,a.toString()));
+                assertTrue(mapper.current(turn,a.toString()));
+            }
+            block(true);
+            block(false);
+            assertEquals(5,agents.snapshot(a,room).tasks().getFirst().version());
+            if (received) assertFalse(mapper.current(turn,a.toString()));
+            assertFalse(bridge.next());
+            assertEquals(received ? 1 : 0,db.queryForObject("SELECT count(*) FROM delegated_work_input WHERE source='a2a'",Integer.class));
+            assertEquals(1,db.queryForObject("SELECT count(*) FROM im_work_subscription WHERE stopped_at IS NOT NULL",Integer.class));
+        });
+    }
+
     @Test void missingMemoryEvidenceVoidsPendingOwnerApproval() {
         tx.executeWithoutResult(status->{
             status.setRollbackOnly();
