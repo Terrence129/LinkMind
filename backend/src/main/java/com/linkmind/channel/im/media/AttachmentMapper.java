@@ -16,7 +16,13 @@ interface AttachmentMapper {
                 AND m.seq>=p.first_seq AND m.recalled_at IS NULL
         """;
 
-    @Select(INFO + "WHERE f.id=#{id} AND f.owner=#{owner} FOR KEY SHARE")
+    // Consume once under the sending transaction. im_first_attachment marks it bound on publication.
+    // Lock exclusively so two rooms cannot both publish the same staged upload.
+    @Select(INFO + """
+        WHERE f.id=#{id} AND f.owner=#{owner} AND NOT f.bound
+          AND f.created_at>clock_timestamp()-interval '1 day'
+        FOR UPDATE
+        """)
     ImMedia.Descriptor owned(UUID owner, UUID id);
 
     @Select(INFO + """

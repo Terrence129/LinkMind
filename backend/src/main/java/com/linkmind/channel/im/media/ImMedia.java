@@ -33,7 +33,7 @@ public class ImMedia {
         if (schema.isReady()) mapper.discardAbandoned();
     }
 
-    /** The sender may bind their own upload. Forwarding uses the original message ACL separately. */
+    /** Only a fresh, unpublished upload is bindable. Forward published files by visible message ID. */
     public Descriptor requireOwned(String owner, String id) {
         return require(mapper.owned(uuid(owner), uuid(id)));
     }
