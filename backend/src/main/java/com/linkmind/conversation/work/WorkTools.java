@@ -46,7 +46,9 @@ public class WorkTools {
                     Any trigger wakes the same work. Use [] only with event threads. ISO offsets and IANA zone.
                     Use fixedText for a constant reminder with no model; dynamic checks (>=60s) use null.
                     Include conditions, limits, evidence and stopping criteria in goal. Use scope only for explicit grants.
-                    Reports return to the origin (public in a group). Confirm actual timing, coverage and audience.
+                    Register required agreements in scope.confirmations using every required thread and exact sender ID.
+                    Ask for missing stable identities before accepting. Reports return to the origin (public in a group).
+                    Confirm actual timing, coverage and audience.
                     """, "title", "goal", "zone", "triggers", "fixedText", "scope"),
             tool(json, CHANGE_SCHEDULE, """
                     Use the current workId and version. PAUSE, RESUME, CANCEL affect the entire assignment.
@@ -195,6 +197,7 @@ public class WorkTools {
                     : List.of("reply", "queue", "pause", "resume", "interrupt_and_send", "withdraw", "revise")));
             return field;
         }, keys);
+        if (RECURRING.equals(name)) return new Definition(name,description,definition.parameters(),3);
         return WAIT.equals(name) || ACCEPT.equals(name) || MANAGE.equals(name) || scheduleTool(name) ? new Definition(name,description,definition.parameters(),2) : definition;
     }
 
@@ -210,7 +213,9 @@ public class WorkTools {
                 .filter(def -> schedules || !scheduleTool(def.name()))
                 .filter(def -> !CHECK.equals(def.name()) || grant.isPresent())
                 .filter(def -> !SCHEDULE.equals(def.name()) || grant.map(WorkTriggerMapper.Scope::followUp).orElse(true))
-                .filter(def -> !Set.of(REPORT,UPDATE).contains(def.name()) || !grant.map(WorkTriggerMapper.Scope::changesOnly).orElse(false))
+                .filter(def -> !Set.of(REPORT,UPDATE).contains(def.name()) || !grant.map(WorkTriggerMapper.Scope::checkRequired).orElse(false))
+                .filter(def -> !Set.of(HAND_BACK,ChannelTools.ASK_OWNER).contains(def.name())
+                        || !grant.map(WorkTriggerMapper.Scope::requiresMembers).orElse(false))
                 .filter(def -> !def.name().equals(HISTORY) || archives.available(scope.owner(),scope.conversationId(),scope.entry()))
                 .filter(def -> !def.name().equals(CHECKPOINT) || history.progress(scope.conversationId()).isPresent())
                 .map(def -> {

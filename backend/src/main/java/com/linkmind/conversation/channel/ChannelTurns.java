@@ -18,6 +18,7 @@ import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.conversation.work.WorkInbox;
 import com.linkmind.conversation.work.WorkView;
+import com.linkmind.conversation.work.WorkTriggerMapper;
 import com.linkmind.conversation.turn.Turn.WebSearch;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -41,10 +42,12 @@ public class ChannelTurns {
     private final InputGuard guard;
     private final WorkInbox inbox;
     private final OriginMapper origins;
+    private final WorkTriggerMapper triggers;
 
     ChannelTurns(ConversationMapper mapper, ChannelMapper channel, ChannelTools tools, NoticeMapper notices,
                  TurnJournal journal, SessionService sessions, InputGuard guard, WorkInbox inbox, ChannelReplies replies,
-                 OriginMapper origins) {
+                 OriginMapper origins, WorkTriggerMapper triggers) {
+        this.triggers=triggers;
         this.origins=origins;
         this.replies = replies;
         this.mapper = mapper;
@@ -76,6 +79,8 @@ public class ChannelTurns {
         if (item.closed()) throw workConflict("事项已结束");
         if (item.scopeGrantId()!=null || item.observation() || channel.fixedReminder(id))
             throw workConflict("范围观察或固定提醒不能添加渠道授权");
+        if (replyScope!=null && triggers.requiresMembers(id))
+            throw workConflict("等待成员确认的事项只接收消息，不能代为回复");
         if (previous != null && java.util.Objects.equals(previous.replyScope(), replyScope)) return inbox.workView(item);
         if (item.version() != version) throw workConflict();
         if (channel.saveWatch(new ChannelMapper.Watch(UUID.randomUUID(), id, threadId, connection.accountId(), replyScope)) != 1) {

@@ -388,6 +388,9 @@ public class WorkService {
             if (works.awaitingReview(item.workerId()))
                 return journal.settle(row,new Outcome("SKIPPED","WAIT_FOR_CONNECTOR_REVIEW",null));
         }
+        if (item.recurring() && (question!=null || WorkTools.HAND_BACK.equals(row.tool()))
+                && triggers.db().requiresMembers(item.id()))
+            return journal.settle(row,new Outcome("SKIPPED","CHECK_CONDITION_FIRST",null));
         String ending="WORK_REPORTED";
         switch (row.tool()) {
             case WorkTools.SCHEDULE -> {
@@ -420,20 +423,23 @@ public class WorkService {
             case WorkTools.CHECK -> {
                 var check=WorkCheck.parse(args);
                 if (!item.recurring() || !triggers.db().scoped(item.workerId())
-                        || !triggers.db().validBasis(item.id(),check.basis()))
+                        || !triggers.db().validCheck(item.id(),check)
+                        || "MISSING".equals(check.condition()) && !triggers.db().missingAtDeadline(item.id(),worker.turnId()))
                     return journal.settle(row,new Outcome("SKIPPED","CHECK_CURRENT_EVIDENCE",null));
                 boolean repeated="MATCH".equals(check.condition()) && triggers.db().changesOnly(item.id())
                         && triggers.db().notified(item.id());
                 boolean publish=check.text()!=null && !repeated;
                 boolean quiet=publish && delivery.quiet(item.id());
                 finishRun(item,worker,quiet,check.finish() && !quiet);
-                boolean sent=publish && delivery.publish(item,worker,row.operationId(),check.text());
+                boolean sent=publish && delivery.publish(item,worker,row.operationId(),check.finding());
                 triggers.db().remember(item.id(),worker.turnId(),check.condition(),check.coverage(),
                         check.note(),check.basis(),sent || repeated);
+                if (check.instance()!=null && "MATCH".equals(check.condition()) && !quiet
+                        && triggers.db().confirmed(item.id(),check.instance())!=1) throw workConflict();
                 if (!sent) ending=quiet ? "WORK_MUTED" : check.reason();
             }
             case WorkTools.REPORT, WorkTools.UPDATE -> {
-                if (item.recurring() && triggers.db().changesOnly(item.id()))
+                if (item.recurring() && triggers.db().checkRequired(item.id()))
                     return journal.settle(row,new Outcome("SKIPPED","CHECK_CONDITION_FIRST",null));
                 boolean quiet=item.recurring() && delivery.quiet(item.id());
                 finishRun(item,worker,quiet || !item.recurring() && row.tool().equals(WorkTools.UPDATE),false);
