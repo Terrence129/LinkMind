@@ -194,7 +194,7 @@ class WorkEntryDatabaseTest {
         return propose(OTHER,source,new Session.Receipt(message,turn),name);
     }
 
-    private JsonNode finding(String condition,String coverage,List<?> basis) {
+    private tools.jackson.databind.node.ObjectNode finding(String condition,String coverage,List<?> basis) {
         var args=JSON.createObjectNode().put("condition",condition).put("coverage",coverage).put("note","合成状态")
                 .put("finish",false).put("text","MATCH".equals(condition) ? "已发生变化" : null);
         args.set("basis",JSON.valueToTree(basis));
@@ -270,11 +270,12 @@ class WorkEntryDatabaseTest {
     private record Incoming(String thread,String kind,String title,String id,String sender,String text,String quote,
             OffsetDateTime occurredAt,ChannelMapper.Trigger trigger,boolean verifiedSender) implements ChannelInbox.Incoming {}
 
-    private void recordDiscovery(Proposal p,String name,JsonNode receipt) {
+    private UUID recordDiscovery(Proposal p,String name,JsonNode receipt) {
         var operation=UUID.randomUUID();
         mapper.insertTools(List.of(new ConversationMapper.ToolRow(p.turn().conversationId(),operation,
                 p.turn().turnId(),1,1,"discovery",name,1,p.step().accessVersion(),"discovered","PROPOSED",null,null)));
         mapper.settleTool(operation,"SUCCEEDED",null,receipt.toString()).orElseThrow();
+        return operation;
     }
 
     private UUID watch(UUID thread,boolean scheduled) {
@@ -327,6 +328,11 @@ class WorkEntryDatabaseTest {
             var done=execute(worker,finding);
             assertEquals("SUCCEEDED",done.state(),done.reason());
             assertEquals("WAITING",works.find(events).orElseThrow().state());
+            action(events,WorkSchedule.Action.RUN);
+            var reused=worker(events,WorkTools.CHECK);
+            db.update("UPDATE conversation_model_call SET source_message_ids=jsonb_build_array(?::uuid) WHERE turn_id=?",
+                    worker.message(),reused.turn().turnId());
+            assertTrue(works.currentTrigger(reused.turn().turnId()));
             var other=worker(combined,WorkTools.CHECK);
             assertTrue(policy.validBasis(combined,JSON.writeValueAsString(basis)));
             assertTrue(works.currentTrigger(other.turn().turnId()));
@@ -338,8 +344,49 @@ class WorkEntryDatabaseTest {
             assertFalse(policy.current(events));
             assertFalse(policy.validBasis(events,JSON.writeValueAsString(basis)));
             assertFalse(policy.validBasis(combined,JSON.writeValueAsString(basis)));
+            db.update("DELETE FROM channel_subscription WHERE work_id=?",events);
+            assertTrue(policy.current(events));
+            assertFalse(works.currentTrigger(reused.turn().turnId()));
+            assertFalse(works.currentTrigger(worker.turn().turnId()));
             assertEquals("SKIPPED",execute(other,finding).state());
             assertTrue(service.viewWork(OTHER,combined).deliveries().isEmpty());
+        });
+    }
+
+    @Test void laterEvidenceStopsAnOutdatedFinalDecisionAndReschedulingRetiresConfirmations() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var channels=app.getBean(ChannelMapper.class);
+            var inbox=app.getBean(ChannelInbox.class);
+            var policy=app.getBean(WorkTriggerMapper.class);
+            var connection=new ChannelMapper.Connection(OTHER,"synthetic","local",true,1,0,
+                    "fixture","fixture","test","test",UUID.randomUUID());
+            assertEquals(1,channels.enable(connection));
+            var thread=UUID.randomUUID();
+            var peer=new ChannelMapper.Thread(OTHER,"group",thread,"group","group","",null,true,null,0,connection.id());
+            channels.createConversation(peer);
+            channels.createThread(peer);
+            var id=watch(thread,true);
+            var first=new Incoming("group","group","group","msg-a","member-a","确认第一版",null,
+                    OffsetDateTime.now(),ChannelMapper.Trigger.MENTION,true);
+            inbox.receive(connection,0,1,first,null);
+            var event=db.queryForObject("SELECT id FROM channel_event WHERE connection_id=?",UUID.class,connection.id());
+            var p=worker(id,WorkTools.CHECK);
+            var basis=List.of(Map.of("eventId",event,"senderId","member-a"));
+            assertTrue(policy.validBasis(id,JSON.writeValueAsString(basis)));
+            var correction=new Incoming("group","group","group","msg-b","member-b","时间需调整",null,
+                    OffsetDateTime.now(),ChannelMapper.Trigger.MENTION,true);
+            inbox.receive(connection,1,2,correction,null);
+            var result=execute(p,finding("MATCH","COMPLETE",basis).put("finish",true));
+            assertEquals("SKIPPED",result.state());
+            assertEquals("NEW_INPUT",result.reason());
+            assertTrue(service.viewWork(OTHER,id).deliveries().isEmpty());
+            assertEquals("WAITING",action(id,WorkSchedule.Action.STOP).state());
+            assertEquals("WAITING",action(id,WorkSchedule.Action.SKIP).state());
+            assertFalse(policy.validBasis(id,JSON.writeValueAsString(basis)));
+            assertFalse(works.currentTrigger(p.turn().turnId()));
+            assertTrue(policy.events(id));
+            assertNull(works.find(id).orElseThrow().nextAt());
         });
     }
 
@@ -420,6 +467,12 @@ class WorkEntryDatabaseTest {
             assertFalse(policy.permits(worker,toolId,"{\"key\":123}"));
             assertFalse(policy.permits(worker,account+":1:1","{\"limit\":1,\"key\":123}"));
             assertEquals(List.of("合成来源 · read"),service.viewWork(OTHER,id).scope().reads());
+            action(id,WorkSchedule.Action.RUN);
+            var check=worker(id,WorkTools.CHECK);
+            var read=recordDiscovery(check,"connector_call",JSON.createObjectNode());
+            db.update("INSERT INTO connector_read(operation_id,connection_id,revision) VALUES(?,?,1)",read,account);
+            assertTrue(works.currentTrigger(check.turn().turnId()));
+            action(id,WorkSchedule.Action.STOP);
             var connectors=app.getBean(com.linkmind.connector.ConnectorMapper.class);
             assertEquals(1,connectors.setApproval(OTHER,"account/"+account,"ASK",null));
             assertFalse(policy.current(id));
@@ -427,6 +480,7 @@ class WorkEntryDatabaseTest {
             assertThrows(WorkView.WorkRejection.class,()->action(id,WorkSchedule.Action.RUN));
             db.update("UPDATE app_connection SET version=version+1 WHERE id=?",account);
             db.update("DELETE FROM connector_approval WHERE owner_id=?",OTHER);
+            assertFalse(db.queryForObject("SELECT work_inputs_current(?)",Boolean.class,check.turn().turnId()));
             assertFalse(policy.current(id));
             assertTrue(policy.context(id).isEmpty());
         });
