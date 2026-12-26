@@ -4,6 +4,7 @@ import org.postgresql.PGConnection;
 import org.postgresql.ds.PGSimpleDataSource;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import org.springframework.context.annotation.Lazy;
 
 import java.sql.SQLException;
 import java.util.function.BooleanSupplier;
@@ -11,6 +12,7 @@ import java.util.function.Consumer;
 
 /** LISTEN is session-scoped. This connection must never be returned to the request pool. */
 @Component
+@Lazy
 public final class PostgresNotifications {
     private final PGSimpleDataSource source = new PGSimpleDataSource();
 

@@ -37,11 +37,13 @@ interface AttachmentMapper {
         """)
     List<ImMedia.Descriptor> describe(List<UUID> ids);
 
+    record Chunk(byte[] data) {}
+
     @Select("SELECT data FROM im_attachment_part WHERE id=#{id} AND part=#{part}")
-    byte[] part(UUID id, int part);
+    Chunk part(UUID id, int part);
 
     @Select("SELECT thumbnail FROM im_attachment WHERE id=#{id}")
-    byte[] thumbnail(UUID id);
+    Chunk thumbnail(UUID id);
 
     @Insert("INSERT INTO im_attachment(id,owner,name,mime,bytes,thumbnail) VALUES (#{id},#{owner},#{name},#{mime},#{bytes},#{thumb})")
     void save(UUID id, UUID owner, String name, String mime, long bytes, byte[] thumb);

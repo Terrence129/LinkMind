@@ -75,7 +75,7 @@ public class ImMedia {
         if (info.bytes > 25L * PART) throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, "助手仅可读取 25 MB 以内的附件");
         var payload = new byte[(int) info.bytes];
         for (int offset = 0; offset < payload.length; offset += PART) {
-            var data = mapper.part(file, offset / PART);
+            var data = mapper.part(file, offset / PART).data();
             System.arraycopy(data, 0, payload, offset, data.length);
         }
         require(mapper.attached(uuid(owner), message, file));

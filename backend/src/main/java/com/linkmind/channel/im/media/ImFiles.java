@@ -44,7 +44,7 @@ record ImFiles(AccountAccess access, ImMedia media, AttachmentMapper mapper) {
             return;
         }
 
-        byte[] preview = thumbnail ? mapper.thumbnail(id) : null;
+        byte[] preview = thumbnail ? mapper.thumbnail(id).data() : null;
         long size = thumbnail ? preview.length : file.bytes();
         long from = 0, to = size - 1;
         String range = request.getHeader("Range"), validator = request.getHeader("If-Range");
@@ -73,7 +73,7 @@ record ImFiles(AccountAccess access, ImMedia media, AttachmentMapper mapper) {
         }
         while (from <= to) {
             // Release the DB connection before a potentially slow network write.
-            var part = mapper.part(id, (int) (from / ImMedia.PART));
+            var part = mapper.part(id, (int) (from / ImMedia.PART)).data();
             int start = (int) (from % ImMedia.PART);
             int count = (int) Math.min(part.length - start, to - from + 1);
             if (count <= 0) throw new IOException("Incomplete attachment");
