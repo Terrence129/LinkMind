@@ -5,16 +5,68 @@ import {useAnchoredPopup} from '../WorkspaceControls';
 import {Failure, Glyph, Modal, Tool} from './Controls';
 import {friends, roomPath, summary, write, type Content, type Media, type Message, type Room, type Person, type Session} from './data';
 
-type Pending = {id:string; room:string; content:Content; file?:File; error?:string};
+type Pending = {id:string; room:string; epoch:number; content:Content; file?:File; reduce?:boolean; error?:string; upload?:boolean; uncertain?:boolean};
 
-// Retain the same client ID and destination from submit through retry, even across room changes.
-export function useOutbox(refresh:()=>void) {
-    const [items,update]=useState<Pending[]>([]);
+const storageKey=(owner:string)=>'linkmind.pending.'+owner+'.im.';
+function stored<T>(key:string):T|undefined {
+    try {return JSON.parse(sessionStorage.getItem(key) ?? 'null') ?? undefined;}
+    catch {return undefined;}
+}
+function remember(key:string,data?:unknown) {
+    try {if (data) sessionStorage.setItem(key,JSON.stringify(data)); else sessionStorage.removeItem(key);}
+    catch { /* Restricted storage still permits in-memory retries. */ }
+}
+
+async function smallerImage(file:File) {
+    const image=await createImageBitmap(file);
+    try {
+        const scale=Math.min(1,1600/Math.max(image.width,image.height));
+        const canvas=document.createElement('canvas');
+        canvas.width=Math.max(1,Math.round(image.width*scale));
+        canvas.height=Math.max(1,Math.round(image.height*scale));
+        canvas.getContext('2d')!.drawImage(image,0,0,canvas.width,canvas.height);
+        const data=await new Promise<Blob|null>(done=>canvas.toBlob(done,file.type,.83));
+        if(!data)throw new ApiError(400,'无法处理图片，请重新选择原图');
+        return new File([data],file.name,{type:data.type});
+    } finally {image.close();}
+}
+
+// Submit only on a user action. Reopening the tab can check an uncertain receipt, never dispatch it.
+export function useOutbox(owner:string,refresh:()=>void,rooms?:Room[]) {
+    const key=storageKey(owner)+'receipts';
+    const [items,update]=useState<Pending[]>(()=>stored<Pending[]>(key) || []);
     const pending=useRef(new Map<string,AbortController>());
-    useEffect(()=>()=>pending.current.forEach(controller=>controller.abort()),[]);
     function forget(id:string) {
         pending.current.get(id)?.abort();
         update(items=>items.filter(item=>item.id!==id));
+    }
+    useEffect(()=>{
+        if(!rooms)return;
+        const ids=new Set(rooms.map(r=>r.id));
+        update(prev=>prev.every(i=>ids.has(i.room))?prev:prev.filter(i=>ids.has(i.room)));
+    },[rooms]);
+    useEffect(()=>{
+        const receipts=items.filter(i=>!i.upload).map(({id,room,epoch,content})=>({id,room,epoch,content,uncertain:true,error:'发送结果待核对'}));
+        remember(key,receipts.length ? receipts:undefined);
+    },[items,key]);
+    useEffect(()=>{
+        items.filter(i=>i.uncertain).forEach(item=>void check(item));
+        return ()=>pending.current.forEach(controller=>controller.abort());
+    },[]);
+    async function check(item:Pending) {
+        if (pending.current.has(item.id)) return;
+        const controller=new AbortController();
+        pending.current.set(item.id,controller);
+        try {
+            const sent=await api<Message[]>(roomPath(item.room)+'/sent/'+encodeURIComponent(item.id),{signal:controller.signal});
+            if(sent.length) forget(item.id);
+            else update(prev=>prev.map(i=>i.id===item.id?{...i,uncertain:false,error:'暂未查到回执'}:i));
+        } catch(e) {
+            if(e instanceof ApiError && [403,404].includes(e.status)) forget(item.id);
+        } finally {
+            pending.current.delete(item.id);
+            refresh();
+        }
     }
     async function send(item:Pending) {
         if (pending.current.has(item.id)) return;
@@ -22,33 +74,41 @@ export function useOutbox(refresh:()=>void) {
         pending.current.set(item.id,controller);
         const {signal}=controller;
         const content={...item.content};
-        update(prev=>[...prev.filter(i=>i.id!==item.id), {...item,error:undefined}]);
+        let submitted=false;
+        update(prev=>[...prev.filter(i=>i.id!==item.id), {...item,error:undefined,upload:!!item.file && !content.attachmentId}]);
         try {
             if (item.file && !content.attachmentId) {
                 const body=new FormData();
-                body.set('file',item.file);
+                body.set('file',item.reduce ? await smallerImage(item.file):item.file);
                 const media=await api<Media>('/im/media',{method:'POST',body,signal},180000);
                 content.attachmentId=media.id;
+                update(prev=>prev.map(i=>i.id===item.id?{...i,content,upload:false}:i));
             }
             if (signal.aborted) return;
+            submitted=true;
             await api<Message>(roomPath(item.room)+'/messages',{method:'POST',signal,
-                headers:{'Content-Type':'application/json'},body:JSON.stringify({...content,clientId:item.id})});
+                headers:{'Content-Type':'application/json'},body:JSON.stringify({...content,epoch:item.epoch,clientId:item.id})});
             forget(item.id);
         } catch (failure) {
-            if (!signal.aborted) update(prev=>prev.map(i=>i.id===item.id ? {...i,content,error:errorMessage(failure)} : i));
+            const uncertain=submitted && (!(failure instanceof ApiError) || failure.status>=500);
+            if (!signal.aborted) update(prev=>prev.map(i=>i.id===item.id ? {...i,content,uncertain,
+                error:uncertain?'发送结果待核对':errorMessage(failure)} : i));
         } finally {
             pending.current.delete(item.id);
             refresh();
         }
     }
-    return {items,forget,send};
+    return {items,forget,send,check};
 }
 
 // Serialize draft writes. A different device may have advanced the version while this tab was offline.
-function useDraft(room:Room,refresh:()=>void) {
-    const [text,show]=useState(room.draft);
+function useDraft(room:Room,owner:string,refresh:()=>void) {
+    const key=storageKey(owner)+'draft.'+room.id;
+    const [restored]=useState(()=>stored<{text:string;version:number;epoch:number}>(key));
+    const resume=restored?.epoch===room.epoch ? restored:undefined;
+    const [text,show]=useState(resume?.text ?? room.draft);
     const [problem,warn]=useState('');
-    const local=useRef({text:room.draft,saved:room.draft,version:room.draftVersion,saving:false,conflict:false});
+    const local=useRef({text,saved:room.draft,version:resume?.version ?? room.draftVersion,saving:false,conflict:false});
     const timer=useRef<number>(undefined);
     async function flush() {
         const d=local.current;
@@ -59,6 +119,7 @@ function useDraft(room:Room,refresh:()=>void) {
             const result=await write<{draftVersion:number}>(roomPath(room.id),{draft:submitted,draftVersion:d.version},'PATCH');
             d.version=result.draftVersion;
             d.saved=submitted;
+            if(stored<{text:string}>(key)?.text===submitted)remember(key);
             warn('');
             refresh();
         } catch (e) {
@@ -82,11 +143,14 @@ function useDraft(room:Room,refresh:()=>void) {
     },[room.draftVersion]);
     useEffect(()=>{
         const save=()=>void flush();
+        if(resume)save();
         window.addEventListener('pagehide',save);
         return ()=>{clearTimeout(timer.current);window.removeEventListener('pagehide',save);save();};
     },[]);
     function edit(value:string) {
         local.current.text=value;
+        remember(key,!local.current.saving && value===local.current.saved?undefined:
+            {text:value,version:local.current.version,epoch:room.epoch});
         show(value);
         clearTimeout(timer.current);
         if (!value) void flush();
@@ -97,7 +161,7 @@ function useDraft(room:Room,refresh:()=>void) {
         d.version=room.draftVersion;
         d.saved=room.draft;
         d.conflict=false;
-        if (!keep) {d.text=room.draft;show(d.text);}
+        if (!keep) {remember(key);d.text=room.draft;show(d.text);}
         warn('');
         void flush();
     }
@@ -159,13 +223,14 @@ function ExtraContent({kind,session,send,close}:{kind:Extra; session:Session; se
 const emoji='😀 😄 🥹 😅 😂 🤣 😊 🥰 😘 🤓 😎 🤩 🥳 🙂 🤔 🤫 😴 😪 😭 😤 🤯 😱 🫡 🙈 👍 👏 💪 🤝 🙌 🫶 🙏 👌 👋 ✌️ 🫰 🤞 ❤️ 💚 💙 💜 ✨ 🌻 🌈 ☀️ 🌙 ⭐ 🎉 🎁 💡 📍 🔥 🚀 🎂 ☕ 🍵 🍰 🐶 🐱 🐼 🌱'.split(' ');
 
 export function Composer({session,room,agents,reply,dismiss,outbox,sent}:{
-    session:Session; room:Room; agents:Person[]; reply?:Message; dismiss:()=>void; outbox:ReturnType<typeof useOutbox>; sent:()=>void;
+    session:Session; room:Room; agents:(Person & {media:boolean})[]; reply?:Message; dismiss:()=>void; outbox:ReturnType<typeof useOutbox>; sent:()=>void;
 }) {
     const [target,address]=useState<Person>();
-    const draft=useDraft(room,session.refresh);
+    const draft=useDraft(room,session.me.owner,session.refresh);
     const editor=useRef<HTMLTextAreaElement>(null);
     const picker=useRef<HTMLInputElement>(null);
     const [file,attach]=useState<File>();
+    const [original,setOriginal]=useState(true);
     const [recording,record]=useState(false);
     const [extra,show]=useState<Extra>();
     const [audio,voice]=useState(false);
@@ -175,6 +240,10 @@ export function Composer({session,room,agents,reply,dismiss,outbox,sent}:{
     const more=useAnchoredPopup({preferAbove:true,alignment:'center'});
     const faces=useAnchoredPopup({preferAbove:true,alignment:'center'});
     const type=audio?'VOICE':file?.type.startsWith('image/')?'IMAGE':file?.type.startsWith('video/')?'VIDEO':'FILE';
+    const recipient=target?.owner ?? (reply?.senderKind==='AGENT'?reply.owner:undefined);
+    const permission=agents.find(p=>p.owner===recipient);
+    const restriction=target && !permission?'该 Agent 已退出，请取消提及。':
+        recipient && file && !permission?.media?'该 Agent 未获附件权限，请移除附件或取消提及和引用。':'';
     const pending=outbox.items.filter(i=>i.room===room.id);
     useLayoutEffect(()=>{
         const area=editor.current;
@@ -184,15 +253,15 @@ export function Composer({session,room,agents,reply,dismiss,outbox,sent}:{
     function choose(files:FileList | null) {
         if (!files?.length) return;
         if (files.length!==1) return warn('请每次选择一个附件。');
-        attach(files[0]);voice(false);warn('');
+        attach(files[0]);voice(false);setOriginal(true);warn('');
     }
     function dispatch(content:Content,attachment?:File) {
-        void outbox.send({id:crypto.randomUUID(),room:room.id,content:{...content,replyId:reply?.id,agentOwner:target?.owner},file:attachment});
+        void outbox.send({id:crypto.randomUUID(),room:room.id,epoch:room.epoch,content:{...content,replyId:reply?.id,agentOwner:target?.owner},file:attachment,reduce:type==='IMAGE' && !original});
         address(undefined);dismiss();sent();
     }
     function send() {
-        if (!draft.text.trim() && !file) return;
-        const text=draft.text.trim();
+        if (restriction || (!draft.text.trim() && !file)) return;
+        const text=draft.text;
         dispatch({kind:file ? type : emoji.includes(text)?'EMOJI':'TEXT',text},file);
         attach(undefined);voice(false);draft.edit('');warn('');
         editor.current?.focus();
@@ -202,13 +271,15 @@ export function Composer({session,room,agents,reply,dismiss,outbox,sent}:{
         <div className="im-queue">
             {pending.map(item=><div key={item.id} className="im-line">
                 <small className="im-grow">{item.file?.name || item.content.text || item.content.url || '消息'}</small>
-                {item.error ? <><span role="alert">{item.error}</span><button onClick={()=>outbox.send(item)}>重试发送</button>
-                    <Tool name="close" label="移除失败消息" onClick={()=>outbox.forget(item.id)}/></> : <span role="status">正在发送…</span>}
+                {item.error ? <><span role="alert">{item.error}</span>{item.uncertain ? <button onClick={()=>outbox.check(item)}>核对回执</button> :
+                    item.epoch!==room.epoch ? <span>成员有变化，请重新发送。</span> : <button onClick={()=>outbox.send(item)}>重试发送</button>}
+                    <Tool name="close" label="移除失败消息" onClick={()=>outbox.forget(item.id)}/></> : item.upload ? <><span role="status">正在上传…</span>
+                    <button onClick={()=>outbox.forget(item.id)}>取消上传</button></> : <span role="status">正在发送…</span>}
             </div>)}
         </div>
         {draft.issue}
-        <Failure error={error}/>
-        <div className="im-compose" data-drag={drag || undefined} onDragOver={e=>{e.preventDefault();hover(true);}}
+        <Failure error={restriction || error}/>
+        <div className="im-compose"  data-drag={drag || undefined} onDragOver={e=>{e.preventDefault();hover(true);}}
             onDragLeave={()=>hover(false)} onDrop={e=>{e.preventDefault();hover(false);choose(e.dataTransfer.files);}}>
             {target && <div className="im-line"><small className="im-grow">@{target.agent.name} · Agent 属于 @{target.username}</small>
                 <Tool name="close" label="取消提及" onClick={()=>address(undefined)}/></div>}
@@ -220,6 +291,8 @@ export function Composer({session,room,agents,reply,dismiss,outbox,sent}:{
                 {file && <div className="im-line">
                     {type==='IMAGE' && link && <img alt="待发送图片" src={link}/>}
                     {audio && link ? <Player src={link} label="录音"/> : <small className="im-grow">{file.name} · {Math.ceil(file.size/1024)} KB</small>}
+                    {['image/png','image/jpeg'].includes(file.type) && typeof createImageBitmap!=='undefined' &&
+                        <label className="im-original"><input type="checkbox" checked={original} onChange={e=>setOriginal(e.target.checked)}/>原图</label>}
                     <Tool name="close" label="移除附件" onClick={()=>{attach(undefined);voice(false);}}/>
                 </div>}
                 <textarea rows={1} ref={editor} aria-label="输入消息" placeholder={file?'添加说明…':'输入消息…'} maxLength={10000} value={draft.text}
@@ -231,7 +304,7 @@ export function Composer({session,room,agents,reply,dismiss,outbox,sent}:{
                         aria-expanded={more.open} onClick={()=>more.open?more.close():more.show()}><Glyph name="plus"/></button>
                     <div ref={more.popup} popover="auto" className="anchored-popup im-options" onToggle={more.sync}>
                         {agents.map(p=><button key={p.owner} onClick={()=>{more.close();address(p);editor.current?.focus();}}>
-                            <Glyph name="agent"/>@{p.agent.name} · Agent 属于 @{p.username}
+                            <Glyph name="agent"/>@{p.agent.name} · Agent 属于 @{p.username}{p.media?' · 可读附件':''}
                         </button>)}
                         <button onClick={()=>{more.close();picker.current!.accept='';picker.current!.click();}}><Glyph name="file"/>文件</button>
                         {(['LINK','LOCATION','CARD'] as const).map(k=><button key={k} onClick={()=>{more.close();show(k);}}>
@@ -249,7 +322,7 @@ export function Composer({session,room,agents,reply,dismiss,outbox,sent}:{
                     </div>
                     <Tool name="image" label="图片和视频" onClick={()=>{picker.current!.accept='image/*,video/*';picker.current!.click();}}/>
                     {typeof MediaRecorder!=='undefined' && <Tool name="mic" label="录制语音" disabled={!!file} onClick={()=>record(true)}/>}
-                    <Tool name="send" label="发送消息" className="icon-button im-send" disabled={!draft.text.trim() && !file} onClick={send}/>
+                    <Tool name="send" label="发送消息" className="icon-button im-send" disabled={!!restriction || (!draft.text.trim() && !file)} onClick={send}/>
                 </div>
                 {extra && <ExtraContent session={session} kind={extra} send={dispatch} close={()=>show(undefined)}/>}
             </>}

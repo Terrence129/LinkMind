@@ -6,7 +6,7 @@ import {mediaUrl, roomPath, useAction, useRead, write, type Person, type Room, t
 
 export const taskState={SUBMITTED:'等待接受',WORKING:'协作中',INPUT_REQUIRED:'等待确认',COMPLETED:'双方已确认',
     REJECTED:'已拒绝',FAILED:'未完成',CANCELED:'已取消',EXPIRED:'已过期'};
-const actionNames:Record<string,string>={SUBMIT:'发起委托',ACCEPT:'接受',REJECT:'拒绝',PROGRESS:'更新进度',
+const actionNames:Record<string,string>={REVOKED:'授权失效',SUBMIT:'发起委托',ACCEPT:'接受',REJECT:'拒绝',PROGRESS:'更新进度',
     PROPOSE:'提交方案',AVAILABILITY:'提供空闲时段',CONFIRM:'确认',CANCEL:'取消',FAIL:'报告失败',EXPIRED:'过期'};
 type Grant={owner:string;mode:'REQUESTED'|'ACTIVE'|'OFF';media:boolean;fromSeq:number;version:number};
 type Task={id:string;roomId:string;initiator:string;peer:string;goal:string;scope:string;state:keyof typeof taskState;
@@ -50,6 +50,25 @@ function Create({room,session,epoch,peers,close}:{room:Room;session:Session;epoc
     </Modal>;
 }
 
+function WorkLink({path,version}:{path:string;version:number}) {
+    const {data,error,refresh}=useRead<{selected:string|null;choices:{id:string;title:string;version:number}[]}>(path+'/work',version);
+    const action=useAction(refresh);
+    if(!data?.choices.length && !data?.selected) return <Failure error={error} retry={refresh}/>;
+    return <>
+        <label>有新方案或协作结束时，唤醒我的事项一次
+            <select value={data.selected || ''} disabled={action.busy} onChange={e=>{
+                const choice=data.choices.find(c=>c.id===e.target.value);
+                void action.run(()=>write(path+'/work',{version,workId:choice?.id || null,workVersion:choice?.version || 0},'PUT'));
+            }}>
+                <option value="">不唤醒</option>
+                {data.choices.map(c=><option key={c.id} value={c.id}>{c.title}</option>)}
+            </select>
+        </label>
+        <small>仅通知我的事项，仍需单独核对授权。</small>
+        <Failure error={action.error}/>
+    </>;
+}
+
 function Evidence({path,name,version}:{path:string;name:(owner:string)=>string;version:number}) {
     const [after,move]=useState(0);
     const {data,error,refresh}=useRead<Event[]>(path+'/events?after='+after,version);
@@ -68,6 +87,7 @@ function TaskView({session,task:t,name}:{session:Session;task:Task;name:(owner:s
     const [edit,choose]=useState<{action:string;version:number}>();
     const [windows,count]=useState(1);
     const [history,log]=useState(false);
+    const [more,expand]=useState(false);
     const me=session.me.owner;
     const peer=t.peer===me?t.initiator:t.peer;
     const active=t.state==='WORKING'||t.state==='INPUT_REQUIRED';
@@ -120,19 +140,23 @@ function TaskView({session,task:t,name}:{session:Session;task:Task;name:(owner:s
                 <button disabled={busy} onClick={()=>change('REJECT')}>拒绝协作</button>
                 <button className="im-primary" disabled={busy} onClick={()=>change('ACCEPT')}>接受协作</button>
             </>}
-            {active && <><button disabled={busy} onClick={()=>choose({action:'PROGRESS',version:t.version})}>更新进度</button>
-                <button disabled={busy} onClick={()=>choose({action:'AVAILABILITY',version:t.version})}>匹配空闲时间</button>
-                <button disabled={busy} onClick={()=>choose({action:'FAIL',version:t.version})}>报告失败</button></>}
+            {active && <button disabled={busy} onClick={()=>choose({action:'AVAILABILITY',version:t.version})}>匹配空闲时间</button>}
             {(active || completed) && <button disabled={busy} onClick={()=>choose({action:'PROPOSE',version:t.version})}>
                 {t.state==='WORKING'?'提出方案':'修改方案'}</button>}
             {t.state==='INPUT_REQUIRED' && !t.confirmedBy.includes(me) &&
                 <button disabled={busy} className="im-primary" onClick={()=>change('CONFIRM')}>确认此方案</button>}
         </div>}
         <div className="im-actions">
-            <button onClick={()=>log(!history)}>{history?'收起记录':'查看操作记录'}</button>
+            <button className="im-link" onClick={()=>log(!history)}>{history?'收起记录':'查看操作记录'}</button>
+            {active && <button className="im-link" onClick={()=>expand(!more)} aria-expanded={more}>{more?'收起':'更新状态'}</button>}
             {(active || completed || t.state==='SUBMITTED') && <button className="im-danger" disabled={busy}
                 onClick={()=>confirm('取消本次协作？此操作不会变更外部日历。') && change('CANCEL')}>{completed?'撤销方案':'取消协作'}</button>}
         </div>
+        {more && active && !edit && <div className="im-actions">
+            <button disabled={busy} onClick={()=>{expand(false);choose({action:'PROGRESS',version:t.version});}}>更新进度</button>
+            <button disabled={busy} onClick={()=>{expand(false);choose({action:'FAIL',version:t.version});}}>报告失败</button>
+        </div>}
+        {history && (active || t.state==='SUBMITTED') && <WorkLink path={path} version={t.version}/>}
         {history && <Evidence path={path} name={name} version={t.version}/>}
     </section>;
 }

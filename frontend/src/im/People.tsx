@@ -12,7 +12,7 @@ export function PersonRow({person,detail,agent,alias,onClick}:{
 }) {
     const card = agent ? person.agent : person.human;
     return <button className="im-row" type="button" onClick={onClick}>
-        <Avatar card={card} agent={agent}/>
+        <Avatar identity={person.owner} card={card} agent={agent}/>
         <span className="im-summary"><strong>{alias || card.name}</strong><small>{detail || '@'+person.username}</small></span>
         <Glyph name="chevron"/>
     </button>;
@@ -51,7 +51,7 @@ export function Profile({session,close,person,initial='HUMAN'}:Props & {person:P
             <button type="button" aria-pressed={agent} onClick={()=>choose('AGENT')}>私人 Agent</button>
         </div>
         <div className="im-identity">
-            <Avatar card={card} agent={agent}/><h3>{card.name}</h3>
+            <Avatar identity={person.owner} card={card} agent={agent}/><h3>{card.name}</h3>
             <small>{agent ? '归属 @'+current.username+' 的私人 Agent' : '@'+current.username}</small>
             {!self && card.bio && <p>{card.bio}</p>}
         </div>
@@ -155,7 +155,7 @@ export function AddMembers({session,room,existing,close}:Props & {room?:Room; ex
             <div className="im-choices">
                 {!items.length && <small>{list.length?'没有匹配的好友':'暂无可邀请的好友'}</small>}
                 {items.map(({peer:p,note})=><label className="im-row" key={p.owner}>
-                    <Avatar card={p.human}/><span className="im-summary"><strong>{note || p.human.name}</strong><small>@{p.username}</small></span>
+                    <Avatar identity={p.owner} card={p.human}/><span className="im-summary"><strong>{note || p.human.name}</strong><small>@{p.username}</small></span>
                     <input type="checkbox" checked={members.includes(p.owner)}
                         onChange={e=>pick(e.target.checked?[...members,p.owner]:members.filter(id=>id!==p.owner))}/>
                 </label>)}

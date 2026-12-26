@@ -26,7 +26,7 @@ export function History({session,room,favorites,close,initial=''}:{
         {rows ? <div>{!rows.length && <p className="im-note">{favorites && !query && !before?'还没有收藏':'没有更多结果'}</p>}
             {rows.map(m=><div key={m.id} className="im-line">
                 <button className="im-row" onClick={()=>{close();session.visit(m.roomId,m.seq);}}>
-                    <Avatar card={m.sender} agent={m.senderKind==='AGENT'}/>
+                    <Avatar identity={m.owner} card={m.sender} agent={m.senderKind==='AGENT'}/>
                     <span className="im-summary"><small>{!room && session.rooms.find(r=>r.id===m.roomId)?.title+' · '}
                         {m.sender.name}{m.senderKind==='AGENT'?' · Agent':''} · {formatDateTime(m.createdAt)}</small>
                         <strong>{summary(m)}</strong></span>
@@ -45,26 +45,28 @@ export function Forward({session,messages,close,done}:{
     session:Session; messages:Message[]; close:()=>void; done:()=>void;
 }) {
     const [destination,choose]=useState('');
-    const [merged,merge]=useState(messages.length>1);
+    const mergeable=!messages.some(m=>m.kind==='BUNDLE');
+    const [merged,merge]=useState(messages.length>1 && mergeable);
     const [q,search]=useState('');
     const [id]=useState(()=>crypto.randomUUID());
-    const [attempted,lock]=useState(false);
+    const [epoch,lock]=useState<number>();
+    const attempted=epoch!==undefined;
     const {busy,error,run}=useAction(session.refresh);
     const target=session.rooms.find(r=>r.id===destination && r.canSend);
-    const valid=messages.length>0 && messages.every(m=>!m.recalledAt && m.kind!=='BUNDLE');
+    const valid=messages.length>0 && messages.every(m=>!m.recalledAt);
     const rooms=session.rooms.filter(r=>r.canSend && r.title.toLowerCase().includes(q.trim().toLowerCase()));
     function send() {
         if (!target || !valid) return;
-        lock(true);
+        lock(target.epoch);
         void run(async ()=>{
-            await post(roomPath(target.id)+'/forward',{clientId:id,messageIds:messages.map(m=>m.id),merged});
+            await post(roomPath(target.id)+'/forward',{clientId:id,epoch:epoch ?? target.epoch,messageIds:messages.map(m=>m.id),merged});
             done();
         });
     }
     return <Modal title="转发消息" close={close}>
         <div className="im-switch" role="group" aria-label="转发方式">
             <button aria-pressed={!merged} disabled={attempted} onClick={()=>merge(false)}>逐条转发</button>
-            <button aria-pressed={merged} disabled={attempted} onClick={()=>merge(true)}>合并转发</button>
+            <button aria-pressed={merged} disabled={attempted || !mergeable} onClick={()=>merge(true)}>合并转发</button>
         </div>
         <div className="im-review">{messages.map(m=><small key={m.id}>{m.sender.name}{m.senderKind==='AGENT'?' · Agent':''} · {summary(m)}</small>)}</div>
         {!attempted && <>
@@ -72,7 +74,7 @@ export function Forward({session,messages,close,done}:{
             <div className="im-choices">
                 {!rooms.length && <small>没有可发送的会话</small>}
                 {rooms.map(r=><button key={r.id} className="im-row" aria-pressed={r.id===destination} onClick={()=>choose(r.id)}>
-                    <Avatar group={r.peer?undefined:r.title} card={r.peer?.human}/>
+                    <Avatar identity={r.peer?.owner || r.id} group={r.peer?undefined:r.title} card={r.peer?.human}/>
                     <span className="im-summary"><strong>{r.title}</strong><small>{r.peer?'@'+r.peer.username:'群聊 · '+r.memberCount+' 人 · '+r.id.slice(0,8)}</small></span>
                     {r.id===destination && <Glyph name="check"/>}
                 </button>)}

@@ -38,13 +38,8 @@
     display: grid; place-items: center; border-radius: 50%; width: 40px; height: 40px; overflow: hidden;
     flex: none; font-size: 16px; font-weight: 550; text-align: center; line-height: 1.2;
     background: color-mix(in srgb, var(--hue) 15%, var(--raised)); color: color-mix(in srgb, var(--hue) 62%, var(--ink));
-    --hue: light-dark(#357ae0,#6fa3f2);
+    --hue: light-dark(hsl(var(--im-hue) 65% 42%), hsl(var(--im-hue) 70% 71%));
 }
-.im-avatar[data-color="1"] { --hue: light-dark(#098160,#5fd4aa); }
-.im-avatar[data-color="2"] { --hue: light-dark(#b8642b,#ecac6b); }
-.im-avatar[data-color="3"] { --hue: light-dark(#ca4a75,#eb87a6); }
-.im-avatar[data-color="4"] { --hue: light-dark(#8455d7,#b692f1); }
-.im-avatar[data-color="5"] { --hue: light-dark(#00799a,#60cee4); }
 .im-avatar[data-agent] { border-radius: 32%; --hue: var(--violet); }
 .im-avatar svg { width: 20px; height: 20px; }
 .im-me .im-avatar { width: 26px; height: 26px; font-size: 12px; }
@@ -219,7 +214,7 @@
     .im .im-tools { gap: 0; margin-top: 3px; }
     .im .im-compose textarea,.im .im-search input[type=search] { font-size: 16px; }
     .im .icon-button,.im .im-filter button { min-height: 44px; min-width: 44px; }
-    .im .im-more { margin-inline: -5px; }
+    .im .im-more { margin-inline: -5px; opacity: 1; }
     .im .im-message { gap: 7px; }
     .im .im-message-text { max-width: calc(100% - 86px); }
     .im .im-bubble { padding: 8px 11px; }
@@ -241,4 +236,17 @@
 }
 @media (prefers-reduced-motion:reduce) {
     .im *, .im *::before { transition: none !important; animation: none !important; }
+}
+
+.im .im-original { display: flex; align-items: center; gap: 3px; font-size: 13px; white-space: nowrap; }
+.im .im-original input { accent-color: var(--accent); }
+.im[data-compact] .im-index { flex: 1; border-right: none; }
+@media (max-height:500px) {
+    .im .im-heading { min-height: 50px; padding-block: 4px; }
+    .im .im-foot { padding-block: 4px max(6px,env(safe-area-inset-bottom)); }
+    .im .im-compose { padding-block: 6px; }
+    .im .im-tools { margin-top: 2px; }
+    .im .im-compose .im-line { margin-block: 0; }
+    .im .im-task,.im .im-announcement { padding-block: 4px; }
+    .im .im-queue { max-height: 42px; }
 }

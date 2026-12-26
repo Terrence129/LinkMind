@@ -27,26 +27,32 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
     const [translation,translate]=useState<string>();
     const [selected,select]=useState<string[]>([]);
     const [notice,report]=useState('');
-    const [cursor,page]=useState<Cursor>({});
+    const [cursor,page]=useState<Cursor>(()=>room.unread && room.latestSeq-room.readSeq>pageSize
+        ? {after:room.readSeq} : {});
     const [atEnd,follow]=useState(true);
     const [focused,setFocus]=useState(document.hasFocus());
     const visible=usePollingVisible();
     const scroll=useRef<HTMLDivElement>(null);
     const end=useRef(true);
     const lastPage=useRef<Cursor>(undefined);
+    const frozen=useRef<number>(undefined);
     const path=roomPath(room.id);
     const query=cursor.before?'&before='+cursor.before:cursor.after!==undefined?'&after='+cursor.after:'';
     const feed=useRead<Message[]>(path+'/messages?limit='+pageSize+query,session.revision);
     const rows=feed.data || [];
     const members=useRead<Member[]>(path+'/members',room.epoch);
     const names=new Map(members.data?.map(m=>[m.person.owner,m.person]));
+    const memory=useRead<string[]>(path+'/memory',session.revision);
     const translations=useRead<{available:boolean}>('/im/translation');
     const agents=useRead<Snapshot>(room.canSend?path+'/agents':undefined,session.revision);
     const addressed=useRead<{messageId:string;state:keyof typeof delivery}[]>(
         rows.some(m=>m.agentOwner || m.reply?.senderKind==='AGENT')?path+'/addresses':undefined,session.revision);
     const statuses=new Map(addressed.data?.map(a=>[a.messageId,a.state]));
     const grants=agents.data?.grants.filter(g=>g.mode==='ACTIVE') || [];
-    const allowed=grants.flatMap(g=>names.get(g.owner) || []);
+    const allowed=grants.flatMap(g=>{
+        const person=names.get(g.owner);
+        return person?[{...person,media:g.media}]:[];
+    });
     const task=agents.data?.tasks[0];
     const needsAction=agents.data?.pending.length || agents.data?.grants.some(g=>g.owner===session.me.owner && g.mode==='REQUESTED');
     const action=useAction(session.refresh);
@@ -54,18 +60,28 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
     const last=rows.at(-1)?.seq;
     const older=first>1 && (rows.length===pageSize || cursor.after!==undefined);
     const newer=last!==undefined && last<room.latestSeq;
-    const dialog=!!panel || !!profile || !!translation;
+    const dialog=!!panel || !!profile || !!translation || selected.length>0;
     const close=()=>show(undefined);
-    const go=(seq:number)=>page({after:Math.max(0,seq-10),focus:seq});
-    const latest=()=>{page({});end.current=true;follow(true);};
+    const go=(seq:number)=>{frozen.current=undefined;page({after:Math.max(0,seq-10),focus:seq});};
+    const latest=()=>{frozen.current=undefined;page({});end.current=true;follow(true);};
     const chosen=rows.filter(m=>selected.includes(m.id) && !m.recalledAt);
     const translated=rows.find(m=>m.id===translation && !m.recalledAt);
     const replyTarget=rows.find(m=>m.id===reply && !m.recalledAt);
     const firstUnread=useRef(room.unread?room.readSeq+1:undefined);
+    useEffect(()=>{
+        if(!feed.data || !reply || replyTarget)return;
+        quote(undefined);
+        report('引用消息已不可见，请重新选择');
+    },[feed.data,reply,replyTarget]);
     function trackEnd() {
         const box=scroll.current!;
         end.current=box.scrollHeight-box.clientHeight-box.scrollTop<24;
         follow(end.current);
+        if (!end.current && frozen.current===undefined && !query && last && rows.length===pageSize) {
+            // Freeze the top boundary while the reader is above the live edge.
+            frozen.current=box.scrollTop;
+            page({before:last+1});
+        }
     }
     useEffect(()=>{
         const check=()=>setFocus(document.hasFocus());
@@ -84,7 +100,11 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
         if(!feed.data)return;
         if(lastPage.current!==cursor) {
             lastPage.current=cursor;
-            if(cursor.focus) {
+            if(frozen.current!==undefined && last && cursor.before===last+1) {
+                box.scrollTop=frozen.current;
+                frozen.current=undefined;
+            }
+            else if(cursor.focus) {
                 const target=box.querySelector<HTMLElement>('[data-seq="'+cursor.focus+'"]');
                 if(target){target.scrollIntoView({block:'center'});target.focus({preventScroll:true});}
                 else report('原消息已不可见');
@@ -101,13 +121,14 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
         return ()=>resize.disconnect();
     },[]);
     useEffect(()=>{
-        if (!visible || !focused || !atEnd || !last || last<room.latestSeq || last<=room.readSeq || dialog || feed.error) return;
+        if (!visible || !focused || !atEnd || !last || last<=room.readSeq || dialog || feed.error) return;
+        if (last<room.latestSeq && (cursor.after===undefined || cursor.after>room.readSeq || cursor.focus)) return;
         const timer=setTimeout(()=>{
             if(document.hasFocus() && !document.hidden && !document.querySelector('dialog[open]') && end.current)
                 void write(path,{readSeq:last},'PATCH').then(session.refresh,()=>report('已读状态暂未同步'));
         },450);
         return ()=>clearTimeout(timer);
-    },[last,room.latestSeq,room.readSeq,atEnd,visible,focused,dialog,feed.error]);
+    },[last,room.latestSeq,room.readSeq,atEnd,visible,focused,dialog,feed.error,cursor]);
     useEffect(()=>{
         if(!feed.data || !outbox.items.length) return;
         for(const item of outbox.items) {
@@ -123,12 +144,22 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
         const items:MenuAction[]=[];
         if(room.canSend) items.push({label:'引用回复',icon:'reply',run:()=>quote(m.id)});
         if(m.text) items.push({label:'复制',icon:'copy',run:()=>void navigator.clipboard.writeText(m.text).then(()=>report('已复制'),()=>report('复制失败，请手动选择文字'))});
-        if(m.kind!=='BUNDLE') items.push({label:'转发',icon:'forward',run:()=>{select([m.id]);show('forward');}},
+        items.push({label:'转发',icon:'forward',run:()=>{select([m.id]);show('forward');}},
             {label:'多选',icon:'select',run:()=>select([m.id])});
         items.push({label:m.favorite?'取消收藏':'收藏',icon:'favorite',run:()=>action.run(async()=>{
             await write('/im/messages/'+m.id+'/favorite',{favorite:!m.favorite},'PUT');
             report(m.favorite?'已取消收藏':'已收藏');
         })});
+        if(memory.data && m.kind==='TEXT' && m.senderKind==='HUMAN' && !m.forwarded && !m.recalledAt) {
+            const enabled=memory.data.includes(m.id);
+            items.push({label:enabled?'移除记忆来源':'存为私人记忆来源',icon:'book',run:()=>{
+                if(!confirm(enabled?'不再将这条消息作为私人记忆来源？':'只将这条原文用于你的私人记忆检索，其他人看不到。撤回消息或退出会话后来源失效。')) return;
+                void action.run(async()=>{
+                    await write('/im/messages/'+m.id+'/memory',{enabled:!enabled},'PUT');
+                    report(enabled?'已移除记忆来源':'已存为私人记忆来源');
+                });
+            }});
+        }
         if(m.text && (translations.data?.available || localTranslation)) items.push({label:'翻译',icon:'globe',run:()=>translate(m.id)});
         if(m.owner===session.me.owner && m.senderKind==='HUMAN' && Date.now()-Date.parse(m.createdAt)<120000) {
             items.push({label:'撤回',icon:'rewind',danger:true,run:()=>{
@@ -139,10 +170,10 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
     }
     return <section className="im-room" aria-label="消息流">
         <header className="im-heading">
-            {compact ? <Tool name="back" label="返回会话" onClick={back}/> : <Avatar card={room.peer?.human} group={!room.peer?room.title:undefined}/>}
+            {compact ? <Tool name="back" label="返回会话" onClick={back}/> : <Avatar identity={room.peer?.owner || room.id} card={room.peer?.human} group={!room.peer?room.title:undefined}/>}
             <div className="im-summary">
                 <h2 id="im-room-title" tabIndex={-1} title={room.title}>{room.title}</h2>
-                <small>{room.peer?'@'+room.peer.username:room.memberCount+' 人'}{grants.length>0 && ' · '+grants.length+' 个 Agent 已加入'}</small>
+                <small>{room.peer?(room.title===room.peer.username?'私聊':'@'+room.peer.username):room.memberCount+' 人'}{grants.length>0 && ' · '+grants.length+' 个 Agent 已加入'}</small>
             </div>
             {room.canSend && <button type="button" className="im-agent-button" aria-label="Agent 协作" onClick={()=>show('agents')}>
                 <Glyph name="agent"/>{!compact && '协作'}{!!needsAction && <i/>}
@@ -169,7 +200,7 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
                         const person=names.get(m.owner);
                         const target=m.agentOwner && names.get(m.agentOwner);
                         const marker=i===0 || date.format(new Date(m.createdAt))!==date.format(new Date(rows[i-1].createdAt));
-                        const selectable=!m.recalledAt && m.kind!=='SYSTEM' && m.kind!=='BUNDLE';
+                        const selectable=!m.recalledAt && m.kind!=='SYSTEM';
                         return <article key={m.id} data-seq={m.seq} data-focus={cursor.focus===m.seq || undefined} tabIndex={-1}>
                             {marker && <div className="im-date">{date.format(new Date(m.createdAt))}</div>}
                             {m.seq===firstUnread.current && <div className="im-date">以下是新消息</div>}
@@ -181,12 +212,14 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
                                 {selected.length>0 && selectable && <input type="checkbox" checked={selected.includes(m.id)}
                                     aria-label={'选择消息 '+m.seq} onChange={()=>toggle(m.id)}/>}
                                 <button className="im-author" aria-label={'查看名片 '+m.sender.name} disabled={!person}
-                                    onClick={()=>person && inspect({person,agent})}><Avatar card={m.sender} agent={agent}/></button>
+                                    onClick={()=>person && inspect({person,agent})}><Avatar identity={m.owner} card={m.sender} agent={agent}/></button>
                                 <div className="im-message-text">
                                     <header>
                                         {!mine && <strong>{m.sender.name}</strong>}
                                         {agent && <em>Agent · {person?'@'+person.username:'原成员'}</em>}
                                         <time dateTime={m.createdAt} title={formatDateTime(m.createdAt)}>{clock.format(new Date(m.createdAt))}</time>
+                                        {m.forwarded && <small>转发</small>}
+                                        {memory.data?.includes(m.id) && <em>私人记忆来源</em>}
                                         {m.favorite && <Glyph name="favorite"/>}
                                     </header>
                                     <div className="im-bubble" data-kind={m.kind}>

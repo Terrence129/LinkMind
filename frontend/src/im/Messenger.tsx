@@ -15,7 +15,7 @@ export default function Messenger({owner,selection,open,sidebarButton}:Props) {
     const apps=useRead<{id:string;label:string}[]>('/channel/apps');
     const snapshot=useRead<State>('/im/state',revision);
     const attention=useRead<string[]>('/im/agents/attention',revision);
-    const outbox=useOutbox(refresh);
+    const outbox=useOutbox(owner,refresh,snapshot.data?.rooms);
     const [panel,show]=useState<'profile'|'group'|'contacts'|'favorites'|'history'>();
     const [filter,change]=useState<'all'|'unread'|'group'>('all');
     const [q,search]=useState('');
@@ -38,7 +38,7 @@ export default function Messenger({owner,selection,open,sidebarButton}:Props) {
 
     useLayoutEffect(()=>{
         const node=root.current!;
-        const measure=()=>resize(node.clientWidth<700);
+        const measure=()=>resize(node.clientWidth<700 || node.clientHeight<500);
         const observer=new ResizeObserver(measure);
         observer.observe(node);
         measure();
@@ -61,12 +61,12 @@ export default function Messenger({owner,selection,open,sidebarButton}:Props) {
     const list=state?.rooms.filter(r=>(filter==='all' || (filter==='group'?r.kind==='GROUP':r.unread>0)) &&
         [r.title,r.peer?.username,r.peer?.human.name].some(s=>s?.toLowerCase().includes(q.trim().toLowerCase()))) ?? [];
     const short=compact && !!room;
-    return <section ref={root} className="channel-view im" aria-label="LinkMind 消息">
+    return <section ref={root} className="channel-view im" data-compact={compact || undefined} aria-label="LinkMind 消息">
         {!short && <>
             <header className="activity-heading">
                 {sidebarButton}<h1 id="channel-title" tabIndex={-1}>Channel</h1>
                 {state && <button type="button" className="im-me" onClick={()=>show('profile')} aria-label="我的名片">
-                    <Avatar card={state.me.human}/><span>{state.me.human.name}</span><Glyph name="chevron"/>
+                    <Avatar identity={state.me.owner} card={state.me.human}/><span>{state.me.human.name}</span><Glyph name="chevron"/>
                 </button>}
             </header>
             <div className="channel-bar">
@@ -127,9 +127,9 @@ export default function Messenger({owner,selection,open,sidebarButton}:Props) {
 function Row({room:r,active,visit,failed,attention}:{room:Room;active:boolean;visit:()=>void;failed:boolean;attention:boolean}) {
     const message=r.last;
     const draft=!active && r.draft;
-    const prefix=message?.senderKind==='AGENT'?'Agent · ':r.kind==='GROUP' && message && message.kind!=='SYSTEM'?message.sender.name+' · ':'';
+    const prefix=message?.senderKind==='AGENT'?message.sender.name+' (Agent) · ':r.kind==='GROUP' && message && message.kind!=='SYSTEM'?message.sender.name+' · ':'';
     return <button type="button" className="im-row" data-room={r.id} aria-current={active?'true':undefined} onClick={visit}>
-        <Avatar card={r.peer?.human} group={r.kind==='GROUP'?r.title:undefined}/>
+        <Avatar identity={r.peer?.owner || r.id} card={r.peer?.human} group={r.kind==='GROUP'?r.title:undefined}/>
         <span className="im-summary">
             <span><strong>{r.title}</strong>{r.pinned && <span title="已置顶"><Glyph name="pin"/></span>}
                 {r.muted && <span title="消息免打扰"><Glyph name="mute"/></span>}<Stamp iso={r.updatedAt}/></span>

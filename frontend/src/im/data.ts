@@ -16,7 +16,7 @@ export type Room = {
 export type Identity = 'HUMAN'|'AGENT';
 export type Media = {id:string; name:string; mime:string; bytes:number; thumbnail:boolean};
 export type Message = {
-    id:string; roomId:string; seq:number; agentOwner:string|null; owner:string; senderKind:Identity; sender:Card;
+    id:string; roomId:string; seq:number; agentOwner:string|null; forwarded:boolean; owner:string; senderKind:Identity; sender:Card;
     clientId:string; kind:'TEXT'|'IMAGE'|'VIDEO'|'VOICE'|'FILE'|'EMOJI'|'LINK'|'LOCATION'|'CARD'|'BUNDLE'|'SYSTEM';
     text:string; attachment:Media|null; url:string; latitude:number|null; longitude:number|null;
     card:Person|null; cardKind:Identity|null; items:Message[]; reply:Message|null; favorite:boolean;
@@ -46,19 +46,33 @@ export function write<T>(path:string, body:unknown, method:'PUT'|'PATCH'|'POST'=
 // Every refresh is server-authoritative. Never display a different query's stale results.
 export function useRead<T>(path:string|undefined, revision = 0) {
     const [result,setResult] = useState<{path:string; data?:T; error?:string}>();
-    const [retry,setRetry] = useState(0);
+    const trigger=useRef<()=>void>(()=>{});
+    const refresh=useCallback(()=>{trigger.current();},[]);
     useEffect(() => {
-        if (!path) return;
+        if (!path) {setResult(undefined);return;}
         const controller = new AbortController();
-        void api<T>(path, {signal:controller.signal}).then(data => {
-            if (!controller.signal.aborted) setResult({path,data});
-        }, failure => {
-            if (!controller.signal.aborted) setResult(prev => ({path, error:errorMessage(failure),
-                data:prev?.path === path && !(failure instanceof ApiError && failure.status < 500) ? prev.data : undefined}));
-        });
-        return () => controller.abort();
-    }, [path, revision, retry]);
-    return {...(result?.path === path ? result : undefined), refresh:() => setRetry(n=>n+1)};
+        let loading=false, dirty=false;
+        // Keep one request in flight per resource. A hot room cannot starve reads by aborting them continuously.
+        trigger.current=async()=>{
+            dirty=true;
+            if (loading) return;
+            loading=true;
+            while(dirty && !controller.signal.aborted) {
+                dirty=false;
+                try {
+                    const data=await api<T>(path,{signal:controller.signal});
+                    if(!controller.signal.aborted) setResult({path,data});
+                } catch(failure) {
+                    if(!controller.signal.aborted) setResult(prev=>({path,error:errorMessage(failure),
+                        data:prev?.path===path && !(failure instanceof ApiError && failure.status<500)?prev.data:undefined}));
+                }
+            }
+            loading=false;
+        };
+        return () => {controller.abort();trigger.current=()=>{};};
+    },[path]);
+    useEffect(refresh,[refresh,path,revision]);
+    return {...(result?.path===path ? result:undefined),refresh};
 }
 
 export function useLive() {

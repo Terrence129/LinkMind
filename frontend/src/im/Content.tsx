@@ -70,7 +70,7 @@ export function Body({session,message:m}:{session:Session;message:Message}) {
             </a> : m.url)}
         {m.kind==='CARD' && m.card && <>
             <button className="im-file" onClick={()=>open(true)}>
-                <Avatar card={card} agent={agent}/><span className="im-summary"><strong>{card?.name}</strong>
+                <Avatar identity={m.card.owner} card={card} agent={agent}/><span className="im-summary"><strong>{card?.name}</strong>
                     <small>{agent?'Agent 名片':'个人名片'} · @{m.card.username}</small></span><Glyph name="chevron"/>
             </button>
             {opened && <Profile person={m.card} initial={m.cardKind || 'HUMAN'} session={session} close={()=>open(false)}/>}

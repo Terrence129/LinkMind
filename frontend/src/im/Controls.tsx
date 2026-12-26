@@ -26,10 +26,10 @@ export function Tool({name,label,...rest}:{name:SymbolName; label:string} & Comp
     return <button type="button" className="icon-button" title={label} aria-label={label} {...rest}><Glyph name={name}/></button>;
 }
 
-export function Avatar({card,group,agent}:{card?:Card; group?:string; agent?:boolean}) {
+export function Avatar({card,group,agent,identity}:{card?:Card; group?:string; agent?:boolean;identity?:string}) {
     const name = card?.name || group || '';
-    const color = ((name.codePointAt(0) ?? 0) + name.length) % 6;
-    return <span aria-hidden="true" className="im-avatar" data-color={color} data-agent={agent || undefined}>
+    const color = Array.from(identity || name).reduce((seed,ch)=>(seed*31+ch.codePointAt(0)!)%360,0);
+    return <span aria-hidden="true" className="im-avatar" style={{'--im-hue':color} as React.CSSProperties} data-agent={agent || undefined}>
         {group ? <Glyph name="group"/> : card?.avatar || (agent ? <Glyph name="agent"/> : Array.from(name)[0])}
     </span>;
 }
