@@ -128,14 +128,39 @@ public final class ResultBindings {
         current(b.equals(read.binding()) && read.link().validUntil().isAfter(now()) && grant.equals(read.access()));
     }
 
-    public List<ResultLink> links(String owner, UUID conversation, UUID turn) {
+    private static String device() {
         // History and turn reloads need the same device scope as the subsequent projection read.
         String device = null;
         if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes request) {
             var login = request.getRequest().getSession(false);
             if (login!=null) device = Sha256.hex(login.getId());
         }
-        return visible(mapper.bindings(owner,conversation,turn,null,null),device);
+        return device;
+    }
+
+    public List<ResultLink> links(String owner, UUID conversation, UUID turn) {
+        return visible(mapper.bindings(owner,conversation,turn,null,null),device());
+    }
+
+    /** Called with deliveries already scoped to a single authenticated workspace. A work report
+     * is a reference to a selected result, never an alternative grant to its private data. */
+    public Map<UUID, ResultLink> workLinks(List<UUID> deliveries) {
+        if (deliveries.isEmpty()) return Map.of();
+        var selected = mapper.workSelections(deliveries);
+        if (selected.isEmpty()) return Map.of();
+        var owner = selected.getFirst().owner();
+        if (selected.stream().anyMatch(row -> !owner.equals(row.owner()))) return Map.of();
+        var messages = selected.stream().map(ResultMapper.WorkSelection::message).distinct().toList();
+        var bindings = mapper.bindings(owner,null,null,null,messages);
+        var active = new HashMap<UUID, ResultLink>();
+        for (var link : visible(bindings,device())) if (link.active()) active.put(link.resultId(), link);
+        var links = new HashMap<UUID, ResultLink>();
+        for (var row : selected) {
+            var link = active.get(row.result());
+            if (link != null && row.rev() == link.rev() && row.message().equals(link.messageId()))
+                links.put(row.delivery(), link);
+        }
+        return links;
     }
 
     public List<ResultLink> active(String owner, UUID conversation) {

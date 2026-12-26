@@ -209,4 +209,25 @@ interface ResultMapper {
                 AND w.revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')
             """)
     Optional<Selection> selection(String owner, UUID conversation, UUID message);
+
+    record WorkSelection(UUID delivery, String owner, UUID conversation, UUID result, int rev, UUID message) {}
+
+    // One batch for the visible reports. A later edit, another audience or a different revision
+    // must not silently replace the result explicitly selected at delegation time.
+    @Select("""
+            <script>
+            SELECT d.id,w.owner_id,w.origin_conversation_id,s.result_id,s.rev,h.active_message
+            FROM delegated_work_message d JOIN work_authorized w ON w.id=d.work_id
+            JOIN conversation_web_input i ON i.message_id=w.origin_message_id AND i.owner_id=w.owner_id
+                AND i.conversation_id=w.origin_conversation_id AND i.revision=w.origin_revision
+                AND i.assistant_generation=w.assistant_generation
+            JOIN conversation_result_selection s ON s.owner_id=w.owner_id AND s.message_id=i.message_id
+            JOIN conversation_result h ON h.owner_id=w.owner_id AND h.result_id=s.result_id
+                AND h.conversation_id=w.origin_conversation_id AND h.head_rev=s.rev
+            WHERE w.destination_kind='OWNER_WEB' AND w.state IN ('ACTIVE','WAITING','COMPLETED')
+                AND d.kind='RESULT' AND d.id IN
+                 <foreach collection="deliveries" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </script>
+            """)
+    List<WorkSelection> workSelections(List<UUID> deliveries);
 }

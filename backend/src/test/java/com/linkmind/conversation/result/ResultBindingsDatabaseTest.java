@@ -287,6 +287,37 @@ class ResultBindingsDatabaseTest {
         return db.queryForObject("SELECT count(*) FROM fixture_revision WHERE id=?",Integer.class,result);
     }
 
+    @Test void workReportsResolveOnlyAnExplicitCurrentWebSelection() {
+        var link = deliver(null);
+        var request = draft(true, "accept_recurring_work");
+        var main = UUID.randomUUID();
+        var worker = UUID.randomUUID();
+        var work = UUID.randomUUID();
+        var delivery = UUID.randomUUID();
+        var origin = request.user().id();
+        db.update("INSERT INTO conversation(id,owner_id,entry,title) VALUES(?,?,'MAIN','main'),(?,?,'WORKER','worker')",
+                main,owner,worker,owner);
+        db.update("""
+                INSERT INTO delegated_work(id,owner_id,main_id,worker_id,accepted_operation,origin_message_id,
+                    origin_conversation_id,origin_grant_version,origin_revision,destination_kind,
+                    title,goal,grant_version,state,last_turn_id)
+                VALUES(?,?,?,?,?,?,?,1,?,'OWNER_WEB','test','test',1,'WAITING',?)
+                """,work,owner,main,worker,request.operation(),origin,conversation,request.user().revision(),request.work().turnId());
+        db.update("INSERT INTO delegated_work_message(id,work_id,version,kind,text) VALUES(?,?,2,'RESULT','summary')",delivery,work);
+        var ids = List.of(delivery);
+        assertTrue(results.workLinks(ids).isEmpty());
+        results.select(owner,conversation,origin,new ResultLink.Selection(result,link.rev(),null));
+        assertEquals(link.resultId(),results.workLinks(ids).get(delivery).resultId());
+        db.update("UPDATE fixture_policy SET revoked=true WHERE id=?",policy);
+        assertTrue(results.workLinks(ids).isEmpty());
+        db.update("UPDATE fixture_policy SET revoked=false WHERE id=?",policy);
+        db.update("UPDATE delegated_work SET state='WITHDRAWN' WHERE id=?",work);
+        assertTrue(results.workLinks(ids).isEmpty());
+        db.update("UPDATE delegated_work SET state='WAITING' WHERE id=?",work);
+        db.update("UPDATE conversation_message SET text='changed' WHERE id=?",origin);
+        assertTrue(results.workLinks(ids).isEmpty());
+    }
+
     @Test void historyAndTurnReloadBindOnlyFinalRevisionsAndLeaveSseUnchanged() {
         var history = context.getBean(ConversationHistory.class);
         assertTrue(history.history(owner,conversation).results().isEmpty());
