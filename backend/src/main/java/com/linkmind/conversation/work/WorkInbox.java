@@ -37,9 +37,11 @@ public class WorkInbox {
     private final InputGuard guard;
     private final ConversationHistory history;
     private final HistoryWork scans;
+    private final WorkResults results;
 
     WorkInbox(ConversationMapper mapper, ObjectMapper json, WorkMapper works, WorkTools workTools, ChannelMapper channel, NoticeMapper notices, TurnJournal journal, SessionService sessions,
-              InputGuard guard, ConversationHistory history, HistoryWork scans) {
+              InputGuard guard, ConversationHistory history, HistoryWork scans, WorkResults results) {
+        this.results = results;
         this.scans=scans;
         this.mapper = mapper;
         this.json = json;
@@ -209,7 +211,8 @@ public class WorkInbox {
         var tools = mapper.listTools(workers);
         var reasoning = byWork(mapper.listReasoning(workers, null), Turn.ReasoningPart::conversationId);
         var queues = byWork(mapper.listQueue(workers), ConversationMapper.QueueItem::conversationId);
-        var deliveries = byWork(works.deliveries(items), WorkView.Delivery::workId);
+        var delivered = works.deliveries(items);
+        var deliveries = byWork(forModel ? delivered : results.attach(delivered), WorkView.Delivery::workId);
         var activity = byWork(works.activity(items), WorkView.Activity::workId);
         var inputs = byWork(works.inputStatuses(items), WorkView.InputStatus::workId);
         var sources = byWork(channel.watchSources(items.stream().map(WorkAccess.Item::id).toList()), ChannelMapper.WatchSource::workId);
