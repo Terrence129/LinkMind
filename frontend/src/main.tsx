@@ -220,7 +220,8 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
             setAccessError(current !== null || focusMessage !== null ? inaccessible : '');
             return;
         }
-        if (!visible || channel) return;
+        // A new route needs its access decision even in a background or occluded window.
+        if (channel) return;
         const controller = new AbortController();
         let timer: number | undefined;
         const query = focusMessage ? '?messageId=' + focusMessage : '';
@@ -231,7 +232,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                 if (controller.signal.aborted) return;
                 setPermission({id, message: focusMessage, value});
                 setAccessError('');
-                if (chatting && value.running) timer = window.setTimeout(() => void read(id), 2000);
+                if (visible && chatting && value.running) timer = window.setTimeout(() => void read(id), 2000);
             } catch (failure) {
                 if (controller.signal.aborted) return;
                 if (failure instanceof ApiError && [403, 404, 410].includes(failure.status)) {

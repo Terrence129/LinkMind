@@ -47,6 +47,7 @@ export const reasons: Record<string, string> = {
     TURN_COST_LIMIT: '本轮已达到估算费用上限',
     TURN_USAGE_UNKNOWN: '模型未返回完整用量，已暂停以核对费用',
     WORKER_INTERRUPTED: '执行进程中断，已保留回复和回执',
+    WORK_TRIGGER_MISSED: '自动检查已过期，已跳过',
     WORK_REFERENCE_CHANGED: '引用的任务已变化或不可用，请在活动中重新选择',
     WORK_VERSION_CHANGED: '任务已有更新，请重新核对',
     WORK_NOT_VISIBLE: '当前无法访问此任务',

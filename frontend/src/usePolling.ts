@@ -16,7 +16,8 @@ export function usePollingVisible(once = false) {
 }
 
 export function usePolling<T>(path: string, enabled = true, interval = 0, query = '') {
-    const active = usePollingVisible(interval === 0) && enabled;
+    const active = useContext(PollingEnabled) && enabled;
+    const visible = useSyncExternalStore(subscribeVisibility, () => interval === 0 || !document.hidden);
     const [snapshot, setSnapshot] = useState<{path: string; data?: T; error?: string; status?: number}>();
     const [revision, setRevision] = useState(0);
     const changes = useRef(0);
@@ -34,13 +35,14 @@ export function usePolling<T>(path: string, enabled = true, interval = 0, query 
         }
         const controller = new AbortController();
         let timer: number | undefined;
-        let delay = interval;
+        // Opening a resource is a one-time read. Only subsequent polling needs a visible tab.
+        let delay = visible ? interval : 0;
         async function read() {
             const version = changes.current;
             try {
                 const data = await api<T>(path + query, {signal: controller.signal});
                 if (!controller.signal.aborted && version === changes.current) {
-                    delay = interval;
+                    delay = visible ? interval : 0;
                     // Idle lists and typing indicators repeat often. Still publish recovery after an error.
                     setSnapshot(previous => {
                         if (previous?.path === path && previous.error === undefined) {
@@ -62,7 +64,7 @@ export function usePolling<T>(path: string, enabled = true, interval = 0, query 
         }
         void read();
         return () => { controller.abort(); window.clearTimeout(timer); };
-    }, [path, query, active, interval, once, revision]);
+    }, [path, query, active, visible, interval, once, revision]);
 
     function setData(update: SetStateAction<T | undefined>) {
         changes.current++;
