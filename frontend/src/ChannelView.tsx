@@ -9,6 +9,7 @@ import {usePolling} from './usePolling';
 import {WechatDevice} from './WechatDevice';
 import './channel.css';
 
+const Messenger = lazy(() => import('./im/Messenger'));
 const ChannelSettings = lazy(() => import('./Wechat').then(m => ({default: m.ChannelSettings})));
 const DouyinSettings = lazy(() => import('./Douyin').then(m => ({default: m.DouyinSettings})));
 const ChannelMessages = lazy(() => import('./ChannelMessages').then(m => ({default: m.ChannelMessages})));
@@ -77,10 +78,30 @@ function ThreadRow({thread, selected, choose}: {thread: Thread; selected: boolea
     </button>;
 }
 
-export function ChannelView({owner, selection, open, models, sidebarButton}: {
+type ChannelProps = {
     owner: string; selection: ChannelLocation; open: (next: ChannelLocation, replace?: boolean) => void;
     models: AvailableModel[]; sidebarButton: ReactNode;
+};
+
+export function ChannelTabs({apps, current, open}: {
+    apps?:Inbox['apps']; current?:string; open:ChannelProps['open'];
 }) {
+    return <nav className="activity-tabs" aria-label="消息应用">
+        {[...(apps ?? []).filter(item => item.id !== 'im'), {id:'im',label:'LinkMind'}].map(item =>
+            <button key={item.id} type="button" aria-current={current === item.id ? 'page' : undefined}
+                onClick={() => { if (current !== item.id) open({app:item.id}); }}>{item.label}</button>)}
+    </nav>;
+}
+
+export function ChannelView(props:ChannelProps) {
+    return props.selection.app === 'im'
+        ? <Suspense fallback={<p className="channel-hint" role="status">正在打开 LinkMind 消息…</p>}>
+            <Messenger key={props.owner} {...props}/>
+        </Suspense>
+        : <ExternalChannel {...props}/>;
+}
+
+function ExternalChannel({owner, selection, open, models, sidebarButton}:ChannelProps) {
     const {app, kind, thread, entry} = selection;
     const settings = selection.settings === 'account';
     const configuring = selection.settings === 'thread';
@@ -181,10 +202,7 @@ export function ChannelView({owner, selection, open, models, sidebarButton}: {
         </>}
         <div className="channel-inbox" hidden={!!settings}>
             <div className="channel-bar">
-                <nav className="activity-tabs" aria-label="消息应用">
-                    {data?.apps.map(item => <button key={item.id} type="button" aria-current={application === item.id ? 'page' : undefined}
-                        onClick={() => { if (application !== item.id) open({app: item.id}); }}>{item.label}</button>)}
-                </nav>
+                <ChannelTabs apps={data?.apps} current={application} open={open}/>
                 {configurable && <button type="button" className="channel-action" onClick={configure}><Icon name="gear"/>{label}设置</button>}
             </div>
             {error ? <div className="activity-empty"><p role="alert">{error}</p><div className="activity-actions">

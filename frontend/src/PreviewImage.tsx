@@ -3,9 +3,9 @@ import {createPortal} from 'react-dom';
 import {Icon} from './WorkspaceControls';
 import './preview-image.css';
 
-type Picture = {src:string; alt:string; download?:string | false; name?:string};
+type Picture = {src:string; original?:string; alt:string; download?:string | false; name?:string};
 
-export function PreviewImage({src,alt,download=src,name,label,className='',imageClass,onError}: Picture & {
+export function PreviewImage({src,original,alt,download=src,name,label,className='',imageClass,onError}: Picture & {
     label?:string; className?:string; imageClass?:string; onError?:()=>void;
 }) {
     const [opened,setOpened] = useState<string>();
@@ -20,7 +20,7 @@ export function PreviewImage({src,alt,download=src,name,label,className='',image
             <img src={src} alt={alt} className={imageClass} loading="lazy" decoding="async"
                 onError={() => onError ? onError() : setFailed(src)}/>
         </button>
-        {opened===src && createPortal(<ImageViewer src={src} alt={alt} download={download} name={name}
+        {opened===src && createPortal(<ImageViewer src={original || src} alt={alt} download={download} name={name}
             close={() => setOpened(undefined)}/>,document.body)}
     </>;
 }

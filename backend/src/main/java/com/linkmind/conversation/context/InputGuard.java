@@ -14,6 +14,7 @@ import com.linkmind.conversation.turn.Turn;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.model.ModelFailure;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
@@ -25,7 +26,24 @@ import java.util.UUID;
 @Service
 public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAccess works, OriginMapper origins,
                          ConversationMemoryMapper dependencies, ChannelMapper channel, NoticeMapper notices, TurnJournal journal,
-                         AccountAccess accounts) {
+                         AccountAccess accounts, List<Materials> materials) {
+    /** Provider-owned source references may expire independently of the conversation's grant. */
+    public interface Materials {
+        default Set<UUID> stale(Turn work, Collection<UUID> operations) { return Set.of(); }
+        default boolean workerCurrent(Turn work) { return true; }
+        /** Empty means another adapter owns the turn. Local room replies have no tool authority. */
+        default java.util.Optional<Boolean> externalCurrent(Turn work) { return java.util.Optional.empty(); }
+    }
+
+    @Autowired
+    public InputGuard { materials = List.copyOf(materials); }
+
+    public InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAccess works, OriginMapper origins,
+                      ConversationMemoryMapper dependencies, ChannelMapper channel, NoticeMapper notices, TurnJournal journal,
+                      AccountAccess accounts) {
+        this(mapper,json,works,origins,dependencies,channel,notices,journal,accounts,List.of());
+    }
+
     public void recordReplyDependencies(UUID reply, Collection<UUID> messages, Step step) {
         String inputs = json.writeValueAsString(messages);
         String toolsUsed = json.writeValueAsString(step.operations());
@@ -38,12 +56,16 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
     }
 
     public Set<UUID> staleOperations(Turn work, Collection<UUID> operations) {
-        return operations.isEmpty() ? Set.of() : dependencies.staleOperations(work.conversationId(), json.writeValueAsString(operations));
+        if (operations.isEmpty()) return Set.of();
+        var stale = new java.util.HashSet<>(dependencies.staleOperations(work.conversationId(),json.writeValueAsString(operations)));
+        for (var provider : materials) stale.addAll(provider.stale(work,operations));
+        return stale;
     }
 
     private boolean sourcesCurrent(Turn work, Step step) {
         var scope = step.audience().scope();
-        if ("WORKER".equals(scope.entry()) && !channel.readingCurrent(work.conversationId())) return false;
+        if ("WORKER".equals(scope.entry()) && (!channel.readingCurrent(work.conversationId())
+                || materials.stream().anyMatch(provider -> !provider.workerCurrent(work)))) return false;
         if ("EXTERNAL".equals(scope.entry()) && !externalInputCurrent(work)) return false;
         return step.background().facts().isEmpty() || dependencies.backgroundCurrent(work.owner(), step.background().references(json));
     }
@@ -153,7 +175,17 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
         return works.authorized(work.id(),work.version());
     }
 
+    public java.util.Optional<Boolean> localAudience(Turn work) {
+        for (var provider : materials) {
+            var verdict = provider.externalCurrent(work);
+            if (verdict.isPresent()) return verdict;
+        }
+        return java.util.Optional.empty();
+    }
+
     public boolean externalInputCurrent(Turn work) {
+        var local = localAudience(work);
+        if (local.isPresent()) return local.get();
         if (!notices.internal(work.turnId()))
             return channel.turn(work.turnId()).map(channel::mayReply).orElse(false);
         return notices.running(work.turnId()).filter(n -> n.target().equals(work.conversationId())

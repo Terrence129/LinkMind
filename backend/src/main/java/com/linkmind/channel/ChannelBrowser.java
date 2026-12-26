@@ -48,11 +48,16 @@ class ChannelBrowser {
     record Inbox(List<App> apps, String application, String account, String avatar, String status, String directoryStatus,
                  boolean previewsAvailable, String unreadStatus, List<ThreadRow> threads) {}
 
+    @GetMapping("/apps")
+    List<App> apps() {
+        return endpoints.stream().map(e -> new App(e.application(), e.label())).toList();
+    }
+
     @GetMapping("/inbox")
     Inbox inbox(HttpServletRequest request, @RequestParam(required = false) String app,
                 @RequestParam(required = false) UUID thread) {
         String owner = access.requireWorkspace(request);
-        var apps = endpoints.stream().map(e -> new App(e.application(), e.label())).toList();
+        var apps = apps();
         var routes=mapper.connections(owner);
         String selected=app!=null ? app : routes.size()==1 ? routes.getFirst().application() : apps.getFirst().id();
         var binding=routes.stream().filter(c -> c.application().equals(selected)).findFirst();
