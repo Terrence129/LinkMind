@@ -236,6 +236,37 @@ try {
     assert.equal(events.length,2);
     assert.equal(events[1].actor,a.owner);
     await shot(p,'initiator');await shot(q,'invitee');
+    console.log('PASS fresh independent delegation, correct actor for acceptance and rejection');
+    // The DM edge B→A is unchanged when C blocks A. A public answer from A is still
+    // addressed to C. An old click must not acquire today's audience at commit.
+    await p.keyboard.press('Escape');
+    const url=origin+'/api/im'+path+'/messages';
+    const previousGrant=(await b.api(agents)).grants.find(g=>g.owner===a.owner);
+    await click(p,'更多发送方式');
+    await p.locator('.im-options button').filter({hasText:a.credentials.username}).click();
+    const phrase='迟到的公开请求 '+id().slice(0,8);
+    await p.getByRole('textbox',{name:'输入消息'}).fill(phrase);
+    let before;
+    await p.route(url,async route=>{
+        try {
+            before=route.request().postDataJSON();
+            await blockCycle(c,a);
+            await route.fulfill({response:await route.fetch()});
+        } catch(e) {errors.push(e.message);await route.abort();}
+    },{times:1});
+    const response=p.waitForResponse(r=>r.url()===url && r.request().method()==='POST');
+    await click(p,'发送消息');
+    assert.equal((await response).status(),409);
+    assert.equal(before.agentOwner,a.owner);
+    assert.equal(before.agentGrantVersion,previousGrant.version);
+    assert.equal(before.agentAudienceRevision,previousGrant.audienceRevision);
+    const nextGrant=(await b.api(agents)).grants.find(g=>g.owner===a.owner);
+    assert.equal(nextGrant.version,before.agentGrantVersion);
+    assert.equal(nextGrant.audienceRevision,before.agentAudienceRevision+2);
+    assert.equal(nextGrant.canAddress,true);
+    assert.deepEqual(await b.api(path+'/sent/'+before.clientId),[]);
+    for(const user of [a,b,c]) assert(!(await user.api(path+'/messages')).some(m=>m.text===phrase));
+    await shot(p,'stale-audience');
     assert.deepEqual(errors,[]);
-    console.log('PASS fresh independent delegation, correct actor for acceptance and rejection, no browser exceptions');
+    console.log('PASS third-party block cycle changed public audience only, delayed mention 409, no delivery or browser exceptions');
 } finally {await browser.close();}

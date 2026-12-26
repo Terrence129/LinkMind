@@ -1,6 +1,6 @@
 # LinkMind 原生消息
 
-[Channel](README.md) · [界面和实机截图](im-ui.md) · [消息接口](im-api.md) · [私人助手与协作](im-agents.md) · [两节点性能](im-performance.md) · [独立 QA 修复与复验](im-qa.md)
+[Channel](README.md) · [界面和实机截图](im-ui.md) · [消息接口](im-api.md) · [私人助手与协作](im-agents.md) · [两节点性能](im-performance.md) · [本轮授权与实机验收](im-qa2.md) · [旧库升级](im-upgrade.md) · [首轮 QA](im-qa.md)
 
 登录已有账号，在 **Channel → LinkMind → 通讯录** 里输入对方完整用户名。双方建立好友关系后，打开私聊或用列表旁的加号建群。文字、语音、图片和文件的收发都不要求启动模型或接管账号。本人未读数独立于助手读取。助手和人各有名片，发送者身份由后端确定。
 
@@ -42,7 +42,7 @@
 
 ## 启动与复验
 
-需要 JDK 21、Node.js、PostgreSQL 和 pgvector。使用空的本地实验库及专用凭据。后端默认会尝试读取工作目录下的 .env.local，运行合成实验时使用干净环境和临时目录。不要对正在使用的账号库执行这些脚本。IM 迁移为 V170 至 V179，三线合并前先核对其他分支较低版本的迁移。生产库不能先单独前移到 V179 再跳过低版本。
+需要 JDK 21、Node.js、PostgreSQL 和 pgvector。使用空的本地实验库及专用凭据。后端默认会尝试读取工作目录下的 .env.local，运行合成实验时使用干净环境和临时目录。不要对正在使用的账号库执行这些脚本。IM 迁移为 V170 至 V182，三线合并前先核对其他分支较低版本的迁移。生产库不能先单独前移到 V182 再跳过低版本。
 
 - 正常开发从 backend 执行 `./mvnw spring-boot:run`，从 frontend 执行 `npm ci` 和 `npm run dev`。按仓库方式指定 LINKMIND_DB_NAME、LINKMIND_DB_USER、LINKMIND_DB_PASSWORD 与 LINKMIND_DB_PORT。浏览器访问 `http://127.0.0.1:5173`。精确的无外部配置启动命令见[隔离浏览器验收](im-ui.md)。
 - 翻译由本人主动选择。可使用浏览器本地 Translator，或通过 `--linkmind.im.translation-port=5000` 指向同机运行的 [LibreTranslate](https://docs.libretranslate.com/api/operations/translate/)。后端只允许 127.0.0.1，默认禁用。受语言包和本地服务可用性限制。验收使用回环合成响应。
@@ -57,4 +57,4 @@ LINKMIND_IM_LAB=1 node scripts/im-e2e.mjs
 
 [HTTP 验收](../../scripts/im-e2e.mjs) 自行在 18767 启动和重启隔离后端，在 18768 提供本机合成模型和翻译，结束后关闭。断言覆盖三账号四会话、跨账号拒绝、重复和异载荷请求、媒体原始字节、跨块读取、撤回后缓存失效、登录恢复、记忆撤销、双边时间交集和迟到回复拦截。浏览器及二节点用不同库，命令见[浏览器脚本说明](im-ui.md)和[性能脚本说明](im-performance.md)。
 
-本次隔离构建应用 142 个迁移。Maven clean verify 共发现 613 项，执行 383 项，失败与错误均为零，另 230 项未启用。IM 专项 33 项全部执行。前端类型检查和生产构建通过，仍有大分块提示。HTTP 脚本包含一次真实进程重启，使用构建包 SHA-256 `caf1242e8fab13897bc982d554f732c56cf9b37ccd40a744d60d3b84ed4f7913`。未调用真实付费模型，未连接真实日历、外部消息平台或真人聊天。尚需合并后联合验证 Automation 的触发授权与 Memory 的范围视图，实际手机、读屏和真实模型输出质量另验。
+本次隔离构建应用 145 个迁移。Maven clean verify 共发现 629 项，执行 399 项，失败与错误均为零，另 230 项未启用。IM 专项 45 项全部执行。前端类型检查和生产构建通过，仍有大分块提示。HTTP 脚本包含两次真实进程重启，使用构建包 SHA-256 `ea1b5e8183abe1607ca69e93d2751568ebcc7906b6fe7d0bb36bb41ef5af8e2b`。未调用真实付费模型，未连接真实日历、外部消息平台或真人聊天。尚需合并后联合验证 Automation 的触发授权与 Memory 的范围视图，实际手机、读屏和真实模型输出质量另验。
