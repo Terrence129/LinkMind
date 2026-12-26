@@ -1,6 +1,6 @@
 # LinkMind 文档导航
 
-[本机启动](../README.md#本机启动) · [产品决策](product-decisions.md#决策台账) · [架构边界](backend-architecture.md#后端边界) · [跨模块验收](acceptance.md#问题索引与验收依赖) · [Dots 能力清单](agent/dots.md#名单和候选)
+[本机启动](../README.zh-CN.md#本机启动) · [产品决策](product-decisions.md#决策台账) · [架构边界](backend-architecture.md#后端边界) · [跨模块验收](acceptance.md#问题索引与验收依赖) · [Dots 能力清单](agent/dots.md#名单和候选)
 
 ## 从问题出发
 

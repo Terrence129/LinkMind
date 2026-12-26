@@ -1,6 +1,6 @@
 # 本机运行与账号
 
-[文档首页](../README.md) · [当前启动说明](../../README.md#本机启动) · [账号与迁移](account-system.md) · [跨模块验收](../acceptance.md)
+[文档首页](../README.md) · [当前启动说明](../../README.zh-CN.md#本机启动) · [账号与迁移](account-system.md) · [跨模块验收](../acceptance.md)
 
 当前开发、配置与回放以[仓库启动说明](../../README.md)为准。下文保留最初的本机骨架范围与[交接记录](#本机骨架交接记录)，其中的阶段编号沿用当时的计划。
 

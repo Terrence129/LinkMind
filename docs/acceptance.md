@@ -16,7 +16,7 @@
 | [隔离回放通过](memory/acceptance.md#怎么重跑) | 重置或删除私人助手都会清空共享长期记忆。确认前须明确告知普通聊天也会失去这些记忆。详见 [D17](product-decisions.md#决策台账)。 |
 | 待验证 | 各真实应用的授权、接入与交付，普通群的独立身份、入群、接收和原群回复。每项以对应环境证据为准。 |
 
-本机工具与版本见[启动说明](../README.md#已验证版本)，最初的选型和检查见[本机骨架交接记录](local/README.md#本机骨架交接记录)。产品范围以[产品决策](product-decisions.md)为准，技术边界见[后端架构](backend-architecture.md)。
+本机工具与版本见[启动说明](../README.zh-CN.md#已验证版本)，最初的选型和检查见[本机骨架交接记录](local/README.md#本机骨架交接记录)。产品范围以[产品决策](product-decisions.md)为准，技术边界见[后端架构](backend-architecture.md)。
 
 ## 问题索引与验收依赖
 
