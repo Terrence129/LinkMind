@@ -34,7 +34,12 @@ async function actor(key,register=true) {
     p.setDefaultTimeout(6000);
     p.on('dialog',d=>d.accept());
     p.on('pageerror',e=>errors.push(e.message));
-    p.on('response',r=>{if (r.status()>=400 && r.url().includes('/api/im/')) console.log('IM HTTP',r.status(),new URL(r.url()).pathname);});
+    p.on('response',r=>{
+        if (r.status()<400 || !r.url().includes('/api/im/')) return;
+        const path=new URL(r.url()).pathname;
+        console.log('IM HTTP',r.status(),path);
+        if (r.request().method()==='PATCH' && ![409,503].includes(r.status())) errors.push('PATCH '+path+' '+r.status());
+    });
     actors.push(p);
     await p.goto(origin);
     if(register)await click(p,'注册');
@@ -102,6 +107,295 @@ async function menu(p,text,action) {
     await row.hover();
     await row.getByRole('button',{name:/消息操作/}).click();
     await p.getByRole('menuitem',{name:action,exact:true}).click();
+}
+// Replay only one synthetic GET row as an assistant message. No submission uses that fixture.
+async function quotedAgent(a,b,c) {
+    // Inviting C changed the group's audience and can have closed B's grant.
+    await click(b,'Agent 协作');
+    await lastDialog(b).locator('.im-grant').waitFor();
+    if (await button(b,'允许加入').count()) await click(b,'允许加入');
+    await button(b,'让 Agent 退出').waitFor();
+    await close(b);
+    await a.reload();
+    await editor(a).waitFor();
+    const sample='引用选择测试 · 在东门等候';
+    const messages=url=>url.pathname.endsWith('/messages');
+    await a.route(messages,async route=>{
+        assert.equal(route.request().method(),'GET');
+        const response=await route.fetch();
+        const json=await response.json();
+        for (const row of json) if(row.text===sample) {
+            row.senderKind='AGENT';
+            row.sender={name:'小林',avatar:'',bio:''};
+        }
+        await route.fulfill({response,json});
+    });
+    await send(b,sample);
+    const target=a.locator('.im-options button').filter({hasText:'@小林'});
+    await target.waitFor({state:'attached'});
+    await a.locator('.im-message').filter({hasText:sample}).getByText(/Agent · @/).waitFor();
+    await menu(a,sample,'引用回复');
+    await a.locator('.im-compose').getByText(/将通知助手/).waitFor();
+    await editor(a).fill('尚未发出的引用');
+    await click(c,'聊天信息');
+    await c.locator('.im-member button').filter({hasText:user('b')}).click();
+    await click(c,'加入黑名单');await button(c,'移出黑名单').waitFor();
+    await a.evaluate(()=>window.dispatchEvent(new Event('focus')));
+    await visible(a,'助手授权已变化，请取消引用后重新选择。');
+    await target.waitFor({state:'detached'});
+    await click(c,'移出黑名单');await button(c,'加入黑名单').waitFor();
+    await a.evaluate(()=>window.dispatchEvent(new Event('focus')));
+    await target.waitFor({state:'attached'});
+    assert.equal(await button(a,'发送消息').isDisabled(),true);
+    await shot(a,'stale-quote-replay');
+    await click(a,'取消引用');
+    await menu(a,sample,'引用回复');
+    await a.locator('.im-compose').getByText(/将通知助手/).waitFor();
+    assert.equal(await button(a,'发送消息').isEnabled(),true);
+    await click(c,'加入黑名单');await button(c,'移出黑名单').waitFor();
+    await a.evaluate(()=>window.dispatchEvent(new Event('focus')));
+    await target.waitFor({state:'detached'});
+    await click(a,'取消引用');
+    await menu(a,sample,'引用回复');
+    await a.locator('.im-compose').getByText(/仅引用/).waitFor();
+    await click(c,'移出黑名单');await button(c,'加入黑名单').waitFor();
+    await a.evaluate(()=>window.dispatchEvent(new Event('focus')));
+    await target.waitFor({state:'attached'});
+    await a.locator('.im-compose').getByText(/仅引用/).waitFor();
+    await click(a,'取消引用');
+    await editor(a).fill('');
+    await a.unroute(messages);
+    await close(c);await close(c);
+    console.log('PASS replayed Agent quote, real third-party block and unblock, stale and ordinary quote remain isolated');
+}
+// Reload and a second login must retain the reviewed audience even if headcount stays constant.
+async function draftAudience(a,b,c) {
+    const name='周末骑行 · 出发安排';
+    const row=p=>p.locator('.im-rows .im-row').filter({hasText:name});
+    const join=async key=>{
+        await click(a,'聊天信息');
+        await click(a,'邀请好友');
+        await lastDialog(a).getByRole('checkbox',{name:new RegExp(user(key))}).check();
+        await click(lastDialog(a),'邀请 · 1 人');
+        await a.locator('.im-member small').filter({hasText:user(key)}).waitFor();
+        await close(a);
+    };
+    const draftWrite=async(p,text,action=()=>editor(p).fill(text))=>{
+        const response=p.waitForResponse(r=>r.request().method()==='PATCH' && r.url().includes('/api/im/rooms/')
+            && r.request().postDataJSON().draft===text);
+        await action();
+        const result=await response;
+        assert.equal(result.status(),200);
+        const sent=result.request().postDataJSON();
+        const saved=await result.json();
+        assert.equal(saved.draftVersion,sent.draftVersion+1);
+        assert.equal(saved.draftEpoch,sent.draftEpoch);
+        return sent;
+    };
+    const waitText=(p,text)=>p.waitForFunction(t=>document.querySelector('.im-compose textarea')?.value===t,text);
+    const locked=async(p,text)=>{
+        await waitText(p,text);
+        await button(p,'核对收件人').waitFor();
+        assert.equal(await button(p,'发送消息').isDisabled(),true);
+        await editor(p).press('Enter');
+        assert.equal(await editor(p).inputValue(),text);
+    };
+    const review=async(p,key)=>{
+        await click(p,'核对收件人');
+        await lastDialog(p).getByText('@'+user(key),{exact:true}).waitFor();
+        assert.equal(await lastDialog(p).getByRole('listitem').count(),3);
+    };
+    const confirm=async(p,text)=>{
+        const saved=await draftWrite(p,text,()=>click(p,'确认发给当前 3 人'));
+        assert.equal(saved.confirmAudience,true);
+        await p.waitForFunction(()=>document.querySelector('.im-send')?.disabled===false);
+        assert.equal(await editor(p).inputValue(),text);
+        return saved;
+    };
+    const requests=[];
+    const observe=req=>{if(req.method()==='POST' && req.url().endsWith('/messages')) requests.push(req.postDataJSON());};
+    const d=await actor('d');
+    await request(d,'a');
+    await accept(a);
+    await click(a,'发起群聊');
+    await a.getByLabel('群名称').fill(name);
+    await lastDialog(a).getByRole('checkbox',{name:new RegExp(user('b'))}).check();
+    await click(lastDialog(a),'创建群聊 · 1 人');
+    await a.locator('.im-heading h2').filter({hasText:name}).waitFor();
+    await row(b).click();
+    b.on('request',observe);
+    const first='原定两人从南门出发。';
+    const initial=await draftWrite(b,first);
+    await join('c');
+    await row(c).click();
+    await locked(b,first);
+    await b.reload();
+    await locked(b,first);
+    const edited=first+'准备改在东门。';
+    assert.equal((await draftWrite(b,edited)).draftEpoch,initial.draftEpoch);
+    await locked(b,edited);
+    await b.setViewportSize({width:320,height:460});
+    await b.emulateMedia({colorScheme:'dark'});
+    await dimensions(b,320,460,'draft-lock-320');
+    await review(b,'c');
+    await assertUnclipped(b,'.im-choices [role=listitem] small','draft-review-320');
+    assert.equal(await lastDialog(b).locator('.im-choices').evaluate(x=>x.scrollHeight<=x.clientHeight+1),true);
+    await b.route('**/api/im/rooms/*',async route=>{
+        const req=route.request();
+        if (req.method()==='PATCH' && req.postDataJSON().confirmAudience)
+            return route.fulfill({status:503,json:{message:'测试同步失败'}});
+        return route.continue();
+    });
+    await click(b,'确认发给当前 3 人');
+    await visible(b,'收件人未更新，请重新核对。');
+    await locked(b,edited);
+    await b.unroute('**/api/im/rooms/*');
+    await b.setViewportSize({width:1280,height:820});
+    await b.emulateMedia({colorScheme:'light'});
+    await review(b,'c');
+    await shot(b,'draft-review');
+    const confirmed=await confirm(b,edited);
+    assert(confirmed.draftEpoch>initial.draftEpoch);
+    await b.reload();
+    await waitText(b,edited);
+    assert.equal(await button(b,'发送消息').isEnabled(),true);
+    assert.equal(requests.length,0);
+    assert.equal(await c.locator('.im-bubble').getByText(edited).count(),0);
+    await editor(b).press('Enter');
+    await visible(c,edited);
+    assert.equal(requests.length,1);
+    console.log('PASS in-place and restored audience lock, stale edit, rejected confirmation, durable explicit review and manual send');
+    // Reload with the upload held before its first byte reaches the service.
+    const caption='附件是新版骑行路线，含两个补给点。';
+    const file={name:'骑行路线.txt',mimeType:'text/plain',buffer:Buffer.from('补给点一和补给点二')};
+    await b.locator('.im-compose input[type=file]').setInputFiles(file);
+    await draftWrite(b,caption);
+    let upload;
+    await b.route('**/api/im/media',route=>{upload=route;});
+    const clearing=b.waitForResponse(r=>r.request().method()==='PATCH' && r.request().postDataJSON().draft==='');
+    await click(b,'发送消息');
+    await visible(b,'正在上传…');
+    assert.equal((await clearing).status(),200);
+    await b.waitForFunction(text=>Object.keys(sessionStorage).some(k=>k.endsWith('.im.receipts') &&
+        JSON.parse(sessionStorage.getItem(k)).some(r=>r.reselect && r.content.text===text)),caption);
+    assert(upload);
+    await b.reload();
+    await upload.abort();
+    await b.unroute('**/api/im/media');
+    await button(b,'重选附件').waitFor();
+    await waitText(b,'');
+    assert.equal(await button(b,'发送消息').isDisabled(),true);
+    assert.equal(requests.length,1);
+    const prior='三人会合后再决定午餐地点。';
+    const before=await draftWrite(b,prior);
+    await click(a,'聊天信息');
+    await a.getByLabel('管理 陈禾 @'+user('c')).selectOption('REMOVE');
+    await a.locator('.im-member small').filter({hasText:user('c')}).waitFor({state:'detached'});
+    await close(a);
+    await join('d');
+    await row(d).click();
+    await locked(b,prior);
+    const other=await actor('b',false);
+    other.on('request',observe);
+    await row(other).click();
+    await locked(other,prior);
+    await review(other,'d');
+    assert.equal(await lastDialog(other).getByText('@'+user('c'),{exact:true}).count(),0);
+    // Hold the actual confirmation request until another transaction has changed the audience.
+    let release;
+    const held=new Promise(resolve=>{release=resolve;});
+    const consent=req=>req.method()==='PATCH' && req.postDataJSON().confirmAudience;
+    await other.route('**/api/im/rooms/*',async route=>{
+        if(consent(route.request()))await held;
+        return route.continue();
+    });
+    const sent=other.waitForRequest(consent);
+    const reply=other.waitForResponse(r=>consent(r.request()));
+    await click(other,'确认发给当前 3 人');
+    await sent;
+    await click(a,'聊天信息');
+    await a.getByLabel('管理 林晓').selectOption('ROLE');
+    await visible(other,'成员或草稿再次变化，请关闭后重新核对。');
+    assert.equal(await button(other,'确认发给当前 3 人').count(),0);
+    release();
+    assert.equal((await reply).status(),409);
+    await other.unroute('**/api/im/rooms/*');
+    await locked(other,prior);
+    await close(a);
+    const local='本机离线补写，暂定十二点。';
+    await other.context().setOffline(true);
+    await editor(other).fill(local);
+    await other.getByRole('alert').filter({hasText:'草稿尚未同步。'}).waitFor();
+    await review(b,'d');
+    await confirm(b,prior);
+    await draftWrite(b,'另一台设备的建议，十一点。');
+    await other.context().setOffline(false);
+    await other.evaluate(()=>window.dispatchEvent(new Event('online')));
+    await button(other,'保留本机草稿').waitFor();
+    assert.equal(await button(other,'发送消息').isDisabled(),true);
+    await shot(other,'draft-conflict');
+    const kept=await draftWrite(other,local,()=>click(other,'保留本机草稿'));
+    assert.equal(kept.draftEpoch,before.draftEpoch);
+    await locked(b,local);
+    await locked(other,local);
+    const restored='重新打开后仍须核对成员。';
+    await other.route('**/api/im/rooms/*',route=>route.request().method()==='PATCH'
+        ? route.fulfill({status:503,json:{message:'测试离线草稿'}}):route.continue());
+    await editor(other).fill(restored);
+    await other.getByRole('alert').filter({hasText:'草稿尚未同步。'}).waitFor();
+    await other.reload();
+    await locked(other,restored);
+    await other.getByRole('alert').filter({hasText:'草稿尚未同步。'}).waitFor();
+    await other.unroute('**/api/im/rooms/*');
+    await review(other,'d');
+    const agreed=await confirm(other,restored);
+    assert(agreed.draftEpoch>before.draftEpoch);
+    await waitText(b,restored);
+    await b.waitForFunction(()=>document.querySelector('.im-send')?.disabled===false);
+    assert.equal(requests.length,1);
+    assert.equal(await d.locator('.im-bubble').getByText(restored).count(),0);
+    await editor(b).press('Enter');
+    await visible(d,restored);
+    assert.equal(requests.length,2);
+    assert.equal(requests[1].epoch,agreed.draftEpoch);
+    await click(b,'重选附件');
+    await lastDialog(b).getByText(caption,{exact:true}).waitFor();
+    await lastDialog(b).getByText('@'+user('d'),{exact:true}).waitFor();
+    assert.equal(await button(b,'发送附件').isDisabled(),true);
+    await b.getByLabel('重新选择附件').setInputFiles(file);
+    assert.equal(await button(b,'发送附件').isDisabled(),true);
+    await b.getByRole('checkbox',{name:'已核对当前 3 人'}).check();
+    await shot(b,'draft-upload');
+    assert.equal(requests.length,2);
+    await click(b,'发送附件');
+    await d.locator('.im-bubble').getByText(caption,{exact:true}).waitFor();
+    assert.equal(requests.length,3);
+    assert.equal(requests[2].kind,'FILE');
+    assert.equal(requests[2].epoch,agreed.draftEpoch);
+    assert(requests[2].attachmentId);
+    console.log('PASS interrupted upload, restored caption only with attachment, current recipient review and explicit resend');
+    b.off('request',observe);
+    await waitText(other,'');
+    const privateDraft='仅保留在本人的草稿箱。';
+    await draftWrite(b,privateDraft);
+    await waitText(other,privateDraft);
+    await editor(other).fill('本机还有一条仅本人可见的改动。');
+    await click(other,'退出');
+    await other.locator('#username').fill(user('d'));
+    await other.locator('#password').fill(password);
+    await click(other,'登录');
+    await click(other,'Channel');await click(other,'LinkMind');
+    await row(other).click();
+    await waitText(other,'');
+    assert.equal(await other.evaluate(()=>Object.keys(sessionStorage).some(k=>k.startsWith('linkmind.pending.') &&
+        sessionStorage.getItem(k).includes('仅本人可见'))),false);
+    assert.equal(await editor(b).inputValue(),privateDraft);
+    await other.context().close();actors.pop();
+    await d.context().close();actors.pop();
+    await click(a,'聊天信息');
+    await click(a,'解散群聊');
+    await row(b).waitFor({state:'detached'});
+    console.log('PASS equal-size member replacement, separate login, stale roster, offline conflict, local reload, cross-device explicit consent, delivery and account isolation');
 }
 try {
     const a=await actor('a');
@@ -521,6 +815,9 @@ try {
     await a.locator('.im-member small').filter({hasText:user('c')}).scrollIntoViewIfNeeded();
     await assertUnclipped(a,'.im-member .im-summary small','member-390');
     await a.setViewportSize({width:1280,height:820});
+    await close(a);
+    await quotedAgent(a,b,c);
+    await click(a,'聊天信息');
     // An offline device misses both directory transitions. Its room ID stays identical.
     const b2=await actor('b',false);
     await b2.locator('.im-rows .im-row').filter({hasText:'周末骑行'}).click();
@@ -530,6 +827,9 @@ try {
     await click(b2,'发送消息');
     await b2.locator('.im-queue [role=alert]').waitFor();
     await editor(b2).fill('离开前本机草稿');
+    // Check that both storage paths really were populated before testing invalidation.
+    await b2.waitForFunction(()=>['离开前本机草稿','离开前待核对的发送'].every(value=>
+        Object.keys(sessionStorage).some(k=>k.startsWith('linkmind.pending.') && sessionStorage.getItem(k).includes(value))));
     await click(b,'聊天信息');
     await click(b,'退出群聊');
     await a.locator('.im-member small').filter({hasText:user('b')}).waitFor({state:'detached'});
@@ -540,10 +840,10 @@ try {
     await b2.context().setOffline(false);
     await b2.evaluate(()=>window.dispatchEvent(new Event('online')));
     await b2.locator('.im-bubble').getByText('新成员报到').waitFor({state:'detached'});
-    await b2.waitForFunction(()=>document.querySelector('.im-compose textarea')?.value==='');
-    assert.equal(await b2.locator('.im-queue > div').count(),0);
-    assert.equal(await b2.evaluate(()=>Object.keys(sessionStorage).filter(k=>k.startsWith('linkmind.pending.'))
-        .some(k=>sessionStorage.getItem(k).includes('离开前'))),false);
+    await b2.waitForFunction(()=>document.querySelector('.im-compose textarea')?.value==='' && !document.querySelector('.im-queue > div'),
+        undefined,{timeout:3000});
+    await b2.waitForFunction(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('linkmind.pending.') &&
+        sessionStorage.getItem(k).includes('离开前')),undefined,{timeout:1000});
     await click(b2,'Agent 协作');
     await visible(b2,'我的私人 Agent · 未加入');
     assert.equal(await b2.locator('.im-task-body').count(),0);
@@ -568,6 +868,7 @@ try {
     await click(b,'解散群聊');
     await b.locator('.im-rows .im-row').filter({hasText:'周末骑行'}).waitFor({state:'detached'});
     console.log('PASS request rejection, invite, history isolation, roles, owner transfer, removal, leave, disband');
+    await draftAudience(a,b,c);
 
     await a.locator('.im-filter button').last().click();
     await lastDialog(a).locator('.im-row').filter({hasText:'林晓'}).click();
