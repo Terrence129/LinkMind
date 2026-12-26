@@ -250,8 +250,9 @@ record WorkSchedule(Integer dayMask, String time, String zone, List<CalendarTrig
 
     OffsetDateTime move(OffsetDateTime scheduled, String newTime, OffsetDateTime now) {
         checkTime(newTime);
-        var date = scheduled.atZoneSameInstant(ZoneId.of(zone)).toLocalDate();
-        var candidate = at(date, newTime);
+        var id=ZoneId.of(zone);
+        var date = scheduled.atZoneSameInstant(id).toLocalDate();
+        var candidate = dayMask==null ? CalendarTrigger.instant(date+"T"+newTime,id) : at(date, newTime);
         if (!candidate.isAfter(now)) throw workError("调整后的执行时间必须晚于现在");
         return candidate;
     }

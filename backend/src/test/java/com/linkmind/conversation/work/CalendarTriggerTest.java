@@ -65,6 +65,15 @@ class CalendarTriggerTest {
                 .next(before.minusHours(1)));
     }
 
+    @Test void sameDayMoveRejectsAnExplicitGapExceptForLegacyCalendars() {
+        var source=at("2026-03-08T03:30-04:00");
+        var now=at("2026-03-08T01:00-05:00");
+        var calendar=plan("America/New_York",source.toString(),null);
+        assertThrows(WorkView.WorkRejection.class,()->calendar.move(source,"02:30",now));
+        var legacy=WorkSchedule.of(List.of(7),"03:30","America/New_York");
+        assertEquals(at("2026-03-08T03:00-04:00"),legacy.move(source,"02:30",now));
+    }
+
     @Test void inclusiveLocalAndAbsoluteLimits() {
         var local = at("2028-01-31T07:25+08:00");
         for (String limit:List.of("20280201","20280131T232500Z")) {
