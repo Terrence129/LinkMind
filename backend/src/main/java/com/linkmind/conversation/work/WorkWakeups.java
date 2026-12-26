@@ -13,7 +13,6 @@ import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.time.OffsetDateTime;
 import java.util.ArrayDeque;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -106,11 +105,10 @@ final class WorkWakeups {
     private void drain() {
         var page=work.due(cursor);
         var queues=new LinkedHashMap<String,ArrayDeque<WorkMapper.Alarm>>();
-        var accepted=new HashMap<String,Boolean>();
         var visited=new HashSet<WorkMapper.Alarm>();
         for (var alarm:page) {
             String owner=alarm.owner();
-            if (owner==null || !accepted.computeIfAbsent(owner,access::active)) visited.add(alarm);
+            if (owner==null) visited.add(alarm);
             else queues.computeIfAbsent(owner,k->new ArrayDeque<>()).add(alarm);
         }
         int remaining=24;
@@ -119,7 +117,8 @@ final class WorkWakeups {
                 var alarm=queue.poll();
                 if (alarm==null) continue;
                 attempt(()->{
-                    if (!inbox.wake(alarm.owner(),alarm)) contended=true;
+                    // A previous attempt for this owner may have run before account revocation.
+                    if (access.active(alarm.owner()) && !inbox.wake(alarm.owner(),alarm)) contended=true;
                 });
                 visited.add(alarm);
                 if (--remaining==0) break;

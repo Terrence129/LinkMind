@@ -679,6 +679,8 @@ public class WorkService {
     }
 
     private void resumePaused(String owner, WorkAccess.Item item, WorkCommand input) {
+        // The ordinary grace window and read-only catch-up never include a user pause.
+        if (item.wakeAt()!=null && works.skipElapsedAlarm(item.id())>0) item=works.find(item.id()).orElseThrow();
         if (item.recurring()) {
             var schedule=item.schedule().orElseThrow();
             var now=OffsetDateTime.now();

@@ -241,6 +241,31 @@ class WorkEntryDatabaseTest {
         });
     }
 
+    @Test void resumingNeverReplaysAnAlarmThatElapsedDuringAPause() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var id=observe(scoped(true));
+            action(id,WorkSchedule.Action.RUN);
+            var trigger=worker(id,WorkTools.SCHEDULE);
+            var result=execute(trigger,JSON.valueToTree(Map.of("at",OffsetDateTime.now().plusMinutes(10).toString(),
+                    "reason","稍后复核")));
+            assertEquals("SUCCEEDED",result.state(),result.reason());
+            var pending=service.viewWork(OTHER,id);
+            assertEquals("WAITING",pending.schedule().lastStatus());
+            action(id,WorkSchedule.Action.PAUSE);
+            assertEquals(pending.wakeAt(),action(id,WorkSchedule.Action.RESUME).wakeAt());
+            action(id,WorkSchedule.Action.PAUSE);
+            db.update("UPDATE work_alarm SET due_at=now()-interval '1 second' WHERE work_id=?",id);
+            var resumed=action(id,WorkSchedule.Action.RESUME);
+            assertNull(resumed.wakeAt());
+            assertEquals("WAITING",resumed.state());
+            assertTrue(resumed.runs().stream().anyMatch(r->r.source().equals("alarm") && r.status().equals("MISSED")));
+            assertTrue(due(OTHER).stream().noneMatch(a->a.workId().equals(id)));
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM delegated_work_input WHERE work_id=? AND source='alarm'",
+                    Integer.class,id));
+        });
+    }
+
     @Test void expiryAndStopCannotResurrectChecksOrExceedFollowUpWindow() {
         tx.executeWithoutResult(status->{
             status.setRollbackOnly();
@@ -727,16 +752,48 @@ class WorkEntryDatabaseTest {
                     """,id);
             var delivery=app.getBean(WorkDelivery.class);
             assertTrue(delivery.quiet(id));
+            var ordinary=UUID.randomUUID();
+            var later=OffsetDateTime.now().plusHours(5).withNano(0);
+            assertEquals(1,works.schedule(ordinary,id,later,"普通跟进"));
+            assertEquals(0,works.schedule(UUID.randomUUID(),id,later.plusHours(1),"重复跟进"));
             UUID op=UUID.randomUUID();
             assertFalse(delivery.publish(item,proposal.turn(),op,"不可补发旧内容"));
             assertFalse(delivery.publish(item,proposal.turn(),UUID.randomUUID(),"不可补发旧内容"));
-            assertEquals(1,db.queryForObject("SELECT count(*) FROM work_alarm WHERE work_id=? AND NOT consumed",Integer.class,id));
+            assertEquals(2,db.queryForObject("SELECT count(*) FROM work_alarm WHERE work_id=? AND NOT consumed",Integer.class,id));
+            assertTrue(works.find(id).orElseThrow().wakeAt().isBefore(later));
             assertEquals(0,db.queryForObject("SELECT count(*) FROM delegated_work_message WHERE work_id=?",Integer.class,id));
             assertTrue(delivery.currentAlarm(op));
             db.update("UPDATE work_schedule SET revision=revision+1 WHERE work_id=?",id);
             assertFalse(delivery.currentAlarm(op));
+            assertTrue(delivery.currentAlarm(ordinary));
+            works.clearRecheck(id);
+            assertTrue(works.find(id).orElseThrow().wakeAt().isEqual(later));
             assertFalse(delivery.repeatedEffect(UUID.randomUUID()));
             assertFalse(app.getBean(WorkDeliveryMapper.class).reported(id,proposal.turn().turnId(),"not delivered"));
+        });
+    }
+
+    @Test void aSimultaneousFollowUpTakesPriorityOverTheQuietTimeRecheckEvenFromAReversedScan() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var id=observe(scoped(true));
+            db.update("""
+                INSERT INTO work_alarm(id,work_id,due_at,reason,recheck_revision)
+                SELECT gen_random_uuid(),?,now()-interval '1 second',reason,rev
+                FROM (VALUES ('normal',NULL::bigint),('recheck',1)) a(reason,rev)
+                """,id);
+            var slots=due(OTHER).stream().filter(a->a.workId().equals(id)).toList();
+            assertEquals(2,slots.size());
+            assertEquals(0,slots.getFirst().kind());
+            assertEquals(1,works.due(slots.getFirst()).getFirst().kind());
+            var inbox=app.getBean(WorkInbox.class);
+            inbox.wake(OTHER,slots.getLast());
+            inbox.wake(OTHER,slots.getFirst());
+            inbox.wake(OTHER,slots.getLast());
+            assertNull(works.find(id).orElseThrow().wakeAt());
+            assertEquals("normal",db.queryForObject("""
+                SELECT text::jsonb->>'reason' FROM delegated_work_input WHERE work_id=? AND source='alarm'
+                """,String.class,id));
         });
     }
 

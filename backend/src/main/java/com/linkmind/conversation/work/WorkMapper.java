@@ -25,7 +25,7 @@ interface WorkMapper extends WorkAccess {
                    coalesce(live.state, t.state) AS turn_state,
                    CASE WHEN live.id IS NULL THEN t.reason ELSE live.reason END AS reason,
                    CASE WHEN live.state = 'RUNNING' THEN live.id END AS active_turn_id, w.reasoning_effort,
-                   (SELECT a.due_at FROM work_alarm a WHERE a.work_id=w.id AND NOT a.consumed) AS wake_at,
+                   (SELECT min(a.due_at) FROM work_alarm a WHERE a.work_id=w.id AND NOT a.consumed) AS wake_at,
                    s.revision AS schedule_revision,s.day_mask,s.local_time,s.zone,s.next_at,
                    w.origin_conversation_id,w.origin_grant_version,w.origin_revision,w.assistant_generation,
                    w.destination_kind,w.scope_grant_id,w.scope_grant_rev,w.origin_message_id,
@@ -160,7 +160,7 @@ interface WorkMapper extends WorkAccess {
                   AND w.assistant_generation=#{generation}-2 AND w.state IN ('PAUSED','WAITING')
                 RETURNING w.id
             ), stale AS (
-                UPDATE work_alarm SET consumed=true WHERE work_id IN (SELECT id FROM renewed)
+                UPDATE work_alarm SET consumed=true,outcome='MISSED' WHERE work_id IN (SELECT id FROM renewed)
                   AND NOT consumed AND due_at<=clock_timestamp()
             )
             UPDATE delegated_work_input SET discarded_at=now()
@@ -194,7 +194,7 @@ interface WorkMapper extends WorkAccess {
             ), clocks AS (
                 UPDATE work_schedule SET next_at=NULL WHERE work_id IN (SELECT id FROM stopped)
             )
-            UPDATE work_alarm SET consumed=true WHERE work_id IN (SELECT id FROM stopped) AND NOT consumed
+            UPDATE work_alarm SET consumed=true,outcome='CANCELLED' WHERE work_id IN (SELECT id FROM stopped) AND NOT consumed
             """)
     void retire(String owner,UUID conversation);
 
@@ -506,19 +506,20 @@ interface WorkMapper extends WorkAccess {
     @Select("""
             <script>
             SELECT q.id,q.work_id,CASE WHEN w.state IN ('WAITING','ACTIVE') THEN w.owner_id END AS owner,
-                   q.due_at,q.revision,coalesce(#{cursor.cutoff}::timestamptz,now()) AS cutoff
+                   q.due_at,q.revision,coalesce(#{cursor.cutoff}::timestamptz,now()) AS cutoff,q.kind
             FROM (
-              (SELECT a.id,a.work_id,a.due_at,NULL::bigint AS revision,0 AS kind FROM work_alarm a
+              (SELECT a.id,a.work_id,a.due_at,NULL::bigint AS revision,(a.recheck_revision IS NOT NULL)::int AS kind
+               FROM work_alarm a
                WHERE NOT a.consumed AND coalesce(#{cursor.cutoff}::timestamptz,now())>=a.due_at
                <if test="cursor!=null">
-                 AND (a.due_at,a.work_id,0)>(#{cursor.dueAt},#{cursor.workId},#{cursor.kind})
+                 AND (a.due_at,a.work_id,(a.recheck_revision IS NOT NULL)::int)>(#{cursor.dueAt},#{cursor.workId},#{cursor.kind})
                </if>
-               ORDER BY a.due_at,a.work_id LIMIT 48)
+               ORDER BY a.due_at,a.work_id,kind LIMIT 48)
               UNION ALL
-              (SELECT NULL,s.work_id,s.next_at,s.revision,1 FROM work_schedule s
+              (SELECT NULL,s.work_id,s.next_at,s.revision,2 FROM work_schedule s
                WHERE NOT s.paused AND coalesce(#{cursor.cutoff}::timestamptz,now())>=s.next_at
                <if test="cursor!=null">
-                 AND (s.next_at,s.work_id,1)>(#{cursor.dueAt},#{cursor.workId},#{cursor.kind})
+                 AND (s.next_at,s.work_id,2)>(#{cursor.dueAt},#{cursor.workId},#{cursor.kind})
                </if>
                ORDER BY s.next_at,s.work_id LIMIT 48)
               ORDER BY due_at,work_id,kind LIMIT 48
@@ -571,17 +572,31 @@ interface WorkMapper extends WorkAccess {
             """)
     Optional<Item> authorizedAfterLock(String owner,UUID id);
 
+    // A normal follow-up at exactly the end of quiet time also performs that recheck.
+    // A later commitment must survive. Handle a stale or reversed scan order under the same locks.
     @Select(value="""
-            UPDATE work_alarm SET consumed=true,outcome=#{outcome}
-            WHERE id=#{alarm.id} AND work_id=#{alarm.workId} AND NOT consumed AND due_at=#{alarm.dueAt} AND due_at<=now()
-            RETURNING reason
+            WITH taken AS (
+                UPDATE work_alarm a SET consumed=true,outcome=#{outcome}
+                WHERE a.id=#{alarm.id} AND a.work_id=#{alarm.workId} AND NOT a.consumed AND a.due_at=#{alarm.dueAt}
+                    AND a.due_at<=now() AND (a.recheck_revision IS NULL OR NOT EXISTS (
+                      SELECT FROM work_alarm other WHERE other.work_id=a.work_id AND other.due_at=a.due_at
+                         AND NOT other.consumed AND other.recheck_revision IS NULL))
+                RETURNING a.work_id,a.due_at,a.reason,a.recheck_revision
+            ), combined AS (
+                UPDATE work_alarm other SET consumed=true,outcome='CANCELLED' FROM taken t
+                WHERE other.work_id=t.work_id AND other.due_at=t.due_at AND NOT other.consumed
+                    AND t.recheck_revision IS NULL AND other.recheck_revision IS NOT NULL
+            ) SELECT reason FROM taken
             """,affectData=true)
     Optional<String> consume(Alarm alarm,String outcome);
 
     @Update("UPDATE work_alarm SET consumed=true,outcome='CANCELLED' WHERE work_id=#{work} AND NOT consumed AND recheck_revision IS NOT NULL")
     void clearRecheck(UUID work);
 
-    @Update("UPDATE work_alarm SET consumed=true WHERE work_id=#{work} AND NOT consumed")
+    @Update("UPDATE work_alarm SET consumed=true,outcome='MISSED' WHERE work_id=#{work} AND NOT consumed AND due_at<=clock_timestamp()")
+    int skipElapsedAlarm(UUID work);
+
+    @Update("UPDATE work_alarm SET consumed=true,outcome='CANCELLED' WHERE work_id=#{work} AND NOT consumed")
     void clearAlarm(UUID work);
 
     @Insert("""
@@ -626,7 +641,7 @@ interface WorkMapper extends WorkAccess {
                  ORDER BY i.created_at DESC LIMIT 10)
                 UNION ALL
                 (SELECT a.id::text,a.due_at,a.due_at,a.outcome,'alarm',NULL::uuid,NULL::uuid
-                 FROM work_alarm a WHERE a.work_id=w.id AND a.outcome!='RECHECK'
+                 FROM work_alarm a WHERE a.work_id=w.id AND a.outcome IN ('MISSED','NO_ACCESS')
                  ORDER BY a.due_at DESC LIMIT 10)
                 ORDER BY recorded_at DESC LIMIT 10
             ) x
@@ -676,9 +691,7 @@ interface WorkMapper extends WorkAccess {
             """)
     List<UUID> scheduleTurns(UUID work, UUID turn);
 
-    record Alarm(UUID id, UUID workId, String owner, OffsetDateTime dueAt, Long revision,OffsetDateTime cutoff) {
-        public int kind() { return id==null ? 1 : 0; }
-    }
+    record Alarm(UUID id, UUID workId, String owner, OffsetDateTime dueAt, Long revision,OffsetDateTime cutoff,int kind) {}
 
     record Inbox(String source, String sourceId, String text, UUID turnId) {}
 }
