@@ -113,13 +113,13 @@ async function seed() {
         const sender=sessions[2*i];
         const peer=sessions[2*i+1];
         const room=await request(sender,'/im/direct',{peer:peer.owner});
-        pairs[i]={room:room.id,seq:room.latestSeq,sender,readers:[peer]};
+        pairs[i]={room:room.id,epoch:room.epoch,seq:room.latestSeq,sender,readers:[peer]};
     });
     const groups=[];
     for (const size of [50,500]) {
         const room=await request(first,'/im/groups',{title:tag+size,members:people.slice(1,size).map(p=>p.owner)});
         assert.equal(room.memberCount,size);
-        groups.push({room:room.id,seq:room.latestSeq,sender:first,readers:sessions.slice(1,size)});
+        groups.push({room:room.id,epoch:room.epoch,seq:room.latestSeq,sender:first,readers:sessions.slice(1,size)});
     }
     const history=pairs[0];
     assert.match(history.room,/^[0-9a-f-]{36}$/);
@@ -172,6 +172,7 @@ class Stream {
     }
     close() { this.closed=true; this.req?.destroy(); }
 }
+const largeGroupReceipts = new Map();
 function record(sample,label,elapsed) {
     (sample[label]??=[]).push(elapsed);
 }
@@ -181,21 +182,28 @@ async function send(test,label,sample) {
     const notifications=active.map(stream=>stream.wait());
     const clientId=randomUUID();
     const start=now();
-    const message=await request(test.sender,path,{kind:'TEXT',clientId,text:'synthetic '+clientId});
+    const message=await request(test.sender,path,{kind:'TEXT',epoch:test.epoch,clientId,text:'synthetic '+clientId});
     record(sample,label+'.post',now()-start);
     assert.equal(message.seq,++test.seq);
     assert.equal(message.clientId,clientId);
+    if (label==='g500') largeGroupReceipts.set(message.seq,[message.id,message.text]);
     const times=await Promise.all(notifications);
     for (const time of times) {
         assert(time!==null,'Missing '+label+' SSE');
         record(sample,label+'.sse',time-start);
     }
+    const ready=now();
+    record(sample,label+'.allNotified',ready-start);
     // Bounded read fan-out, one receipt per connected owner regardless of device count.
     await parallel(test.readers.filter(r=>r.streams.some(s=>!s.closed)),12,async reader=>{
+        const polling=now();
         const [row]=await request(reader,path+'?after='+(message.seq-1)+'&limit=1');
         assert.equal(row?.id,message.id);
         assert.equal(row?.text,message.text);
-        record(sample,label+'.read',now()-start);
+        const received=now();
+        record(sample,label+'.read',received-start);
+        record(sample,label+'.readQueue',polling-ready);
+        record(sample,label+'.request',received-polling);
     });
 }
 async function attachments(test,sample) {
@@ -207,7 +215,7 @@ async function attachments(test,sample) {
     const file=await request(test.sender,'/im/media',body);
     record(sample,'media.upload',now()-start);
     const post=await request(test.sender,'/im/rooms/'+test.room+'/messages',
-        {clientId:randomUUID(),kind:'FILE',attachmentId:file.id});
+        {clientId:randomUUID(),epoch:test.epoch,kind:'FILE',attachmentId:file.id});
     assert.equal(post.seq,++test.seq);
     const path='/im/media/'+file.id;
     const download=now();
@@ -278,7 +286,7 @@ try {
         console.log(JSON.stringify({run:runNo,...await run(tests,false)}));
         await pause(200);
     }
-    const catchup=[];
+    const catchup=[], recovered=[];
     await parallel(offline,5,async session=>{
         const start=now();
         await Promise.all(session.streams.map(s=>s.connect()));
@@ -286,8 +294,12 @@ try {
         assert.deepEqual(page.map(x=>x.seq),Array.from({length:room.seq-cursor},(_,i)=>cursor+1+i));
         assert.equal(new Set(page.map(x=>x.id)).size,page.length);
         catchup.push(now()-start);
+        recovered.push(...page);
     });
-    console.log(JSON.stringify({offline:offline.length,backlog:room.seq-cursor,remaining:0,
+    const remaining=offline.length*(room.seq-cursor)-recovered.length;
+    assert.equal(remaining,0);
+    for (const msg of recovered) assert.deepEqual([msg.id,msg.text],largeGroupReceipts.get(msg.seq));
+    console.log(JSON.stringify({offline:offline.length,backlog:room.seq-cursor,remaining,verified:recovered.length,
         catchup:distribution(catchup),failures,totals:stats()}));
     assert.equal(failures.length,0);
 } finally {
