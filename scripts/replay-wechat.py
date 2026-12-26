@@ -2452,8 +2452,10 @@ def run(backend, fixture, web, restart):
             print("Passed participant scope and forged connector denial")
             text="早安 "+token_hex(4)
             prompt="每天早七点在本群发 "+text
-            tool(prompt,"accept_recurring_work",dict(title="Greeting",goal=prompt,days=list(range(1,8)),
-                 time="07:00",zone="Asia/Singapore",fixedText=text))
+            morning=datetime.now(timezone(timedelta(hours=8))).replace(hour=7,minute=0,second=0,microsecond=0)
+            tool(prompt,"accept_recurring_work",dict(title="Greeting",goal=prompt,scope=None,
+                 triggers=[{"start":morning.isoformat(),"rrule":"FREQ=DAILY","except":[]}],
+                 zone="Asia/Singapore",fixedText=text))
             reply(prompt,"已安排",include=("nextAt",))
             group(prompt)
             wait(lambda:item("group-a",prompt,sendState="ACCEPTED"),"missing schedule response")
@@ -2469,16 +2471,16 @@ def run(backend, fixture, web, restart):
             assert [s for s in sends if s["text"]==text]==[dict(threadId="group-a",text=text)]
             assert len(req("/control/records",side=True))==before
             if "--scheduled-restart" in sys.argv:
-                slot=(datetime.now(timezone.utc)+timedelta(seconds=85)).replace(second=0,microsecond=0)
+                slot=(datetime.now(timezone.utc)+timedelta(seconds=45)).replace(microsecond=0)
                 req(path+"/schedule",dict(operationId=str(uuid4()),version=req(path)["version"],action="EDIT",
-                      days=list(range(1,8)),time=slot.strftime("%H:%M"),zone="UTC"))
+                      triggers=[{"start":slot.isoformat(),"rrule":"FREQ=DAILY","except":[]}],zone="UTC"))
                 restart()
-                wait(lambda:req("/api/health"),"could not restart",45)
-                req("/api/session", {"username": f"{prefix}{test_namespace}-b", "password": password_b})
+                # No session, health check or Web page should be needed to wake the service after restart.
                 wait(lambda:sum(s["text"]==text for s in sends)>=2,"missing scheduled greeting after restart",100)
                 elapsed=(datetime.now(timezone.utc)-slot).total_seconds()
+                req("/api/session", {"username": f"{prefix}{test_namespace}-b", "password": password_b})
                 time.sleep(3)
-                assert sum(s["text"]==text for s in sends)==2 and elapsed>=0 and req(path)["schedule"]["lastStatus"]=="TRIGGERED"
+                assert sum(s["text"]==text for s in sends)==2 and elapsed>=0 and req(path)["schedule"]["lastStatus"]=="ACCEPTED"
                 print("Passed single scheduled delivery after restart, delay seconds",round(elapsed,2))
             assert change("CANCEL")["state"]=="WITHDRAWN"
             print("Passed recurring owner group report, pause, resume, immediate run without inference, cancel")
@@ -3507,6 +3509,13 @@ if __name__ == "__main__":
     test_namespace = str(uuid4())
     schema="wx_"+test_namespace.replace("-","")
     isolated=(live and {"--owner","--media"}.issubset(sys.argv)) or "--exploration" in sys.argv or "--observation" in sys.argv or "--isolated" in sys.argv
+    db_port=int(os.environ.get("LINKMIND_DB_PORT","5432"))
+    if "--scheduled-restart" in sys.argv and (not isolated or live or db_port==5432):
+        raise SystemExit("Scheduled restart requires --isolated and a dedicated LINKMIND_DB_PORT with the local model fixture")
+    if isolated:
+        os.environ["PGPORT"]=str(db_port)
+        if "LINKMIND_DB_USER" in os.environ:
+            os.environ["PGUSER"]=os.environ["LINKMIND_DB_USER"]
     key, password_a, password_b = (token_hex(20) for _ in range(3))
     backend = free_port()
     web = free_port()
@@ -3535,7 +3544,7 @@ if __name__ == "__main__":
             "LINKMIND_ALT_MODEL_URL": "", "LINKMIND_ALT_MODEL_PROVIDER": "", "LINKMIND_ALT_MODEL_ID": "",
         }
         if isolated:
-            env.update(SPRING_DATASOURCE_URL=f"jdbc:postgresql://127.0.0.1:5432/linkmind_demo?currentSchema={schema}")
+            env.update(SPRING_DATASOURCE_URL=f"jdbc:postgresql://127.0.0.1:{db_port}/linkmind_demo?currentSchema={schema}")
         if "--exploration" in sys.argv:
             assert not live
             env["LINKMIND_MODEL_CAPABILITIES"]=json.dumps([dict(provider="fixture",model=choice["model"],
