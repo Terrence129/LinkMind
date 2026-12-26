@@ -9,7 +9,9 @@ import com.linkmind.conversation.context.InputGuard;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.media.MediaReader;
 import com.linkmind.model.ModelClient.Input;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
+import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.*;
@@ -55,7 +57,8 @@ record DirectedReply(DirectedMapper db, ImService rooms, ImMedia files, MediaRea
                         throw new IllegalArgumentException();
                     if (MediaReader.IMAGES.contains(kind) && !vision) throw new IllegalArgumentException();
                     byte[] data = files.read(scope.owner(), source.message(), attachment.path("id").asString(""));
-                    var result = reader.read(scope.owner(), kind, data, 0, vision, true);
+                    var result = reader.read(scope.owner(), kind, data, 0, vision, true,
+                            () -> Boolean.TRUE.equals(db.current(turn.turnId(), turn.owner())));
                     content.set("attachment", result.evidence());
                     images.addAll(result.images());
                 } catch (RuntimeException unavailable) {
@@ -63,6 +66,8 @@ record DirectedReply(DirectedMapper db, ImService rooms, ImMedia files, MediaRea
                 }
             }
         }
+        if (!Boolean.TRUE.equals(db.current(scope.turn().turnId(), scope.owner())))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "定向消息或受众已变化");
         return new Input(request.role(), json.writeValueAsString(content), request.nativeItems(), images, request.disclosures());
     }
 

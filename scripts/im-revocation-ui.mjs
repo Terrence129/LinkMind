@@ -53,6 +53,14 @@ async function cycle(user){
     await grant(user);
 }
 
+async function blockCycle(actor,other) {
+    await actor.api('/contacts/'+other.owner,{action:'BLOCK'});
+    await actor.api('/contacts/'+other.owner,{action:'UNBLOCK'});
+}
+async function restoreFriends(){
+    await a.api('/contacts/'+b.owner,{action:'REQUEST'});
+    await b.api('/contacts/'+a.owner,{action:'ACCEPT'});
+}
 await grant(a);
 await grant(b);
 const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});
@@ -114,6 +122,7 @@ async function inspect(user,task){
 try {
     const p=await login(b), q=await login(a);
     for(const [label,change] of [
+        ['对方拉黑再解除',()=>blockCycle(a,b)],['本人拉黑再解除',()=>blockCycle(b,a)],
         ['本人更换授权',()=>cycle(b)],['对方更换授权',()=>cycle(a)],
         ['本人调整附件权限',()=>grant(b,'ACTIVE',true)],['对方调整附件权限',()=>grant(a,'ACTIVE',true)]
     ]){
@@ -174,8 +183,11 @@ try {
     await b.api(key,{version:5,action:'PROPOSE',text:'省略授权的修改'},'POST',[400,409]);
     await checkConfirmed();
     for (const [label,transition] of [
+        ['拉黑前的修改',()=>blockCycle(a,b)],
+        ['反向拉黑前的修改',()=>blockCycle(b,a)],
         ['换授权前的修改',()=>cycle(a)],
         ['退群前输入的修改',async()=>{
+            await restoreFriends();
             const epoch=(await b.api(agents)).epoch;
             await b.api(path+'/group',{action:'LEAVE',epoch});
             await a.api(path+'/group',{action:'INVITE',members:[b.owner],epoch:(await a.api(agents)).epoch});

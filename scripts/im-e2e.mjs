@@ -70,7 +70,7 @@ const fixture=createServer(async (req,res)=>{
 
 async function account(existing) {
     const creds=existing?.creds || {username:'im_'+uuid().slice(0,12), password:uuid()};
-    const r=await fetch(root+'/session'+(existing?'':'/register'),{method:'POST',headers:{origin,'Content-Type':'application/json'},body:JSON.stringify(creds)});
+    const r=await fetch(root+'/session'+(existing?'':'/register'),{signal:AbortSignal.timeout(15000),method:'POST',headers:{origin,'Content-Type':'application/json'},body:JSON.stringify(creds)});
     assert(r.ok, 'Synthetic registration/login '+r.status+' (limit 5 registrations/min)');
     const {owner}=await r.json(), cookie=r.headers.get('set-cookie').split(';')[0];
     const api=async (path,data,method=data?'POST':'GET',status=undefined,extra={})=>{
@@ -96,7 +96,9 @@ async function until(fn,limit=12000) {
     throw new Error('Timed out waiting for '+fn);
 }
 async function run() {
-    const a=await account(), b=await account(), c=await account(), a2=await account(a);
+    const [a,b,c]=await Promise.all([account(),account(),account()]);
+    const a2=await account(a);
+    console.log('PASS three concurrent initial registrations');
     assert.equal(a2.owner,a.owner);
     assert((await a.api('/channel/apps')).some(app=>app.id==='wechat'));
     const becomeFriends=async (user,peer)=>{
@@ -134,8 +136,10 @@ async function run() {
     assert.equal((await b.im('/search?q='+encodeURIComponent('原文'))).length,0);
     console.log('PASS accounts, duplicate/changed operation, translation ACL, references, recall');
     const image=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
-    const upload=async (data,name,mime,user=a)=>{
+    const upload=async (data,name,mime,user=a,to=room)=>{
         const form=new FormData();
+        form.set("roomId",to.id);
+        form.set("epoch",String(to.epoch));
         form.append('file',new Blob([data],{type:mime}),name);
         return user.im('/media',form);
     };
@@ -194,13 +198,13 @@ async function run() {
     assert.deepEqual(Buffer.from(await liveCopy.arrayBuffer()),image);
     await a.im('/messages/'+copied.id+'/recall',{});
     await b.im('/media/'+unique.id,null,'GET',404);
-    const pastFile=await upload(image,'旧成员上传.png','image/png',c);
+    const pastFile=await upload(image,'旧成员上传.png','image/png',c,group);
     const oldFile=await c.im(groupPath+'/messages',{kind:'IMAGE',clientId:uuid(),epoch:group.epoch,attachmentId:pastFile.id});
     const publicText=await a.im(groupPath+'/messages',{clientId:uuid(),epoch:group.epoch,kind:'TEXT',text:'周日开放时间'});
     await c.im('/messages/'+publicText.id+'/memory',{enabled:true},'PUT');
     assert.deepEqual(await c.im(groupPath+'/memory'),[publicText.id]);
     const oldMember=await latest(c,group.id);
-    const delayed={membershipVersion:oldMember.membershipVersion,draftVersion:oldMember.draftVersion,draft:'退群前草稿'};
+    const delayed={membershipVersion:oldMember.membershipVersion,draftVersion:oldMember.draftVersion,draftEpoch:oldMember.epoch,draft:'退群前草稿'};
     await c.im(groupPath+'/group',{action:'LEAVE',epoch:group.epoch});
     assert.deepEqual(await c.im(groupPath+'/memory'),[]);
     const afterLeave=await latest(a,group.id);
@@ -258,7 +262,7 @@ async function run() {
     assert.equal(model.length,0);
     console.log('PASS two-agent scoped scheduling, private windows, independent confirmations, revision, cancellation, late results');
     await send(b,{text:'@助手 此文本只给人看'});
-    const turn=await send(b,{agentOwner:a.owner,agentGrantVersion:av,text:'请给出一条公开回复'});
+    const turn=await send(b,{agentOwner:a.owner,agentGrantVersion:av,agentAudienceRevision:0,text:'请给出一条公开回复'});
     const status=async id=>(await b.im(base+'/addresses')).find(it=>it.messageId===id)?.state;
     await until(async()=>['SENT','FAILED','UNAVAILABLE','CANCELED'].includes(await status(turn.id)));
     assert.equal(await status(turn.id),'SENT');
@@ -271,7 +275,7 @@ async function run() {
     assert(JSON.stringify(model[0]).includes('请给出一条公开回复'));
     assert(!JSON.stringify(model[0]).includes('此文本只给人看'));
     held=new Promise(resolve=>{release=resolve;});
-    const stale=await send(b,{text:'测试撤权',replyId:replies[0].id});
+    const stale=await send(b,{text:'测试撤权',replyId:replies[0].id,agentOwner:a.owner,agentGrantVersion:av,agentAudienceRevision:0});
     await until(()=>model.length===2);
     await grant(a,1,'OFF');
     release();
@@ -280,7 +284,7 @@ async function run() {
     assert.equal(model.length,2);
     console.log('PASS directed messages only, no private tools/history, revoked late answer suppressed');
     const last=await send(a,{text:'从停机前的已提交操作恢复'});
-    await a.im(base,{membershipVersion:room.membershipVersion,draft:'跨端草稿',draftVersion:0,pinned:true,muted:true},'PATCH');
+    await a.im(base,{membershipVersion:room.membershipVersion,draftEpoch:room.epoch,draft:'跨端草稿',draftVersion:0,pinned:true,muted:true},'PATCH');
     await stop();
     await start();
     const restored=await account(a), peer=await account(b);
@@ -303,6 +307,45 @@ async function run() {
     await peer.im(selection,{enabled:false},'PUT');
     assert.deepEqual(await peer.im(base+'/memory'),[]);
     console.log('PASS private memory withdrawal after a direct block');
+
+    const witness=await account(c);
+    await restored.im('/contacts/'+peer.owner,{action:'UNBLOCK'});
+    const chat=await latest(restored,group.id);
+    const groupAgents=groupPath+'/agents';
+    const grantSnapshot=async viewer=>(await viewer.im(groupAgents)).grants.find(g=>g.owner===a.owner);
+    await restored.im(groupAgents,{epoch:chat.epoch,version:(await grantSnapshot(restored))?.version || 0,mode:'ACTIVE',media:false},'PUT');
+    const directed=async (sender,token,status,replyId)=>sender.im(groupPath+'/messages',{
+        epoch:chat.epoch,kind:'TEXT',text:'合成公开请求',clientId:uuid(),agentOwner:a.owner,agentGrantVersion:token.version,
+        agentAudienceRevision:token.audienceRevision,replyId},
+        'POST',status);
+    const address=async id=>(await peer.im(groupPath+'/addresses')).find(item=>item.messageId===id)?.state;
+    const responses=async user=>(await user.im(groupPath+'/messages')).filter(m=>m.senderKind==='AGENT');
+    for (const [blocker,other] of [[restored,peer],[peer,restored]]) {
+        const oldVersion=await grantSnapshot(peer), thirdParty=await grantSnapshot(witness), before=model.length;
+        held=new Promise(resolve=>{release=resolve;});
+        const pending=await directed(peer,oldVersion);
+        await until(()=>model.length===before+1);
+        await blocker.im('/contacts/'+other.owner,{action:'BLOCK'});
+        assert.equal(await address(pending.id),'CANCELED');
+        await blocker.im('/contacts/'+other.owner,{action:'UNBLOCK'});
+        release();held=null;
+        assert.equal((await grantSnapshot(peer)).version,oldVersion.version+2);
+        assert.equal((await grantSnapshot(witness)).version,thirdParty.version);
+        await directed(witness,thirdParty,409);
+        await directed(peer,oldVersion,409);
+        assert.equal(await address(pending.id),'CANCELED');
+        assert.equal((await responses(witness)).length,0);
+    }
+    const fresh=await directed(peer,await grantSnapshot(peer));
+    await until(async()=>await address(fresh.id)==='SENT');
+    const [positive]=await responses(witness);
+    assert.equal(positive.reply.id,fresh.id);
+    await peer.im(groupPath+'/messages',{kind:'TEXT',text:'引用不授权',clientId:uuid(),epoch:chat.epoch,replyId:positive.id});
+    await stop();await start();
+    const observer=await account(c);
+    assert.deepEqual((await responses(observer)).map(m=>m.id),[positive.id]);
+    assert.equal(model.length,5);
+    console.log('PASS both block directions, two late replies canceled, stale mentions denied, fresh answer only after restart');
 }
 fixture.listen(18768,'127.0.0.1');
 try { await once(fixture,'listening'); await start(); await run(); }

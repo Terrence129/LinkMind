@@ -423,6 +423,81 @@ class ImDatabaseTest {
         assertEquals(3,db.queryForObject("SELECT grant_version FROM im_address WHERE message_id=?::uuid",Long.class,current.id()));
     }
 
+    @Test void draftAudienceSurvivesRefreshEditsAndChangingMembershipUntilExplicitConfirmation() {
+        friends(a,c);
+        var initial=im.group(a,new Group("draft",List.of(b),"ALL"));
+        String room=initial.id();
+        long join=initial.membershipVersion();
+        var first=new Preferences(null,null,null,"private",0L,join,initial.epoch(),false);
+        assertEquals(initial.epoch(),im.preferences(a,room,first).draftEpoch());
+        im.update(a,room,invite(initial,c));
+        long next=view(a,room).epoch();
+        assertEquals(initial.epoch(),view(a,room).draftEpoch());
+        var send=textAt("late","private",null,next);
+        rejects(409,()->im.send(a,room,send));
+        rejects(409,()->im.preferences(a,room,new Preferences(null,null,null,"private",1L,join,next,false)));
+        var review=new Preferences(null,null,null,"private",1L,join,next,true);
+        im.update(a,room,change(view(a,room),"ROLE",b,"ADMIN"));
+        rejects(409,()->im.preferences(a,room,review));
+        var current=view(a,room);
+        assertEquals("private",current.draft());
+        // A pre-V181 draft has no proof. Ordinary edits must retain that fact.
+        db.update("UPDATE im_member SET draft_epoch=NULL WHERE room_id=?::uuid AND owner=?::uuid",room,a);
+        var unknown=new Preferences(null,null,null,"edited",1L,join,null,false);
+        assertNull(im.preferences(a,room,unknown).draftEpoch());
+        rejects(409,()->im.send(a,room,textAt("unknown","edited",null,current.epoch())));
+        var confirmed=new Preferences(null,null,null,"edited",2L,join,current.epoch(),true);
+        assertEquals(current.epoch(),im.preferences(a,room,confirmed).draftEpoch());
+        rejects(409,()->im.preferences(a,room,confirmed));
+        var sent=im.send(a,room,textAt("new","edited",null,current.epoch()));
+        assertEquals("edited",im.message(c,sent.id()).text());
+        // A different device explicitly retained its earlier unsynced copy.
+        im.preferences(a,room,new Preferences(null,null,null,"offline",3L,join,initial.epoch(),false));
+        assertEquals(initial.epoch(),view(a,room).draftEpoch());
+        rejects(409,()->im.send(a,room,textAt("offline","offline",null,current.epoch())));
+    }
+
+    @Test void stagedMediaCannotMoveAcrossRoomsOrAudienceChangesEvenWithUpdatedSendEpoch() throws Exception {
+        friends(a,c);
+        var group=im.group(a,new Group("staged",List.of(b),"ALL"));
+        String room=group.id();
+        byte[] bytes={1,2,3};
+        var staged=upload(a,room,group.epoch(),bytes);
+        var agentOnly=media.ingest(a,"note.txt",bytes);
+        var original=new Send("room","FILE","",staged.id(),null,null,null,null,null,null,null,group.epoch(),null);
+        rejects(404,()->im.send(a,im.direct(a,b).id(),original));
+        rejects(404,()->im.send(a,room,new Send("agent","FILE","",agentOnly.id(),null,null,null,null,null,null,null,group.epoch(),null)));
+        im.update(a,room,invite(group,c));
+        var current=view(a,room);
+        rejects(409,()->upload(a,room,group.epoch(),bytes));
+        rejects(409,()->im.send(a,room,original));
+        rejects(404,()->im.send(a,room,new Send("room","FILE","",staged.id(),null,null,null,null,null,null,null,current.epoch(),null)));
+        var fresh=upload(a,room,current.epoch(),bytes);
+        var published=im.send(a,room,new Send("fresh","FILE","",fresh.id(),null,null,null,null,null,null,null,current.epoch(),null));
+        assertArrayEquals(bytes,media.read(c,UUID.fromString(published.id()),fresh.id()));
+    }
+
+    @Test void aPublicAnswerDependsOnEveryRecipientWhileHumanMessagesDoNot() {
+        friends(a,c);
+        String room=im.group(a,new Group("group",List.of(b,c),"ALL")).id();
+        db.update("INSERT INTO im_agent_grant(room_id,owner,mode,media,from_seq,version) VALUES(?::uuid,?::uuid,'ACTIVE',false,1,1)",room,b);
+        var ask=new Send("ask","TEXT","ask",null,null,null,null,null,null,null,b,1L,1L,0L);
+        var queued=im.send(a,room,ask);
+        var delayed=new Send("late","TEXT","late",null,null,null,null,null,null,null,b,1L,1L,0L);
+        im.contact(c,b,new Relationship("BLOCK",null,null));
+        rejects(403,()->im.send(a,room,delayed));
+        assertEquals("human",im.send(a,room,plain("human")).text());
+        im.contact(c,b,new Relationship("UNBLOCK",null,null));
+        assertEquals("CANCELED",db.queryForObject("SELECT state FROM im_address WHERE message_id=?::uuid",String.class,queued.id()));
+        rejects(409,()->im.send(a,room,delayed));
+        rejects(409,()->im.send(b,room,delayed));
+        rejects(400,()->im.send(a,room,new Send("absent","TEXT","test",null,null,null,null,null,null,null,b,1L,1L)));
+        var fresh=new Send("fresh","TEXT","fresh",null,null,null,null,null,null,null,b,1L,1L,2L);
+        var result=im.send(a,room,fresh);
+        assertEquals(2L,db.queryForObject("SELECT audience_revision FROM im_address WHERE message_id=?::uuid",Long.class,result.id()));
+        assertEquals(queued.id(),im.send(a,room,ask).id());
+    }
+
     @Test void queuedSenderRechecksAfterConcurrentUnfriendAndRejoinHidesOldRetries() throws Exception {
         String room = im.direct(a,b).id();
         CountDownLatch holding = new CountDownLatch(1), attempted = new CountDownLatch(1);

@@ -179,7 +179,8 @@ record AgentRuntime(AgentMapper db, DelegationMapper delegations, AgentRooms age
         String name=files.describe(attachment.toString()).name();
         String kind=name.substring(name.lastIndexOf('.')+1).toLowerCase(Locale.ROOT);
         if (!current(call,operation) || !db.stale(operation.toString()).isEmpty()) throw denied();
-        var result=reader.read(turn.owner(),kind,bytes,offset(input),turn.choice().vision(turn.settings()),true);
+        var result=reader.read(turn.owner(),kind,bytes,offset(input),turn.choice().vision(turn.settings()),true,
+                ()->current(call,operation) && db.stale(operation.toString()).isEmpty());
         return tx.execute(status->{
             im.lockRoom(turn.owner(),room.toString());
             if (agents.active(owner,room).version()!=grant.version() || !current(call,operation)
