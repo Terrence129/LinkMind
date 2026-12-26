@@ -1051,6 +1051,14 @@ try {
         console.log(`Running delivery replay for ${model.provider} ${model.model}`);
         const tag = randomUUID().slice(0, 8);
         let page = await freshPage();
+        if (process.env.LINKMIND_REPLAY_PART === 'automation') {
+            const {automation} = await import('./replay-automation.mjs');
+            await automation(page, model, tag, {live, models, web, owner, main, choose, createChat, freshPage,
+                control, tool, text, sendComplete, works, waitFor, sql, restart, report});
+            console.log(JSON.stringify(report.filter(row => row.model === model.model)));
+            await page.context().close();
+            continue;
+        }
         if (process.env.LINKMIND_REPLAY_PART === 'runtime-import') {
             await runtimeImport(page, model, tag);
             await page.context().close();
