@@ -360,7 +360,8 @@ public class WorkInbox {
         var activity = byWork(works.activity(items).stream().filter(t -> !restricted.contains(t.turnId())).toList(),
                 WorkView.Activity::workId);
         var inputs = byWork(works.inputStatuses(items), WorkView.InputStatus::workId);
-        var sources = byWork(channel.watchSources(items.stream().map(WorkAccess.Item::id).toList()), ChannelMapper.WatchSource::workId);
+        var sources = byWork(channel.watchSources(items.stream().map(WorkAccess.Item::id).toList()).stream()
+                .filter(source -> !forModel || source.available()).toList(), ChannelMapper.WatchSource::workId);
         var questions = items.stream().filter(item -> item.question() != null)
                 .collect(Collectors.toMap(WorkAccess.Item::id, WorkAccess.Item::lastTurnId));
         var events = byWork(questions.isEmpty() ? List.of() : channel.watchEvents(questions), ChannelMapper.WatchEvent::workId);

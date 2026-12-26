@@ -448,9 +448,9 @@
                 JOIN conversation_tool_call tc ON tc.operation_id=used.id::uuid
                 WHERE EXISTS (SELECT FROM channel_stale_read r WHERE r.operation_id=tc.operation_id)
                    OR EXISTS (SELECT FROM connector_stale_read r WHERE r.operation_id=tc.operation_id)
-                   OR (tc.tool='read_work' AND tc.state='SUCCEEDED' AND NOT work_read_current(tc.operation_id))
-                   OR (tc.tool IN ('accept_recurring_work','manage_work','manage_schedule') AND tc.state='SUCCEEDED'
-                       AND tc.receipt->'sources' IS NOT NULL AND NOT work_scope_receipt_current(tc.operation_id))
+                   OR (tc.state='SUCCEEDED' AND work_tracked_receipt(tc.tool,tc.receipt)
+                       AND NOT CASE WHEN tc.tool='read_work' THEN work_read_current(tc.operation_id)
+                                    ELSE work_scope_receipt_current(tc.operation_id) END)
                    OR tc.memory_version IS NULL
                   AND tc.tool NOT IN ('get_agent_profile', 'search_activity', 'get_release_notes', 'get_engineering_notes')
                   <!-- External turns use the channel grant for their own live exchanges.

@@ -172,7 +172,35 @@ public interface WorkTriggerMapper {
         """)
     boolean permits(UUID worker, String id, String args);
 
-    @Select("""
+    // Assemble the instructions and their provenance in a single statement snapshot.
+    // The caller already holds the worker conversation lock. A null turn is a preview.
+    @Select(value = """
+        WITH prior AS MATERIALIZED (
+            SELECT n.* FROM work_valid_check n WHERE n.work_id=#{work}
+            ORDER BY n.recorded_at DESC, n.turn_id LIMIT 1
+        ), available AS MATERIALIZED (
+            SELECT h.conversation_id,h.title,h.kind,h.observe_all,c.application,c.id,c.version,sub.history_id
+            FROM work_active_subscription s JOIN channel_subscription sub ON sub.id=s.id
+            JOIN channel_thread h ON h.conversation_id=s.conversation_id
+            JOIN channel_route c ON c.id=h.connection_id WHERE s.work_id=#{work}
+        ), facts AS MATERIALIZED (
+            SELECT (SELECT turn_id FROM prior) AS previous_turn,
+                coalesce((SELECT jsonb_agg(jsonb_build_object('thread',conversation_id,'connection',id,
+                    'version',version,'history',history_id,'observe',observe_all) ORDER BY conversation_id)
+                    FROM available),'[]') AS channels,
+                coalesce((SELECT jsonb_agg(jsonb_build_object('connection',connection_id,'revision',revision,
+                    'position',position) ORDER BY position) FROM work_read_grant WHERE work_id=#{work}),'[]') AS applications
+        ), recorded AS (
+            INSERT INTO work_prompt_dependency(work_id,turn_id,previous_turn,channels,applications)
+            SELECT w.id,t.id,f.previous_turn,f.channels,f.applications
+            FROM facts f JOIN delegated_work w ON w.id=#{work}
+            JOIN conversation_turn t ON t.conversation_id=w.worker_id AND t.id=#{turn}::uuid
+            JOIN work_trigger_policy p ON p.work_id=w.id
+            WHERE (f.channels<>'[]' OR f.applications<>'[]' OR f.previous_turn IS NOT NULL)
+              AND NOT EXISTS (SELECT FROM work_prompt_dependency d WHERE d.turn_id=t.id
+                    AND d.previous_turn IS NOT DISTINCT FROM f.previous_turn
+                    AND d.channels=f.channels AND d.applications=f.applications)
+        )
         SELECT jsonb_build_object('publicWeb',p.web,'followUp',p.follow_up,'until',p.expires_at,
           'currentSchedule',s.calendar || jsonb_build_object('revision',s.revision,'zone',s.zone,
              'days',coalesce((SELECT jsonb_agg(day ORDER BY day) FROM generate_series(1,7) day
@@ -189,19 +217,18 @@ public interface WorkTriggerMapper {
               ORDER BY g.position) FROM work_read_grant g WHERE g.work_id=p.work_id),'[]'),
           'hasEvents',work_waits_for_events(s.work_id),
           'eventSources',coalesce((SELECT jsonb_agg(jsonb_build_object('target',h.conversation_id,
-              'application',c.application,'conversation',h.title,'coverage',CASE WHEN h.observe_all THEN 'ALL'
+              'application',h.application,'conversation',h.title,'coverage',CASE WHEN h.observe_all THEN 'ALL'
                     WHEN h.kind='direct' THEN 'DIRECT' ELSE 'ADDRESSED' END) ORDER BY h.conversation_id)
-              FROM work_active_subscription s JOIN channel_thread h ON h.conversation_id=s.conversation_id
-              JOIN channel_route c ON c.id=h.connection_id WHERE s.work_id=p.work_id),'[]'),
+              FROM available h WHERE p.work_id IS NOT NULL),'[]'),
           'changesOnly',p.changes_only,'eventOnly',p.event_only,'remindIfMissing',p.remind_if_missing,
           'confirmations',work_required_members(p.work_id),'instance',p.confirmation_instance,
           'revision',CASE WHEN p.confirmation_instance IS NOT NULL THEN s.revision END,
           'previousCheck',(SELECT jsonb_build_object('note',n.note,'basis',n.basis,'condition',n.condition,
               'coverage',n.coverage,'notified',n.notified,'at',n.recorded_at)
-              FROM work_valid_check n WHERE n.work_id=p.work_id ORDER BY n.recorded_at DESC LIMIT 1))::text
+              FROM prior n))::text
         FROM work_schedule s LEFT JOIN work_trigger_policy p ON p.work_id=s.work_id
         WHERE s.work_id=#{work} AND work_sources_current(s.work_id)
-        """)
+        """, affectData = true)
     Optional<String> workerContext(UUID work, UUID turn);
 
     default Optional<String> context(UUID work) { return workerContext(work,null); }

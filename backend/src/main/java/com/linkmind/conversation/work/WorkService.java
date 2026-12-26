@@ -161,7 +161,7 @@ public class WorkService {
     @Transactional
     public ToolProgress executeWorkTool(Turn work, Step step, String declared, String callId, JsonNode args, Supplier<String> stop) {
         // The frozen provider chooses the lock order. Verify the stored proposal under those locks.
-        if (WorkTools.HISTORY.equals(declared) || WorkTools.CHECKPOINT.equals(declared) || WorkTools.scheduleTool(declared)
+        if (WorkTools.READ.equals(declared) || WorkTools.HISTORY.equals(declared) || WorkTools.CHECKPOINT.equals(declared) || WorkTools.scheduleTool(declared)
                 || WorkTools.CHECK.equals(declared) || WorkTools.REPORT.equals(declared) || WorkTools.UPDATE.equals(declared))
             channel.lockConnections(work.owner());
         var scope=step.audience().scope();

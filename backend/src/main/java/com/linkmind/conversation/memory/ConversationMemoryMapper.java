@@ -142,10 +142,9 @@ public interface ConversationMemoryMapper {
             UNION SELECT operation_id FROM requested JOIN channel_stale_read USING (operation_id)
             UNION SELECT operation_id FROM requested JOIN stale_delivery_preference USING (operation_id)
             UNION SELECT op.operation_id FROM requested JOIN conversation_tool_call op USING (operation_id)
-                WHERE op.state='SUCCEEDED' AND (
-                    op.tool='read_work' AND NOT work_read_current(op.operation_id)
-                    OR op.tool IN ('accept_recurring_work','manage_schedule','manage_work')
-                    AND op.receipt->'sources' IS NOT NULL AND NOT work_scope_receipt_current(op.operation_id))
+                WHERE op.state='SUCCEEDED' AND work_tracked_receipt(op.tool,op.receipt)
+                  AND NOT CASE WHEN op.tool='read_work' THEN work_read_current(op.operation_id)
+                               ELSE work_scope_receipt_current(op.operation_id) END
             """)
     java.util.Set<UUID> staleOperations(UUID conversation, String operations);
 
@@ -165,10 +164,8 @@ public interface ConversationMemoryMapper {
                 (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)))
             UNION SELECT op.operation_id FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)) requested
                 JOIN conversation_tool_call op ON op.operation_id=requested.value::uuid
-                WHERE op.state='SUCCEEDED' AND (
-                    op.tool='read_work' AND NOT work_read_current(op.operation_id)
-                    OR op.tool IN ('accept_recurring_work','manage_schedule','manage_work')
-                    AND op.receipt->'sources' IS NOT NULL AND NOT work_scope_receipt_current(op.operation_id))
+                WHERE op.state='SUCCEEDED' AND work_tracked_receipt(op.tool,op.receipt)
+                  AND NOT work_receipt_readable(op.operation_id)
             """)
     List<UUID> unavailableOperations(String operations);
 
