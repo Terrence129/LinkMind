@@ -487,6 +487,8 @@ class WorkEntryDatabaseTest {
             assertTrue(db.queryForObject("SELECT work_confirmation_sources_current(?)",Boolean.class,id));
             db.update("UPDATE channel_resource SET observe_all=false WHERE conversation_id=?",g.room);
             assertFalse(db.queryForObject("SELECT work_confirmation_sources_current(?)",Boolean.class,id));
+            assertTrue(service.viewWork(OTHER,id).deliveries().isEmpty());
+            assertTrue(g.context(id).path("previousCheck").isNull());
             db.update("UPDATE channel_resource SET observe_all=true WHERE conversation_id=?",g.room);
             db.update("UPDATE channel_subscription SET history_id=gen_random_uuid() WHERE work_id=? AND conversation_id=?",id,g.room);
             assertFalse(policy.current(id));
@@ -509,6 +511,32 @@ class WorkEntryDatabaseTest {
             var due=g.deadline(id);
             assertFalse(app.getBean(WorkTriggerMapper.class).missingAtDeadline(id,due.turn().turnId()));
             assertTrue(service.viewWork(OTHER,id).deliveries().isEmpty());
+        });
+    }
+
+    @Test void anUnsignedWatchStillRequiresFreshEvidenceAndCannotReuseAnAlreadyReportedEvent() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var g=new ConfirmationGroup();
+            UUID id=watch(g.room,true);
+            action(id,WorkSchedule.Action.SKIP);
+            var sent=g.message(g.room,"a","new");
+            var p=worker(id,WorkTools.CHECK);
+            var policy=app.getBean(WorkTriggerMapper.class);
+            var basis=JSON.writeValueAsString(List.of(sent));
+            assertTrue(policy.validBasis(id,basis));
+            var captured=db.queryForObject("SELECT channel_sent_at FROM delegated_work_input WHERE work_id=?",OffsetDateTime.class,id);
+            db.update("UPDATE delegated_work_input i SET channel_sent_at=p.confirmation_started FROM work_trigger_policy p WHERE i.work_id=p.work_id AND p.work_id=?",id);
+            assertFalse(policy.validBasis(id,basis));
+            db.update("UPDATE delegated_work_input SET channel_sent_at=NULL WHERE work_id=?",id);
+            assertFalse(policy.validBasis(id,basis));
+            db.update("UPDATE delegated_work_input SET channel_sent_at=? WHERE work_id=?",captured,id);
+            var claim=finding("MATCH","COMPLETE",List.of(sent));
+            assertEquals("SUCCEEDED",execute(p,claim).state());
+            action(id,WorkSchedule.Action.RUN);
+            var retry=execute(worker(id,WorkTools.CHECK),claim.put("finish",true));
+            assertEquals("CHECK_CURRENT_EVIDENCE",retry.reason());
+            assertEquals(1,service.viewWork(OTHER,id).deliveries().size());
         });
     }
 
@@ -947,6 +975,38 @@ class WorkEntryDatabaseTest {
         } finally {
             sessions.changeHistory(OWNER,chat.id(),"delete");
         }
+    }
+
+    @Test void workerSeesTheLiveCalendarAndActualTriggerAfterRetimingAnUnchangedGoal() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            var original="原来约在周一 11:00 UTC。请复核更新。";
+            var id=observe(JSON.valueToTree(Map.of("title","检查时间","goal",original,"days",List.of(1),"time","11:00","zone","UTC")));
+            var rule=JSON.createObjectNode().put("start","2098-05-04T12:30:00+08:00").put("rrule","FREQ=DAILY");
+            rule.putArray("except").add("2098-05-05");
+            var edited=service.changeSchedule(OTHER,id,new WorkSchedule.Change(UUID.randomUUID(),works.find(id).orElseThrow().version(),
+                    WorkSchedule.Action.EDIT,null,null,"Asia/Shanghai",JSON.createArrayNode().add(rule),null,null));
+            var moved=service.changeSchedule(OTHER,id,new WorkSchedule.Change(UUID.randomUUID(),edited.version(),
+                    WorkSchedule.Action.MOVE,null,null,null,null,"2098-05-04T15:15:00+08:00",null));
+            action(id,WorkSchedule.Action.RUN);
+            var p=worker(id,WorkTools.CHECK);
+            var item=works.find(id).orElseThrow();
+            assertEquals(original,item.goal());
+            var state=JSON.readTree(app.getBean(WorkTriggerMapper.class).workerContext(id,p.turn().turnId()).orElseThrow());
+            var current=state.path("currentSchedule");
+            assertEquals(moved.schedule().revision(),current.path("revision").asLong());
+            assertEquals("Asia/Shanghai",current.path("zone").asString());
+            assertEquals("FREQ=DAILY",current.path("triggers").path(0).path("rrule").asString());
+            assertEquals("2098-05-05",current.path("triggers").path(0).path("except").path(0).asString());
+            assertTrue(moved.schedule().nextAt().isEqual(OffsetDateTime.parse(current.path("moves").path(0).path("to").asString())));
+            var trigger=state.path("currentTriggers").path(0);
+            assertEquals("MANUAL",trigger.path("outcome").asString());
+            assertTrue(OffsetDateTime.parse(trigger.path("scheduledFor").asString()).isBefore(moved.schedule().nextAt()));
+            var context=app.getBean(WorkContext.class).instructions(p.step().audience().scope(),
+                    java.util.Optional.of(new ConversationContext.Assignment(id,item.title(),item.goal())));
+            assertTrue(context.contains(original));
+            assertTrue(context.contains("Asia/Shanghai") && context.contains("2098-05-05") && context.contains("MANUAL"));
+        });
     }
 
     @Test void adjustingAnotherInstanceDoesNotAdvanceOrDuplicateTheHead() {

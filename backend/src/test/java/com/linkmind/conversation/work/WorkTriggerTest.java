@@ -97,6 +97,18 @@ class WorkTriggerTest {
         assertFalse(WorkCheck.valid(args.deepCopy().put("displayName","a")));
     }
 
+    @Test void missingRecordsAreNeverAFinalConfirmationOrAnIncompleteClaim() {
+        assertFalse(WorkTriggers.valid(selection().put("remindIfMissing",true)));
+        var args=JSON.createObjectNode().put("note","合成").put("condition","MISSING").put("coverage","COMPLETE")
+                .put("finish",false).put("text","合成草稿").put("revision",1).put("instance",UUID.randomUUID().toString());
+        args.putArray("basis");
+        assertTrue(WorkCheck.valid(args));
+        assertFalse(WorkCheck.valid(args.deepCopy().put("finish",true)));
+        assertFalse(WorkCheck.valid(args.deepCopy().put("coverage","PARTIAL")));
+        assertFalse(WorkCheck.valid(args.deepCopy().putNull("text")));
+        assertFalse(WorkCheck.valid(args.deepCopy().put("text","a".repeat(6000))));
+    }
+
     @Test void aPollIsExactlyOneStrictJsonObjectPerRequest() {
         for (String request:List.of("[]","1","{}{}","null","{\"key\":\"x\",\"key\":\"y\"}")) {
             var scope=selection();
