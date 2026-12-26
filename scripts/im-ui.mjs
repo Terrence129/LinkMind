@@ -15,7 +15,7 @@ const errors=[];
 const actors=[];
 const suffix=randomUUID().slice(0,6);
 const password=randomUUID();
-const user=key=>'im_'+key+'_'+suffix;
+const user=key=>'im_'+(key==='c'?'cycling_weekend_guest':key)+'_'+suffix;
 const button=(p,name)=>p.getByRole('button',{name,exact:true});
 const click=(p,name)=>button(p,name).click();
 const visible=(p,text)=>p.getByText(text,{exact:true}).first().waitFor({state:'visible'});
@@ -81,6 +81,21 @@ async function dimensions(p,width,height,label) {
     console.log(label,layout);
     assert(layout.width<=width+1 && layout.bottom<=height+1 && layout.scroll>=85);
     await shot(p,label);
+}
+async function assertUnclipped(p,selector,label) {
+    const sizes=await p.locator(selector).evaluateAll(nodes=>nodes.map(el=>({
+        width:el.clientWidth,height:el.clientHeight,contentWidth:el.scrollWidth,contentHeight:el.scrollHeight,
+        clipped:el.closest('.im-body')?.scrollWidth>el.closest('.im-body')?.clientWidth+1,
+    })));
+    assert(sizes.length>0 && sizes.every(s=>s.width>0 && s.height>0 && !s.clipped
+        && s.contentWidth<=s.width+1 && s.contentHeight<=s.height+1),label+' '+JSON.stringify(sizes));
+    console.log('UNCLIPPED',label,JSON.stringify(sizes));
+    await shot(p,label);
+}
+async function media(p,enabled) {
+    const toggle=p.getByRole('switch',{name:'允许按需读取和发送附件'});
+    await toggle.click();
+    await p.waitForFunction(value=>document.querySelector('dialog .im-toggle input')?.checked===value,enabled);
 }
 async function menu(p,text,action) {
     const row=p.locator('article[data-seq]').filter({has:p.getByText(text,{exact:true})}).last();
@@ -303,12 +318,34 @@ try {
     assert.equal(await b.getByText('本机合成译文').count(),0);
     await close(a);
     console.log('PASS local translation fixture, private memory selection, removal and recall');
+    await a.setViewportSize({width:320,height:460});
+    await a.emulateMedia({colorScheme:'dark'});
     for(const p of [a,b]){
         await click(p,'Agent 协作');
+        await visible(p,'我的私人 Agent · 未加入');
+        if(p===a)await assertUnclipped(p,'.im-grant .im-summary small','grant-off-320');
         await click(p,'允许加入');
-        await button(p,'退出会话').waitFor();
+        await button(p,'让 Agent 退出').waitFor();
+        await visible(p,'我的私人 Agent · 已加入');
+        if(p===a)await assertUnclipped(p,'.im-grant .im-summary small','grant-on-320');
         await close(p);
     }
+    await a.setViewportSize({width:1280,height:820});
+    await a.emulateMedia({colorScheme:'light'});
+    // Change only the peer's media access while a creation form is open. Never reseal the old form.
+    await click(a,'Agent 协作');
+    await click(a,'发起协作');
+    await a.getByLabel('目标',{exact:true}).fill('保留在旧授权下的目标');
+    await a.getByLabel('授权范围').fill('不允许继续提交');
+    await click(b,'Agent 协作');
+    await media(b,true);
+    await visible(a,'成员或授权已变化，请关闭后重新发起协作。');
+    await media(b,false);
+    assert.equal(await button(a,'提交委托').isDisabled(),true);
+    assert.equal(await b.locator('.im-task-body').count(),0);
+    await shot(a,'stale-create');
+    await close(a);await close(a);await close(b);
+    console.log('PASS 320px grant labels, frozen invitation on media grant replacement');
     await click(a,'Agent 协作');
     await click(a,'发起协作');
     await a.getByLabel('目标',{exact:true}).fill('协调周末骑行时间');
@@ -318,6 +355,8 @@ try {
     await click(b,'Agent 协作');
     await click(b,'接受协作');
     await visible(b,'协作中');
+    await visible(b,'你已接受协作，等待方案');
+    await visible(a,'对方已接受协作，等待方案');
     const date=offset=>{const d=new Date(Date.now()+offset*60000);return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);};
     for(const [p,offset] of [[a,60],[b,70]]){
         await click(p,'匹配空闲时间');
@@ -336,6 +375,14 @@ try {
     await a.locator('.im-review small').last().scrollIntoViewIfNeeded();
     await shot(a,'agreement');
     await click(a,'修改方案');
+    await a.getByLabel('提交方案',{exact:true}).fill('此修改不应发出');
+    await media(b,true);
+    await visible(a,'协作、成员或授权已变化，请取消编辑后重新核对。');
+    assert.equal(await button(a,'提交').isDisabled(),true);
+    await shot(a,'stale-amend');
+    await click(a,'取消编辑');
+    await a.locator('.im-task-body').getByText('双方已确认',{exact:true}).waitFor();
+    await click(a,'修改方案');
     await a.getByLabel('提交方案',{exact:true}).fill('改为下午见');
     await a.getByLabel('开始',{exact:true}).fill(date(210));
     await a.getByLabel('结束',{exact:true}).fill(date(240));
@@ -343,21 +390,61 @@ try {
     await visible(b,'改为下午见');
     await click(b,'取消协作');
     await a.locator('.im-task-body').getByText('已取消',{exact:true}).waitFor();
+    await click(a,'发起协作');
+    await a.getByLabel('目标',{exact:true}).fill('邀请协作整理照片');
+    await a.getByLabel('授权范围').fill('仅在会话中讨论');
+    await click(a,'提交委托');
+    await click(b,'拒绝协作');
+    for(const [p,actor] of [[a,'对方'],[b,'你']]){
+        const card=p.locator('.im-task-body').filter({hasText:'邀请协作整理照片'});
+        await card.getByText(actor+'已拒绝协作',{exact:true}).waitFor();
+        await click(card,'查看操作记录');
+        const expected=p===b?'我':'@'+user('b');
+        await card.locator('.im-review small').filter({hasText:'第 2 版 · '+expected+' · 拒绝'}).waitFor();
+        await shot(p,p===b?'rejected-mine':'rejected-peer');
+    }
     await close(a);await close(b);
-    console.log('PASS private availability match, both confirms, audit history, amendment and cancellation');
+    console.log('PASS private match, confirmations, stale and current amendments, cancellation, acceptance and refusal from both accounts with actor evidence');
     await send(a,'@小林 普通手打名字');
+    await click(a,'更多发送方式');
+    await a.locator('.im-options button').filter({hasText:'@小林'}).click();
+    await click(b,'Agent 协作');
+    await media(b,false);
+    await close(b);
+    await editor(a).fill('已过期待点名');
+    await visible(a,'助手授权已变化，请取消提及后重新选择。');
+    assert.equal(await button(a,'发送消息').isDisabled(),true);
+    await click(a,'取消提及');
     await click(a,'更多发送方式');
     await a.locator('.im-options button').filter({hasText:'@小林'}).click();
     await send(a,'请核对这条路线。');
     await visible(a,'消息已送达，助手暂不可用');
     assert.equal(await a.getByText('消息已送达，助手暂不可用',{exact:true}).count(),1);
-    await click(a,'Agent 协作');await click(a,'退出会话');
+    await click(a,'Agent 协作');await click(a,'让 Agent 退出');
     await button(a,'允许加入').waitFor();
+    // Pending requests originate in the private assistant. Replay only that read state for layout.
+    await a.setViewportSize({width:320,height:460});
+    await a.emulateMedia({colorScheme:'dark'});
+    await a.route('**/api/im/rooms/*/agents',async route=>{
+        assert.equal(route.request().method(),'GET');
+        const response=await route.fetch();
+        const json=await response.json();
+        const own=json.grants.find(g=>g.owner===route.request().headers()['x-linkmind-owner']);
+        assert.equal(own.mode,'OFF');
+        own.mode='REQUESTED';
+        await route.fulfill({response,json});
+    });
+    await a.evaluate(()=>window.dispatchEvent(new Event('focus')));
+    await visible(a,'我的私人 Agent · 待批准');
+    await button(a,'拒绝').waitFor();
+    await assertUnclipped(a,'.im-grant .im-summary small','grant-pending-replay-320');
+    await a.unroute('**/api/im/rooms/*/agents');
+    await a.evaluate(()=>window.dispatchEvent(new Event('focus')));
+    await visible(a,'我的私人 Agent · 未加入');
     await close(a);
     await send(b,'普通聊天继续。');
     await visible(a,'普通聊天继续。');
     console.log('PASS explicit Agent mention only, model unavailable, grant revoked, ordinary messaging uninterrupted');
-    await a.emulateMedia({colorScheme:'dark'});
     await dimensions(a,390,460,'dark-group');
 
     await button(a,'聊天信息').press('Enter');
@@ -368,6 +455,9 @@ try {
     await button(a,'返回会话').press('Enter');
     await a.locator('.im-index').waitFor();
     await a.waitForFunction(()=>document.activeElement?.hasAttribute('data-room'));
+    await a.setViewportSize({width:320,height:460});
+    assert(await a.evaluate(()=>parseFloat(getComputedStyle(document.activeElement).outlineOffset)<0));
+    await shot(a,'list-focus-320');
     await a.keyboard.press('Enter');
     await a.waitForFunction(()=>document.activeElement?.id==='im-room-title');
     await a.setViewportSize({width:1280,height:820});
@@ -403,6 +493,10 @@ try {
     console.log('PASS older page, new arrival, search and earlier message navigation');
 
     const c=await actor('c');
+    await click(c,'我的名片');
+    await c.getByLabel('显示名称').fill('陈禾');
+    await click(c,'保存名片');
+    await c.locator('dialog.im-modal').waitFor({state:'detached'});
     await request(a,'c');
     await c.locator('.im-filter button').last().click();
     await lastDialog(c).locator('.im-row').first().click();
@@ -422,6 +516,43 @@ try {
     await click(c,'聊天信息');
     assert.equal(await button(c,'保存群资料').count(),0);
     await close(c);
+    await a.setViewportSize({width:390,height:844});
+    await a.locator('.im-member small').filter({hasText:user('c')}).waitFor();
+    await a.locator('.im-member small').filter({hasText:user('c')}).scrollIntoViewIfNeeded();
+    await assertUnclipped(a,'.im-member .im-summary small','member-390');
+    await a.setViewportSize({width:1280,height:820});
+    // An offline device misses both directory transitions. Its room ID stays identical.
+    const b2=await actor('b',false);
+    await b2.locator('.im-rows .im-row').filter({hasText:'周末骑行'}).click();
+    await visible(b2,'新成员报到');
+    await b2.context().setOffline(true);
+    await editor(b2).fill('离开前待核对的发送');
+    await click(b2,'发送消息');
+    await b2.locator('.im-queue [role=alert]').waitFor();
+    await editor(b2).fill('离开前本机草稿');
+    await click(b,'聊天信息');
+    await click(b,'退出群聊');
+    await a.locator('.im-member small').filter({hasText:user('b')}).waitFor({state:'detached'});
+    await click(a,'邀请好友');
+    await lastDialog(a).getByRole('checkbox').check();
+    await lastDialog(a).getByRole('button',{name:/邀请 ·/}).click();
+    await a.locator('.im-member small').filter({hasText:user('b')}).waitFor();
+    await b2.context().setOffline(false);
+    await b2.evaluate(()=>window.dispatchEvent(new Event('online')));
+    await b2.locator('.im-bubble').getByText('新成员报到').waitFor({state:'detached'});
+    await b2.waitForFunction(()=>document.querySelector('.im-compose textarea')?.value==='');
+    assert.equal(await b2.locator('.im-queue > div').count(),0);
+    assert.equal(await b2.evaluate(()=>Object.keys(sessionStorage).filter(k=>k.startsWith('linkmind.pending.'))
+        .some(k=>sessionStorage.getItem(k).includes('离开前'))),false);
+    await click(b2,'Agent 协作');
+    await visible(b2,'我的私人 Agent · 未加入');
+    assert.equal(await b2.locator('.im-task-body').count(),0);
+    await close(b2);
+    await send(b2,'再次加入后可正常发言');
+    await b2.context().close();actors.pop();
+    await b.locator('.im-rows .im-row').filter({hasText:'周末骑行'}).click();
+    await visible(b,'再次加入后可正常发言');
+    console.log('PASS offline rejoin isolated history, authority, task cards, queue and local draft');
     const manage=a.getByLabel('管理 林晓');
     await manage.selectOption('ROLE');
     await lastDialog(a).getByText('管理员 · @'+user('b')).waitFor();
@@ -429,7 +560,7 @@ try {
     await button(a,'退出群聊').waitFor();
     await click(b,'聊天信息');
     await button(b,'解散群聊').waitFor();
-    await b.getByLabel('管理 '+user('c')).selectOption('REMOVE');
+    await b.getByLabel('管理 陈禾 @'+user('c')).selectOption('REMOVE');
     await c.locator('.im-rows .im-row').filter({hasText:'周末骑行'}).waitFor({state:'detached'});
     await c.locator('.im-bubble').getByText('新成员报到').waitFor({state:'detached'});
     await click(a,'退出群聊');
