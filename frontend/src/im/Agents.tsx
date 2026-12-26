@@ -1,5 +1,6 @@
 import {useState, type FormEvent} from 'react';
 import {post} from '../api';
+import {usePrivatePolling} from '../usePolling';
 import {formatDateTime} from '../dateTime';
 import {Avatar, Failure, Modal} from './Controls';
 import {mediaUrl, roomPath, useAction, useRead, write, type Person, type Room, type Session} from './data';
@@ -63,17 +64,20 @@ function Create({room,session,opened,epoch,mine,peers,close}:{
 }
 
 function WorkLink({path,revision}:{path:string;revision:Revision}) {
-    const {data,error,refresh}=useRead<{selected:string|null;selectionVersion:number;choices:{id:string;title:string;version:number}[]}>(path+'/work');
+    const {data,error,refresh}=usePrivatePolling<{selected:string|null;selectionVersion:number;choices:{id:string;title:string;version:number}[]}>(path+'/work',true,3000);
     const action=useAction(refresh);
     if(!data?.choices.length && !data?.selected) return <Failure error={error} retry={refresh}/>;
     return <>
         <label>有新方案或协作结束时，唤醒我的事项一次
-            <select value={data.selected || ''} disabled={action.busy} onChange={e=>{
+            <select key={[data.selectionVersion,...data.choices.map(c=>c.id+':'+c.version)].join('/')}
+                    value={data.selected || ''} disabled={action.busy} onChange={e=>{
                 const choice=data.choices.find(c=>c.id===e.target.value);
                 void action.run(()=>write(path+'/work',{...revision,selectionVersion:data.selectionVersion,
                     workId:choice?.id || null,workVersion:choice?.version || 0},'PUT'));
             }}>
                 <option value="">不唤醒</option>
+                {data.selected && !data.choices.some(c=>c.id===data.selected) &&
+                    <option disabled value={data.selected}>已关联其他事项</option>}
                 {data.choices.map(c=><option key={c.id} value={c.id}>{c.title}</option>)}
             </select>
         </label>

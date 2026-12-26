@@ -61,17 +61,15 @@ record AgentWork(AccountAccess accounts, AgentRooms agents, ImService rooms, Del
             db.stop(owner,task);
             if (link.workId()!=null) {
                 var item=inbox.lockOwnedWork(owner.toString(),link.workId()).orElseThrow(Delegation::denied);
-                if (!eligible(item,link.workVersion())) throw denied();
+                if (!eligible(owner,item,link.workVersion())) throw denied();
                 db.subscribe(owner,task,current.version(),link.myGrantVersion(),link.peerGrantVersion(),item.id(),item.version());
             }
             notifications.notifyOwner(owner);
         });
     }
 
-    private boolean eligible(WorkAccess.Item item,long version) {
-        return item!=null && item.ownerWeb() && !item.observation() && item.scopeGrantId()==null
-                && item.version()==version && "WAITING".equals(item.state()) && item.question()==null
-                && !work.pendingOrigin(item.originConversationId());
+    private boolean eligible(UUID owner,WorkAccess.Item item,long version) {
+        return item!=null && db.eligible(owner,item.id(),version) && !work.pendingOrigin(item.originConversationId());
     }
 
     @Scheduled(initialDelay=5000,fixedDelay=5000)
@@ -88,7 +86,7 @@ record AgentWork(AccountAccess accounts, AgentRooms agents, ImService rooms, Del
         if (event==null || !notifications.reservePair(event.owner(),event.peer())) return false;
         String owner=event.owner().toString();
         var item=inbox.lockOwnedWork(owner,event.work()).orElse(null);
-        if (eligible(item,event.workVersion()) && db.deliver(event)==1) {
+        if (eligible(event.owner(),item,event.workVersion()) && db.deliver(event)==1) {
             String evidence="LinkMind IM 协作状态记录 "+event.task()+" 版本 "+event.version()+" 状态 "+event.state()
                     +"。仅供核对进度，不代表授权或外部预约。";
             inbox.receive(item,owner,"a2a",event.id().toString(),evidence,true);

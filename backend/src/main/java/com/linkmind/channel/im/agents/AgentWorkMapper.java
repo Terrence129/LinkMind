@@ -9,17 +9,26 @@ interface AgentWorkMapper {
     record Choice(UUID id,String title,long version) {}
     record Event(UUID subscription,UUID id,UUID task,UUID owner,UUID peer,UUID work,long version,long workVersion,String state) {}
 
-    @Select("""
-        SELECT id,title,version FROM work_authorized w WHERE owner_id=#{owner}::text
-          AND destination_kind='OWNER_WEB' AND scope_grant_id IS NULL AND state='WAITING' AND question IS NULL
+    // Use exactly the same eligibility at list, binding and dequeue. A fixed
+    // reminder cannot acquire a worker by receiving an IM status update.
+    String ELIGIBLE="""
+        FROM work_authorized w WHERE w.owner_id=#{owner}::text
+          AND w.destination_kind='OWNER_WEB' AND w.scope_grant_id IS NULL AND w.state='WAITING' AND w.question IS NULL
           AND NOT EXISTS(SELECT FROM finance_followup f WHERE f.work_id=w.id AND f.owner_id=w.owner_id)
-        ORDER BY updated_at DESC LIMIT 100
-        """)
+          AND NOT EXISTS(SELECT FROM work_schedule s WHERE s.work_id=w.id AND s.fixed_text IS NOT NULL)
+          AND work_sources_current(w.id)
+        """;
+
+    @Select("SELECT w.id,work_safe_title(w.accepted_operation,w.title) AS title,w.version " + ELIGIBLE
+            + " ORDER BY w.updated_at DESC,w.id LIMIT 100")
     List<Choice> choices(UUID owner);
 
-    @Select("""
-        SELECT s.work_id FROM im_work_current s JOIN delegated_work w ON w.id=s.work_id
-        WHERE s.owner=#{owner} AND s.task_id=#{task} AND s.event_id IS NULL AND w.version=s.work_version
+    @Select("SELECT EXISTS(SELECT " + ELIGIBLE + " AND w.id=#{work} AND w.version=#{version})")
+    boolean eligible(UUID owner,UUID work,long version);
+
+    @Select("SELECT w.id " + ELIGIBLE + """
+          AND EXISTS(SELECT FROM im_work_current s WHERE s.owner=#{owner} AND s.task_id=#{task}
+                     AND s.event_id IS NULL AND s.work_id=w.id AND w.version=s.work_version)
         """)
     UUID selected(UUID owner,UUID task);
 

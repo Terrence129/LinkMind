@@ -353,12 +353,47 @@ class AgentRuntimeDatabaseTest {
         });
     }
 
+    @Test void fixedReminderAndWithdrawnInstructionCannotReceiveCollaborationEvents() {
+        for (boolean fixed:List.of(false,true)) tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            setup();
+            var args=new java.util.HashMap<String,Object>(Map.of("title","原始标题","goal","核对变化",
+                    "days",List.of(1),"time","11:00","zone","UTC"));
+            if (fixed) args.put("fixedText","复核到期");
+            var command=proposal("accept_recurring_work",args);
+            var id=UUID.fromString(execute(command).receipt().path("workId").asString());
+            var mapper=app.getBean(AgentWorkMapper.class);
+            if (!fixed) {
+                assertEquals(id,mapper.choices(a).getFirst().id());
+                assertEquals(1,db.update("""
+                    INSERT INTO conversation_memory_material(message_id,operation_id)
+                    SELECT id,gen_random_uuid() FROM conversation_message WHERE turn_id=? AND role='assistant'
+                    """,command.turn().turnId()));
+            }
+            long version=db.queryForObject("SELECT version FROM delegated_work WHERE id=?",Long.class,id);
+            assertTrue(mapper.choices(a).isEmpty());
+            assertFalse(mapper.eligible(a,id,version));
+            var task=agents.submit(a,room,new Create(UUID.randomUUID(),1,b,"合成会面","范围",
+                    Instant.now().plusSeconds(3600),null,null,1,1));
+            // A request may already be in the queue when authority changes.
+            mapper.subscribe(a,task.id(),task.version(),1,1,id,version);
+            assertNull(mapper.selected(a,task.id()));
+            agents.update(b,room,task.id(),new Change(1,Action.ACCEPT,null,null,null,null,null,1,1,1));
+            agents.update(b,room,task.id(),new Change(2,Action.PROPOSE,"方案",null,null,null,null,1,1,1));
+            assertTrue(app.getBean(AgentWork.class).next());
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM delegated_work_input WHERE work_id=?",Integer.class,id));
+            assertEquals(0,db.queryForObject("""
+                SELECT count(*) FROM delegated_work w JOIN conversation_turn t ON w.worker_id=t.conversation_id WHERE w.id=?
+                """,Integer.class,id));
+        });
+    }
+
     @Test void completedSubscriptionCannotBeRevivedByUnblockingEvenWithoutTaskChanges() {
         for (boolean received:List.of(false,true)) tx.executeWithoutResult(status->{
             status.setRollbackOnly();
             setup();
             var command=proposal("accept_recurring_work", Map.of("title","核对","goal","核对变化","days",List.of(1),
-                    "time","11:00","zone","UTC","fixedText","复核到期"));
+                    "time","11:00","zone","UTC"));
             execute(command);
             var mapper=app.getBean(AgentWorkMapper.class);
             var choice=mapper.choices(a).getFirst();
@@ -426,7 +461,7 @@ class AgentRuntimeDatabaseTest {
             status.setRollbackOnly();
             setup();
             var command=proposal("accept_recurring_work", Map.of("title","复核资料","goal","核对变化","days",List.of(1),
-                    "time","11:00","zone","UTC","fixedText","复核到期"));
+                    "time","11:00","zone","UTC"));
             var workId=UUID.fromString(execute(command).receipt().path("workId").asString());
             var task=agents.submit(a,room,new Create(UUID.randomUUID(),1,b,"含有私密文本","只发送状态",
                     Instant.now().plusSeconds(3600),null,null,1,1));
