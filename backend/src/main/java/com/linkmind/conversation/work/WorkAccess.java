@@ -14,6 +14,7 @@ public interface WorkAccess {
 
     boolean authorized(UUID id, long version);
     boolean currentTrigger(UUID turn);
+    boolean missedTrigger(UUID turn);
     boolean pendingOrigin(UUID origin);
     void suspend(String owner);
     void renew(String owner, long generation);

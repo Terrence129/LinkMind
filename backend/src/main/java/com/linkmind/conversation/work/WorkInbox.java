@@ -12,6 +12,7 @@ import com.linkmind.conversation.session.SessionService;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.model.ModelCatalog.Choice;
 import org.springframework.stereotype.Service;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
@@ -40,10 +41,12 @@ public class WorkInbox {
     private final WorkResults results;
     private final WorkTriggerMapper triggers;
     private final WorkDelivery delivery;
+    private final ApplicationEventPublisher events;
 
     WorkInbox(ConversationMapper mapper, ObjectMapper json, WorkMapper works, WorkTools workTools, ChannelMapper channel, NoticeMapper notices, TurnJournal journal, SessionService sessions,
               InputGuard guard, ConversationHistory history, HistoryWork scans, WorkResults results,
-              WorkTriggerMapper triggers, WorkDelivery delivery) {
+              WorkTriggerMapper triggers, WorkDelivery delivery, ApplicationEventPublisher events) {
+        this.events = events;
         this.triggers = triggers;
         this.delivery = delivery;
         this.results = results;
@@ -58,6 +61,10 @@ public class WorkInbox {
         this.sessions = sessions;
         this.guard = guard;
         this.history = history;
+    }
+
+    void scheduled(OffsetDateTime at) {
+        if (at!=null) events.publishEvent(new WorkWakeups.Deadline(at));
     }
 
     public long workAttention(String owner) {
@@ -84,7 +91,8 @@ public class WorkInbox {
 
     @Transactional
     public void settleEndedCheck(String owner, UUID id) {
-        var item=lockOwnedWork(owner,id).orElse(null);
+        if (!works.tryLock(owner,id)) return;
+        var item=works.authorizedAfterLock(owner,id).orElse(null);
         if (item==null || !item.recurring() || !"ACTIVE".equals(item.state())
                 || !Set.of("FAILED","INTERRUPTED","CANCELLED").contains(item.turnState())
                 || !works.liveTurns(item.workerId()).isEmpty()) return;
@@ -100,7 +108,8 @@ public class WorkInbox {
 
     @Transactional
     public void wake(String owner, WorkMapper.Alarm alarm) {
-        var item = lockOwnedWork(owner,alarm.workId());
+        if (!owner.equals(alarm.owner()) || !works.tryLock(owner,alarm.workId())) return;
+        var item = works.authorizedAfterLock(owner,alarm.workId());
         if (item.isEmpty()) return;
         var w=item.get();
         if (w.closed() || w.observation() || "PAUSED".equals(w.state()) || works.pendingOrigin(w.originConversationId())) return;
@@ -108,18 +117,39 @@ public class WorkInbox {
             wakeSchedule(owner,w,alarm);
             return;
         }
-        String outcome = !delivery.currentAlarm(alarm.id()) || !channel.workDestinationCurrent(w.id())
-                ? "NO_ACCESS" : !alarm.dueAt().plusMinutes(2).isAfter(OffsetDateTime.now())
-                || works.missedWhilePaused(owner,alarm.dueAt()) ? "MISSED" : null;
-        if (works.consume(alarm.id(),outcome) != 1) return;
+        var now=OffsetDateTime.now();
+        String outcome=null;
+        if (!delivery.currentAlarm(alarm.id()) || !channel.workDestinationCurrent(w.id())) outcome="NO_ACCESS";
+        else if (works.missedWhilePaused(owner,alarm.dueAt())) outcome="MISSED";
+        else if (!alarm.dueAt().plusMinutes(2).isAfter(now)) {
+            outcome=canRecheck(w) && works.slotLimit(w.id(),w.scheduleRevision(),now,false).isEmpty() ? "RECHECK" : "MISSED";
+        }
+        var reason=works.consume(alarm,outcome);
+        if (reason.isEmpty()) return;
+        if ("RECHECK".equals(outcome)) {
+            receive(w,owner,"alarm",alarm.id().toString(),recheck(alarm.dueAt(),now),true);
+            return;
+        }
         if (outcome!=null) {
             if (outcome.equals("NO_ACCESS")) works.pause(w.id(),w.lastTurnId());
             else works.touch(w.id());
             return;
         }
         receive(w,owner,"alarm",alarm.id().toString(),
-                json.writeValueAsString(Map.of("scheduledFor",alarm.dueAt().toString(),"reason",alarm.reason())),
+                json.writeValueAsString(Map.of("scheduledFor",alarm.dueAt().toString(),"reason",reason.get())),
                 w.question()==null);
+    }
+
+    private boolean canRecheck(WorkAccess.Item item) {
+        return item.recurring() && "WAITING".equals(item.state()) && item.question()==null && works.canRecheck(item.id())
+                && (item.lastTurnId()==null || !works.pendingEffect(item.lastTurnId()))
+                && !works.awaitingReview(item.workerId());
+    }
+
+    private String recheck(OffsetDateTime slot,OffsetDateTime now) {
+        // Do not re-inject the alarm's prior instruction or any earlier delivery material.
+        return json.writeValueAsString(Map.of("trigger","read_only_recheck","scheduledFor",slot,"asOf",now,
+                "reason","A check window was missed. Re-evaluate current evidence once. Do not replay missed actions."));
     }
 
     private void wakeSchedule(String owner, WorkAccess.Item item, WorkMapper.Alarm due) {
@@ -134,7 +164,10 @@ public class WorkInbox {
             works.pause(item.id(),item.lastTurnId());
             return;
         }
-        String outcome=works.missedWhilePaused(owner,schedule.nextAt()) ? "MISSED" : schedule.outcome(item,now);
+        String outcome=schedule.outcome(item,now);
+        if (works.missedWhilePaused(owner,schedule.nextAt())) outcome="MISSED";
+        else if (outcome.equals("MISSED") && canRecheck(item))
+            outcome=works.slotLimit(item.id(),schedule.revision(),now,false).orElse("RECHECK");
         recordRun(owner,item,schedule,outcome,now);
     }
 
@@ -151,8 +184,13 @@ public class WorkInbox {
         }
         UUID run = UUID.randomUUID();
         if (works.recordRun(run, item.id(), schedule.revision(), slot, outcome) != 1) throw WorkView.workConflict();
-        if (!manual) works.advanceSchedule(item.id(), next);
-        if (manual || outcome.equals("TRIGGERED")) {
+        if (!manual) {
+            works.advanceSchedule(item.id(), next);
+            scheduled(next);
+        }
+        if (outcome.equals("RECHECK")) {
+            receive(item,owner,"schedule",run.toString(),recheck(slot,now),true);
+        } else if (manual || outcome.equals("TRIGGERED")) {
             // The persisted slot is the delivery key. Claim, advance and enqueue in this transaction.
             if (fixed.isPresent()) {
                 finishSlot(item,next);
@@ -205,6 +243,7 @@ public class WorkInbox {
                         && works.recordRun(UUID.randomUUID(),id,schedule.revision(),selected,"SKIPPED")!=1)
                     throw WorkView.workConflict();
                 works.changeSchedule(id,rule,next);
+                scheduled(next);
                 works.clearRecheck(id);
                 finishSlot(item,next);
             }
