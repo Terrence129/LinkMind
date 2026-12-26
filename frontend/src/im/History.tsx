@@ -54,7 +54,7 @@ export function Forward({session,messages,close,done}:{
     const {busy,error,run}=useAction(session.refresh);
     const target=session.rooms.find(r=>r.id===destination && r.canSend);
     const valid=messages.length>0 && messages.every(m=>!m.recalledAt);
-    const rooms=session.rooms.filter(r=>r.canSend && r.title.toLowerCase().includes(q.trim().toLowerCase()));
+    const rooms=session.rooms.filter(r=>r.canSend && [r.title,r.peer?.human.name,r.peer?.username].some(s=>s?.toLowerCase().includes(q.trim().toLowerCase())));
     function send() {
         if (!target || !valid) return;
         lock(target.epoch);

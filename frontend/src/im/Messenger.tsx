@@ -1,4 +1,4 @@
-import {useEffect, useLayoutEffect, useRef, useState, type ReactNode} from 'react';
+import {useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {ChannelTabs, type ChannelLocation} from '../ChannelView';
 import {Avatar, Failure, Glyph, Stamp, Tool} from './Controls';
 import {AddMembers, Directory, Profile} from './People';
@@ -23,7 +23,17 @@ export default function Messenger({owner,selection,open,sidebarButton}:Props) {
     const [compact,resize]=useState<boolean>();
     const root=useRef<HTMLElement>(null);
     const previous=useRef<string>(undefined);
-    const state=snapshot.data?.me.owner===owner?snapshot.data:undefined;
+    const state=useMemo(()=>{
+        const data=snapshot.data;
+        if(!data || data.me.owner!==owner)return;
+        const aliases=new Map(friends(data).filter(c=>c.note).map(c=>[c.peer.owner,c.note]));
+        if (!aliases.size) return data;
+        // Only the viewer's direct room labels change. Shared cards and message authors stay intact.
+        return {...data,rooms:data.rooms.map(r=>{
+            const title=r.peer && aliases.get(r.peer.owner);
+            return title?{...r,title}:r;
+        })};
+    },[snapshot.data,owner]);
     const room=state?.rooms.find(r=>r.id===selection.thread);
     const contacts=state?.contacts.filter(c=>c.status==='INCOMING').length ?? 0;
     const unread=state?.rooms.reduce((n,r)=>n+(r.muted?0:r.unread),0) ?? 0;

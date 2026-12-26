@@ -16,7 +16,7 @@ function TextPreview({file,close}:{file:Media;close:()=>void}) {
             .then(response=>{if (!response.ok) throw new Error();return response.text();})
             .then(show).catch(()=>{if(!controller.signal.aborted) warn('无法预览该文件');});
         return ()=>controller.abort();
-    },[file]);
+    },[file.id,file.bytes]);
     return <Modal wide title={file.name} close={close}>
         <Failure error={error}/>
         {!error && <pre>{text ?? '正在读取…'}</pre>}
