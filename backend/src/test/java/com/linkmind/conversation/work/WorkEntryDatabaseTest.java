@@ -616,7 +616,19 @@ class WorkEntryDatabaseTest {
         return new PublishedWatch(id,event,p.operation(),connection);
     }
 
-    @Test void freshLoginCannotReadWithdrawnChannelReportOrRawEventAndIndependentHistorySurvives() throws Exception {
+    @Test void freshLoginCannotReadWithdrawnChannelReportOrRawEvent() throws Exception {
+        // This probe must commit both changes before a new HTTP session reads them.
+        // Other tests rely on a pristine account, so give it its own app and schema.
+        var isolated=new WorkEntryDatabaseTest();
+        try {
+            isolated.start();
+            isolated.checkCommittedWithdrawal();
+        } finally {
+            isolated.close();
+        }
+    }
+
+    private void checkCommittedWithdrawal() throws Exception {
         String marker="sensitive"+UUID.randomUUID().toString().substring(0,8);
         var sample=tx.execute(st->publishWatch(marker,false));
         UUID id=sample.work(), origin=works.find(id).orElseThrow().originConversationId();
