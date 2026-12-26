@@ -1121,6 +1121,39 @@ class WorkEntryDatabaseTest {
         });
     }
 
+    @Test void aQueuedThursdaySlotCannotWinAgainstAnIndependentTuesdayReplacement() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var source=sessions.create(OTHER);
+            var id=acceptScope(proposal(OTHER,source,true,WorkTools.RECURRING),JSON.valueToTree(Map.of(
+                    "title","核对安排","goal","周四核对","days",List.of(4),"time","11:00","zone","UTC","fixedText","周四核对")));
+            var first=works.find(id).orElseThrow();
+            assertEquals(4,first.nextAt().withOffsetSameInstant(java.time.ZoneOffset.UTC).getDayOfWeek().getValue());
+            db.update("UPDATE work_schedule SET next_at=now()-interval '20 seconds' WHERE work_id=?",id);
+            var prior=due(OTHER).stream().filter(a->a.workId().equals(id)).findFirst().orElseThrow();
+            var edit=proposal(OTHER,source,true,WorkTools.MANAGE);
+            assertEquals("SUCCEEDED",execute(edit,JSON.valueToTree(Map.of("workId",id,"version",first.version(),
+                    "action","revise","text","周二核对"))).state());
+            app.getBean(TurnJournal.class).endTurn(edit.turn().turnId(),"COMPLETED","STOP");
+            service.changeSchedule(OTHER,id,new WorkSchedule.Change(UUID.randomUUID(),works.find(id).orElseThrow().version(),
+                    WorkSchedule.Action.EDIT,List.of(2),"11:00","UTC"));
+            var current=works.find(id).orElseThrow();
+            assertEquals(2,current.nextAt().withOffsetSameInstant(java.time.ZoneOffset.UTC).getDayOfWeek().getValue());
+            db.update("UPDATE work_schedule SET next_at=now()-interval '5 seconds' WHERE work_id=?",id);
+            var next=due(OTHER).stream().filter(a->a.workId().equals(id)).findFirst().orElseThrow();
+            assertNotEquals(next.revision(),prior.revision());
+            var inbox=app.getBean(WorkInbox.class);
+            for (var alarm:List.of(prior,prior,next,prior,next)) assertTrue(inbox.wake(OTHER,alarm));
+            assertEquals(List.of("周二核对"),db.queryForList(
+                    "SELECT text FROM delegated_work_message WHERE work_id=? AND kind='RESULT'",String.class,id));
+            assertTrue(db.queryForObject("""
+                SELECT count(*)=1 AND bool_and(revision=? AND scheduled_for=? AND recorded_at>scheduled_for)
+                FROM work_schedule_run WHERE work_id=?
+                """,Boolean.class,next.revision(),next.dueAt(),id));
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM conversation_turn WHERE conversation_id=?",Integer.class,first.workerId()));
+        });
+    }
+
     @Test void initialPauseResumeAndFixedRevisionDoNotCreateWorkerTurns() {
         tx.executeWithoutResult(status->{
             status.setRollbackOnly();
