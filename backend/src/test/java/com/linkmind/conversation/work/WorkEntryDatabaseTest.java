@@ -153,6 +153,95 @@ class WorkEntryDatabaseTest {
         return UUID.fromString(result.receipt().path("workId").asString());
     }
 
+    @Test void claimOneCoalescedStaticSlotUnderConcurrentScansAndRedelivery() throws Exception {
+        var chat=sessions.create(OTHER);
+        var alarm=tx.execute(status -> {
+            var p=proposal(OTHER,chat,true,WorkTools.RECURRING);
+            var args=JSON.readTree("""
+                {"title":"定点提醒","goal":"确认资料","fixedText":"到点复核","zone":"Asia/Shanghai","triggers":[
+                  {"start":"2098-04-02T11:00:00+08:00","rrule":null,"except":[]},
+                  {"start":"2098-04-02T11:00:00+08:00","rrule":"FREQ=DAILY;COUNT=1","except":[]}]}
+                """);
+            var result=execute(p,args);
+            assertEquals("SUCCEEDED",result.state(),result.reason());
+            app.getBean(TurnJournal.class).endTurn(p.turn().turnId(),"COMPLETED","STOP");
+            UUID id=UUID.fromString(result.receipt().path("workId").asString());
+            var view=service.viewWork(OTHER,id);
+            assertEquals(1,view.schedule().upcoming().size());
+            var rule=works.find(id).orElseThrow().schedule().orElseThrow().rule();
+            var due=OffsetDateTime.now(java.time.ZoneOffset.UTC).minusSeconds(2).withNano(0);
+            var once=new CalendarTrigger(due.toString(),null,List.of());
+            works.changeSchedule(id,new WorkSchedule(null,null,rule.zone(),List.of(once,once),List.of()),due);
+            return works.due(OTHER).stream().filter(a -> a.workId().equals(id)).findFirst().orElseThrow();
+        });
+        var inbox=app.getBean(WorkInbox.class);
+        try (var pool=Executors.newFixedThreadPool(3)) {
+            var calls=pool.invokeAll(Collections.nCopies(3,(Callable<Void>)()->{ inbox.wake(OTHER,alarm); return null; }));
+            for (var call : calls) call.get();
+            inbox.wake(OTHER,alarm);
+            var view=service.viewWork(OTHER,alarm.workId());
+            assertEquals("COMPLETED",view.state());
+            assertNull(view.schedule().nextAt());
+            assertEquals("RESULT",view.schedule().lastStatus());
+            assertEquals(1,view.runs().size());
+            assertEquals(1,view.deliveries().size());
+            assertEquals("到点复核",view.deliveries().getFirst().text());
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM delegated_work_input WHERE work_id=?",Integer.class,view.id()));
+        } finally {
+            sessions.changeHistory(OTHER,chat.id(),"delete");
+        }
+    }
+
+    @Test void adjustingAnotherInstanceDoesNotAdvanceOrDuplicateTheHead() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            var source=sessions.create(OTHER);
+            var id=accept(proposal(OTHER,source,true,WorkTools.RECURRING));
+            var item=service.viewWork(OTHER,id);
+            var first=item.schedule().nextAt();
+            var third=first.plusWeeks(2);
+            var move=new WorkSchedule.Change(UUID.randomUUID(),item.version(),WorkSchedule.Action.MOVE,
+                    null,null,null,null,third.minusDays(1).toString(),third.toString());
+            var moved=service.changeSchedule(OTHER,id,move);
+            assertEquals(moved.version(),service.changeSchedule(OTHER,id,move).version());
+            assertTrue(first.isEqual(moved.schedule().nextAt()));
+            assertTrue(third.minusDays(1).isEqual(moved.schedule().upcoming().get(2)));
+            assertTrue(third.plusWeeks(1).isEqual(moved.schedule().upcoming().get(3)));
+            var paused=service.changeSchedule(OTHER,id,new WorkSchedule.Change(UUID.randomUUID(),moved.version(),
+                    WorkSchedule.Action.PAUSE_TRIGGER,null,null,null));
+            assertEquals("WAITING",paused.state());
+            assertTrue(paused.schedule().paused());
+            assertNull(paused.schedule().nextAt());
+            db.update("UPDATE work_schedule SET next_at=now()-interval '10 seconds' WHERE work_id=?",id);
+            assertFalse(works.due(OTHER).stream().anyMatch(a->a.workId().equals(id)));
+            var resumed=service.changeSchedule(OTHER,id,new WorkSchedule.Change(UUID.randomUUID(),paused.version(),
+                    WorkSchedule.Action.RESUME_TRIGGER,null,null,null));
+            assertEquals("MISSED",resumed.schedule().lastStatus());
+            assertTrue(resumed.deliveries().isEmpty());
+            assertTrue(resumed.schedule().nextAt().isAfter(OffsetDateTime.now()));
+        });
+    }
+
+    @Test void queuedAutomaticInputExpiresAndScopeChangesWithItsRevision() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            var source=sessions.create(OTHER);
+            var id=accept(proposal(OTHER,source,true,WorkTools.RECURRING));
+            db.update("UPDATE work_schedule SET fixed_text=NULL,next_at=now()-interval '1 second' WHERE work_id=?",id);
+            var due=works.due(OTHER).stream().filter(a -> a.workId().equals(id)).findFirst().orElseThrow();
+            var inbox=app.getBean(WorkInbox.class);
+            inbox.wake(OTHER,due);
+            var turn=works.find(id).orElseThrow().lastTurnId();
+            assertTrue(works.currentTrigger(turn));
+            db.update("UPDATE work_schedule_run SET scheduled_for=now()-interval '3 minutes' WHERE work_id=?",id);
+            assertFalse(works.currentTrigger(turn));
+            db.update("UPDATE work_schedule_run SET scheduled_for=now() WHERE work_id=?",id);
+            assertTrue(works.currentTrigger(turn));
+            db.update("UPDATE work_schedule SET revision=revision+1 WHERE work_id=?",id);
+            assertFalse(works.currentTrigger(turn));
+        });
+    }
+
     @Test void ownerReferenceSurvivesRetryButCannotSelectAnotherAssignmentOrStaleRevision() {
         tx.executeWithoutResult(status -> {
             status.setRollbackOnly();
