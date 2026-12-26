@@ -12,9 +12,9 @@
     "recovery": [3, 3],
     "scale": [3, 3],
     "state": [74, 74],
-    "withdrawn": [8, 8]
+    "withdrawn": [9, 9]
   },
-  "commit": "8741898db9d70013c0e51e2d40365fbe91e44499",
+  "commit": "3b58103c82803644688583dc95ccb71cc5321805",
   "config": {
     "clock": "Asia/Singapore",
     "corpus": "v1",
@@ -23,7 +23,7 @@
     "models": {"packages": {"numpy": "2.5.5", "onnxruntime": "1.32.0", "tokenizers": "0.23.3"}, "weights": {"e5/model_quantized.onnx": "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193", "e5/tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39", "rerank/model_qint8_arm64.onnx": "1825907d6c1a9001ff78124780bbde20a614a8c3df3b63409cf3c72c6fe5c8b4", "rerank/tokenizer.json": "62c24cdc13d4c9952d63718d6c9fa4c287974249e16b7ade6d5a85e7bbb75626"}},
     "seed": 1218,
     "splits": ["dev", "holdout"],
-    "suite": "75a8d24b5165b1d870e1d61b8abdabaa4210a68a6942bd826207acb634e7bd09"
+    "suite": "12eb7fb9717e966d0b587d1f59018a25b3316aa7b2f424bf50610c2426ece8cd"
   },
   "details": [
     {"category": "direct", "history": ["e01"], "id": "q01", "revisions": ["e01"], "split": "dev", "targets": ["e01"]},
@@ -126,12 +126,12 @@
   "errors": [],
   "hardFailures": [],
   "jdk": "27.0.1.0.3",
-  "latency": {"history": {"n": 74, "p50_ms": 12.12, "p95_ms": 54.24}, "revisions": {"n": 74, "p50_ms": 31.0, "p95_ms": 81.7}},
+  "latency": {"history": {"n": 74, "p50_ms": 12.31, "p95_ms": 36.87}, "revisions": {"n": 74, "p50_ms": 30.85, "p95_ms": 48.83}},
   "os": "Darwin 26.7.3 arm64",
   "pgvector": "1.0.0",
   "postgres": "18.7 (Homebrew)",
   "python": "3.15.2",
-  "scale": [{"correct": 20, "n": 20, "p50_ms": 3.88, "p95_ms": 23.71, "size": 1000}, {"correct": 20, "n": 20, "p50_ms": 17.31, "p95_ms": 20.33, "size": 10000}, {"correct": 20, "n": 20, "p50_ms": 143.07, "p95_ms": 155.43, "size": 100000}],
+  "scale": [{"correct": 20, "n": 20, "p50_ms": 2.66, "p95_ms": 22.62, "size": 1000}, {"correct": 20, "n": 20, "p50_ms": 14.57, "p95_ms": 15.26, "size": 10000}, {"correct": 20, "n": 20, "p50_ms": 159.3, "p95_ms": 180.75, "size": 100000}],
   "schema": "135",
   "scores": {
     "history/absent": {"empty": [4, 7], "evidence": [6, 6], "stale3": [0, 7]},
@@ -167,10 +167,10 @@
     "revisions/updated": {"all3": [6, 6], "evidence": [6, 6], "r1": [6, 6], "r3": [6, 6], "stale3": [0, 6]},
     "revisions/withdrawn": {"empty": [4, 6], "evidence": [2, 2], "stale3": [0, 6]}
   },
-  "seconds": 44.22,
+  "seconds": 47.12,
   "usage": {
     "embed": {"batches": 126, "requests": 126, "samples": 126, "tokens": 2036},
-    "fixtureHttp": 22,
+    "fixtureHttp": 24,
     "generativeModelCalls": 0,
     "paidRequests": 0,
     "paidTokens": 0,
