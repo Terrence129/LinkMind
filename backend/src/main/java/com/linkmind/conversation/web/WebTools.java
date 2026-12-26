@@ -7,6 +7,7 @@ import com.linkmind.agent.tool.AgentTool.Scope;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.context.ConversationContext;
 import com.linkmind.conversation.tool.ToolExecution;
+import com.linkmind.conversation.work.WorkTriggerMapper;
 import com.linkmind.conversation.turn.Turn.ToolProgress;
 import com.linkmind.conversation.turn.Turn.WebSearch;
 import com.linkmind.model.ModelCatalog.Protocol;
@@ -23,7 +24,7 @@ import java.util.Optional;
 @Component
 @org.springframework.context.annotation.Profile("!replay")
 public record WebTools(DeepSeekWeb web, ToolExecution actions, ConversationMapper mapper, ObjectMapper json,
-                       ChannelMapper channels) implements AgentTool.Provider, ConversationContext.Source {
+                       ChannelMapper channels, WorkTriggerMapper triggers) implements AgentTool.Provider, ConversationContext.Source {
     private static final String SEARCH = "web_search";
     private static final String FETCH = "web_fetch";
     private static final Definition SEARCH_TOOL = definition(SEARCH, "query", "Search the public web for current evidence. Send concise public terms only, "
@@ -37,6 +38,8 @@ public record WebTools(DeepSeekWeb web, ToolExecution actions, ConversationMappe
 
     private boolean authorized(Scope scope, boolean dispatch) {
         if (scope.webOwner()) return true;
+        if ("WORKER".equals(scope.entry()))
+            return scope.turn().webSearch()==WebSearch.AUTO && triggers.publicWeb(scope.conversationId());
         if (!((scope.ownerIngress() && "MAIN".equals(scope.entry())) || "EXTERNAL".equals(scope.entry()))) return false;
         if (dispatch) channels.lockTurn(scope.owner(),scope.turn().turnId());
         if (delegated(scope)) return false;
@@ -114,7 +117,8 @@ public record WebTools(DeepSeekWeb web, ToolExecution actions, ConversationMappe
     }
 
     private boolean supplied(AgentTool.Call call, String url) {
-        if (call.step().context().stream().anyMatch(message -> "user".equals(message.role())
+        if (!"WORKER".equals(call.step().audience().scope().entry()) &&
+                call.step().context().stream().anyMatch(message -> "user".equals(message.role())
                 && message.turnId().equals(call.turn().turnId()) && message.text().contains(url))) return true;
         for (var row : mapper.listTurnTools(call.turn().turnId())) {
             if (!SEARCH.equals(row.tool()) || !"SUCCEEDED".equals(row.state()) || row.receipt() == null

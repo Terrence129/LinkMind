@@ -184,7 +184,17 @@ public class ConnectorActions {
         return "LOW".equals(risk) && ownerInstruction.getAsBoolean();
     }
 
+    public boolean hasReads(UUID worker) {
+        return inbox.triggers().hasReads(worker);
+    }
+
+    public boolean scoped(UUID worker) {
+        return inbox.triggers().scoped(worker);
+    }
+
     public JsonNode propose(Turn work,long cutoff,UUID id,String action,JsonNode args,String request,boolean worker,BooleanSupplier running) {
+        boolean restricted=worker && scoped(work.conversationId());
+        if (restricted) check("connector_call".equals(action));
         boolean watch="connector_watch".equals(action);
         boolean connect="connector_request".equals(action);
         String reason=required(args.path("reason").asString(null),1500);
@@ -218,11 +228,14 @@ public class ConnectorActions {
         }
         String risk=args.path("risk").asString("");
         if (target!=null && !watch) p.put("risk",risk);
-        boolean auto=target!=null && !watch && !worker
+        if (restricted) check(target!=null && target.automatic() && target.tool().readOnly() && !target.tool().destructive()
+                && inbox.triggers().permits(work.conversationId(),target.key(),p.path("arguments").toString()));
+        boolean auto=target!=null && !watch && (!worker || restricted)
                 && permitted(target,risk,()->db.ownerInstruction(work.turnId(),cutoff));
         // Veto a scope change after reading an explicitly identified account. This check never
         // chooses a target or grants access. Comparing accounts remains possible in one request.
-        if (auto && target.tool().readOnly() && !request.isBlank()) {
+        if (restricted) check(auto);
+        if (!worker && auto && target.tool().readOnly() && !request.isBlank()) {
             var a=target.account();
             if (!request.contains(a.account()) && db.previousAccounts(work.owner(),work.turnId(),a.id(),a.name(),
                     target.tool().name(),p.path("arguments").toString()).stream()
@@ -413,6 +426,9 @@ public class ConnectorActions {
                 tx.executeWithoutResult(s->{
                     check(running.getAsBoolean() && inbox.current(op));
                     var current=target(op,true);
+                    if (scoped(op.conversation())) check(current.automatic() && current.tool().readOnly() && !current.tool().destructive()
+                            && inbox.triggers().permits(op.conversation(),current.key(),request(op).arguments().toString())
+                            && permitted(current,risk,()->false));
                     var fresh=db.lockOperation(op.owner(),op.id()).orElseThrow(Connections::missing);
                     check(Objects.equals(fresh.result(),op.result()) && inbox.ownerActive(op));
                     if (reviewed) check(reply==null ? db.webReviewAllowed(op.id()) : db.replyCurrent(op.id(),reply));

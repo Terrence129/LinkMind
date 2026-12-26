@@ -192,10 +192,14 @@ class NoticeAuthorizationDatabaseTest {
     }
 
     private NoticeMapper.Notice propose(Request request,boolean review,String mode) {
+        return propose(request,review,mode,"限定正文");
+    }
+
+    private NoticeMapper.Notice propose(Request request,boolean review,String mode,String text) {
         var scope=request.scope();
         assertTrue(proposal.available(scope));
         assertFalse(NoticeTools.reviewOnly(proposal.definition(scope)));
-        var args=JSON.createObjectNode().put("target",target.toString()).put("mode",mode).put("material","限定正文")
+        var args=JSON.createObjectNode().put("target",target.toString()).put("mode",mode).put("material",text)
                 .putNull("replyTo").put("review",review);
         args.putArray("mentions");
         proposal.lockResource(OWNER);
@@ -260,6 +264,80 @@ class NoticeAuthorizationDatabaseTest {
         var result=workTool(source,submission,"accept_work",JSON.createObjectNode().put("title",title).put("goal","发出前检查"));
         assertEquals("SUCCEEDED",result.state(),result.reason());
         return UUID.fromString(result.receipt().path("workId").asString());
+    }
+
+    private UUID watchRecipient(String purpose) {
+        var chat=sessions.create(OWNER);
+        var input=sessions.submit(OWNER,chat.id(),JSON.convertValue(Map.of(
+                "clientMessageId",UUID.randomUUID(),"text",purpose,"provider","fixture","model","fixture"),
+                Session.Submission.class));
+        var work=accept(chat,input,purpose);
+        var worker=db.queryForObject("SELECT worker_id FROM delegated_work WHERE id=?",UUID.class,work);
+        var item=context.getBean(WorkAccess.class).worker(worker).orElseThrow();
+        context.getBean(ChannelTurns.class).saveChannelSource(OWNER,work,target,item.version(),"先审核再回复");
+        var first=db.queryForObject("SELECT id FROM conversation_message WHERE turn_id=? AND role='user'",
+                UUID.class,item.lastTurnId());
+        var result=workTool(new Session(worker,"WORKER",purpose,OffsetDateTime.now()),new Session.Receipt(first,item.lastTurnId()),
+                "report_work_update",JSON.createObjectNode().put("text","已开始跟进"));
+        assertEquals("SUCCEEDED",result.state(),result.reason());
+        return worker;
+    }
+
+    private NoticeMapper.Notice reviewedReply(UUID worker,String text) {
+        var work=context.getBean(WorkAccess.class).worker(worker).orElseThrow();
+        var input=db.queryForObject("SELECT message_id FROM delegated_work_input WHERE source='channel' AND turn_id=?",
+                UUID.class,work.lastTurnId());
+        var request=stage(worker,new Session.Receipt(input,work.lastTurnId()),work.originConversationId(),work.originMessageId());
+        var notice=propose(request,true,"EXACT",text);
+        assertEquals(work.id(),notice.workId());
+        var ready=service.review(OWNER,notice.id(),new NoticeService.Action(notice.version(),"APPROVE",null));
+        assertEquals("READY",ready.state());
+        return notices.find(OWNER,notice.id()).orElseThrow();
+    }
+
+    @Test void sharedEventAllowsDistinctRepliesButOnlyOneDispatchOfTheSameEffect() {
+        within(inbox -> {
+            var first=watchRecipient("确认收件");
+            var duplicate=watchRecipient("同样确认收件");
+            var distinct=watchRecipient("另行确认时间");
+            var revoked=watchRecipient("汇报安排");
+            var event=new Incoming("shared",OffsetDateTime.now(),"recipient");
+            inbox.receive(connection,0,1,event,null);
+            var ready=reviewedReply(first,"收到资料");
+            var payload=JSON.writeValueAsString(Map.of("text",ready.material()));
+            assertTrue(service.claim(connection,ready,payload));
+            assertTrue(service.currentDispatch(connection,ready));
+            service.receipt(ready.id(),DeliveryReceipt.UNKNOWN);
+            assertFalse(service.currentDispatch(connection,ready));
+            assertFalse(service.claim(connection,ready,payload));
+            db.update("UPDATE conversation_notice SET checked_at=now()-interval '1 minute' WHERE id=?",ready.id());
+            var lookup=notices.outbox(OWNER,connection.id()).stream().filter(n -> n.id().equals(ready.id())).findFirst().orElseThrow();
+            assertEquals("UNKNOWN",lookup.state());
+            assertFalse(service.claim(connection,lookup,payload));
+            assertFalse(service.currentDispatch(connection,lookup));
+            var accepted=new DeliveryReceipt("ACCEPTED","first-send","first-server","{\"matchingOutgoing\":true}");
+            service.receipt(ready.id(),accepted);
+            service.receipt(ready.id(),accepted);
+            var same=reviewedReply(duplicate,ready.material());
+            assertFalse(service.claim(connection,same,payload));
+            assertEquals("CANCELLED",notices.find(OWNER,same.id()).orElseThrow().state());
+            var different=reviewedReply(distinct,"确认时间");
+            assertTrue(service.claim(connection,different,JSON.writeValueAsString(Map.of("text",different.material()))));
+            assertTrue(service.currentDispatch(connection,different));
+            service.receipt(different.id(),new DeliveryReceipt("ACCEPTED","other-send","other-server",null));
+            inbox.receive(connection,1,2,event,null);
+            assertEquals(4,db.queryForObject("SELECT count(*) FROM delegated_work_input WHERE source='channel'",Integer.class));
+            assertEquals(2,db.queryForObject("SELECT count(*) FROM conversation_message WHERE conversation_id=? AND role='assistant'",
+                    Integer.class,target));
+            var stop=reviewedReply(revoked,"安排说明");
+            assertTrue(service.claim(connection,stop,JSON.writeValueAsString(Map.of("text",stop.material()))));
+            assertTrue(service.currentDispatch(connection,stop));
+            var work=context.getBean(WorkAccess.class).worker(revoked).orElseThrow();
+            context.getBean(ChannelTurns.class).removeChannelSource(OWNER,work.id(),target,work.version());
+            assertFalse(service.currentDispatch(connection,stop));
+            service.receipt(stop.id(),new DeliveryReceipt("CANCELLED",null,null,null));
+            assertEquals("CANCELLED",notices.find(OWNER,stop.id()).orElseThrow().state());
+        });
     }
 
     @Test void workerNeedsAnExplicitWatchAndBothWebGrantsThroughReview() {
@@ -740,11 +818,11 @@ class NoticeAuthorizationDatabaseTest {
         notices.cancelPending(OWNER);
     }
 
-    private record Incoming(String id, OffsetDateTime occurredAt) implements ChannelInbox.Incoming {
-        public String thread() { return "paired"; }
+    private record Incoming(String id, OffsetDateTime occurredAt,String thread) implements ChannelInbox.Incoming {
+        Incoming(String id, OffsetDateTime occurredAt) { this(id,occurredAt,"paired"); }
         public String kind() { return "direct"; }
-        public String title() { return "paired"; }
-        public String sender() { return "owner"; }
+        public String title() { return thread; }
+        public String sender() { return "paired".equals(thread) ? "owner" : "peer"; }
         public boolean verifiedSender() { return true; }
         public String text() { return "来件"; }
         public String quote() { return null; }
@@ -782,6 +860,33 @@ class NoticeAuthorizationDatabaseTest {
         var event=channels.message(OWNER,connection.id(),"paired",id).orElseThrow();
         var message=db.queryForObject("SELECT id FROM conversation_message WHERE turn_id=? AND role='user'",UUID.class,event.turnId());
         return new Session.Receipt(message,event.turnId());
+    }
+
+    @Test void privateReportChecksCurrentAuthorityBeforeTransportAndNeverReclaimsAnUnknownSend() {
+        within(inbox -> {
+            paired();
+            var main=sessions.main(OWNER);
+            var work=accept(main,incoming(inbox,0),"私聊回报");
+            var worker=db.queryForObject("SELECT worker_id FROM delegated_work WHERE id=?",UUID.class,work);
+            var item=context.getBean(WorkAccess.class).worker(worker).orElseThrow();
+            var input=db.queryForObject("SELECT id FROM conversation_message WHERE turn_id=? AND role='user'",
+                    UUID.class,item.lastTurnId());
+            var result=workTool(new Session(worker,"WORKER",item.title(),OffsetDateTime.now()),
+                    new Session.Receipt(input,item.lastTurnId()),"report_work",JSON.createObjectNode().put("text","结果就绪"));
+            assertEquals("SUCCEEDED",result.state(),result.reason());
+            var report=channels.workNotices(connection).stream().filter(n -> item.lastTurnId().equals(n.sourceTurn()))
+                    .findFirst().orElseThrow();
+            assertTrue(inbox.claimWorkNotice(connection,report.id()));
+            assertTrue(inbox.currentReply(connection,report.id(),true));
+            channels.workNoticeState(report.id(),"UNKNOWN",null,null);
+            assertFalse(inbox.claimWorkNotice(connection,report.id()));
+            pause();
+            assertFalse(inbox.currentReply(connection,report.id(),true));
+            channels.workNoticeState(report.id(),"ACCEPTED","synthetic-send","synthetic-server");
+            channels.workNoticeState(report.id(),"UNKNOWN",null,null);
+            assertEquals("ACCEPTED",db.queryForObject("SELECT state FROM channel_work_notice WHERE id=?",String.class,report.id()));
+            assertFalse(inbox.claimWorkNotice(connection,report.id()));
+        });
     }
 
     @Test void pairedInputFindsOnlyWorkAcceptedForThatSameDestination() {

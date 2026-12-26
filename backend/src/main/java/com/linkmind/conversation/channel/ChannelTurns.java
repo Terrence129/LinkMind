@@ -73,8 +73,7 @@ public class ChannelTurns {
         if (previous != null && (!previous.workId().equals(id) || !previous.accountId().equals(connection.accountId()))) {
             throw workConflict("这个会话所属账号已变化");
         }
-        if (item.closed()) throw workConflict("事项已结束");
-        if (item.scopeGrantId()!=null || item.observation()) throw workConflict("范围观察不能添加渠道授权");
+        inbox.requireChannelSource(item, replyScope != null);
         if (previous != null && java.util.Objects.equals(previous.replyScope(), replyScope)) return inbox.workView(item);
         if (item.version() != version) throw workConflict();
         if (channel.saveWatch(new ChannelMapper.Watch(UUID.randomUUID(), id, threadId, connection.accountId(), replyScope)) != 1) {
@@ -99,7 +98,8 @@ public class ChannelTurns {
 
     public boolean receiveWatchedChannel(String owner, ChannelMapper.Watch watch, UUID eventId, String text) {
         var item = inbox.lockOwnedWork(owner, watch.workId()).filter(ChannelTurns::watching).orElse(null);
-        if (item == null || channel.watch(watch.conversationId(),watch.workId()).filter(current -> current.id().equals(watch.id())).isEmpty()) {
+        if (item == null || !channel.workDestinationCurrent(item.id())
+                || channel.watch(watch.conversationId(),watch.workId()).filter(current -> current.id().equals(watch.id())).isEmpty()) {
             return false;
         }
         inbox.receive(item, owner, "channel", eventId.toString(), text, item.question() == null);

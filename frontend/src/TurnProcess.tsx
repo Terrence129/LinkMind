@@ -3,13 +3,18 @@ import {api, ApiError, errorMessage, post} from './api';
 import type {ReasoningPart, ToolProgress} from './api';
 import {ReasoningDetails, reasoningTitle, ReasoningText, visibleReasoning} from './Reasoning';
 import {reasons} from './turnReasons';
-import {usePolling} from './usePolling';
+import {usePrivatePolling} from './usePolling';
 
 const toolNames: Record<string, string> = {
     stock_market: '查询同花顺股票数据', resolve_instrument: '核对本地证券身份', financial_data: '查询金融数据',
     read_financial_evidence: '核对财务原件', financial_analysis: '财务计算', portfolio_scenario: '组合模拟',
     read_research: '读取研究档案', save_research: '保存研究档案', research_method: '查阅研究方法',
     reply_format: '选择回复方式', get_delivery_preference: '核对投递偏好', observation: '设置观察条件',
+    accept_work: '承接委托', accept_recurring_work: '安排任务', manage_schedule: '调整任务安排',
+    schedule_work: '安排下次跟进', wait_for_work_input: '等待后续变化', report_work: '报告结果',
+    report_work_update: '报告进展', hand_back_work_input: '交回原对话', read_work: '查看事项',
+    manage_work: '调整事项', search_work: '查找事项', accept_history_work: '承接历史查询',
+    complete_work_check: '记录观察结论',
     resolve_channel_question: '处理渠道请示', group_memory_search: '检索群记忆', use_personal_assistant: '调用私人助手',
     web_search: '网页搜索', web_fetch: '读取网页',
     connector_search: '查找应用工具', connector_describe: '查看工具说明', connector_request: '请求连接应用',
@@ -73,10 +78,9 @@ type SourcePage = SavedSource & {items?: SavedSource[]; partial?: boolean; more?
 
 function ChannelSources({id}: {id: string}) {
     const [open, setOpen] = useState(false);
-    const snapshot = usePolling<SourcePage>('/channel/sources/' + id, open, 5000);
+    const snapshot = usePrivatePolling<SourcePage>('/channel/sources/' + id, open, 5000);
     return <div>
         <button type="button" aria-expanded={open} onClick={() => {
-            if (!open) { snapshot.setData(undefined); snapshot.refresh(); }
             setOpen(!open);
         }}>{open ? '收起记录' : '查看查询出处'}</button>
         {open && (snapshot.error ? <p role="status">{snapshot.error}</p> : !snapshot.data ? <p>正在核对权限…</p> : <>

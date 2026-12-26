@@ -23,6 +23,7 @@ interface ChatHistoryMapper extends SessionAccess {
             WHERE m.conversation_id = #{conversation} AND m.id = #{message}
               AND t.state IN ('COMPLETED','INTERRUPTED','FAILED','CANCELLED') AND m.text <> ''
               AND t.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN'
+              AND m.id NOT IN (SELECT work_restricted_messages(#{conversation}))
             """)
     Optional<Message> stableMessage(UUID conversation, UUID message);
 
@@ -104,6 +105,8 @@ interface ChatHistoryMapper extends SessionAccess {
                 FROM conversation_feedback f JOIN conversation_message m ON m.id=f.source_id
             ) refs WHERE message_id IN
             <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+              AND NOT EXISTS (SELECT FROM conversation_message src WHERE src.id=refs.source_id
+                    AND src.id IN (SELECT work_restricted_messages(src.conversation_id)))
             </script>
             """)
     Map<UUID,Quoted> quoted(@Param("ids") List<UUID> ids);
@@ -128,6 +131,7 @@ interface ChatHistoryMapper extends SessionAccess {
                 FROM conversation_available c
                 LEFT JOIN conversation_message m ON m.conversation_id = c.id
                     AND position(lower(#{query}) in lower(m.text)) &gt; 0
+                    AND (m.role='user' AND m.fork_source_id IS NULL OR m.id NOT IN (SELECT work_restricted_messages(c.id)))
                     AND NOT EXISTS (SELECT 1 FROM conversation_turn withdrawn
                         WHERE withdrawn.id = m.turn_id AND withdrawn.reason = 'QUEUE_WITHDRAWN')
                 LEFT JOIN conversation_turn t ON t.id = m.turn_id

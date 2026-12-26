@@ -118,6 +118,7 @@ public interface ArchiveMapper {
         SELECT s.id FROM channel_subscription s JOIN delegated_work w ON w.id=s.work_id
         JOIN conversation m ON m.id=w.main_id AND m.fixture_tools_version=w.grant_version
         WHERE w.worker_id=#{worker} AND s.conversation_id=#{resource} AND w.state='ACTIVE'
+            AND s.bound_version IS NULL
         """)
     UUID subscription(UUID worker,UUID resource);
 
@@ -126,7 +127,8 @@ public interface ArchiveMapper {
           WHERE r.owner_id=#{owner} AND r.connection_id=#{connection} AND (r.history_allowed OR (r.explore AND #{entry}='MAIN') OR (c.archive_read AND #{entry}<>'EXTERNAL'))
             AND (#{entry}='MAIN' OR (#{entry}='EXTERNAL' AND r.conversation_id=#{conversation})
               OR EXISTS (SELECT FROM channel_subscription s JOIN delegated_work w ON w.id=s.work_id
-                        WHERE s.conversation_id=r.conversation_id AND w.worker_id=#{conversation})))
+                        WHERE s.conversation_id=r.conversation_id AND w.worker_id=#{conversation}
+                            AND s.bound_version IS NULL)))
         """)
     boolean available(String owner,UUID connection,String entry,UUID conversation);
 }

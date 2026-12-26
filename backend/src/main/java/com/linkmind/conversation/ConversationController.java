@@ -113,8 +113,12 @@ public class ConversationController {
 
     /** Returns a consistent snapshot of the conversation, its messages, and its turns with event cursors. */
     @GetMapping("/conversations/{id}/messages")
-    History history(HttpServletRequest request, @PathVariable UUID id) {
-        return history.history(owner(request), id);
+    ResponseEntity<History> history(HttpServletRequest request, @PathVariable UUID id) {
+        return projection(history.historyPage(owner(request), id));
+    }
+
+    private static <T> ResponseEntity<T> projection(Session.WithDisclosure<T> page) {
+        return ResponseEntity.ok().header("X-LinkMind-Work-Disclosure", page.revision()).body(page.body());
     }
 
     @GetMapping("/turns/{turn}/memory-sources/{operation}")
@@ -229,10 +233,10 @@ public class ConversationController {
     record Organize(String action) {}
 
     @GetMapping("/conversations/{id}/work")
-    List<WorkView> work(HttpServletRequest request, @PathVariable UUID id,
+    ResponseEntity<List<WorkView>> work(HttpServletRequest request, @PathVariable UUID id,
                         @RequestParam(defaultValue = "false") boolean openOnly,
                         @RequestParam(defaultValue = "false") boolean pendingOnly) {
-        return assignments.workItems(owner(request), id, openOnly, pendingOnly);
+        return projection(assignments.workPage(owner(request), id, openOnly, pendingOnly));
     }
 
     @GetMapping("/work/{id}")

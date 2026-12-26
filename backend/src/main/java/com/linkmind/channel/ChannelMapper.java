@@ -44,7 +44,10 @@ public interface ChannelMapper {
 
     record PendingSend(UUID id,String state,String text) {}
     @Select("""
-        SELECT d.id,d.state,CASE WHEN n.id IS NOT NULL AND (
+        SELECT d.id,d.state,CASE WHEN a.id IS NOT NULL AND NOT work_report_current(a.id,false) THEN NULL
+            WHEN e.id IS NOT NULL AND NOT channel_event_readable(e.id) THEN NULL
+            WHEN n.id IS NOT NULL AND work_turn_restricted(n.source_turn) THEN NULL
+            WHEN n.id IS NOT NULL AND (
             """ + NoticeMapper.USES_RESULT + """
             ) THEN NULL ELSE coalesce(e.decision_text,n.output,r.delivery_text,m.text,w.title || E'\\n' || a.text) END AS text
         FROM channel_dispatch_origin d
@@ -261,19 +264,29 @@ public interface ChannelMapper {
             FROM channel_subscription WHERE conversation_id=#{conversation}
             """;
 
-    @Select(WATCHES + " ORDER BY work_id")
+    @Select("SELECT id,work_id,conversation_id,account_id,reply_scope FROM work_active_subscription "
+            + "WHERE conversation_id=#{conversation} AND work_sources_current(work_id) ORDER BY work_id")
     List<Watch> watches(UUID conversation);
 
     @Select(WATCHES + " AND work_id=#{work}")
     Optional<Watch> watch(UUID conversation, UUID work);
 
-    @Insert("INSERT INTO channel_delivery(event_id,work_id,subscription_id) VALUES(#{event},#{work},#{watch})")
-    void deliver(UUID event, UUID work, UUID watch);
+    @Insert("""
+            <script>
+            INSERT INTO channel_delivery(event_id,work_id,subscription_id,history_id)
+            SELECT #{event},s.work_id,s.id,s.history_id FROM channel_subscription s
+            JOIN (VALUES
+                <foreach collection="watches" item="watch" separator=",">(#{watch.workId},#{watch.id})</foreach>
+            ) selected(work_id,id) USING (work_id,id)
+            </script>
+            """)
+    void deliver(UUID event,List<Watch> watches);
 
     @Select("""
             <script>
             SELECT s.work_id,s.id, c.application,c.label,h.observe_all,s.conversation_id AS thread_id, h.title, h.kind, s.reply_scope,
                    h.available AND c.enabled AND c.account_id=s.account_id
+                       AND (s.bound_version IS NULL OR s.bound_version=c.version)
                        AND h.thread_id IS DISTINCT FROM linked.thread_id AS available
             FROM channel_subscription s JOIN channel_thread h ON h.conversation_id=s.conversation_id
             JOIN channel_route c ON c.id=h.connection_id AND c.owner_id=h.owner_id
@@ -285,14 +298,23 @@ public interface ChannelMapper {
     List<WatchSource> watchSources(List<UUID> ids);
 
     @Insert("""
-            INSERT INTO channel_subscription (id, work_id, conversation_id, account_id, reply_scope)
-            SELECT #{id}, #{workId}, #{conversationId}, #{accountId}, #{replyScope}
-            WHERE NOT EXISTS(SELECT FROM channel_history_work WHERE work_id=#{workId})
-            ON CONFLICT (work_id,conversation_id) DO UPDATE SET id=excluded.id, reply_scope=excluded.reply_scope
+            INSERT INTO channel_subscription (id, work_id, conversation_id, account_id, reply_scope, bound_version)
+            SELECT #{id},#{workId},#{conversationId},#{accountId},#{replyScope},
+                   CASE WHEN p.work_id IS NOT NULL THEN c.version END
+            FROM channel_thread h JOIN channel_route c ON c.id=h.connection_id
+            LEFT JOIN work_trigger_policy p ON p.work_id=#{workId}
+            WHERE h.conversation_id=#{conversationId} AND c.account_id=#{accountId} AND h.available AND c.enabled
+              AND (p.work_id IS NULL OR h.observe_all OR c.receive_replies)
+              AND NOT EXISTS(SELECT FROM channel_history_work WHERE work_id=#{workId})
+            ON CONFLICT (work_id,conversation_id) DO UPDATE
+            SET id=excluded.id, reply_scope=excluded.reply_scope, bound_version=excluded.bound_version
             WHERE channel_subscription.work_id=excluded.work_id
               AND channel_subscription.account_id=excluded.account_id
             """)
     int saveWatch(Watch watch);
+
+    @Select("SELECT EXISTS(SELECT FROM channel_subscription WHERE id=#{watch} AND bound_version IS NOT NULL)")
+    boolean eventOnly(UUID watch);
 
     @Delete("DELETE FROM channel_subscription WHERE work_id=#{work} AND conversation_id=#{thread}")
     void removeWatch(UUID work, UUID thread);
@@ -510,7 +532,7 @@ public interface ChannelMapper {
             """)
     List<String> ownerExchangeMessages(UUID connection, String thread, String references);
 
-    @Select("SELECT EXISTS(SELECT FROM channel_owner_entry WHERE turn_id=#{turn})")
+    @Select("SELECT channel_owner_ingress(#{turn})")
     boolean ownerIngress(UUID turn);
 
     record ToolStatus(int step,String tool,String state,String status) {}
@@ -593,7 +615,7 @@ public interface ChannelMapper {
     @Select("""
             SELECT CASE
                 WHEN EXISTS (SELECT FROM channel_work_origin WHERE work_id=#{work}) THEN 'GROUP'
-                WHEN EXISTS (SELECT FROM channel_current_work_destination WHERE work_id=#{work}) THEN 'PRIVATE'
+                WHEN work_channel_current(#{work}) THEN 'PRIVATE'
             END
             """)
     Optional<WorkAudience> workAudience(UUID work);
@@ -776,7 +798,7 @@ public interface ChannelMapper {
             JOIN delegated_work_input input USING (work_id,turn_id)
             JOIN channel_activity log ON log.id=CASE WHEN input.source='channel' THEN input.source_id::uuid END
             JOIN channel_delivery d ON d.event_id=log.id AND d.work_id=input.work_id
-            WHERE input.source='channel'
+            WHERE input.source='channel' AND work_event_readable(input.work_id,log.id)
             ORDER BY input.work_id, log.received_at DESC, log.id DESC
             </script>
             """)
@@ -980,17 +1002,26 @@ public interface ChannelMapper {
             """)
     int bindWorkDestination(UUID work);
 
+    @Update("UPDATE channel_event SET sender_verified=true WHERE id=#{event}")
+    void verifySender(UUID event);
+
     @Select("""
-            SELECT NOT EXISTS(SELECT FROM channel_work_destination WHERE work_id=#{work})
-                OR EXISTS(SELECT FROM channel_current_work_destination WHERE work_id=#{work})
+            SELECT work_sources_current(#{work}) AND
+                (EXISTS(SELECT FROM delegated_work WHERE id=#{work} AND destination_kind='OWNER_WEB')
+                OR work_channel_current(#{work}))
             """)
     boolean workDestinationCurrent(UUID work);
 
     @Insert("""
             INSERT INTO channel_work_notice(id, owner_id, thread_id, grant_version, source_turn_id, connection_id,work_message_id,origin_event)
-            SELECT d.id,b.owner_id,b.thread_id,b.grant_version,#{turn},b.connection_id,d.id,b.origin_event
+            SELECT d.id,b.owner_id,b.thread_id,b.grant_version,coalesce(#{turn},origin.turn_id),b.connection_id,d.id,b.origin_event
             FROM delegated_work_message d JOIN channel_current_work_destination b ON b.work_id=d.work_id
-            WHERE d.id=#{id} ON CONFLICT (id) DO NOTHING
+            JOIN work_authorized w ON w.id=d.work_id AND w.owner_id=b.owner_id
+            JOIN conversation_message origin ON origin.id=w.origin_message_id AND origin.conversation_id=w.origin_conversation_id
+            WHERE d.id=#{id} AND (CAST(#{turn} AS uuid) IS NOT NULL OR EXISTS (
+                SELECT FROM work_schedule_run r JOIN work_schedule s ON s.work_id=r.work_id
+                WHERE r.id=d.id AND r.work_id=w.id AND r.revision=s.revision AND s.fixed_text IS NOT NULL))
+            ON CONFLICT (id) DO NOTHING
             """)
     void queueWorkNotice(UUID id, UUID turn);
 
@@ -1045,6 +1076,7 @@ public interface ChannelMapper {
                       AND b.thread_id=n.thread_id AND b.grant_version=n.grant_version
                       AND b.origin_event IS NOT DISTINCT FROM n.origin_event
                       AND w.state NOT IN ('WITHDRAWN','PAUSED')
+                      AND work_sources_current(w.id) AND work_inputs_current(n.source_turn_id)
                       AND NOT EXISTS(SELECT FROM work_schedule_run r WHERE r.id=d.id
                           AND (d.version<>w.version OR r.scheduled_for<=now()-interval '2 minutes'))
                       AND (d.kind<>'QUESTION' OR (w.state='WAITING' AND w.version=d.version
@@ -1187,7 +1219,7 @@ public interface ChannelMapper {
     @Select("""
         SELECT EXISTS(SELECT FROM channel_resource r JOIN channel_route c ON c.id=r.connection_id
             WHERE r.owner_id=#{owner} AND r.connection_id=#{connection} AND r.thread_id=#{thread} AND r.available
-              AND ((r.observe_all AND EXISTS(SELECT FROM channel_subscription s WHERE s.conversation_id=r.conversation_id))
+              AND ((r.observe_all AND EXISTS(SELECT FROM work_active_subscription s WHERE s.conversation_id=r.conversation_id))
                     OR (r.observe_memory_since IS NOT NULL AND (r.kind='direct' OR c.record_memory))))
         """)
     boolean observing(String owner, UUID connection, String thread);
@@ -1217,7 +1249,7 @@ public interface ChannelMapper {
             ) s
             WHERE h.owner_id=#{owner} AND h.connection_id=#{connection} AND h.thread_id=#{thread} AND h.natural_replies AND h.available
               AND c.enabled AND c.receive_replies AND c.version=s.grant_version AND s.server_id IS NOT NULL
-              AND (h.observe_all OR NOT EXISTS (SELECT FROM channel_subscription w WHERE w.conversation_id=h.conversation_id))
+              AND (h.observe_all OR NOT EXISTS (SELECT FROM work_active_subscription w WHERE w.conversation_id=h.conversation_id))
               AND (CAST(#{reference} AS text) IS NOT NULL OR NOT EXISTS (
                   SELECT FROM channel_event e JOIN conversation_turn t ON t.id=e.turn_id
                   WHERE e.connection_id=h.connection_id AND e.thread_id=h.thread_id

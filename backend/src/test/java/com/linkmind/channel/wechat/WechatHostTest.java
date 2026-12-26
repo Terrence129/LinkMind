@@ -67,7 +67,7 @@ class WechatHostTest {
         org.junit.jupiter.api.Assumptions.assumeTrue(WechatProcess.installed());
         String schema="wx_"+UUID.randomUUID().toString().replace("-","");
         var env=System.getenv();
-        var source=new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:5432/linkmind_demo?currentSchema="+schema,
+        var source=new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:"+env.getOrDefault("LINKMIND_DB_PORT","5432")+"/linkmind_demo?currentSchema="+schema,
                 env.getOrDefault("LINKMIND_DB_USER",System.getProperty("user.name")),env.getOrDefault("LINKMIND_DB_PASSWORD",""));
         var db=new JdbcTemplate(source);
         db.execute("CREATE SCHEMA "+schema);

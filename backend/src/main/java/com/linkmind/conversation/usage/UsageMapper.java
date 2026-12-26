@@ -22,7 +22,7 @@ interface UsageMapper {
     // Visibility of work titles follows WorkService.workItems and InputGuard.validGrant.
     String CALLS = """
             WITH requests AS (
-                SELECT t.entry, t.provider, t.model, w.id AS work, w.title, t.configuration,
+                SELECT t.entry, t.provider, t.model, w.id AS work, work_safe_title(w.accepted_operation,w.title) AS title, t.configuration,
                        m.turn_id, m.sequence, m.started_at, m.purpose, m.retry_of, m.finished_at, m.estimated_cost,
                        coalesce(m.usage->>'input_tokens',m.usage->>'prompt_tokens') AS sent,
                        coalesce(m.usage->>'output_tokens',m.usage->>'completion_tokens') AS received,

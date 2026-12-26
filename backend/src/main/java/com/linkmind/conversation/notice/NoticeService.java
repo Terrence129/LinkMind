@@ -1,6 +1,7 @@
 package com.linkmind.conversation.notice;
 
 import com.linkmind.account.AccountAccess;
+import com.linkmind.conversation.work.WorkDelivery;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.DeliveryReceipt;
 import com.linkmind.conversation.assistant.OriginMapper;
@@ -20,6 +21,7 @@ import java.util.UUID;
 @Service
 public class NoticeService {
     private final NoticeMapper notices;
+    private final WorkDelivery workDelivery;
     private final OriginMapper origins;
     private final NoticeAuthority authority;
     private final ChannelTurns channels;
@@ -28,7 +30,8 @@ public class NoticeService {
     private final AccountAccess accounts;
 
     NoticeService(NoticeMapper notices, OriginMapper origins, ChannelTurns channels,
-                  ChannelMapper channel, ObjectMapper json, AccountAccess accounts, NoticeAuthority authority) {
+                  ChannelMapper channel, ObjectMapper json, AccountAccess accounts, NoticeAuthority authority, WorkDelivery workDelivery) {
+        this.workDelivery=workDelivery;
         this.authority=authority;
         this.accounts = accounts;
         this.notices = notices;
@@ -133,6 +136,7 @@ public class NoticeService {
         origins.lock(expected.ownerId());
         if (notices.find(expected.ownerId(),n.id()).filter(n::equals).isEmpty()) return false;
         if (!channel.automatic(expected.id(),n.id()) || !n.forDispatch() || !valid(expected.ownerId(),n)
+                || n.workId()!=null && workDelivery.repeatedEffect(n.id())
                 || !Session.validText(n.output(),2000) || !n.material().equals(n.output())) {
             notices.cancel(n.id(),n.version());
             return false;

@@ -23,7 +23,7 @@ function DraftImage({file}: {file:File}) {
     return src ? <PreviewImage src={src} alt={file.name} name={file.name}/> : null;
 }
 
-export function useMedia(conversation:string, revision:string, locked:boolean, report:(value:string)=>void,
+export function useMedia(conversation:string, revision:string | null, locked:boolean, report:(value:string)=>void,
                          onRevoked:()=>void, focusComposer:()=>void) {
     const path = '/conversations/'+conversation+'/media';
     const privatePath = '/conversations/' + conversation + '/private-inputs';
@@ -38,13 +38,18 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
     const [saved,setSaved] = useState<Asset[]>([]);
     const [draft,setDraft] = useState<Upload[]>([]);
     const input = useRef<HTMLInputElement>(null);
-    useEffect(()=>{
+    useLayoutEffect(()=>{
+        if (!visible || revision === null) { setSaved([]); return; }
         const controller = new AbortController();
-        void api<Asset[]>(path,{signal:controller.signal}).then(setSaved).catch(()=>{
-            if (!controller.signal.aborted) report('附件列表暂不可用');
+        void api<Asset[]>(path,{signal:controller.signal}).then(items=>{
+            if (!controller.signal.aborted) setSaved(items);
+        }).catch(()=>{
+            if (controller.signal.aborted) return;
+            setSaved([]);
+            report('附件列表暂不可用');
         });
         return ()=>controller.abort();
-    },[path,revision]);
+    },[path,revision,visible]);
     useEffect(() => {
         const clear = () => {returnToDraft.current = false; choose([]); open(false); confirmRemoval(undefined); menu.close();};
         if (!visible) clear();
@@ -167,6 +172,7 @@ export function useMedia(conversation:string, revision:string, locked:boolean, r
                 <Icon name="eyeOff"/>仅在本机处理</button>
         </div></>;
     function render(message:string,finalTurn?:string) {
+        if (!visible || revision === null) return null;
         const items=saved.filter(f=>f.messageId===message || (f.turnId===finalTurn && f.generated));
         if (!items.length) return null;
         return <div className="media-files">{items.map(f=>{

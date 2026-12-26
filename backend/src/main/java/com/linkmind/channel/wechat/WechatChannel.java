@@ -397,7 +397,7 @@ class WechatChannel {
                 }
             }
             if (ready && !instructions.currentDispatch(connection,task)) {
-                instructions.receipt(task.id(),new DeliveryReceipt("FAILED",null,null,null));
+                instructions.receipt(task.id(),new DeliveryReceipt("CANCELLED",null,null,null));
                 return;
             }
             var response=ready ? client.submit(account,request,task.id().toString()) : dispatch.poll(account,task);
@@ -541,11 +541,16 @@ class WechatChannel {
     }
 
     private void submitWorkNotice(Connection connection, WorkNotice notice) {
+        var text=FORMAT.render(notice.text(),20000);
         if (!inbox.claimWorkNotice(connection, notice.id())) return;
+        // A revoked claim is cancellable only here, before the winning sender invokes the client.
+        if (!inbox.currentReply(connection,notice.id(),true)) {
+            mapper.workNoticeState(notice.id(),"CANCELLED",null,null);
+            return;
+        }
         try {
             var result = receiptFor(connection.accountId(),notice.threadId(),notice.sendId(),
-                    client.send(connection.accountId(), notice.threadId(),
-                            FORMAT.render(notice.text(),20000), notice.id().toString()));
+                    client.send(connection.accountId(),notice.threadId(),text,notice.id().toString()));
             mapper.workNoticeState(notice.id(), result.state(), result.sendId(), result.serverId());
         } catch (WechatClient.Unavailable failure) {
             mapper.workNoticeState(notice.id(), "UNKNOWN", null, null);

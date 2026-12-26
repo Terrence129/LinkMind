@@ -26,6 +26,11 @@ export async function accountFetch(path: string, init: RequestInit) {
 }
 
 export async function api<T>(path: string, init: RequestInit = {}, timeoutMs?: number): Promise<T> {
+    return (await apiSnapshot<T>(path, init, timeoutMs)).data;
+}
+
+// Preserve the authorization marker from the same HTTP response, including empty lists.
+export async function apiSnapshot<T>(path: string, init: RequestInit = {}, timeoutMs?: number) {
     const timeout = AbortSignal.timeout(timeoutMs ?? (init.body instanceof FormData ? 45000 : path.startsWith('/session') ? 30000 : 8000));
     const response = await accountFetch(path, {
         ...init,
@@ -35,10 +40,9 @@ export async function api<T>(path: string, init: RequestInit = {}, timeoutMs?: n
         const body = await response.json().catch(() => ({}));
         throw new ApiError(response.status, typeof body.message === 'string' ? body.message : '请求失败，请重试');
     }
-    if (response.status === 204 || response.headers.get('content-length') === '0') {
-        return undefined as T;
-    }
-    return response.json() as Promise<T>;
+    const data = response.status === 204 || response.headers.get('content-length') === '0'
+        ? undefined : await response.json();
+    return {data: data as T, disclosure: response.headers.get('X-LinkMind-Work-Disclosure') ?? undefined};
 }
 
 export function post<T>(path: string, body?: unknown, signal?: AbortSignal) {
@@ -60,7 +64,10 @@ export type WebSource = {site?: string; title: string; url: string; snippet: str
 export type AvailableModel = Choice & {preferredEffort?: string | null; defaultEffort?: string | null; toolCalling?: boolean; webSearch?: boolean; cloud?: boolean; reasoningEfforts?: string[]};
 export type Conversation = {id: string; entry: 'CHAT' | 'MAIN'; title: string; updatedAt?: string};
 export type Delivery = 'STEER' | 'QUEUE' | 'INTERRUPT_AND_SEND';
+export type WorkReference = {workId: string; version: number};
+export type WorkTarget = WorkReference & {conversationId: string; renew?: boolean};
 export type Submission = Choice & {
+    workReference?: WorkReference;
     privateInputRefs?: string[]; resultSelection?: ResultSelection;
     clientMessageId: string; text: string; voiceClip?: string; attachments?: string[]; draftSelection?: {reader: string; start: number; end: number};
     webSearch?: WebSearchMode; requiredToolResult?: string; quote?: Quote;
@@ -112,17 +119,23 @@ export type Quote = {messageId: string; revision: string; start: number; end: nu
 
 export type WorkAction = 'STEER' | 'QUEUE' | 'INTERRUPT_AND_SEND' | 'PAUSE' | 'RESUME';
 export type WorkCommand = {operationId: string; version: number; action: WorkAction; text?: string; targetTurnId?: string};
-export type WorkSource = {application: string; label: string; observeAll: boolean; threadId: string; title: string; kind: 'direct' | 'group';
+export type WorkSource = {id?: string; application: string; label: string; observeAll: boolean; threadId: string; title: string; kind: 'direct' | 'group';
     available: boolean; replyScope: string | null};
 export type WorkItem = {
     originConversationId?: string; originMessageId?: string | null; observation?: boolean;
+    destinationKind?: 'OWNER_WEB' | 'CHANNEL'; goal?: string | null;
+    scope?: {web: boolean; followUp: boolean; until: string | null; reads: string[]; current: boolean;
+        quietStart?: string | null; quietEnd?: string | null; changesOnly?: boolean; events?: boolean; fixed?: boolean;
+        confirmations?: {thread: string; senderId: string}[]; remindIfMissing?: boolean} | null;
+    runs?: {id: string; scheduledFor: string | null; at: string; status: string; source: string}[];
     schedule?: import('./WorkSchedules').Schedule | null;
     wakeAt?: string | null;
     reading?: {from: string; until: string; batches: number; messages: number; finished: boolean; partial: boolean; current: boolean; awaitingReview: boolean} | null;
     id: string; title: string; state: 'ACTIVE' | 'WAITING' | 'PAUSED' | 'COMPLETED' | 'WITHDRAWN';
-    version: number; question: string | null; eventKey: string | null; turnState: Turn['state']; reason: string | null;
+    version: number; question: string | null; eventKey: string | null; turnState: Turn['state'] | null; reason: string | null;
     activeTurnId?: string | null; provider: string; model: string; reasoningEffort?: string | null; reasoning?: ReasoningPart[];
-    deliveries: {id: string; version: number; kind: 'QUESTION' | 'RESULT' | 'REPLY' | 'HAND_BACK'; text: string}[];
+    deliveries: {id: string; version: number; kind: 'QUESTION' | 'RESULT' | 'REPLY' | 'HAND_BACK'; text: string;
+        createdAt?: string; result?: ResultLink | null}[];
     receipts: ToolProgress[];
     activity?: {id: string; turnId: string; text: string}[];
     inputs?: {sourceId: string; turnId: string | null; text: string; status: 'APPLIED' | 'QUEUED' | 'NOT_APPLIED' | 'RECEIVED'}[];

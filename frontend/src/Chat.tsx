@@ -3,14 +3,14 @@ import {useResultSession} from './results/session';
 import {validLink} from './results/schema';
 import {alternateShortcut, followUpLabels, modifiedEnter, type ComposerPreferences} from './followUp';
 import {Brand} from './Brand';
-import {usePollingVisible} from './usePolling';
+import {usePollingVisible, usePrivateVisible} from './usePolling';
 import {Welcome, type AssistantState} from './AssistantSettings';
 import {Player, ReadAloud, VoiceComposer, useVoice} from './Voice';
 import type {Transcript} from './Voice';
 import {reasons} from './turnReasons';
-import {lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import type {FormEvent, KeyboardEvent, ReactNode} from 'react';
-import {api, ApiError, errorMessage, post} from './api';
+import {api, apiSnapshot, ApiError, errorMessage, post} from './api';
 import {effortLabel} from './Reasoning';
 import {PendingQueue, type QueueRequest} from './PendingQueue';
 import {WorkItems} from './WorkItems';
@@ -23,7 +23,7 @@ import {ModelControl} from './ModelControl';
 import {MemoryIndicator} from './MemoryIndicator';
 import {ActionMenu, CopyButton, Icon} from './WorkspaceControls';
 import type {SettingsSection} from './SettingsDialog';
-import type {AvailableModel, Choice, Delivery, EntryCapabilities, History, Message, Quote, ReasoningPart, StreamEvent, Submission, ToolProgress, Turn, TurnView} from './api';
+import type {AvailableModel, Choice, Delivery, EntryCapabilities, History, Message, Quote, ReasoningPart, StreamEvent, Submission, ToolProgress, Turn, TurnView, WorkTarget} from './api';
 
 const MessageResult = lazy(() => import('./results/MessageResult'));
 
@@ -104,23 +104,54 @@ function mergeEvent(history: History, turnId: string, event: StreamEvent): Histo
     };
 }
 
+// Only a change to the restricted set needs another history request.
+// Attaching the first, still readable receipt to an active stream is not a revocation.
+function restricted(revision?: string) {
+    return revision === 'clear' || revision === 'none' ? undefined : revision;
+}
+
 function useHistory(owner: string, conversationId: string) {
-    const [history, setHistory] = useState<History | null>(null);
+    const [history, setHistory] = useState<(History & {disclosure?: string}) | null>(null);
     const [error, setError] = useState('');
     const [reconnecting, setReconnecting] = useState(false);
     const [revision, setRevision] = useState(0);
     const generation = useRef(0);
     const channel = useRef<BroadcastChannel | null>(null);
     const turns = useMemo(() => new Map(history?.turns.map(turn => [turn.id, turn])), [history?.turns]);
+    const observed = useRef<string | undefined>(undefined);
+    const loaded = !!history;
+    const disclosure = history?.disclosure;
+    // An SSE tool may settle after the snapshot, before the next full response.
+    const tracked = (!!disclosure && disclosure !== 'none') || !!history?.tools?.some(t =>
+        t.state === 'SUCCEEDED' && ['read_work', 'accept_recurring_work', 'manage_work', 'manage_schedule'].includes(t.tool));
+    const {active: visible} = usePrivateVisible(true);
+    const suspended = tracked && !visible;
+    const [checking, setChecking] = useState(false);
     const settlingTurns = [...new Set((history?.tools ?? []).filter(tool => {
         const turn = turns.get(tool.turnId);
         return tool.state === 'DISPATCHED' && turn && turn.state !== 'RUNNING' && turn.state !== 'QUEUED';
     }).map(tool => tool.turnId))].join(',');
 
-    function reload() {
-        generation.current++;
-        setRevision(generation.current);
-    }
+    const reload = useCallback(() => {
+        setRevision(++generation.current);
+    }, []);
+
+    const recheckHistory = useCallback((next: string | undefined, lost: boolean) => {
+        const prior = observed.current;
+        observed.current = next;
+        if (!loaded || suspended) return;
+        const changed = next !== undefined && restricted(next) !== restricted(checking ? prior : disclosure);
+        if (!changed && !(lost && tracked)) return;
+        // A second withdrawal while a read is pending must invalidate that read too.
+        setChecking(true);
+        reload();
+    }, [loaded, disclosure, tracked, checking, suspended, reload]);
+
+    useLayoutEffect(() => {
+        if (!suspended) return;
+        setChecking(true);
+        reload();
+    }, [suspended, reload]);
 
     useEffect(() => {
         if (typeof BroadcastChannel !== 'function') return;
@@ -139,6 +170,8 @@ function useHistory(owner: string, conversationId: string) {
     }
 
     useEffect(() => {
+        if (suspended) return;
+        const initial = observed.current;
         const controller = new AbortController();
         const stale = () => controller.signal.aborted || revision !== generation.current;
         let source: EventSource | undefined;
@@ -148,9 +181,17 @@ function useHistory(owner: string, conversationId: string) {
 
         async function open() {
             try {
-                const snapshot = await api<History>(`/conversations/${conversationId}/messages`, {signal: controller.signal});
+                const {data: snapshot, disclosure} = await apiSnapshot<History>(
+                    `/conversations/${conversationId}/messages`, {signal: controller.signal});
                 if (stale() || snapshot.conversation.id !== conversationId) return;
-                setHistory(snapshot);
+                // The first work poll may have overtaken an older initial history request.
+                if (disclosure && observed.current && initial !== observed.current &&
+                    restricted(observed.current) !== restricted(disclosure)) {
+                    reload();
+                    return;
+                }
+                setHistory(previous => stale() ? previous : {...snapshot, disclosure});
+                setChecking(previous => stale() ? previous : false);
                 const active = snapshot.turns.find(turn => turn.state === 'RUNNING');
                 if (!active) {
                     // An earlier submission may have moved behind another queue item.
@@ -180,7 +221,7 @@ function useHistory(owner: string, conversationId: string) {
                         return;
                     }
                     received = event.sequence;
-                    setHistory(previous => previous && mergeEvent(previous, active.id, event));
+                    setHistory(previous => previous && !stale() ? mergeEvent(previous, active.id, event) : previous);
                     if (event.kind === 'terminal') {
                         source?.close();
                         reload();
@@ -197,19 +238,20 @@ function useHistory(owner: string, conversationId: string) {
             source?.close();
             window.clearTimeout(retry);
         };
-    }, [conversationId, revision]);
+    }, [conversationId, revision, suspended, reload]);
 
     const pollingVisible = usePollingVisible();
     useEffect(() => {
-        if (!pollingVisible || !settlingTurns) return;
+        if (!pollingVisible || !settlingTurns || checking || suspended || revision !== generation.current) return;
         const controller = new AbortController();
+        const stale = () => controller.signal.aborted || revision !== generation.current;
         let interval: number | undefined;
         async function readReceipts() {
             const results = await Promise.allSettled(settlingTurns.split(',').map(id =>
                 api<{tools: ToolProgress[]}>(`/turns/${id}`, {signal: controller.signal})));
-            if (controller.signal.aborted) return;
+            if (stale()) return;
             const receipts = results.flatMap(result => result.status === 'fulfilled' ? result.value.tools : []);
-            setHistory(previous => previous ? {
+            setHistory(previous => previous && !stale() ? {
                 ...previous, tools: mergeTools(previous.tools ?? [], receipts),
             } : previous);
             interval = window.setTimeout(readReceipts, 900);
@@ -219,29 +261,37 @@ function useHistory(owner: string, conversationId: string) {
             controller.abort();
             window.clearTimeout(interval);
         };
-    }, [conversationId, settlingTurns, pollingVisible]);
+    }, [conversationId, settlingTurns, pollingVisible, checking, suspended, revision]);
 
     const turnReads = useRef(new Map<string, number>());
     async function replaceTurn(id: string) {
-        const expected = generation.current;
+        if (checking || suspended) return;
+        const expected = revision;
         const n = (turnReads.current.get(id) ?? 0) + 1;
         turnReads.current.set(id, n);
         const view = await api<TurnView>('/turns/' + id);
-        if (expected !== generation.current || n !== turnReads.current.get(id)
-            || view.turn.id !== id || view.turn.conversationId !== conversationId) return;
-        setHistory(previous => !previous || previous.turns.some(t => t.id === id && t.cursor > view.turn.cursor) ? previous : ({
+        const stale = () => expected !== generation.current || n !== turnReads.current.get(id);
+        if (stale() || view.turn.id !== id || view.turn.conversationId !== conversationId) return;
+        setHistory(previous => !previous || stale() || previous.turns.some(t => t.id === id && t.cursor > view.turn.cursor) ? previous : ({
             ...previous,
             messages: [...previous.messages.filter(message => message.turnId !== view.turn.id || message.role !== 'assistant'),
                 ...view.replies],
             results: [...(previous.results ?? []).filter(link => link.turnId !== id),
                 ...(view.results ?? []).filter(link => link.turnId === id)],
-            tools: mergeTools(previous.tools ?? [], view.tools),
+            tools: [...(previous.tools ?? []).filter(t => t.turnId !== id), ...view.tools],
             reasoning: [...(previous.reasoning ?? []).filter(part => part.turnId !== view.turn.id), ...(view.reasoning ?? [])],
             turns: previous.turns.map(turn => turn.id === view.turn.id ? view.turn : turn),
         }));
     }
 
-    return {history, turns, error, reconnecting, reload, replaceTurn, changed};
+    // Only the server can determine which later replies depend on a withdrawn work read.
+    // While rechecking, retain the user's messages and draft without reusing derived text or files.
+    const masked = checking || suspended;
+    const display = useMemo(() => history && masked ? {
+        ...history, messages: history.messages.filter(message => message.role === 'user'),
+        tools: [], reasoning: [], results: [],
+    } : history, [history, masked]);
+    return {history: display, masked, turns, error, reconnecting, reload, replaceTurn, changed, recheckHistory};
 }
 
 function readPending(key: string): Submission | null {
@@ -267,21 +317,23 @@ export type ChatModelContext = {conversationId: string; main: boolean; choice?: 
 // histories rely on the old entry defaults; the server rechecks every action.
 export type ChatAccess = Pick<EntryCapabilities, 'send' | 'fork' | 'organize' | 'work' | 'notices' | 'reason'>;
 
-export function Chat({composerPreferences, access, assistant, releaseIntro, releasePrompt, clearPrompt, conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, sidebarButton,
-    openSettings, selectedModel, onSelectModel, onModelContext, organize, organizationVersion, openWorkActivity, openReceipt}: {
+export function Chat({composerPreferences, access, assistant, releaseIntro, releasePrompt, clearPrompt, conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, focusDelivery, sidebarButton,
+    openSettings, selectedModel, onSelectModel, onModelContext, organize, organizationVersion, openWorkActivity, openReceipt, workTarget, clearTarget}: {
     composerPreferences: ComposerPreferences; access?: ChatAccess;
     assistant: AssistantState;
     releaseIntro: ReactNode; releasePrompt?: string; clearPrompt: () => void;
     conversationId: string; owner: string; models: AvailableModel[]; onActivity: () => void;
     openReceipt: (id: string) => void;
     openWorkActivity: (workId: string) => void;
+    focusDelivery: string | null;
+    workTarget?: WorkTarget; clearTarget: () => void;
     navigate: (conversation: string, message?: string | null) => void; focusMessage: string | null; focusRevision: number; sidebarButton: ReactNode;
     openSettings: (section: SettingsSection) => void;
     selectedModel?: Choice; onSelectModel: (choice: Choice) => void; onModelContext: (context: ChatModelContext) => void;
     organize: (action: 'archive' | 'unarchive' | 'delete') => void; organizationVersion: number;
 }) {
     const storageKey = `linkmind.pending.${owner}.${conversationId}`;
-    const {history, turns, error, reconnecting, reload, replaceTurn, changed} = useHistory(owner, conversationId);
+    const {history, masked, turns, error, reconnecting, reload, replaceTurn, changed, recheckHistory} = useHistory(owner, conversationId);
     const results = useResultSession(owner, conversationId, !!history?.results?.length, reload);
     const [pending, setPending] = useState(() => readPending(storageKey));
     const web = useWebSearch(owner, conversationId);
@@ -290,6 +342,9 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const [selectedRange, setSelectedRange] = useState<{start: number; end: number}>();
     const [draftReader, setDraftReader] = useState('');
     const [quote, setQuote] = useState<Quote | null>(pending?.quote ?? null);
+    const [reference, setReference] = useState<(WorkTarget & {stale?: boolean}) | undefined>(() => pending?.workReference &&
+        {...pending.workReference, conversationId});
+    const [referenceTitle, setReferenceTitle] = useState('');
     const [editing, setEditing] = useState<{message: Message; text: string} | null>(null);
     const [forking, setForking] = useState(false);
     const forkRequest = useRef<{signature: string; operationId: string} | null>(null);
@@ -341,7 +396,8 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
         const queue = (history?.queue ?? []).filter(item => turns.get(item.turnId)?.state === 'QUEUED');
         const queuedIds = new Set(queue.map(item => item.turnId));
         const saved = history?.messages ?? [];
-        const visible = frozenTurn && frozen ? [...saved.filter(m => m.turnId !== frozenTurn || m.role !== 'assistant'), ...frozen] : saved;
+        const visible = frozenTurn && frozen ? [...saved.filter(m => m.turnId !== frozenTurn || m.role !== 'assistant'),
+            ...frozen.filter(m => saved.some(row => row.id === m.id && row.text.startsWith(m.text)))] : saved;
         const messages = visible.filter(m => m.text && !queuedIds.has(m.turnId)).sort((a, b) => a.sequence - b.sequence);
         const byTurn = new Map<string, {first?: string; last?: string; reply?: string; tools: ToolProgress[]; thinking: ReasoningPart[]}>();
         for (const turn of turns.values()) byTurn.set(turn.id, {tools: [], thinking: []});
@@ -373,16 +429,18 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const mainEntry = history?.conversation.entry === 'MAIN';
     const chatEntry = history?.conversation.entry === 'CHAT';
     const allowed: ChatAccess = access ?? history?.capabilities ?? {send: true, fork: chatEntry, organize: chatEntry, work: mainEntry, notices: mainEntry};
-    const media = useMedia(conversationId, messages.length+':'+(history?.tools?.length??0),
+    const media = useMedia(conversationId, masked ? null : messages.length+':'+(history?.tools?.length??0),
         !allowed.send || !!pending || recording, setFeedback, results.revoked, focusComposer);
     const chosen = results.selection;
     const selection = chosen && history?.results?.some(link => validLink(link) && link.resultId === chosen.resultId
         && link.rev === chosen.rev && link.status !== 'expired' && Date.parse(link.expiresAt) > Date.now()) ? chosen : undefined;
-    const localConflict = media.privateRefs && (media.ids || quote || requiredToolResult || selectedRange && draftReader.trim());
-    const hasInput = !localConflict && (draft.trim() || !media.privateRefs && media.has);
+    const localConflict = media.privateRefs && (media.ids || quote || reference || requiredToolResult || selectedRange && draftReader.trim());
+    const quotedMessage = quote && messages.find(message => message.id === quote.messageId && message.revision === quote.revision);
+    const referenceBlocked = reference && (!allowed.work || !referenceTitle || reference.stale) || quote && !quotedMessage;
+    const hasInput = !referenceBlocked && !localConflict && (draft.trim() || !media.privateRefs && media.has);
     const canChooseDelivery = Boolean(hasInput && choice && !pending && !pendingStop && !sending);
     const {followUp, enter} = composerPreferences;
-    const canSteer = !selection && !media.has && running && !externalRunning && steerChoice && running.webSearch === webMode;
+    const canSteer = !reference && !selection && !media.has && running && !externalRunning && steerChoice && running.webSearch === webMode;
     const primary = canSteer ? followUp : active.length ? 'QUEUE' : undefined;
     const alternate = canSteer ? (followUp === 'STEER' ? 'QUEUE' : 'STEER') : undefined;
     const requiresModifier = enter === 'always' || (enter === 'multiline' && draft.includes('\n'));
@@ -395,6 +453,30 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const isChoiceLocked = pending !== null;
     const outbound = useNotices(conversationId, allowed.notices, openReceipt);
     const displayTitle = (mainEntry && assistant.profile?.displayName) || history?.conversation.title;
+
+    function invalidateReference() {
+        if (pending || !reference || reference.stale) return;
+        setReference(draft || media.has ? {...reference, stale: true} : undefined);
+        setFeedback('任务已更新或结束，请重新选择。');
+    }
+
+    function amend(target: WorkTarget) {
+        if (target.conversationId !== conversationId || !allowed.send) return;
+        if (pending || media.privateRefs || quote || selection) {
+            setFeedback('请先处理输入框中的引用、材料或待发送消息，再修改任务。');
+        } else {
+            setReferenceTitle('');
+            setReference(target);
+            setFeedback('');
+        }
+        focusComposer();
+    }
+
+    useEffect(() => {
+        if (!workTarget || !allowed.send || !history) return;
+        amend(workTarget);
+        clearTarget();
+    }, [workTarget, allowed.send, history]);
 
     useLayoutEffect(() => {
         onModelContext({conversationId, main: mainEntry, choice: sendingChoice ?? choice, locked: isChoiceLocked});
@@ -418,6 +500,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
             setDraft('');
             setRequiredToolResult(undefined);
             setQuote(null);
+            setReference(undefined);
             setFeedback('');
         }
     }, [history, pending, storageKey]);
@@ -495,8 +578,6 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
         }
     }
 
-    const quotedMessage = quote && messages.find(message => message.id === quote.messageId && message.revision === quote.revision);
-
     function chooseQuote(ref: Quote) {
         if (ref.end - ref.start > 8000) {
             setFeedback('引用最多 8000 个字符，请缩短选区');
@@ -518,7 +599,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
 
     async function send(delivery?: Delivery,note?: Transcript) {
         const model = delivery === 'STEER' ? steerChoice : choice;
-        if (!allowed.send || media.blocked || (!pending && media.privateRefs && (localConflict || note)) || submitLock.current || pendingStop || (recording && !note) || (!pending && (!(note?.text || hasInput) || !model))) return;
+        if (!allowed.send || media.blocked || (!pending && referenceBlocked) || (!pending && media.privateRefs && (localConflict || note)) || submitLock.current || pendingStop || (recording && !note) || (!pending && (!(note?.text || hasInput) || !model))) return;
         if ((delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND') && !running) return;
         const targetTurnId = delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND' ? running?.id : undefined;
         const snapshot = rendered.current;
@@ -528,6 +609,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
             provider: model!.provider, model: model!.model, clientMessageId: crypto.randomUUID(), text: note?.text ?? draft, voiceClip: note?.clip, attachments: media.ids,
             draftSelection: selectedRange && draftReader.trim() ? {reader: draftReader.trim(), ...selectedRange} : undefined,
             requiredToolResult, quote: quote ?? undefined, delivery, targetTurnId, renderedThrough,
+            workReference: reference && {workId: reference.workId, version: reference.version},
             webSearch: webMode,
             reasoningEffort: delivery === 'STEER' ? undefined : effort || undefined,
         };
@@ -560,6 +642,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
             setPending(null);
             setRequiredToolResult(undefined);
             setQuote(null);
+            setReference(undefined);
             followTail.current = true;
             changed();
             onActivity();
@@ -569,6 +652,8 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                 setPending(null);
                 protectedBinding.current = {};
                 if (replaces) setFrozen(null);
+                if (input.workReference && [403, 404, 409].includes(failure.status))
+                    setReference(target => target && {...target, stale: true});
                 setFeedback(errorMessage(failure));
                 reload();
             } else {
@@ -805,7 +890,10 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                     </div>}
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
                     {allowed.send && !active.length && !draft && releaseIntro}
-                    {allowed.work && <WorkItems conversationId={conversationId} models={models} openActivity={openWorkActivity}/>}
+                    {allowed.work && <WorkItems owner={owner} conversationId={conversationId} models={models} amend={amend}
+                        reference={reference} invalidate={invalidateReference} title={setReferenceTitle} recheckHistory={recheckHistory}
+                        openActivity={openWorkActivity} focusDelivery={focusDelivery} focusRevision={focusRevision}
+                        onLocate={() => {followTail.current = false;}}/>}
                     {allowed.notices && outbound.prompts}
                     {history && allowed.send && <ConnectorRequests conversationId={conversationId} changed={changed}/>}
                 </section>
@@ -842,6 +930,14 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                 {feedback && <p className="composer-notice form-error" role="alert">{feedback}</p>}
                 {releasePrompt && (pending || draft.trim()) && <p className="muted">
                     已保留原消息。清空后可填入版本问题。 <button onClick={clearPrompt}>取消填入</button></p>}
+                {reference && <div className="quote-preview" role="group" aria-label="引用任务">
+                    <Icon name="activity"/><blockquote>{reference.stale || !allowed.work ? '已失效 · 原任务'
+                        : referenceTitle || '正在核对原任务…'}</blockquote>
+                    <button type="button" disabled={!!pending} className="work-activity-link"
+                        onClick={() => openWorkActivity(reference.workId)}>查看任务</button>
+                    <button type="button" className="icon-button" disabled={!!pending} aria-label="移除任务引用"
+                        onClick={() => {setReference(undefined); setFeedback(''); focusComposer();}}><Icon name="close"/></button>
+                </div>}
                 {quote && <div className="quote-preview" role="group" aria-label={quote.feedback ? '纠正回复' : '引用内容'}>
                     <Icon name="quote"/>
                     <blockquote>{quotedMessage?.text.slice(quote.start, quote.end) ?? '引用原文暂不可用'}</blockquote>
@@ -859,10 +955,10 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                     onPaste={e=>{if (e.clipboardData.files.length) {e.preventDefault();media.add(e.clipboardData.files);}}}>
                     {media.uploads}
                     {localConflict && <p className="composer-notice form-error" role="status">
-                        请将本机材料与普通附件、文字引用、回执或对外草稿分开发送。
+                        请将本机材料与普通附件、文字或任务引用、回执和对外草稿分开发送。
                     </p>}
                     <label htmlFor="message" className="sr-only">消息</label>
-                    <textarea id="message" ref={editor} placeholder={quote?.feedback ? '这次怎么改？以后也要这样吗？' :
+                    <textarea id="message" ref={editor} placeholder={reference?.stale ? '请移除或重新选择任务' : reference ? '想怎么调整这项任务？' : quote?.feedback ? '这次怎么改？以后也要这样吗？' :
                         media.privateRefs ? '想用这份材料核对什么？' : '输入消息…'} value={draft} maxLength={20000} rows={1} enterKeyHint="send"
                         onKeyDown={composerShortcut}
                         onSelect={event => {

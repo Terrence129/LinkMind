@@ -1,12 +1,12 @@
 import type {ComposerPreferences} from './followUp';
 import {Brand, Splash} from './Brand';
-import {useEffect, useLayoutEffect, useRef, useState} from 'react';
+import {useEffect, useLayoutEffect, useReducer, useRef, useState} from 'react';
 import type {CSSProperties, KeyboardEvent, PointerEvent} from 'react';
 import {createRoot} from 'react-dom/client';
 import {api, ApiError, bindOwner, errorMessage, post} from './api';
-import type {AvailableModel, Choice, Conversation} from './api';
+import type {AvailableModel, Choice, Conversation, WorkTarget} from './api';
 import {Chat, type ChatModelContext} from './Chat';
-import {HistorySearch} from './HistorySearch';
+import {HistorySearch, RefreshSearch} from './HistorySearch';
 import {AssistantAvatar, AssistantStopped, useAssistantProfile} from './AssistantSettings';
 import {SettingsDialog, fontSizes, type Appearance, type SettingsSection} from './SettingsDialog';
 import {ActionMenu, Icon} from './WorkspaceControls';
@@ -89,6 +89,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     const attention = usePolling<{pending: number}>('/activity/attention', true, 5000, focused ? '?foreground=true' : '');
     const [focusMessage, setFocusMessage] = useState(() => new URLSearchParams(location.search).get('message'));
     const [focusRevision, setFocusRevision] = useState(0);
+    const [workTarget, setWorkTarget] = useState<WorkTarget>();
     const [revision, setRevision] = useState(0);
     const [error, setError] = useState('');
     const [creating, setCreating] = useState<'CHAT' | 'MAIN'>();
@@ -98,6 +99,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     const [overlayOpen, setOverlayOpen] = useState(false);
     const [showConversations, setShowConversations] = useState(() => preference('conversations-folded') !== 'true');
     const [showSearch, setShowSearch] = useState(false);
+    const [searchRevision, refreshSearch] = useReducer((n: number) => n + 1, 0);
     const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
     const [composerPreferences, setComposerPreferences] = useState<ComposerPreferences>(() => {
         const enter = preference('enter');
@@ -175,6 +177,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     useEffect(() => {
         const pop = () => {
             setError('');
+            setWorkTarget(undefined);
             setSelected(locationChat());
             if (locationChat() === null) setRevision(value => value + 1);
             setActivity(activityLocation());
@@ -218,7 +221,8 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
             setAccessError(current !== null || focusMessage !== null ? inaccessible : '');
             return;
         }
-        if (!visible || channel) return;
+        // A new route needs its access decision even in a background or occluded window.
+        if (channel) return;
         const controller = new AbortController();
         let timer: number | undefined;
         const query = focusMessage ? '?messageId=' + focusMessage : '';
@@ -229,7 +233,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                 if (controller.signal.aborted) return;
                 setPermission({id, message: focusMessage, value});
                 setAccessError('');
-                if (chatting && value.running) timer = window.setTimeout(() => void read(id), 2000);
+                if (visible && chatting && value.running) timer = window.setTimeout(() => void read(id), 2000);
             } catch (failure) {
                 if (controller.signal.aborted) return;
                 if (failure instanceof ApiError && [403, 404, 410].includes(failure.status)) {
@@ -254,15 +258,18 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
         attention.refresh();
     }
 
-    function navigate(id: string, message?: string | null, writing = false, replace = false) {
+    function navigate(id: string, message?: string | null, writing = false, replace = false, delivery?: string) {
+        setWorkTarget(undefined);
         setError('');
         setAccessError('');
-        focusTarget.current = message ? null : writing ? 'message' : 'chat-title';
+        focusTarget.current = message || delivery ? null : writing ? 'message' : 'chat-title';
         const url = new URL(location.href);
         for (const key of ['activity', 'channel', 'kind', 'work', 'entry', 'thread', 'app']) url.searchParams.delete(key);
         url.searchParams.set('chat', id);
         if (message) url.searchParams.set('message', message);
         else url.searchParams.delete('message');
+        if (delivery) url.searchParams.set('delivery', delivery);
+        else url.searchParams.delete('delivery');
         if (url.href !== location.href) {
             if (replace) history.replaceState(null, '', url);
             else history.pushState(null, '', url);
@@ -537,6 +544,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                 onDoubleClick={() => changeSidebarWidth(defaultSidebarWidth)} onKeyDown={sizeFromKeyboard}/>
         </aside>
         {mobileSidebar && <div className="sidebar-scrim" onClick={toggleSidebar} aria-hidden="true"/>}
+        <RefreshSearch value={showSearch ? refreshSearch : null}>
         <main className="workspace-main" inert={mobileSidebar}>
             {error && <div className="workspace-error" role="alert">{error}</div>}
             {(conversationError || modelError) && <div className="workspace-error" role="alert">
@@ -559,6 +567,9 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                     releasePrompt={releasePrompt?.id === current ? releasePrompt.text : undefined} clearPrompt={() => setReleasePrompt(undefined)} conversationId={current} owner={owner} models={models}
                     onActivity={activityChanged}
                     navigate={navigate} focusMessage={focusMessage} focusRevision={focusRevision}
+                    focusDelivery={chatting ? new URLSearchParams(location.search).get('delivery') : null}
+                    workTarget={chatting && workTarget?.conversationId === current ? workTarget : undefined}
+                    clearTarget={() => setWorkTarget(undefined)}
                     selectedModel={choices[current]} onSelectModel={selectModel} onModelContext={setChatModel}
                     openSettings={openSettings} organize={action => void organize(current, action)}
                     organizationVersion={organized?.id === current ? organized.version : 0}
@@ -567,9 +578,11 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
             </div></PollingEnabled>}
             {channel && <ChannelView owner={owner} selection={channel} open={openChannel} models={models} sidebarButton={sidebarButton}/>}
             {activity && <Activity selection={activity} open={openActivity} models={models} conversations={conversations} current={current} sidebarButton={sidebarButton}
+                amend={target => {navigate(target.conversationId, null, true); setWorkTarget(target);}}
                 onChanged={activityChanged} onSettings={() => openSettings('connections')} onChannel={openChannel}
-                onChat={navigate} onCreate={() => void create()}/>}
+                onChat={(id, message, delivery) => navigate(id, message, false, false, delivery)} onCreate={() => void create()}/>}
         </main>
+        </RefreshSearch>
         {releases.dialog(destination => {
             setOverlayOpen(false);
             if (destination === 'activity') openActivity({tab: 'pending'});
@@ -580,7 +593,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                 navigate(current, null, true);
             } else void create(false, text);
         })}
-        <HistorySearch shown={showSearch} open={navigate} close={() => setShowSearch(false)} revision={revision}
+        <HistorySearch shown={showSearch} open={navigate} close={() => setShowSearch(false)} revision={revision + searchRevision}
             actions={[
                 {title: '新建对话', detail: '开始新话题', shortcut: `${modifier}N`, run: () => void create()},
                 ...(assistant.profile && !assistant.profile.deleted ? [{title: assistantName, detail: '打开私人助手', run: openAssistant}] : []),
@@ -603,7 +616,7 @@ function clearWorkspace(owner: string) {
     try {
         sessionStorage.removeItem('linkmind.channel.' + owner);
         const prefixes = ['pending', 'stop', 'recovery'].map(name => `linkmind.${name}.${owner}.`);
-        prefixes.push('linkmind.work.control.', 'linkmind.voice.');
+        prefixes.push('linkmind.work.control.', 'linkmind.schedule.', 'linkmind.voice.');
         for (const key of Object.keys(sessionStorage)) {
             if (prefixes.some(prefix => key.startsWith(prefix))) sessionStorage.removeItem(key);
         }

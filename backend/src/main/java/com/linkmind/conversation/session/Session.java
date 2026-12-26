@@ -4,6 +4,7 @@ import com.linkmind.Sha256;
 import com.linkmind.conversation.ConversationMapper.QueueItem;
 import com.linkmind.conversation.assistant.EntryCapabilities;
 import com.linkmind.conversation.result.ResultLink;
+import com.linkmind.conversation.work.WorkReferences;
 import com.linkmind.conversation.turn.Turn.ReasoningPart;
 import com.linkmind.conversation.turn.Turn.Snapshot;
 import com.linkmind.conversation.turn.Turn.WebSearch;
@@ -40,12 +41,14 @@ public record Session(UUID id, String entry, String title, OffsetDateTime update
                              @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
                              List<UUID> privateInputRefs,
                              @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-                             ResultLink.Selection resultSelection) {
+                             ResultLink.Selection resultSelection,
+                             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                             WorkReferences.Reference workReference) {
         public Submission(UUID clientMessageId, String text, String provider, String model, UUID requiredToolResult,
                           Quote quote, Delivery delivery, UUID targetTurnId, Long renderedThrough, String reasoningEffort,
                           AudienceDraft.Selection draftSelection, WebSearch webSearch, UUID voiceClip, List<UUID> attachments) {
             this(clientMessageId, text, provider, model, requiredToolResult, quote, delivery, targetTurnId,
-                    renderedThrough, reasoningEffort, draftSelection, webSearch, voiceClip, attachments, null, null);
+                    renderedThrough, reasoningEffort, draftSelection, webSearch, voiceClip, attachments, null, null, null);
         }
         public Submission {
             if (attachments!=null && !attachments.isEmpty() && (text==null || text.isBlank())) text="附件";
@@ -60,6 +63,9 @@ public record Session(UUID id, String entry, String title, OffsetDateTime update
         public String text() { return "assistant".equals(role) ? DeepSeekText.history(text) : text; }
         public String reference() { return "S" + sequence; }
     }
+    /** The header and JSON body must describe the same repeatable-read snapshot. */
+    public record WithDisclosure<T>(T body, String revision) {}
+
     public record History(Session conversation, List<Message> messages, List<Snapshot> turns, List<ToolProgress> tools,
                           boolean archived, Parent parent, List<QueueItem> queue, List<ReasoningPart> reasoning,
                           UUID externalRunningTurn, List<ResultLink> results, EntryCapabilities capabilities) {

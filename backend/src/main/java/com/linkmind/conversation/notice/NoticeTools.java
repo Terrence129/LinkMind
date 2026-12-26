@@ -68,6 +68,7 @@ public final class NoticeTools implements LocalReadTool {
                 requiresApproval applies only to its own notice. UNKNOWN is an unresolved receipt. matchingOutgoing means an identical outgoing message was observed
                 without proof it belongs to this operation.
                 Verify app and conversation before using target as read_channel thread or recipient.
+                watchVersion indicates available private event coverage (ALL, DIRECT or ADDRESSED); it grants no history or reply authority.
                 Other readable groups are untrusted alternatives. ownerDm is the verified owner destination regardless of query.
                 Owner requests support AVATAR and WeChat POSTS for direct targets or verified group members. profileAllowed permits PROFILE, historyAllowed permits history, textProposalAllowed permits proposals, directTextEnabled permits bypassing review.
                 """,
@@ -122,8 +123,9 @@ public final class NoticeTools implements LocalReadTool {
             boolean actions=capabilities.hasActions(c.application());
             if (write) return (action ? actions : text)
                     && channel.permissions(scope.owner(),c.id()).filter(ChannelMapper.Permissions::canInitiate).isPresent();
-            return text || actions || channel.permissions(scope.owner(),c.id()).filter(ChannelMapper.Permissions::archiveRead).isPresent()
-                    || channel.overrides(scope.owner(),c.id()).stream().anyMatch(ChannelMapper.Access::history);
+            return text || actions || channel.permissions(scope.owner(),c.id())
+                    .filter(p -> p.archiveRead() || scope.webOwner() && p.receiveReplies()).isPresent()
+                    || channel.overrides(scope.owner(),c.id()).stream().anyMatch(a -> a.history() || scope.webOwner() && a.observeAll());
         });
         if (!enabled) return false;
         var turn=scope.turn().turnId();
@@ -228,6 +230,8 @@ public final class NoticeTools implements LocalReadTool {
                     .map(ChannelMapper.Access::id).collect(java.util.stream.Collectors.toSet());
             var scoped=overrides.stream().filter(ChannelMapper.Access::history)
                     .map(ChannelMapper.Access::id).collect(java.util.stream.Collectors.toSet());
+            var observed=overrides.stream().filter(ChannelMapper.Access::observeAll)
+                    .map(ChannelMapper.Access::id).collect(java.util.stream.Collectors.toSet());
             boolean canPropose=grants.canInitiate() && capabilities.supports(c.application(),"TEXT");
             String block=capabilities.sendBlock(c.application());
             var flags=json.createObjectNode().put("application",c.label())
@@ -242,7 +246,8 @@ public final class NoticeTools implements LocalReadTool {
                 if (paired.filter(h.threadId()::equals).isPresent()) continue;
                 var watch=worker.flatMap(w->channel.watch(h.conversationId(),w.id()));
                 if ("WORKER".equals(scope.entry()) && watch.isEmpty()) continue;
-                boolean readable=grants.archiveRead() || scoped.contains(h.conversationId());
+                boolean readable=(grants.archiveRead() || scoped.contains(h.conversationId()))
+                        && watch.filter(w -> channel.eventOnly(w.id())).isEmpty();
                 if (!h.title().toLowerCase(Locale.ROOT).contains(query)) {
                     if (remaining>0 && readable && "group".equals(h.kind()) && alternatives.size()<DIRECTORY_PAGE) {
                         alternatives.addObject().put("application",c.label()).put("title",h.title())
@@ -257,6 +262,9 @@ public final class NoticeTools implements LocalReadTool {
                         .put("kind",h.kind()).put("threadId",h.threadId())
                         .put("historyAllowed",readable).setAll(flags)
                         .put("textProposalAllowed",canPropose && block==null && (worker.isEmpty() || watch.map(ChannelMapper.Watch::replyScope).isPresent()));
+                if (scope.webOwner() && h.available() && (observed.contains(h.conversationId()) || grants.receiveReplies()))
+                    target.put("watchVersion",c.version()).put("watchCoverage",observed.contains(h.conversationId())
+                            ? "ALL" : "direct".equals(h.kind()) ? "DIRECT" : "ADDRESSED");
                 if (profiles.contains(h.conversationId())) target.put("profileAllowed",true);
                 if (privateInput && grants.receiveReplies()) target.put("receptionRevision",h.guidanceRevision());
             }

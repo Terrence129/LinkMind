@@ -166,11 +166,10 @@ class WorkObservations {
             close(owner, old);
         }
         db.grant(owner, grant, rev, origin, action.operationId(), fingerprint, json.writeValueAsString(spec), spec.expiresAt());
-        UUID work = UUID.randomUUID(), worker = UUID.randomUUID(), turn = UUID.randomUUID();
+        UUID work = UUID.randomUUID(), worker = UUID.randomUUID();
         String title = "已授权的资料变化 · " + spec.time() + " " + spec.zone();
         works.createWorker(worker, main, title);
-        db.receipt(worker, turn);
-        if (db.create(owner, work, main, worker, turn, grant, rev, title) != 1) throw workConflict();
+        if (db.create(owner, work, main, worker, grant, rev, title) != 1) throw workConflict();
         bind(owner, work, spec, scope);
         return receipt(owner, origin, work);
     }

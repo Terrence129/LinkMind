@@ -26,6 +26,8 @@ import com.linkmind.conversation.turn.Turn.Snapshot;
 import com.linkmind.conversation.turn.Turn.WebSearch;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.work.WorkAccess;
+import com.linkmind.conversation.work.WorkReferences;
+import com.linkmind.conversation.work.WorkTriggerMapper;
 import com.linkmind.memory.draft.AudienceDraft;
 import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelCatalog.Settings;
@@ -56,6 +58,8 @@ public class SessionService {
     private final ModelCatalog models;
     private final RuntimeSettings runtime;
     private final WorkAccess works;
+    private final WorkReferences workReferences;
+    private final WorkTriggerMapper triggers;
     private final com.linkmind.connector.ConnectorMapper connectors;
     private final OriginMapper origins;
     private final PrivateInputs privateInputs;
@@ -71,7 +75,10 @@ public class SessionService {
                    RuntimeSettings runtime, WorkAccess works, OriginMapper origins, ChatHistoryMapper chats,
                    ConversationMemoryMapper dependencies, AudienceDraft drafts,
                    TurnJournal journal, List<AgentTool.History> reusable, com.linkmind.voice.VoiceService voices,
-                   PrivateInputs privateInputs, ResultBindings results, com.linkmind.connector.ConnectorMapper connectors) {
+                   PrivateInputs privateInputs, ResultBindings results, com.linkmind.connector.ConnectorMapper connectors, WorkReferences workReferences,
+                   WorkTriggerMapper triggers) {
+        this.triggers=triggers;
+        this.workReferences=workReferences;
         this.connectors=connectors;
         this.privateInputs=privateInputs;
         this.results=results;
@@ -134,10 +141,10 @@ public class SessionService {
         if (files.size()>6 || files.stream().anyMatch(Objects::isNull) || (!files.isEmpty() && mode==Delivery.STEER))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"最多 6 个附件，带附件请排队发送");
         boolean local=input.privateInputRefs()!=null && !input.privateInputRefs().isEmpty();
-        boolean bound=local || input.resultSelection()!=null;
+        boolean bound=local || input.resultSelection()!=null || input.workReference()!=null;
         if (bound && mode==Delivery.STEER || local && (!files.isEmpty() || input.draftSelection()!=null
                 || input.requiredToolResult()!=null || input.quote()!=null || input.voiceClip()!=null))
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"请将本机材料或结果选择单独排队发送");
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"本机材料、结果或任务引用请单独排队发送");
         String fingerprint = !bound && files.isEmpty() && mode == null && input.reasoningEffort() == null && input.draftSelection() == null
                 && input.voiceClip() == null && input.webSearch() == null ? null : digest(json.writeValueAsString(input));
 
@@ -194,6 +201,7 @@ public class SessionService {
         if (chats.submitted(owner,message.id())!=1) throw notFound();
         privateInputs.bind(owner,id,message.id(),input.privateInputRefs());
         if (input.resultSelection()!=null) results.select(owner,id,message.id(),input.resultSelection());
+        if (input.workReference()!=null) workReferences.bind(owner,id,message.id(),input.workReference());
         for (int i=0;i<files.size();i++) {
             if (media.bind(files.get(i),id,message.id(),i)!=1) throw new ResponseStatusException(HttpStatus.CONFLICT,"附件不可用，请重新上传");
         }
@@ -215,7 +223,7 @@ public class SessionService {
         }
         if (sequence == 1 && conversation.entry().equals("CHAT")) {
             int end = input.text().offsetByCodePoints(0, Math.min(32, input.text().codePointCount(0, input.text().length())));
-            mapper.updateTitle(id, bound ? "本机资料与结果" : input.text().substring(0, end).strip());
+            mapper.updateTitle(id, local || input.resultSelection()!=null ? "本机资料与结果" : input.text().substring(0, end).strip());
         }
         return new Receipt(message.id(), turnId);
     }
@@ -226,7 +234,9 @@ public class SessionService {
     }
 
     public Receipt deliver(Input input, Optional<Snapshot> destination) {
-        var message = append(input, destination, null, () -> models.settings(input.choice(),
+        WebSearch search = "WORKER".equals(input.entry()) && destination.isEmpty() && triggers.publicWeb(input.sessionId())
+                ? WebSearch.AUTO : null;
+        var message = append(input, destination, search, () -> models.settings(input.choice(),
                 works.worker(input.sessionId()).map(WorkAccess.Item::reasoningEffort).orElse(null)));
         return new Receipt(message.id(), message.turnId());
     }

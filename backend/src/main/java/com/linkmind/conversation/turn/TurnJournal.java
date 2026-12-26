@@ -12,6 +12,7 @@ import com.linkmind.model.ModelCatalog.Choice;
 import com.linkmind.model.ModelCatalog.Settings;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
@@ -25,7 +26,7 @@ import java.util.UUID;
 @Service
 public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.linkmind.channel.ChannelMapper channel,
                           RuntimeSettings runtime, @Value("${linkmind.events.replay-seconds}") int replaySeconds,
-                          List<ProtectedTool> protectedTools) {
+                          List<ProtectedTool> protectedTools, ApplicationEventPublisher events) {
     @Autowired
     public TurnJournal {
         if (replaySeconds < 1) throw new IllegalArgumentException("Invalid events.replay-seconds");
@@ -38,6 +39,14 @@ public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.link
                        RuntimeSettings runtime, int replaySeconds) {
         this(mapper, json, channel, runtime, replaySeconds, List.of());
     }
+
+    public TurnJournal(ConversationMapper mapper, ObjectMapper json, com.linkmind.channel.ChannelMapper channel,
+                       RuntimeSettings runtime, int replaySeconds, List<ProtectedTool> protectedTools) {
+        this(mapper, json, channel, runtime, replaySeconds, protectedTools, event -> {});
+    }
+
+    /** Local hint with no conversation, owner or input data. Recovery always reads the durable queue. */
+    public enum Queued { TURN }
 
     /** Register alongside a result provider. Its payload belongs in the authorized projection only.
      * The generic journal and the in-flight continuation can see status and static reason codes. */
@@ -147,6 +156,7 @@ public record TurnJournal(ConversationMapper mapper, ObjectMapper json, com.link
         UUID id = UUID.randomUUID();
         mapper.insertTurn(id, session, entry, sequence, choice.provider(), choice.model(),
                 json.writeValueAsString(runtime.bounded(entry, settings)), webSearch);
+        events.publishEvent(Queued.TURN);
         return id;
     }
 

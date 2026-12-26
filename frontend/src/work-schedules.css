@@ -1,5 +1,79 @@
-.work-schedules .schedule-controls { margin: 0 16px 12px; }
+/* FreeHand Web activity layout (MIT, see ../LICENSE.FreeHand). */
+.schedule-controls { min-width: 0; overflow-wrap: anywhere; }
+.work-toolbar { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; }
+.work-toolbar h2 { margin: 0 auto 0 0; font-size: 1.06em; font-weight: 550; }
+.work-toolbar label:has(> input[type="checkbox"]) {
+    display: inline-flex; align-items: center; gap: 6px; min-height: 44px; color: var(--soft); cursor: pointer;
+}
+.work-toolbar > :is(section, small) { width: 100%; min-width: 0; }
+.work-toolbar > .activity-links button { color: var(--soft); }
+.work-expand { justify-self: start; margin-left: -6px; }
+.work-expand[aria-expanded="true"] svg { transform: rotate(180deg); }
+.schedule-head { display: flex; gap: 8px; align-items: flex-start; }
+.schedule-summary {
+    display: grid; flex: 1; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline;
+    gap: 5px 10px; min-width: 0; border: none; padding: 4px 0; background: none; text-align: left;
+}
+.schedule-summary strong { font-size: 1em; line-height: 1.5; font-weight: 550; }
+.schedule-summary > span { max-width: 10em; text-align: right; }
+.schedule-summary > span, .schedule-summary small, .automated-work .work-delivery > .muted {
+    color: var(--muted); font-size: .91em; line-height: 1.55;
+}
+.schedule-summary small {
+    display: flex; flex-wrap: wrap; gap: 2px 12px; grid-column: 1 / -1;
+    color: var(--soft); font-variant-numeric: tabular-nums;
+}
+.schedule-summary small:empty { display: none; }
+.schedule-summary span[data-work-state="ACTIVE"] { color: var(--ok); }
+.activity-list .schedule-head { align-items: center; padding: 0 8px; border-radius: 10px; }
+.activity-list .schedule-head:hover { background: var(--hover); }
+.activity-list button.schedule-summary { padding-block: 14px; min-height: 64px; }
+.activity-list .schedule-summary strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.activity-list .schedule-summary:focus-visible { outline-offset: 2px; }
+.schedule-controls .icon-button { width: 36px; height: 36px; margin-block: -3px; }
 .schedule-controls p { margin: 5px 0; }
-.schedule-controls form { grid-template-columns: minmax(0, 1fr); }
-.schedule-controls .settings-segments { width: min(100%, 320px); }
-.schedule-controls :where(.settings-segment) { flex: 1; min-width: 0; min-height: 36px; border: 0; background: none; font-size: 13px; }
+.schedule-controls form { grid-template-columns: minmax(0, 1fr); padding: 12px; border-radius: 10px; background: var(--side); }
+.schedule-controls input, .schedule-controls select { max-width: 100%; min-height: 38px; border-color: var(--muted); }
+.schedule-details { margin-top: 12px; }
+.schedule-details dl { display: grid; gap: 8px 16px; grid-template-columns: max-content minmax(0, 1fr); line-height: 1.55; }
+.schedule-details dt { color: var(--muted); }
+.schedule-details dd { margin: 0; }
+.schedule-details dd div + div { margin-top: 4px; }
+.work-origin, .work-runs { border-top: var(--line); margin-top: 16px; }
+.work-origin + .work-runs { margin-top: 0; }
+.work-origin summary, .work-runs summary { cursor: pointer; width: fit-content; padding-block: 10px; font-weight: 500; }
+.work-origin p { margin: 0 0 14px; }
+.work-runs ol { margin: 4px 0; padding: 0; list-style: none; }
+.work-runs li { display: flex; flex-wrap: wrap; gap: 2px 10px; justify-content: space-between; padding: 6px 0; }
+.work-runs time { font-size: .91em; font-variant-numeric: tabular-nums; }
+.work-runs small { flex-basis: 100%; }
+.work-runs li + li, .automated-work .work-delivery { border-top: var(--line); }
+.automated-work .work-delivery { padding-top: 10px; margin-bottom: 0; }
+.automated-work .message-markdown { margin-top: 6px; line-height: 1.65; }
+.work-delivery:focus-visible, .schedule-controls:focus-visible { outline: 2px solid var(--muted); outline-offset: 3px; }
+.activity-content > .automated-work { border: 0; padding: 0; }
+.quote-preview:has(.work-activity-link) { padding-right: 48px; align-items: center; }
+.quote-preview:has(.work-activity-link) blockquote { padding-right: 0; }
+.quote-preview > .work-activity-link { flex: none; }
+@media (pointer: coarse), (max-width: 760px) {
+    .schedule-controls .icon-button, .quote-preview > .work-activity-link, .work-item .work-activity-link,
+    .work-item .work-activity > summary,
+    .schedule-controls :is(form button, .action-menu button, input, select), .work-runs summary, .work-origin summary {
+        min-height: 44px; min-width: 44px;
+    }
+    .schedule-controls .icon-button { margin-block: -8px; }
+    .work-item .work-activity > summary { padding-block: 10px; }
+    .schedule-controls input, .schedule-controls select { font-size: 16px; }
+    .schedule-details dl { gap: 8px; }
+    .quote-preview:has(.work-activity-link) { padding-right: 56px; }
+    .schedule-head { gap: 4px; }
+    .activity-content .work-nav button:not(.icon-button) { min-height: 44px; }
+}
+@media (max-width: 389px) {
+    .work-nav.activity-links { gap: 4px; }
+    .work-nav button { padding-inline: 4px; }
+    .work-nav svg { display: none; }
+}
+@media (max-width: 440px) {
+    .work-runs time { flex-basis: 100%; }
+}

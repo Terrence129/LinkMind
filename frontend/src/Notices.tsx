@@ -2,7 +2,7 @@ import {PreviewImage} from './PreviewImage';
 import {useContext, useState} from 'react';
 import {AssistantStopped} from './AssistantSettings';
 import {errorMessage, post} from './api';
-import {usePolling} from './usePolling';
+import {usePrivatePolling} from './usePolling';
 
 const status = {
     REVIEW: '待你核对', QUESTION: '等你答复', RUNNING: '目标会话正在处理', READY: '等待派发',
@@ -125,7 +125,7 @@ export function noticeState(state: string | null, kind?: string | null) {
 export function NoticeDetail({id, onChanged, pending, onChat}: {
     pending?: boolean; id: string; onChanged: () => void; onChat: (id: string, message?: string | null) => void;
 }) {
-    const {data, refresh, error} = usePolling<Notice>('/channel/notices/' + id, true, 3000);
+    const {data, refresh, error} = usePrivatePolling<Notice>('/channel/notices/' + id, true, 3000);
     if (error) return <p role="alert">{error}</p>;
     return data ? <>
         {data.sourceMessage && <div className="activity-links"><button type="button"
@@ -135,7 +135,7 @@ export function NoticeDetail({id, onChanged, pending, onChat}: {
 }
 
 export function useNotices(conversationId: string, enabled: boolean, open: (id: string) => void) {
-    const {data = [], refresh, error} = usePolling<Notice[]>('/channel/notices?main=' + conversationId, enabled, 2000);
+    const {data = [], refresh, error} = usePrivatePolling<Notice[]>('/channel/notices?main=' + conversationId, enabled, 2000);
     const pending = [];
     const byTurn = new Map<string, Notice[]>();
     for (const item of data) {

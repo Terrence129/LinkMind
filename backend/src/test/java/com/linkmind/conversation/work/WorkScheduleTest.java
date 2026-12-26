@@ -118,6 +118,7 @@ class WorkScheduleTest {
 
     private static WorkAccess.Item work(String state, String question) {
         return new WorkAccess.Item(UUID.randomUUID(),null,null,"", "",1,1,state,question,null,null,null,
-                null,null,null,null,null,null,null,1L,127,"09:00",SINGAPORE,null,UUID.randomUUID(),2,"revision",1,"OWNER_WEB",null,null,null,false);
+                null,null,null,null,null,null,null,1L,127,"09:00",SINGAPORE,null,UUID.randomUUID(),2,"revision",1,"OWNER_WEB",null,null,null,false,
+                new WorkSchedule(127,"09:00",SINGAPORE).calendar(),false);
     }
 }

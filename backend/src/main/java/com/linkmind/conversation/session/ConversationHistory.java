@@ -16,6 +16,7 @@ import com.linkmind.conversation.turn.Turn.Event;
 import com.linkmind.conversation.turn.Turn.Snapshot;
 import com.linkmind.conversation.turn.Turn.ToolProgress;
 import com.linkmind.conversation.web.WebTools;
+import com.linkmind.conversation.work.WorkTools;
 import com.linkmind.conversation.turn.Turn.TurnView;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.memory.MemoryService;
@@ -60,6 +61,11 @@ public class ConversationHistory {
         this.dependencies = dependencies;
         this.journal = journal;
         this.memoryActivity = new MemoryActivity(dependencies, json);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Session.WithDisclosure<History> historyPage(String owner, UUID conversationId) {
+        return new Session.WithDisclosure<>(history(owner, conversationId), mapper.workDisclosure(conversationId));
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -215,7 +221,9 @@ public class ConversationHistory {
     }
 
     private boolean hasMemoryMaterial(String tool,JsonNode receipt) {
-        return receipt!=null && !receipt.isNull() && (ConnectorTools.handles(tool) || ArchiveTools.NAME.equals(tool) || MemoryTools.READS.contains(tool) || receipt.has("eligiblePassages"));
+        return receipt!=null && !receipt.isNull() && (ConnectorTools.handles(tool) || ArchiveTools.NAME.equals(tool)
+                || WorkTools.READ.equals(tool) || receipt.has("workId") && (receipt.has("sources") || receipt.has("scope"))
+                || MemoryTools.READS.contains(tool) || receipt.has("eligiblePassages"));
     }
 
     private Set<UUID> unavailableMaterial(List<UUID> operations) {

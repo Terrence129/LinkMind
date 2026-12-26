@@ -102,7 +102,7 @@ record DouyinDelivery(DouyinAccounts accounts, OwnerContact contact, ChannelMapp
             if (!instructions.claim(c,n,payload)) return;
             // Verify before handing text to the bridge, and again at its submit callback.
             if (!instructions.currentDispatch(c,n)) {
-                instructions.receipt(n.id(),new DeliveryReceipt("FAILED",null,null,null));
+                instructions.receipt(n.id(),new DeliveryReceipt("CANCELLED",null,null,null));
                 return;
             }
         }
@@ -238,7 +238,11 @@ record DouyinDelivery(DouyinAccounts accounts, OwnerContact contact, ChannelMapp
             codes.put("detail","已查到本账号在该会话发出的同文消息，缺少原操作编号关联，不会重发");
         }
         String evidence=codes.isEmpty() ? null : codes.toString();
-        if ("FAILED".equals(state)) return new DeliveryReceipt("FAILED",send,null,evidence);
+        if ("FAILED".equals(state)) {
+            // AUTH is the bridge's explicit refusal before submission. Never infer it from a missing receipt.
+            boolean cancelled=response.path("webBlocked").asBoolean(false) && "AUTH".equals(response.path("webIssue").asString(""));
+            return new DeliveryReceipt(cancelled ? "CANCELLED" : "FAILED",send,null,evidence);
+        }
         if ("ACCEPTED".equals(state) && server.matches("[1-9][0-9]{0,39}") &&
                 !response.path("pendingReview").asBoolean(false)) return new DeliveryReceipt("ACCEPTED",send,server,evidence);
         return new DeliveryReceipt("UNKNOWN",send,null,evidence);

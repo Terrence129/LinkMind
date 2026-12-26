@@ -111,11 +111,18 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
         if (!live.available()) return "MATERIAL_UNAVAILABLE";
         if ((!"CHAT".equals(live.entry()) || live.ownerIngress()) && !origins.current(work.owner(),work.turnId()))
             return "ASSISTANT_ACCESS_CHANGED";
-        if ("WORKER".equals(live.entry()) && works.worker(work.conversationId())
-                .filter(item -> "ACTIVE".equals(item.state()) && !item.observation() && validGrant(item)
-                        && !works.pendingOrigin(item.originConversationId()))
-                .isEmpty()) return "WORK_ACCESS_CHANGED";
+        if ("WORKER".equals(live.entry())) {
+            if (works.worker(work.conversationId()).filter(item -> "ACTIVE".equals(item.state())
+                    && !item.observation() && validGrant(item) && !works.pendingOrigin(item.originConversationId()))
+                    .isEmpty()) return "WORK_ACCESS_CHANGED";
+            return triggerDenial(work.turnId());
+        }
         return null;
+    }
+
+    String triggerDenial(UUID turn) {
+        if (works.currentTrigger(turn)) return null;
+        return works.missedTrigger(turn) ? "WORK_TRIGGER_MISSED" : "WORK_ACCESS_CHANGED";
     }
 
     public boolean admit(Turn work, Step step, Turn.Inputs inputs, boolean retry) {

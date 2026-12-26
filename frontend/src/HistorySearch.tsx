@@ -1,7 +1,10 @@
-import {useEffect, useLayoutEffect, useRef, useState} from 'react';
+import {createContext, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {KeyboardEvent, PointerEvent} from 'react';
 import {api, errorMessage} from './api';
 import type {Conversation, SearchPage} from './api';
+import {usePrivateVisible} from './usePolling';
+
+export const RefreshSearch = createContext<(() => void) | null>(null);
 
 export function HistorySearch({shown, conversations, open, close, actions: commands, revision}: {
     shown: boolean;
@@ -23,21 +26,23 @@ export function HistorySearch({shown, conversations, open, close, actions: comma
     const [active, setActive] = useState(0);
     const [retry, setRetry] = useState(0);
     const [pressed, setPressed] = useState<{page?: SearchPage}>();
+    const {active: visible} = usePrivateVisible(shown);
     const term = draft.trim();
-    const matches = pressed ? pressed.page : result?.term === term ? result.page : undefined;
+    const matches = !visible ? undefined : pressed ? pressed.page : result?.term === term ? result.page : undefined;
 
     useLayoutEffect(() => {
         const box = dialog.current;
         if (!box) return;
         if (shown && !box.open) {
             setDraft('');
-            setPressed(undefined);
-            setResult(undefined);
             setActive(0);
             setError('');
             box.showModal();
             input.current?.focus({preventScroll: true});
-        } else if (!shown && box.open) box.close();
+        } else if (!shown) {
+            if (box.open) box.close();
+            setDraft('');
+        }
     }, [shown]);
 
     useLayoutEffect(() => {
@@ -67,20 +72,28 @@ export function HistorySearch({shown, conversations, open, close, actions: comma
         }
     }
 
-    useEffect(() => {
-        if (!shown || !term) {
-            setPending(false);
-            setError('');
-            return;
-        }
-        setPending(true);
+    // Clear both the page and the touch-down snapshot before a stale hit can paint or be selected.
+    useLayoutEffect(() => {
+        request.current?.abort();
+        setPressed(undefined);
+        setResult(undefined);
+        setPending(visible && !!term);
         setError('');
+        if (!visible || !term) return;
         const timer = window.setTimeout(() => void search(term), 160);
         return () => {
             window.clearTimeout(timer);
             request.current?.abort();
         };
-    }, [shown, term, revision, retry]);
+    }, [visible, term, revision, retry]);
+
+    // Search may include conversations outside the mounted work lists. Bound the lifetime of
+    // these snippets while the palette stays open. Idle and empty searches make no requests.
+    useEffect(() => {
+        if (!visible || pending || !matches?.hits.length) return;
+        const timer = window.setTimeout(() => setRetry(value => value + 1), 30000);
+        return () => window.clearTimeout(timer);
+    }, [visible, matches, pending]);
 
     function select(run: () => void) {
         dialog.current?.close();

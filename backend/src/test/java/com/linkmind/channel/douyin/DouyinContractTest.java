@@ -68,5 +68,9 @@ class DouyinContractTest {
         assertEquals("UNKNOWN",DouyinDelivery.result(row.put("pendingReview",true),id,"10001","70001").state());
         assertEquals("UNKNOWN",DouyinDelivery.result(row.put("pendingReview",false).put("server",""),id,"10001","70001").state());
         assertEquals("FAILED",DouyinDelivery.result(row.put("state","FAILED"),id,"10001","70001").state());
+        row.put("webBlocked",true).put("webIssue","AUTH");
+        assertEquals("CANCELLED",DouyinDelivery.result(row,id,"10001","70001").state());
+        assertEquals("UNKNOWN",DouyinDelivery.result(row.put("state","UNKNOWN"),id,"10001","70001").state());
+        assertEquals("ACCEPTED",DouyinDelivery.result(row.put("state","ACCEPTED").put("server","888"),id,"10001","70001").state());
     }
 }

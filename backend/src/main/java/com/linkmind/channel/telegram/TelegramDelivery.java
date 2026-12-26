@@ -238,7 +238,8 @@ record TelegramDelivery(ChannelMapper channels,ChannelInbox inbox,OwnerContact c
 
     private DeliveryReceipt send(Connection c,String thread,ObjectNode body,MediaMapper.Artifact file,BooleanSupplier current) {
         String text=body.path("text").asString();
-        if (text.isBlank() || text.length()>(file==null?limit():1024) || !available(c,thread) || !current.getAsBoolean()) return FAILED;
+        if (text.isBlank() || text.length()>(file==null?limit():1024)) return FAILED;
+        if (!available(c,thread) || !current.getAsBoolean()) return new DeliveryReceipt("CANCELLED",null,null,null);
         try {
             var result=file==null ? api.call(c,"sendMessage",body) : api.upload(c,body,file);
             if (!matches(c,thread,result)

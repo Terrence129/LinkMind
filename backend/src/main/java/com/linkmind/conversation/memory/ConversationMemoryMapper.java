@@ -141,6 +141,10 @@ public interface ConversationMemoryMapper {
             UNION SELECT operation_id FROM requested JOIN connector_stale_read USING (operation_id)
             UNION SELECT operation_id FROM requested JOIN channel_stale_read USING (operation_id)
             UNION SELECT operation_id FROM requested JOIN stale_delivery_preference USING (operation_id)
+            UNION SELECT op.operation_id FROM requested JOIN conversation_tool_call op USING (operation_id)
+                WHERE op.state='SUCCEEDED' AND work_tracked_receipt(op.tool,op.receipt)
+                  AND NOT CASE WHEN op.tool='read_work' THEN work_read_current(op.operation_id)
+                               ELSE work_scope_receipt_current(op.operation_id) END
             """)
     java.util.Set<UUID> staleOperations(UUID conversation, String operations);
 
@@ -158,6 +162,10 @@ public interface ConversationMemoryMapper {
                 (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)))
             UNION SELECT operation_id FROM channel_stale_read WHERE operation_id IN
                 (SELECT value::uuid FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)))
+            UNION SELECT op.operation_id FROM jsonb_array_elements_text(CAST(#{operations} AS jsonb)) requested
+                JOIN conversation_tool_call op ON op.operation_id=requested.value::uuid
+                WHERE op.state='SUCCEEDED' AND work_tracked_receipt(op.tool,op.receipt)
+                  AND NOT work_receipt_readable(op.operation_id)
             """)
     List<UUID> unavailableOperations(String operations);
 

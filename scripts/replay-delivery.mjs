@@ -10,10 +10,13 @@ import {setTimeout as sleep} from 'node:timers/promises';
 const require = createRequire(new URL('../frontend/package.json', import.meta.url));
 const {chromium} = require(process.env.LINKMIND_PLAYWRIGHT || 'playwright-core');
 const live = process.argv[2] === '--delivery-live';
+const perf = process.env.LINKMIND_REPLAY_PART === 'automation-perf'
+    ? await import('./replay-automation-perf.mjs') : undefined;
 const web = process.env.LINKMIND_REPLAY_WEB;
 const fixture = process.env.LINKMIND_REPLAY_FIXTURE;
 const key = process.env.LINKMIND_REPLAY_CONTROL_KEY;
-const owner = [live ? 'model-check' : 'replay', process.env.LINKMIND_REPLAY_NAMESPACE, 'a'].filter(Boolean).join('-');
+const accountName = suffix => [live ? 'model-check' : 'replay', process.env.LINKMIND_REPLAY_NAMESPACE, suffix].filter(Boolean).join('-');
+const owner = accountName('a');
 const models = [
     {provider: 'OpenAI', model: process.env.LINKMIND_MODEL_ID},
     {provider: 'DeepSeek', model: process.env.LINKMIND_ALT_MODEL_ID},
@@ -24,8 +27,8 @@ const report = [];
 let restarted;
 const liveTraces = live ? [process.env.LINKMIND_MODEL_TRACE] : [];
 
-async function waitFor(check, reason) {
-    const end = Date.now() + timeout;
+async function waitFor(check, reason, limit=timeout) {
+    const end = Date.now() + limit;
     while (Date.now() < end) {
         const result = await check();
         if (result) return result;
@@ -205,7 +208,7 @@ async function restart() {
     await waitFor(async () => {
         try { return (await fetch(web + '/api/health', {signal: AbortSignal.timeout(600)})).ok; }
         catch { return false; }
-    }, 'New process did not start');
+    }, 'New process did not start', Math.max(45000, timeout));
 }
 
 async function delegate(page, model, {title, goal, response, args}) {
@@ -378,6 +381,12 @@ async function workerMemory(page, model, tag) {
             assert(!request.tools?.some(t=>(t.name??t.function?.name)==='memory_grant'));
         }
         assert.equal(payloads.some(r=>JSON.stringify(r.input??r.messages).includes(after)),!revoked);
+        if (!revoked) {
+            await ownerAction('完成后也撤回这个事项的读取授权。','memory_revoke',{grantId:grant.grantId});
+            const previous=(await works(page,mainId)).find(w=>w.id===work.id);
+            assert(previous && !JSON.stringify(previous.deliveries).includes(after),'revoked field remained in the Web result');
+            assert.equal(sql(`select count(*) from delegated_work_message where work_id='${work.id}' and kind='RESULT'`),'1');
+        }
         report.push({model:model.model,check:'Worker memory after '+(revoked?'revocation':'revision'),work:work.id,requests:payloads.length});
     }
 }
@@ -495,7 +504,7 @@ async function withdrawal(page, model, tag) {
     await waitFor(async () => (await works(page, mainId)).some(item => item.id === stopped.id && item.state === 'WITHDRAWN'),
         'Targeted withdrawal did not persist');
     await event(page, stopped.id, eventKey, tag, `待丢弃-${tag}`, 409);
-    const unauthorized = await freshPage(live ? 'model-check-b' : 'replay-b');
+    const unauthorized = await freshPage(accountName('b'));
     assert.equal((await unauthorized.request.get(`${web}/api/conversations/${mainId}/work`)).status(), 404);
     await event(unauthorized, kept.id, eventKey, tag, `其他受众-${tag}`, 404);
     await unauthorized.context().close();
@@ -536,7 +545,7 @@ async function changedGrant(page, model, tag) {
 
 async function paging(page, model, tag) {
     const query = `分页中文-${tag}`;
-    const otherOwner = 'replay-b';
+    const otherOwner = accountName('b');
     sql(`insert into conversation(id,owner_id,entry,title) select gen_random_uuid(),'${owner}','CHAT','${query}'
         from generate_series(1,22);
         insert into conversation(id,owner_id,entry,title) values(gen_random_uuid(),'${otherOwner}','CHAT','${query}')`);
@@ -767,11 +776,12 @@ async function workControls(page, model, tag) {
         await visiblePrefix(B, b);
         assert((await itemById(A.id)).reasoning.every(part => part.turnId === A.activeTurnId));
         await card(A.id).locator(`[data-reasoning-call^="${A.activeTurnId}:"]`).first().waitFor();
+        await card(A.id).getByText('直接控制执行', {exact: true}).click();
         const effortAck = page.waitForResponse(response => response.url().endsWith(`/work/${A.id}/reasoning`));
         await card(A.id).getByLabel('下一轮思考强度', {exact: true}).selectOption('high');
         assert.equal((await body(await effortAck)).reasoningEffort, 'high');
         assert.equal((await itemById(B.id)).reasoningEffort, null);
-        const otherOwner = await freshPage('replay-b');
+        const otherOwner = await freshPage(accountName('b'));
         try {
             const rejected = await otherOwner.request.post(`${web}/api/work/${A.id}/control`, {
                 headers: {origin: web},
@@ -843,6 +853,7 @@ async function workControls(page, model, tag) {
         await card(B.id).locator('[data-work-delivery="RESULT"]').waitFor();
 
         await draft(a, resumed, resumed);
+        await card(A.id).getByText('直接控制执行', {exact: true}).click();
         const resumedView = await sendToCard(A, '继续事项', resumed);
         assert.equal(resumedView.item.state, 'ACTIVE');
         await visiblePrefix(A, resumed);
@@ -1051,6 +1062,20 @@ try {
         console.log(`Running delivery replay for ${model.provider} ${model.model}`);
         const tag = randomUUID().slice(0, 8);
         let page = await freshPage();
+        if (['automation','automation-memory'].includes(process.env.LINKMIND_REPLAY_PART)) {
+            const {automation} = await import('./replay-automation.mjs');
+            await automation(page, model, tag, {live, models, web, owner, main, choose, createChat, freshPage,
+                control, tool, text, sendComplete, works, waitFor, sql, restart, report});
+            console.log(JSON.stringify(report.filter(row => row.model === model.model)));
+            await page.context().close();
+            continue;
+        }
+        if (perf) {
+            await perf.benchmark(page, model, tag, {main, createChat, sendComplete, send, control, done,
+                works, sql, waitFor, match, text, tool, freshPage});
+            await page.context().close();
+            continue;
+        }
         if (process.env.LINKMIND_REPLAY_PART === 'runtime-import') {
             await runtimeImport(page, model, tag);
             await page.context().close();
