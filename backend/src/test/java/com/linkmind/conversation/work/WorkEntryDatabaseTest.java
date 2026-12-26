@@ -683,6 +683,13 @@ class WorkEntryDatabaseTest {
         }
     }
 
+    private String revokedDisclosure(UUID conversation) {
+        String value=mapper.workDisclosure(conversation);
+        assertNotNull(value);
+        assertFalse(value.isBlank() || Set.of("none","clear").contains(value));
+        return value;
+    }
+
     private void checkCommittedWithdrawal() throws Exception {
         String marker="sensitive"+UUID.randomUUID().toString().substring(0,8);
         var sample=tx.execute(st->publishWatch(marker,false));
@@ -691,6 +698,13 @@ class WorkEntryDatabaseTest {
         request("/work/"+id,null,404);
         try (var client=HttpClient.newBuilder().cookieHandler(new CookieManager()).build()) {
             request(client,"/session",Map.of("username",OTHER,"password","beta"),200);
+            var disclosure=revokedDisclosure(origin);
+            for (var resource:List.of("messages","work")) {
+                var url=URI.create(base+"/conversations/"+origin+"/"+resource);
+                var response=client.send(HttpRequest.newBuilder(url).header("Origin",ORIGIN).build(),HttpResponse.BodyHandlers.discarding());
+                assertEquals(200,response.statusCode(),resource);
+                assertEquals(disclosure,response.headers().firstValue("X-LinkMind-Work-Disclosure").orElseThrow(),resource);
+            }
             for (var path:List.of("/work/"+id,"/activity/work","/conversations/"+origin+"/work","/activity/records",
                     "/activity/records?work="+id,"/activity/records/"+sample.report(),"/activity/records/"+sample.event())) {
                 var response=request(client,path,null,200);
@@ -794,11 +808,13 @@ class WorkEntryDatabaseTest {
             var left=new ConfirmationGroup();
             var right=new ConfirmationGroup("testalt");
             var chat=sessions.create(OTHER);
+            assertEquals("none",mapper.workDisclosure(chat.id()));
             var marker="linkedMember17";
             var register=proposal(OTHER,chat,true,WorkTools.RECURRING);
             var grant=summarize(register,execute(register,left.registration(register,false,right.room,marker)),marker);
             app.getBean(TurnJournal.class).endTurn(register.turn().turnId(),"COMPLETED","STOP");
             var id=UUID.fromString(grant.result().receipt().path("workId").asString());
+            assertEquals("clear",mapper.workDisclosure(chat.id()));
             var read=completedSummary(id,marker);
             var receipt=read.result().receipt();
             assertEquals(2,receipt.path("sources").size());
@@ -811,17 +827,21 @@ class WorkEntryDatabaseTest {
             checkDerivedAnswer(grant,true);
             checkDerivedAnswer(paused,true);
             checkSummary(read,true,false);
+            assertEquals("clear",mapper.workDisclosure(chat.id()));
             assertEquals(0,db.queryForObject("SELECT count(*) FROM delegated_work_input WHERE work_id=?",Integer.class,id));
             var channels=app.getBean(ChannelMapper.class);
             app.getBean(ChannelInbox.class).disable(OTHER,right.connection.id(),right.connection.version());
             var disabled=channels.connection(OTHER,right.connection.id()).orElseThrow();
             assertTrue(channels.connection(OTHER,left.connection.id()).orElseThrow().enabled());
             assertFalse(disabled.enabled());
+            var revoked=revokedDisclosure(chat.id());
+            assertFalse(revoked.contains(marker) || revoked.contains(read.result().operationId().toString()));
             checkSummary(read,false,false);
             checkDerivedAnswer(grant,false);
             checkDerivedAnswer(paused,false);
             assertEquals(1,channels.enable(disabled));
             assertTrue(channels.connection(OTHER,right.connection.id()).orElseThrow().version()>disabled.version());
+            assertEquals(revoked,mapper.workDisclosure(chat.id()));
             checkSummary(read,false,false);
             checkDerivedAnswer(grant,false);
             checkDerivedAnswer(paused,false);
@@ -904,7 +924,9 @@ class WorkEntryDatabaseTest {
             assertTrue(history.history(OTHER,chat).messages().stream()
                     .anyMatch(m->m.id().equals(derived) && m.text().equals("后续汇总laterRemoved37")));
             checkSummary(early,true,false);
+            assertEquals("clear",mapper.workDisclosure(chat));
             app.getBean(ChannelInbox.class).changed(g.connection,g.cursor,++g.cursor,g.second.toString(),List.of("two"));
+            var revoked=revokedDisclosure(chat);
             var reports=service.viewWork(OTHER,id).deliveries();
             assertEquals(List.of("verifiedFirst37"),reports.stream().map(WorkView.Delivery::text).toList());
             checkSummary(early,true,false);
@@ -919,6 +941,9 @@ class WorkEntryDatabaseTest {
             var fresh=completedSummary(id,"verifiedFirst37");
             assertEquals(1,fresh.result().receipt().path("deliveries").size());
             assertFalse(fresh.result().receipt().toString().contains("laterRemoved37"));
+            assertEquals(revoked,mapper.workDisclosure(chat));
+            app.getBean(ChannelInbox.class).changed(g.connection,g.cursor,++g.cursor,g.room.toString(),List.of("one"));
+            assertNotEquals(revoked,revokedDisclosure(chat));
         });
     }
 
