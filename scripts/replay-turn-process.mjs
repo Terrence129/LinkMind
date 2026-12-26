@@ -27,6 +27,23 @@ function snapshot(conversation, tools, reasoning = [], answer = '这里是本轮
         reasoning: reasoning.map(part => ({...part, turnId}))};
 }
 
+// One earlier answer has an independent basis. Only the later turn used the affected source.
+function sourceHistory(tool, item, detail, revoked = false) {
+    const receipt = tool === 'read_work' ? item : {workId: item.id, version: item.version,
+        state: item.state, sources: item.sources, scope: item.scope, destination: item.destinationKind};
+    const history = snapshot(main, [revoked ? call(tool, 'SUCCEEDED', hidden) : call(tool, 'SUCCEEDED', null, receipt)],
+        revoked ? [] : [{...thought, text: '推演' + detail}], revoked ? '' : '来源摘要' + detail);
+    history.turns[0].state = 'COMPLETED';
+    history.turns.unshift({...history.turns[0], id: 'independent'});
+    history.messages[0].text = '只在私聊里跟进这两个来源。';
+    history.messages = [
+        {id: 'a-user', turnId: 'independent', sequence: 0, role: 'user', modelStep: 1, revision: '1', text: '先总结甲组。'},
+        {id: 'a-reply', turnId: 'independent', sequence: 1, role: 'assistant', modelStep: null, revision: '1', text: '甲组独立摘要'},
+        ...history.messages.map(message => ({...message, sequence: message.sequence + 2})),
+    ];
+    return history;
+}
+
 try {
     for (const [width, conversation] of [[1280, main], [375, chat]]) {
         const page = await browser.newPage({viewport: {width, height: 820}, reducedMotion: 'reduce',
@@ -41,7 +58,7 @@ try {
                 window.copied = text;
             }}});
         });
-        let history, work = [], media = [], hits = [], searches = 0;
+        let history, work = [], media = [], hits = [], searches = 0, historyReads = 0;
         await page.route('**/*', async route => {
             const {pathname} = new URL(route.request().url());
             if (pathname === '/' || pathname.startsWith('/assets/')) {
@@ -49,6 +66,7 @@ try {
                 return route.fulfill({path: fileURLToPath(new URL('../frontend/dist' + file, import.meta.url))});
             }
             if (!pathname.startsWith('/api/')) return route.abort();
+            if (pathname === `/api/conversations/${conversation.id}/messages`) historyReads++;
             if (pathname === '/api/conversations/search') {
                 searches++;
                 return route.fulfill({json: {hits, next: null}});
@@ -324,6 +342,82 @@ try {
             await page.locator('#history-search').waitFor({state: 'hidden'});
             assert(!(await palette.textContent()).includes(earlier));
             console.log('PASS open search, pressed row, no-event revocation, independent reasoning, offline and closed search');
+
+            // No incoming event or delivery. A registration or management receipt alone can disclose members.
+            const [a, b] = ['甲', '乙'].map(label => ({id: 'source-' + label, threadId: 'thread-' + label,
+                label, title: label + '组', application: 'fixture', kind: 'group', available: true, observeAll: false}));
+            const scope = {events: true, current: true, reads: [], confirmations: []};
+            const endpoint = `https://linkmind.test/api/conversations/${main.id}`;
+            const workPoll = () => page.waitForResponse(endpoint + '/work');
+            const messages = endpoint + '/messages';
+            const dispatch = event => page.evaluate(type => window.dispatchEvent(new Event(type)), event);
+            for (const [tool, revoked, suspend, resume] of [
+                ['accept_recurring_work', {scope: {...scope, current: false},
+                    sources: [a, b].map(source => ({...source, available: false}))}],
+                ['manage_work', {sources: [a, {...b, available: false}]}, 'offline', 'online'],
+                ['manage_schedule', {scope: {...scope, current: false}}, 'pagehide', 'pageshow'],
+                ['read_work', {version: 4, sources: [a]}],
+            ]) {
+                const read = tool === 'read_work';
+                const detail = read ? b.title : member;
+                const cleared = () => page.waitForFunction(s => !document.querySelector('.workspace-chat')?.textContent.includes(s), detail);
+                const item = {...model, id: 'watch', state: 'WAITING', title: '合成委托', version: 3, destinationKind: 'OWNER_WEB',
+                    originConversationId: main.id, sources: [a, b], deliveries: [], receipts: [], reasoning: [],
+                    scope: read ? scope : {...scope, confirmations: [{thread: b.threadId, senderId: member}]}};
+                work = [item];
+                history = sourceHistory(tool, item, detail);
+                await page.goto('https://linkmind.test/?chat=' + main.id);
+                await page.locator('.work-item').waitFor();
+                const answer = reply.filter({hasText: '来源摘要' + detail});
+                await answer.waitFor();
+                assert((await log.textContent()).includes('推演' + detail));
+                await answer.getByRole('button', {name: '纠正这条回复'}).click();
+                await quoteGroup.getByText('来源摘要' + detail).waitFor();
+                await editor.fill('仅保留我的草稿');
+
+                const before = historyReads;
+                await workPoll();
+                if (read) await workPoll();
+                assert.equal(historyReads, before, tool + ' unchanged poll reread history');
+                const release = Promise.withResolvers();
+                try {
+                    if (suspend) {
+                        await dispatch(suspend);
+                        await cleared();
+                    } else if (read) {
+                        // Hold another tab's refresh until the newer, redacted snapshot has arrived.
+                        const stale = history;
+                        await page.route(messages, async route => {
+                            await release.promise;
+                            await route.fulfill({json: stale});
+                        }, {times: 1});
+                        const started = page.waitForRequest(messages);
+                        await page.evaluate(id => {
+                            const peer = new BroadcastChannel('linkmind.conversation.preview.' + id);
+                            peer.postMessage('changed');
+                            peer.close();
+                        }, main.id);
+                        await started;
+                    }
+                    const refreshed = page.waitForResponse(messages);
+                    work = [{...item, scope, ...revoked}];
+                    history = sourceHistory(tool, item, detail, true);
+                    if (resume) await dispatch(resume);
+                    await refreshed;
+                    await log.getByText(/详情目前不可查看/).waitFor({state: 'attached'});
+                } finally {
+                    release.resolve();
+                }
+                await workPoll();
+                assert.equal(historyReads, before + 1, tool + ' should recheck once');
+                await cleared();
+                await reply.getByText('甲组独立摘要').waitFor();
+                await page.getByText('只在私聊里跟进这两个来源。', {exact: true}).waitFor();
+                await quoteGroup.getByText('引用原文暂不可用').waitFor();
+                assert.equal(await editor.inputValue(), '仅保留我的草稿');
+                assert(await page.getByRole('button', {name: '发送', exact: true}).isDisabled());
+                console.log('PASS source revocation', tool, resume ?? 'visible');
+            }
         }
         work = [];
         // Deliver actual SSE framing after the empty start marker. Ignore a replayed operation.
