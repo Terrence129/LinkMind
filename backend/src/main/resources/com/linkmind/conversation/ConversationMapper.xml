@@ -2,6 +2,17 @@
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.linkmind.conversation.ConversationMapper">
     <!-- Each projection follows its mapper return record in declaration order. -->
+    <!-- Only changes to the roots of the V141 restriction graph invalidate a displayed answer.
+         Do not walk the model graph, project any messages or depend on the visible page of tasks. -->
+    <select id="workDisclosure" resultType="string">
+        SELECT CASE WHEN count(*)=0 THEN 'none'
+            ELSE coalesce(encode(sha256(convert_to(string_agg(d.operation_id::text, ',' ORDER BY d.operation_id)
+                FILTER (WHERE NOT work_receipt_facts_current(d.operation_id)), 'UTF8')), 'hex'), 'clear') END
+        FROM delegated_work w JOIN work_receipt_dependency d ON d.work_id=w.id
+        WHERE w.origin_conversation_id IN (SELECT #{conversationId}::uuid UNION ALL
+            SELECT source_id FROM conversation_fork_guard WHERE child_id=#{conversationId})
+    </select>
+
     <select id="listConversations">
         SELECT c.id, c.entry, c.title, c.updated_at
         FROM conversation_available c

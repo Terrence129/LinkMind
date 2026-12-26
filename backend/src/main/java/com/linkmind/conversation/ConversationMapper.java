@@ -17,6 +17,7 @@ import java.util.UUID;
 
 @Mapper
 public interface ConversationMapper {
+    String workDisclosure(UUID conversationId);
     List<Session> listConversations(@Param("owner") String owner);
 
     Session insertChat(String owner, UUID id);

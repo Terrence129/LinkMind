@@ -63,6 +63,9 @@ public record Session(UUID id, String entry, String title, OffsetDateTime update
         public String text() { return "assistant".equals(role) ? DeepSeekText.history(text) : text; }
         public String reference() { return "S" + sequence; }
     }
+    /** The header and JSON body must describe the same repeatable-read snapshot. */
+    public record WithDisclosure<T>(T body, String revision) {}
+
     public record History(Session conversation, List<Message> messages, List<Snapshot> turns, List<ToolProgress> tools,
                           boolean archived, Parent parent, List<QueueItem> queue, List<ReasoningPart> reasoning,
                           UUID externalRunningTurn, List<ResultLink> results, EntryCapabilities capabilities) {

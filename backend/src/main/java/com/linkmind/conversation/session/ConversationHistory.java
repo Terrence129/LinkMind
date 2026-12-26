@@ -64,6 +64,11 @@ public class ConversationHistory {
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Session.WithDisclosure<History> historyPage(String owner, UUID conversationId) {
+        return new Session.WithDisclosure<>(history(owner, conversationId), mapper.workDisclosure(conversationId));
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public History history(String owner, UUID conversationId) {
         Session conversation = journal.ownedConversation(owner, conversationId, false);
         var turns = mapper.listTurns(conversationId);

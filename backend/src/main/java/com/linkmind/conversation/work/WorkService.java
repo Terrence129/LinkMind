@@ -121,6 +121,11 @@ public class WorkService {
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Session.WithDisclosure<List<WorkView>> workPage(String owner, UUID conversationId, boolean openOnly, boolean pendingOnly) {
+        return new Session.WithDisclosure<>(workItems(owner, conversationId, openOnly, pendingOnly), mapper.workDisclosure(conversationId));
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public List<WorkView> workItems(String owner, UUID conversationId, boolean openOnly, boolean pendingOnly) {
         if (conversationId!=null) journal.ownedConversation(owner, conversationId, false);
         return inbox.workViews(works.list(owner,conversationId,openOnly || pendingOnly,pendingOnly), false);
