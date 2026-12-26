@@ -105,7 +105,8 @@ interface WorkMapper extends WorkAccess {
                 SELECT
             """ + CLOCK_INPUT + """
                   AND ((i.source='schedule' AND (r.id IS NULL OR r.revision IS DISTINCT FROM s.revision))
-                    OR (i.source='alarm' AND a.id IS NULL)
+                    OR (i.source='alarm' AND (a.id IS NULL OR
+                        (a.recheck_revision IS NOT NULL AND a.recheck_revision IS DISTINCT FROM s.revision)))
                     OR (coalesce(r.outcome,a.outcome)='RECHECK' AND NOT (
             """ + PRIVATE_RECHECK + """
                       ))
@@ -604,7 +605,8 @@ interface WorkMapper extends WorkAccess {
                      WHEN t.reason='WORK_PARTIAL' THEN 'PARTIAL'
                      WHEN t.reason='WORK_CHECK_FAILED' THEN 'FAILED'
                      WHEN t.reason='WORK_MUTED' THEN 'MUTED'
-                     WHEN t.state='COMPLETED' THEN 'QUIET'
+                     WHEN t.reason='WORK_QUIET' THEN 'QUIET'
+                     WHEN t.reason='WORK_REPORTED' AND t.state='COMPLETED' THEN 'WAITING'
                      ELSE coalesce(t.state,x.outcome) END AS status,x.source
             FROM (
                 (SELECT r.id::text AS run_id,r.scheduled_for,r.recorded_at,r.outcome,
