@@ -16,6 +16,7 @@ import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /** The database is the queue. Each wake-up is consumed in the transaction that records its input. */
@@ -32,8 +33,11 @@ final class WorkWakeups {
     private final NoticeService instructions;
     private final WorkObservations observations;
     private final AtomicLong earliest=new AtomicLong(Long.MAX_VALUE);
+    private final AtomicBoolean polling=new AtomicBoolean();
     private WorkMapper.Alarm cursor;
-    private long retryAt, maintenanceAt;
+    private long retryAt=System.nanoTime(), maintenanceAt=retryAt;
+    private boolean contended;
+    private int backoff=200;
 
     WorkWakeups(ConversationSchema schema, AccountAccess access, WorkMapper work, WorkInbox inbox, WorkService service,
                 NoticeMapper notices, ChannelMapper channel, NoticeService instructions, WorkObservations observations) {
@@ -70,23 +74,31 @@ final class WorkWakeups {
         }
     }
 
-    @Scheduled(fixedDelay=200)
-    public synchronized void poll() {
-        if (!schema.isReady()) return;
-        long now=System.currentTimeMillis();
-        if (now>=maintenanceAt) {
-            maintenanceAt=now+2000;
-            attempt(()->{
-                for (var queue:work.maintenance()) {
-                    if (access.active(queue.owner())) attempt(()->maintain(queue));
-                }
-            });
+    // Virtual-thread fixed-delay jobs share a scheduling thread. A fixed-rate tick can skip a
+    // busy sweep without queueing more work or blocking unrelated background jobs.
+    @Scheduled(fixedRate=200)
+    public void poll() {
+        if (!schema.isReady() || !polling.compareAndSet(false,true)) return;
+        try {
+            long now=System.nanoTime();
+            long hint=earliest.get();
+            boolean signaled=System.currentTimeMillis()>=hint;
+            if (signaled) earliest.compareAndSet(hint,Long.MAX_VALUE);
+            if (signaled || now-retryAt>=0) {
+                retryAt=now+2_000_000_000L;
+                attempt(this::drain);
+            }
+            if (now-maintenanceAt>=0) {
+                maintenanceAt=now+2_000_000_000L;
+                attempt(()->{
+                    for (var queue:work.maintenance()) {
+                        if (access.active(queue.owner())) attempt(()->maintain(queue));
+                    }
+                });
+            }
+        } finally {
+            polling.set(false);
         }
-        long hint=earliest.get();
-        if (now<retryAt && now<hint) return;
-        if (now>=hint) earliest.compareAndSet(hint,Long.MAX_VALUE);
-        retryAt=now+2000;
-        attempt(this::drain);
     }
 
     // A fixed upper time bound lets a sweep finish even under continuous ingress. Advance over
@@ -106,7 +118,9 @@ final class WorkWakeups {
             for (var queue:queues.values()) {
                 var alarm=queue.poll();
                 if (alarm==null) continue;
-                attempt(()->inbox.wake(alarm.owner(),alarm));
+                attempt(()->{
+                    if (!inbox.wake(alarm.owner(),alarm)) contended=true;
+                });
                 visited.add(alarm);
                 if (--remaining==0) break;
             }
@@ -115,8 +129,16 @@ final class WorkWakeups {
             if (!visited.contains(alarm)) break;
             cursor=alarm;
         }
-        if (page.size()<48 && visited.size()==page.size()) cursor=null;
-        else retryAt=0;
+        if (page.size()==48 || visited.size()<page.size()) {
+            retryAt=System.nanoTime();
+            return;
+        }
+        cursor=null;
+        if (contended) {
+            retryAt=System.nanoTime()+backoff*1_000_000L;
+            backoff=Math.min(2000,backoff*2);
+            contended=false;
+        } else backoff=200;
     }
 
     private void maintain(WorkMapper.Maintenance queue) {

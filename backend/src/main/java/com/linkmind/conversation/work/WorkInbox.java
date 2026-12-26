@@ -107,8 +107,13 @@ public class WorkInbox {
     }
 
     @Transactional
-    public void wake(String owner, WorkMapper.Alarm alarm) {
-        if (!owner.equals(alarm.owner()) || !works.tryLock(owner,alarm.workId())) return;
+    public boolean wake(String owner, WorkMapper.Alarm alarm) {
+        if (!owner.equals(alarm.owner()) || !works.tryLock(owner,alarm.workId())) return false;
+        wakeLocked(owner,alarm);
+        return true;
+    }
+
+    private void wakeLocked(String owner, WorkMapper.Alarm alarm) {
         var item = works.authorizedAfterLock(owner,alarm.workId());
         if (item.isEmpty()) return;
         var w=item.get();
