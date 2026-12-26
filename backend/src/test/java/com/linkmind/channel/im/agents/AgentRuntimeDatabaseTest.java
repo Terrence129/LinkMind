@@ -412,13 +412,22 @@ class AgentRuntimeDatabaseTest {
             if (received) {
                 assertTrue(bridge.next());
                 turn=db.queryForObject("SELECT turn_id FROM delegated_work_input WHERE source='a2a'",UUID.class);
+                assertTrue(db.queryForObject("SELECT work_inputs_current(?)",Boolean.class,turn));
+                assertFalse(db.queryForObject("SELECT work_turn_restricted(?)",Boolean.class,turn));
                 assertTrue(mapper.reserveInput(turn,a.toString()));
                 assertTrue(mapper.current(turn,a.toString()));
             }
             block(true);
             block(false);
             assertEquals(5,agents.snapshot(a,room).tasks().getFirst().version());
-            if (received) assertFalse(mapper.current(turn,a.toString()));
+            if (received) {
+                assertFalse(mapper.current(turn,a.toString()));
+                assertFalse(db.queryForObject("SELECT work_inputs_current(?)",Boolean.class,turn));
+                assertTrue(db.queryForObject("SELECT work_turn_restricted(?)",Boolean.class,turn));
+                assertTrue(db.queryForObject("""
+                    SELECT work_stale_input(message_id) FROM delegated_work_input WHERE turn_id=? AND source='a2a'
+                    """,Boolean.class,turn));
+            }
             assertFalse(bridge.next());
             assertEquals(received ? 1 : 0,db.queryForObject("SELECT count(*) FROM delegated_work_input WHERE source='a2a'",Integer.class));
             assertEquals(1,db.queryForObject("SELECT count(*) FROM im_work_subscription WHERE stopped_at IS NOT NULL",Integer.class));
@@ -486,8 +495,10 @@ class AgentRuntimeDatabaseTest {
             UUID turn=db.queryForObject("SELECT turn_id FROM delegated_work_input WHERE source='a2a'",UUID.class);
             assertTrue(mapper.current(turn,a.toString()));
             assertFalse(mapper.current(turn,b.toString()));
+            assertTrue(db.queryForObject("SELECT work_inputs_current(?)",Boolean.class,turn));
             agents.update(a,room,task.id(),new Change(offer.version(),Action.CANCEL,null,null,null,null,null,1,1,1));
             assertFalse(mapper.current(turn,a.toString()));
+            assertFalse(db.queryForObject("SELECT work_inputs_current(?)",Boolean.class,turn));
         });
     }
 }

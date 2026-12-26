@@ -94,8 +94,8 @@ interface AgentWorkMapper {
         SELECT NOT EXISTS(
             SELECT FROM delegated_work_input i WHERE i.turn_id=#{turn} AND i.source='a2a'
             AND NOT EXISTS (
-                SELECT FROM im_work_current s JOIN im_delegation_event e ON e.id=s.event_id
-                WHERE s.work_id=i.work_id AND e.id::text=i.source_id AND s.task_id=e.task_id AND s.task_version=e.version
+                SELECT FROM im_current_work_input s
+                WHERE s.work_id=i.work_id AND s.source_id=i.source_id
                   AND s.owner::text=#{owner}))
         """)
     boolean current(UUID turn,String owner);
