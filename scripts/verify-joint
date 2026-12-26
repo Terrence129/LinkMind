@@ -1,0 +1,143 @@
+#!/bin/sh
+# Strictly local macOS acceptance. Memory Lab owns its own separate runner.
+set -eu
+cd "$(dirname "$0")/.."
+# Chrome owns its renderer sandbox. Run the Playwright controller as a sibling
+# of the loopback-only server so macOS does not try to nest two sandbox profiles.
+case "${1:-}" in
+im-ui|im-revocation-ui)
+    test "$#" = 1 || { echo 'Run each IM browser suite separately.' >&2; exit 2; }
+    exec /usr/bin/env -i LC_ALL=en_US.UTF-8 /opt/homebrew/bin/python3 -ISB - "$1" <<'BROWSER'
+import signal, subprocess, sys, tempfile
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+with tempfile.TemporaryDirectory(prefix='lm-browser-',dir='/tmp') as home:
+    process=subprocess.Popen(['scripts/verify-joint','serve'],text=True,stdout=subprocess.PIPE)
+    try:
+        for line in process.stdout:
+            print(line, end='',flush=True)
+            if line.startswith('Local preview '):
+                web,api=line.split()[-2:]
+                subprocess.run(['/opt/homebrew/bin/node','scripts/'+sys.argv[1]+'.mjs'],check=True,
+                    env=dict(PATH='/opt/homebrew/bin:/usr/bin:/bin',HOME=home,LANG='en_US.UTF-8',
+                             LINKMIND_IM_LAB='1',LINKMIND_IM_HTTP_PORT=api,
+                             LINKMIND_IM_WEB_PORT=web.rsplit(':',1)[1]))
+                break
+        else: raise RuntimeError('Isolated server exited before preview')
+    finally:
+        if process.poll() is None: process.terminate()
+        process.wait()
+BROWSER
+    ;;
+esac
+exec /usr/bin/env -i LC_ALL=en_US.UTF-8 /usr/bin/sandbox-exec \
+  -p '(version 1) (allow default) (deny network-outbound) (allow network-outbound (remote ip "localhost:*"))' \
+  /opt/homebrew/bin/python3 -ISB - "$@" <<'PY'
+import argparse, os, pwd, signal, subprocess, sys, tempfile, time
+from contextlib import ExitStack
+from http.client import HTTPConnection
+from pathlib import Path
+from uuid import uuid4
+
+sys.path.insert(0, str(Path('scripts/memory-lab').resolve()))
+from offline import ROOT, HOST, child, clean, database, port, require
+
+parser=argparse.ArgumentParser(prog='scripts/verify-joint')
+parser.add_argument('steps', nargs='+', choices=['backend','frontend','ui','im',
+                                                'automation','automation-memory','revise','serve'])
+args=parser.parse_args()
+for folder in (ROOT, ROOT/'frontend', ROOT/'backend'):
+    require(not any(folder.glob('.env*')), 'Use a clean worktree without local environment files')
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+cache=Path(pwd.getpwuid(os.getuid()).pw_dir)
+java=subprocess.check_output(['/usr/libexec/java_home','-v','21'],text=True).strip()
+jar=ROOT/'backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar'
+artifacts=Path(tempfile.mkdtemp(prefix='linkmind-joint-proof-',dir='/tmp'))
+print('Synthetic evidence',artifacts,flush=True)
+used=set()
+def free():
+    while True:
+        number=port()
+        if number not in used:
+            used.add(number)
+            return str(number)
+
+def run(*cmd, cwd=ROOT, **overrides):
+    subprocess.run(cmd,env=env|overrides,cwd=cwd,check=True)
+
+def serve():
+    # Every browser suite starts with an empty DB and a new registration window.
+    name='linkmind_im_'+uuid4().hex
+    sql('CREATE DATABASE '+name)
+    http,web,translation=free(),free(),free()
+    origin='http://'+HOST+':'+web
+    options=env|dict(LINKMIND_HTTP_PORT=http,LINKMIND_DB_NAME=name,LINKMIND_WEB_ORIGIN=origin,
+                     LINKMIND_IM_HTTP_PORT=http,LINKMIND_IM_WEB_PORT=web)
+    with ExitStack() as stack:
+        def start(label,*cmd):
+            return stack.enter_context(child(list(cmd),options,home,label))
+        start('translation','node','-e',"""
+            require('node:http').createServer((req,res)=>{
+                req.resume();
+                if(req.method!=='POST'||req.url!=='/translate') return res.writeHead(404).end();
+                res.writeHead(200,{'Content-Type':'application/json'});
+                res.end(JSON.stringify({translatedText:'本机合成译文'}));
+            }).listen(Number(process.argv[1]),'127.0.0.1');
+        """, translation)
+        backend=start('backend','java','-jar',str(jar),'--server.address='+HOST,
+                      '--linkmind.im.translation-port='+translation,'--linkmind.memory.dreaming-enabled=false')
+        frontend=start('frontend','node',str(ROOT/'frontend/node_modules/vite/bin/vite.js'),'preview',
+                       str(ROOT/'frontend'),'--host',HOST,'--port',web,'--strictPort')
+        for _ in range(160):
+            require(backend.poll() is None and frontend.poll() is None,'Service stopped during startup')
+            connection=HTTPConnection(HOST,int(web),timeout=1)
+            try:
+                connection.request('GET','/api/health')
+                if connection.getresponse().status==200: break
+            except OSError:
+                pass
+            finally:
+                connection.close()
+            time.sleep(.25)
+        else: raise RuntimeError('Local preview not ready')
+        print('Local preview',origin,http,flush=True)
+        while backend.poll() is None and frontend.poll() is None: time.sleep(1)
+
+with tempfile.TemporaryDirectory(prefix='lmj-',dir='/tmp') as temp:
+    home=Path(temp)
+    with database(home) as (pg,sql):
+        for name in ('demo','im_core','im_agents','im_acceptance'):
+            sql('CREATE DATABASE linkmind_'+name)
+        env=clean(home)
+        env.update(PATH=java+'/bin:'+env['PATH']+':/usr/sbin:/sbin',JAVA_HOME=java,
+                   JAVA_TOOL_OPTIONS=f'-Djava.net.preferIPv4Stack=true -Duser.home={home} -Djava.awt.headless=true -Xmx576m -XX:ActiveProcessorCount=2',
+                   LINKMIND_DB_PORT=pg['PGPORT'],LINKMIND_DB_USER=pg['PGUSER'],LINKMIND_DB_PASSWORD=pg['PGPASSWORD'],
+                   LINKMIND_IM_LAB='1', LINKMIND_REPLAY_ARTIFACTS=str(artifacts),
+                   LINKMIND_CHROMIUM='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+        for step in args.steps:
+            print('Running',step,flush=True)
+            if step=='backend':
+                mvn=next((cache/'.m2/wrapper/dists/apache-maven-3.9.16').glob('*/bin/mvn'),'mvn')
+                run(str(mvn),'-o','-B','-Dmaven.repo.local='+str(cache/'.m2/repository'),'clean','verify',
+                    cwd=ROOT/'backend',MAVEN_SKIP_RC='true',LINKMIND_ACCOUNT_TESTS='1',LINKMIND_CONCURRENCY_TESTS='1',
+                    LINKMIND_MEMORY_DATABASE_TESTS='1',LINKMIND_MEMORY_TEST_SCHEMA='memory_test_'+uuid4().hex,
+                    LINKMIND_IM_CORE_TESTS='1',LINKMIND_IM_AGENT_TEST='1')
+            elif step=='frontend':
+                front=ROOT/'frontend'
+                if not (front/'node_modules').exists():
+                    run('npm','ci','--cache',str(cache/'.npm'),'--offline','--ignore-scripts','--no-audit','--no-fund',cwd=front)
+                run('npm','run','lint',cwd=front)
+                run('npm','run','build',cwd=front)
+            elif step=='ui':
+                run('node','scripts/replay-automation-ui.mjs')
+            elif step=='im':
+                run('node','scripts/im-e2e.mjs',LINKMIND_IM_HTTP_PORT=free(),
+                    LINKMIND_IM_WEB_PORT=free(),LINKMIND_IM_FIXTURE_PORT=free())
+            elif step=='serve':
+                serve()
+            else:
+                run('sh','scripts/run-conversation-replay.sh','--delivery',
+                    LINKMIND_REPLAY_PART='automation-memory' if step=='revise' else step,
+                    LINKMIND_REPLAY_REVISE='1' if step=='revise' else '0', LINKMIND_REPLAY_JAR=str(jar),
+                    LINKMIND_REPLAY_WEB_PORT=free(), LINKMIND_REPLAY_HTTP_PORT=free(), LINKMIND_REPLAY_FIXTURE_PORT=free())
+            print('PASS',step,flush=True)
+PY
