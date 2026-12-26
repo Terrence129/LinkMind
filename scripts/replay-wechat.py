@@ -2450,7 +2450,8 @@ def run(backend, fixture, web, restart):
                 "accept_recurring_work","set_reception","resolve_channel_question"}) for p in public)
             assert "TOOL_NOT_DECLARED" in str(public) and body not in json.dumps(public,ensure_ascii=False)
             print("Passed participant scope and forged connector denial")
-            text="早安 "+token_hex(4)
+            lose_response="--scheduled-unknown" in sys.argv
+            text="uncertain" if lose_response else "早安 "+token_hex(4)
             prompt="每天早七点在本群发 "+text
             morning=datetime.now(timezone(timedelta(hours=8))).replace(hour=7,minute=0,second=0,microsecond=0)
             tool(prompt,"accept_recurring_work",dict(title="Greeting",goal=prompt,scope=None,
@@ -2466,11 +2467,27 @@ def run(backend, fixture, web, restart):
             assert change("PAUSE")["state"]=="PAUSED"
             assert change("RESUME")["state"]=="WAITING"
             before=len(req("/control/records",side=True))
-            change("RUN")
+            run=dict(operationId=str(uuid4()),version=req(path)["version"],action="RUN")
+            req(path+"/schedule",run)
             wait(lambda:any(s["text"]==text for s in sends),"scheduled report missing")
             assert [s for s in sends if s["text"]==text]==[dict(threadId="group-a",text=text)]
             assert len(req("/control/records",side=True))==before
-            if "--scheduled-restart" in sys.argv:
+            if lose_response:
+                # Sidecar accepted the payload before closing the connection. Neither process
+                # recovery nor an ambiguous client retry may repeat this non-idempotent effect.
+                wait(lambda:req(path)["runs"][0]["status"]=="UNKNOWN","missing unknown outcome",35)
+                restart()
+                wait(lambda:req("/api/health"),"no health")
+                req("/api/session", {"username": f"{prefix}{test_namespace}-b", "password": password_b})
+                for _ in range(3):
+                    req(path+"/schedule",run)
+                time.sleep(6)
+                runs=req(path)["runs"]
+                assert len(runs)==1 and runs[0]["status"]=="UNKNOWN"
+                assert sum(s.get("text")==text for s in sends)==1
+                assert len(req("/control/records",side=True))==before
+                print("Passed lost response, restart and three duplicate operations: UNKNOWN, one send, zero new model calls")
+            elif "--scheduled-restart" in sys.argv:
                 slot=(datetime.now(timezone.utc)+timedelta(seconds=45)).replace(microsecond=0)
                 req(path+"/schedule",dict(operationId=str(uuid4()),version=req(path)["version"],action="EDIT",
                       triggers=[{"start":slot.isoformat(),"rrule":"FREQ=DAILY","except":[]}],zone="UTC"))
@@ -3510,7 +3527,9 @@ if __name__ == "__main__":
     schema="wx_"+test_namespace.replace("-","")
     isolated=(live and {"--owner","--media"}.issubset(sys.argv)) or "--exploration" in sys.argv or "--observation" in sys.argv or "--isolated" in sys.argv
     db_port=int(os.environ.get("LINKMIND_DB_PORT","5432"))
-    if "--scheduled-restart" in sys.argv and (not isolated or live or db_port==5432):
+    if "--scheduled-unknown" in sys.argv and "--scheduled-restart" in sys.argv:
+        raise SystemExit("Run the acceptance and unknown-receipt probes separately")
+    if {"--scheduled-restart","--scheduled-unknown"}.intersection(sys.argv) and (not isolated or live or db_port==5432):
         raise SystemExit("Scheduled restart requires --isolated and a dedicated LINKMIND_DB_PORT with the local model fixture")
     if isolated:
         os.environ["PGPORT"]=str(db_port)
