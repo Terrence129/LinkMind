@@ -3,12 +3,12 @@ import {useResultSession} from './results/session';
 import {validLink} from './results/schema';
 import {alternateShortcut, followUpLabels, modifiedEnter, type ComposerPreferences} from './followUp';
 import {Brand} from './Brand';
-import {usePollingVisible} from './usePolling';
+import {usePollingVisible, usePrivateVisible} from './usePolling';
 import {Welcome, type AssistantState} from './AssistantSettings';
 import {Player, ReadAloud, VoiceComposer, useVoice} from './Voice';
 import type {Transcript} from './Voice';
 import {reasons} from './turnReasons';
-import {lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import type {FormEvent, KeyboardEvent, ReactNode} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
 import {effortLabel} from './Reasoning';
@@ -112,6 +112,9 @@ function useHistory(owner: string, conversationId: string) {
     const generation = useRef(0);
     const channel = useRef<BroadcastChannel | null>(null);
     const turns = useMemo(() => new Map(history?.turns.map(turn => [turn.id, turn])), [history?.turns]);
+    const workRead = history?.tools?.some(tool => tool.tool === 'read_work' && tool.state === 'SUCCEEDED') ?? false;
+    const {active: visible} = usePrivateVisible(workRead);
+    const [checking, setChecking] = useState(false);
     const settlingTurns = [...new Set((history?.tools ?? []).filter(tool => {
         const turn = turns.get(tool.turnId);
         return tool.state === 'DISPATCHED' && turn && turn.state !== 'RUNNING' && turn.state !== 'QUEUED';
@@ -121,6 +124,16 @@ function useHistory(owner: string, conversationId: string) {
         generation.current++;
         setRevision(generation.current);
     }
+
+    const recheckHistory = useCallback(() => {
+        if (!workRead || checking) return;
+        generation.current++;
+        setChecking(true);
+    }, [workRead, checking]);
+    useLayoutEffect(() => {
+        if (workRead && !visible) recheckHistory();
+        if (checking && visible) reload();
+    }, [workRead, checking, visible, recheckHistory]);
 
     useEffect(() => {
         if (typeof BroadcastChannel !== 'function') return;
@@ -151,6 +164,7 @@ function useHistory(owner: string, conversationId: string) {
                 const snapshot = await api<History>(`/conversations/${conversationId}/messages`, {signal: controller.signal});
                 if (stale() || snapshot.conversation.id !== conversationId) return;
                 setHistory(snapshot);
+                setChecking(false);
                 const active = snapshot.turns.find(turn => turn.state === 'RUNNING');
                 if (!active) {
                     // An earlier submission may have moved behind another queue item.
@@ -241,7 +255,13 @@ function useHistory(owner: string, conversationId: string) {
         }));
     }
 
-    return {history, turns, error, reconnecting, reload, replaceTurn, changed};
+    // Only the server can determine which later replies depend on a withdrawn work read.
+    // While rechecking, retain the user's messages and draft without reusing derived text or files.
+    const display = useMemo(() => history && workRead && (checking || !visible) ? {
+        ...history, messages: history.messages.filter(message => message.role === 'user'),
+        tools: [], reasoning: [], results: [],
+    } : history, [history, workRead, visible, checking]);
+    return {history: display, turns, error, reconnecting, reload, replaceTurn, changed, recheckHistory};
 }
 
 function readPending(key: string): Submission | null {
@@ -283,7 +303,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     organize: (action: 'archive' | 'unarchive' | 'delete') => void; organizationVersion: number;
 }) {
     const storageKey = `linkmind.pending.${owner}.${conversationId}`;
-    const {history, turns, error, reconnecting, reload, replaceTurn, changed} = useHistory(owner, conversationId);
+    const {history, turns, error, reconnecting, reload, replaceTurn, changed, recheckHistory} = useHistory(owner, conversationId);
     const results = useResultSession(owner, conversationId, !!history?.results?.length, reload);
     const [pending, setPending] = useState(() => readPending(storageKey));
     const web = useWebSearch(owner, conversationId);
@@ -293,7 +313,8 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const [draftReader, setDraftReader] = useState('');
     const [quote, setQuote] = useState<Quote | null>(pending?.quote ?? null);
     const [reference, setReference] = useState<(WorkTarget & {stale?: boolean}) | undefined>(() => pending?.workReference &&
-        {...pending.workReference, title: '原任务', conversationId});
+        {...pending.workReference, conversationId});
+    const [referenceTitle, setReferenceTitle] = useState('');
     const [editing, setEditing] = useState<{message: Message; text: string} | null>(null);
     const [forking, setForking] = useState(false);
     const forkRequest = useRef<{signature: string; operationId: string} | null>(null);
@@ -345,7 +366,8 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
         const queue = (history?.queue ?? []).filter(item => turns.get(item.turnId)?.state === 'QUEUED');
         const queuedIds = new Set(queue.map(item => item.turnId));
         const saved = history?.messages ?? [];
-        const visible = frozenTurn && frozen ? [...saved.filter(m => m.turnId !== frozenTurn || m.role !== 'assistant'), ...frozen] : saved;
+        const visible = frozenTurn && frozen ? [...saved.filter(m => m.turnId !== frozenTurn || m.role !== 'assistant'),
+            ...frozen.filter(m => saved.some(row => row.id === m.id && row.text.startsWith(m.text)))] : saved;
         const messages = visible.filter(m => m.text && !queuedIds.has(m.turnId)).sort((a, b) => a.sequence - b.sequence);
         const byTurn = new Map<string, {first?: string; last?: string; reply?: string; tools: ToolProgress[]; thinking: ReasoningPart[]}>();
         for (const turn of turns.values()) byTurn.set(turn.id, {tools: [], thinking: []});
@@ -383,7 +405,9 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const selection = chosen && history?.results?.some(link => validLink(link) && link.resultId === chosen.resultId
         && link.rev === chosen.rev && link.status !== 'expired' && Date.parse(link.expiresAt) > Date.now()) ? chosen : undefined;
     const localConflict = media.privateRefs && (media.ids || quote || reference || requiredToolResult || selectedRange && draftReader.trim());
-    const hasInput = !reference?.stale && !localConflict && (draft.trim() || !media.privateRefs && media.has);
+    const quotedMessage = quote && messages.find(message => message.id === quote.messageId && message.revision === quote.revision);
+    const referenceBlocked = reference && (!allowed.work || !referenceTitle || reference.stale) || quote && !quotedMessage;
+    const hasInput = !referenceBlocked && !localConflict && (draft.trim() || !media.privateRefs && media.has);
     const canChooseDelivery = Boolean(hasInput && choice && !pending && !pendingStop && !sending);
     const {followUp, enter} = composerPreferences;
     const canSteer = !reference && !selection && !media.has && running && !externalRunning && steerChoice && running.webSearch === webMode;
@@ -411,6 +435,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
         if (pending || media.privateRefs || quote || selection) {
             setFeedback('请先处理输入框中的引用、材料或待发送消息，再修改任务。');
         } else {
+            setReferenceTitle('');
             setReference(target);
             setFeedback('');
         }
@@ -523,8 +548,6 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
         }
     }
 
-    const quotedMessage = quote && messages.find(message => message.id === quote.messageId && message.revision === quote.revision);
-
     function chooseQuote(ref: Quote) {
         if (ref.end - ref.start > 8000) {
             setFeedback('引用最多 8000 个字符，请缩短选区');
@@ -546,7 +569,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
 
     async function send(delivery?: Delivery,note?: Transcript) {
         const model = delivery === 'STEER' ? steerChoice : choice;
-        if (!allowed.send || media.blocked || (!pending && reference?.stale) || (!pending && media.privateRefs && (localConflict || note)) || submitLock.current || pendingStop || (recording && !note) || (!pending && (!(note?.text || hasInput) || !model))) return;
+        if (!allowed.send || media.blocked || (!pending && referenceBlocked) || (!pending && media.privateRefs && (localConflict || note)) || submitLock.current || pendingStop || (recording && !note) || (!pending && (!(note?.text || hasInput) || !model))) return;
         if ((delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND') && !running) return;
         const targetTurnId = delivery === 'STEER' || delivery === 'INTERRUPT_AND_SEND' ? running?.id : undefined;
         const snapshot = rendered.current;
@@ -599,6 +622,8 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                 setPending(null);
                 protectedBinding.current = {};
                 if (replaces) setFrozen(null);
+                if (input.workReference && [403, 404, 409].includes(failure.status))
+                    setReference(target => target && {...target, stale: true});
                 setFeedback(errorMessage(failure));
                 reload();
             } else {
@@ -836,7 +861,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
                     {allowed.send && !active.length && !draft && releaseIntro}
                     {allowed.work && <WorkItems owner={owner} conversationId={conversationId} models={models} amend={amend}
-                        reference={reference?.stale ? undefined : reference} invalidate={invalidateReference}
+                        reference={reference} invalidate={invalidateReference} title={setReferenceTitle} recheckHistory={recheckHistory}
                         openActivity={openWorkActivity} focusDelivery={focusDelivery} focusRevision={focusRevision}
                         onLocate={() => {followTail.current = false;}}/>}
                     {allowed.notices && outbound.prompts}
@@ -876,7 +901,8 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                 {releasePrompt && (pending || draft.trim()) && <p className="muted">
                     已保留原消息。清空后可填入版本问题。 <button onClick={clearPrompt}>取消填入</button></p>}
                 {reference && <div className="quote-preview" role="group" aria-label="引用任务">
-                    <Icon name="activity"/><blockquote>{reference.stale && '已失效 · '}{reference.title}</blockquote>
+                    <Icon name="activity"/><blockquote>{reference.stale || !allowed.work ? '已失效 · 原任务'
+                        : referenceTitle || '正在核对原任务…'}</blockquote>
                     <button type="button" disabled={!!pending} className="work-activity-link"
                         onClick={() => openWorkActivity(reference.workId)}>查看任务</button>
                     <button type="button" className="icon-button" disabled={!!pending} aria-label="移除任务引用"

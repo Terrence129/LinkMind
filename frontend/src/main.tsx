@@ -613,7 +613,7 @@ function clearWorkspace(owner: string) {
     try {
         sessionStorage.removeItem('linkmind.channel.' + owner);
         const prefixes = ['pending', 'stop', 'recovery'].map(name => `linkmind.${name}.${owner}.`);
-        prefixes.push('linkmind.work.control.', 'linkmind.voice.');
+        prefixes.push('linkmind.work.control.', 'linkmind.schedule.', 'linkmind.voice.');
         for (const key of Object.keys(sessionStorage)) {
             if (prefixes.some(prefix => key.startsWith(prefix))) sessionStorage.removeItem(key);
         }

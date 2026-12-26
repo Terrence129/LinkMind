@@ -3,7 +3,7 @@ import {api, ApiError, errorMessage, post} from './api';
 import type {ReasoningPart, ToolProgress} from './api';
 import {ReasoningDetails, reasoningTitle, ReasoningText, visibleReasoning} from './Reasoning';
 import {reasons} from './turnReasons';
-import {usePolling} from './usePolling';
+import {usePrivatePolling} from './usePolling';
 
 const toolNames: Record<string, string> = {
     stock_market: '查询同花顺股票数据', resolve_instrument: '核对本地证券身份', financial_data: '查询金融数据',
@@ -78,10 +78,9 @@ type SourcePage = SavedSource & {items?: SavedSource[]; partial?: boolean; more?
 
 function ChannelSources({id}: {id: string}) {
     const [open, setOpen] = useState(false);
-    const snapshot = usePolling<SourcePage>('/channel/sources/' + id, open, 5000);
+    const snapshot = usePrivatePolling<SourcePage>('/channel/sources/' + id, open, 5000);
     return <div>
         <button type="button" aria-expanded={open} onClick={() => {
-            if (!open) { snapshot.setData(undefined); snapshot.refresh(); }
             setOpen(!open);
         }}>{open ? '收起记录' : '查看查询出处'}</button>
         {open && (snapshot.error ? <p role="status">{snapshot.error}</p> : !snapshot.data ? <p>正在核对权限…</p> : <>

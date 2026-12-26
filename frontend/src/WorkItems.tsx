@@ -3,7 +3,7 @@ import type {FormEvent} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
 import {EffortPicker, ReasoningDetails, visibleReasoning} from './Reasoning';
 import type {AvailableModel, WorkAction, WorkCommand, WorkItem, WorkTarget} from './api';
-import {usePolling} from './usePolling';
+import {usePrivatePolling} from './usePolling';
 import {Icon} from './WorkspaceControls';
 import {PendingQueue} from './PendingQueue';
 import {localTime, ObservationSettings, RunHistory, ScheduleControls} from './WorkSchedules';
@@ -52,16 +52,22 @@ function readCommand(key: string): WorkCommand | null {
     }
 }
 
-export function WorkCard({item, model, update, openActivity, openChat, results, amend, detail, focusDelivery}: {
+export function WorkCard({item, model, update, openActivity, openChat, results, amend, detail, focusDelivery, drafts}: {
     item: WorkItem; model?: AvailableModel; update: (item: WorkItem) => void; openActivity?: (workId: string) => void;
     amend: (target: WorkTarget) => void; detail?: boolean; focusDelivery?: string | null;
     openChat?: (conversation: string, message: null, delivery: string) => void; results?: ResultSession;
+    drafts?: Map<string, string>;
 }) {
     const stopped = useContext(AssistantStopped);
     const storage = `linkmind.work.control.${item.id}`;
     const answerId = useId();
     const [command, setCommand] = useState(() => readCommand(storage));
-    const [draft, setDraft] = useState(() => command?.text ?? '');
+    const [draft, editDraft] = useState(() => command?.text ?? drafts?.get(item.id) ?? '');
+    function setDraft(value: string) {
+        if (value) drafts?.set(item.id, value);
+        else drafts?.delete(item.id);
+        editDraft(value);
+    }
     const [busy, setBusy] = useState(false);
     const [showScope, setShowScope] = useState(false);
     const [earlier, showEarlier] = useState(false);
@@ -177,7 +183,7 @@ export function WorkCard({item, model, update, openActivity, openChat, results, 
         {openActivity && <button type="button" className="work-activity-link" onClick={() => openActivity(item.id)}>在活动中查看<Icon name="chevron"/></button>}
         {!automated && !item.observation && canWithdraw && origin && item.destinationKind === 'OWNER_WEB' &&
             <button type="button" className="work-activity-link" disabled={disabled || item.reading?.current === false}
-                onClick={() => amend({workId: item.id, version: item.version, conversationId: origin, title: item.title})}>
+                onClick={() => amend({workId: item.id, version: item.version, conversationId: origin})}>
                 在对话中修改<Icon name="pencil"/>
             </button>}
         {!automated && <ReasoningDetails groups={visibleReasoning(item.reasoning ?? [])}/>}
@@ -264,22 +270,58 @@ export function WorkCard({item, model, update, openActivity, openChat, results, 
     </article>;
 }
 
-export function WorkItems({owner, conversationId, models, openActivity, focusDelivery, focusRevision, onLocate, amend, reference, invalidate}: {
+export function WorkItems({owner, conversationId, models, openActivity, focusDelivery, focusRevision, onLocate, amend,
+    reference, invalidate, title, recheckHistory}: {
     owner: string; conversationId: string; models: AvailableModel[]; openActivity: (workId: string) => void;
     amend: (target: WorkTarget) => void;
     focusDelivery: string | null; focusRevision: number; onLocate: () => void;
-    reference?: WorkTarget; invalidate: () => void;
+    reference?: WorkTarget & {stale?: boolean}; invalidate: () => void; title: (value: string) => void; recheckHistory: () => void;
 }) {
-    const {data: items = [], setData: setItems, error, refresh} = usePolling<WorkItem[]>(
+    const {data, accept, error, refresh} = usePrivatePolling<WorkItem[]>(
         `/conversations/${conversationId}/work`, true, 1000);
+    const items = data?.filter(item => !item.originConversationId || item.originConversationId === conversationId) ?? [];
+    // Only user-entered drafts survive card unmounts while switching panels, never report text.
+    const drafts = useRef(new Map<string, string>());
     const section = useRef<HTMLElement>(null);
     const located = useRef<number | null>(null);
-    // Ignore an older in-flight list. A new version cannot silently replace the user's selection.
-    const selected = reference && items.find(item => item.id === reference.workId);
+    // The conversation endpoint caps its list. Only look up a selected item outside a full page.
+    const listed = reference && items.find(item => item.id === reference.workId);
+    const outside = !!reference && !reference.stale && !listed && (data?.length ?? 0) >= 100;
+    const detail = usePrivatePolling<WorkItem>('/work/' + encodeURIComponent(reference?.workId ?? ''), outside, 2000);
+    const selected = listed ?? detail.data;
     useLayoutEffect(() => {
-        if (reference && selected && (selected.version > reference.version ||
-                selected.state === 'WITHDRAWN' || selected.state === 'COMPLETED')) invalidate();
-    }, [reference, selected, invalidate]);
+        if (!reference || reference.stale) return;
+        if (!data || (outside && !selected && !detail.error) || (selected && selected.version < reference.version)) {
+            title('');
+            return;
+        }
+        if (!selected || selected.id !== reference.workId || selected.version !== reference.version ||
+            selected.originConversationId !== conversationId || selected.destinationKind !== 'OWNER_WEB' ||
+            selected.state === 'WITHDRAWN' || selected.state === 'COMPLETED' || selected.reading?.current === false ||
+            Boolean(reference.renew) !== (selected.scope?.current === false)) {
+            title('');
+            invalidate();
+            return;
+        }
+        title(reference.renew ? '重新委托原任务' : selected.title);
+    }, [reference, selected, invalidate, data, conversationId, title, outside, detail.error]);
+
+    // Work evidence can be withdrawn at the same work version, including while the chat was hidden.
+    // Keep only IDs for comparison. Let the server re-project any dependent chat replies and tools.
+    const visibleIds = useRef(new Set<string>());
+    useLayoutEffect(() => {
+        if (!data && !error) return;
+        const current = new Set<string>();
+        for (const item of data ?? []) {
+            if (item.scope?.current !== false && item.reading?.current !== false) current.add(item.id);
+            for (const row of item.deliveries) {
+                current.add(row.id);
+                if (row.result) current.add(row.result.resultId);
+            }
+        }
+        if (Array.from(visibleIds.current).some(id => !current.has(id))) recheckHistory();
+        visibleIds.current = current;
+    }, [data, error, recheckHistory]);
     const [all, showAll] = useState(false);
     const linked = !error && items.some(item => item.originConversationId === conversationId &&
         item.deliveries.some(d => d.result && validLink(d.result)));
@@ -296,7 +338,7 @@ export function WorkItems({owner, conversationId, models, openActivity, focusDel
     }, [items, focusDelivery, focusRevision, onLocate]);
 
     function update(item: WorkItem) {
-        setItems(previous => previous?.map(current => current.id === item.id && current.version <= item.version ? item : current));
+        accept(previous => previous.map(current => current.id === item.id && current.version <= item.version ? item : current));
     }
 
     if (error) return <p role="alert">{error}，正在重新读取事项。</p>;
@@ -310,7 +352,7 @@ export function WorkItems({owner, conversationId, models, openActivity, focusDel
             aria-expanded={all} onClick={() => showAll(!all)}>
             {all ? '收起其他安排' : '另有 ' + (items.length - recent.length) + ' 项安排'}<Icon name="down"/></button>}
         {(all ? items : recent).map(item => <WorkCard key={item.id} item={item} amend={amend}
-            focusDelivery={focusDelivery}
+            focusDelivery={focusDelivery} drafts={drafts.current}
             results={item.originConversationId === conversationId ? results : undefined}
             model={models.find(model => model.provider === item.provider && model.model === item.model)}
             update={update} openActivity={item.id === reference?.workId ? undefined : openActivity}/>)}

@@ -61,7 +61,7 @@ export type AvailableModel = Choice & {preferredEffort?: string | null; defaultE
 export type Conversation = {id: string; entry: 'CHAT' | 'MAIN'; title: string; updatedAt?: string};
 export type Delivery = 'STEER' | 'QUEUE' | 'INTERRUPT_AND_SEND';
 export type WorkReference = {workId: string; version: number};
-export type WorkTarget = WorkReference & {title: string; conversationId: string};
+export type WorkTarget = WorkReference & {conversationId: string; renew?: boolean};
 export type Submission = Choice & {
     workReference?: WorkReference;
     privateInputRefs?: string[]; resultSelection?: ResultSelection;
@@ -121,7 +121,8 @@ export type WorkItem = {
     originConversationId?: string; originMessageId?: string | null; observation?: boolean;
     destinationKind?: 'OWNER_WEB' | 'CHANNEL'; goal?: string | null;
     scope?: {web: boolean; followUp: boolean; until: string | null; reads: string[]; current: boolean;
-        quietStart?: string | null; quietEnd?: string | null; changesOnly?: boolean; events?: boolean; fixed?: boolean} | null;
+        quietStart?: string | null; quietEnd?: string | null; changesOnly?: boolean; events?: boolean; fixed?: boolean;
+        confirmations?: {thread: string; senderId: string}[]; remindIfMissing?: boolean} | null;
     runs?: {id: string; scheduledFor: string | null; at: string; status: string; source: string}[];
     schedule?: import('./WorkSchedules').Schedule | null;
     wakeAt?: string | null;

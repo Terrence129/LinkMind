@@ -14,7 +14,7 @@ import {AssistantStopped} from './AssistantSettings';
 import {NoticeDetail, noticeState} from './Notices';
 import {ConnectorActivity, ConnectorRequests} from './Connectors';
 import {Icon} from './WorkspaceControls';
-import {usePolling} from './usePolling';
+import {usePolling, usePrivatePolling} from './usePolling';
 import {MessageBody} from './WebSearch';
 
 const tabs = {pending: '待我处理', watching: '正在关注', log: '记录'} as const;
@@ -81,8 +81,8 @@ export function Activity({selection, open, onChat, onCreate, onSettings, onChann
     const [recent, setRecent] = useState(false);
     const listsWork = selection.tab === 'pending' || (selection.tab === 'watching' && !selection.work);
     const filter = selection.tab === 'pending' ? 'pendingOnly=true' : 'openOnly=' + !recent;
-    const work = usePolling<WorkItem[]>(`/activity/work?${filter}`, listsWork, 2500);
-    const available = work.error ? undefined : work.data;
+    const work = usePrivatePolling<WorkItem[]>(`/activity/work?${filter}`, listsWork, 2500);
+    const available = work.data;
     const waiting = available?.filter(item => item.state === 'WAITING' && item.question) ?? [];
     const scroll = useRef<HTMLDivElement>(null);
     const returnTo = useRef<string | undefined>(undefined);
@@ -106,7 +106,7 @@ export function Activity({selection, open, onChat, onCreate, onSettings, onChann
     }, [selection.tab, selection.work, available]);
 
     function update(item: WorkItem) {
-        work.setData(items => items?.flatMap(current => current.id !== item.id || current.version > item.version
+        work.accept(items => items.flatMap(current => current.id !== item.id || current.version > item.version
             ? [current] : isOpen(item) || (recent && selection.tab === 'watching') ? [item] : []));
         onChanged();
     }
@@ -168,11 +168,11 @@ function WatchDetail({id, models, open, onSettings, onChanged, onChat, amend}: {
     id: string; models: AvailableModel[]; open: Open; onSettings: () => void; onChanged: () => void; onChat: OpenChat;
 }) {
     const stopped = useContext(AssistantStopped);
-    const {data, error, refresh, setData} = usePolling<WorkItem>(`/work/${encodeURIComponent(id)}`, true, 2400);
-    const item = error ? undefined : data;
-    const [editor, setEditor] = useState<WorkSource | 'new'>();
+    const {data: item, error, refresh, accept} = usePrivatePolling<WorkItem>(`/work/${encodeURIComponent(id)}`, true, 2400);
+    const [editor, setEditor] = useState<string>();
+    const selected = item?.sources?.find(source => source.threadId === editor);
     function update(next: WorkItem) {
-        setData(previous => !previous || next.version >= previous.version ? next : previous);
+        accept(previous => next.version >= previous.version ? next : previous);
         onChanged();
     }
 
@@ -190,19 +190,20 @@ function WatchDetail({id, models, open, onSettings, onChanged, onChat, amend}: {
                 saved={next => {onChanged(); open({tab: 'watching', work: next});}}/>}
             {!item.observation && !item.reading && !item.scope?.fixed && <section className="activity-sources" aria-label="关注来源">
                 <header><h2>{item.schedule ? '关注外部会话' : '关注来源'}</h2>
-                    {!stopped && isOpen(item) && !editor && <button type="button" onClick={() => setEditor('new')}><Icon name="plus"/>添加来源</button>}
+                    {!stopped && isOpen(item) && !selected && editor !== 'new' &&
+                        <button type="button" onClick={() => setEditor('new')}><Icon name="plus"/>添加来源</button>}
                 </header>
                 <ul className="activity-list">
                     {(item.sources ?? []).map(source => <li key={source.threadId} className="activity-source">
                         <div><strong>{source.title}</strong><small className="muted">{source.label} · {source.kind === 'group' ? source.observeAll ? '群聊全部新消息' : '群内点名和引用助手' : '好友私聊'}</small></div>
                         <span className="muted">{!isOpen(item) ? '事项已结束' : item.state === 'PAUSED' ? '已暂停' : !source.available
                             ? '来源暂不可用' : source.replyScope ? '按事项范围回复' : '仅关注'}</span>
-                        <button type="button" disabled={stopped} onClick={() => setEditor(source)} aria-label={`管理 ${source.title}`}>管理</button>
+                        <button type="button" disabled={stopped} onClick={() => setEditor(source.threadId)} aria-label={`管理 ${source.title}`}>管理</button>
                     </li>)}
                 </ul>
-                {!item.sources?.length && !editor && <p className="muted">{item.schedule ? '还未添加好友或群聊。' : '还未添加应用来源。'}</p>}
-                {!stopped && editor && <SourceEditor key={editor === 'new' ? 'new' : editor.threadId} item={item}
-                    source={editor === 'new' ? undefined : editor} onSettings={onSettings} onClose={() => setEditor(undefined)}
+                {!item.sources?.length && editor !== 'new' && <p className="muted">{item.schedule ? '还未添加好友或群聊。' : '还未添加应用来源。'}</p>}
+                {!stopped && (editor === 'new' || selected) && <SourceEditor key={editor + ':' + selected?.available + ':' + item.scope?.current} item={item}
+                    source={selected} onSettings={onSettings} onClose={() => setEditor(undefined)}
                     onSaved={result => {update(result); setEditor(undefined);}} onFailure={refresh}/>}
             </section>}
         </>}
@@ -215,8 +216,10 @@ function SourceEditor({item, source, onSaved, onClose, onSettings, onFailure}: {
 }) {
     const status = usePolling<ChannelStatus[]>('/channel/accounts', isOpen(item), 4000);
     const [selected, setSelected] = useState(source?.threadId ?? '');
-    const [canReply, setCanReply] = useState(Boolean(source?.replyScope));
-    const [scope, setScope] = useState(source?.replyScope ?? '');
+    const watchOnly = item.scope?.current === false || !!item.scope?.confirmations?.length;
+    const [reply, setReply] = useState(Boolean(source?.available && source.replyScope));
+    const canReply = !watchOnly && reply;
+    const [scope, setScope] = useState(source?.available && item.scope?.current !== false ? source.replyScope ?? '' : '');
     const [removing, setRemoving] = useState(false);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState('');
@@ -264,7 +267,7 @@ function SourceEditor({item, source, onSaved, onClose, onSettings, onFailure}: {
         {thread?.kind === 'group' && <p className="muted">{thread.account.overrides.some(o => o.id === selected && o.observeAll)
             ? '接收普通群消息。自然接话还需在本群开启，并授权事项回复。' : '仅关注 @ 或引用助手的新消息。'}</p>}
         {editable && !removing && <>
-            <label>处理方式<select value={canReply ? 'reply' : 'watch'} disabled={saving} onChange={event => setCanReply(event.target.value === 'reply')}>
+            <label>处理方式<select value={canReply ? 'reply' : 'watch'} disabled={saving || watchOnly} onChange={event => setReply(event.target.value === 'reply')}>
                 <option value="watch">仅关注</option><option value="reply">按事项范围回复</option>
             </select></label>
             {canReply ? <label>事项回复范围
@@ -288,7 +291,7 @@ function SourceEditor({item, source, onSaved, onClose, onSettings, onFailure}: {
 
 function Records({selection, open, onChanged, onChannel, onChat}: {onChat: OpenChat; selection: ActivityLocation; open: Open; onChanged: () => void; onChannel: OpenChannel}) {
     const {entry, app, thread, work} = selection;
-    const filters = usePolling<Filters>('/activity/filters', !entry, 7000);
+    const filters = usePrivatePolling<Filters>('/activity/filters', !entry, 7000);
     if (entry) return <RecordDetail onChat={onChat} id={entry} close={() => open({...selection, entry: undefined})} open={open} onChanged={onChanged} onChannel={onChannel}/>;
 
     const filter = new URLSearchParams();
@@ -343,7 +346,7 @@ function Entries({path, open, pending, empty, onChanged, onChannel, onChat}: {
     const [pages, setPages] = useState<Cursor[]>([]);
     const cursor = pages.at(-1);
     const suffix = cursor ? `&${new URLSearchParams(cursor)}` : '';
-    const {data, error, refresh, setData} = usePolling<Page>(path + suffix, true, 2600);
+    const {data, error, refresh, accept} = usePrivatePolling<Page>(path + suffix, true, 2600);
     const next = data?.next;
     const [noticed, setNoticed] = useState(false);
     const heading = pending ? '待处理的外部操作' : '活动记录';
@@ -363,9 +366,8 @@ function Entries({path, open, pending, empty, onChanged, onChannel, onChat}: {
                         <button type="button" onClick={() => open({tab: 'log', entry: record.id})}>活动详情<Icon name="chevron"/></button>
                     </div>
                     <ChannelQuestion item={record} key={record.turn} onAnswered={() => {
-                        setData(previous => previous && {...previous, entries: previous.entries.filter(item => item.id !== record.id)});
+                        accept(previous => ({...previous, entries: previous.entries.filter(item => item.id !== record.id)}));
                         setNoticed(true);
-                        refresh();
                         onChanged();
                     }}/>
                 </article> : <button type="button" className="activity-row" onClick={() => open({tab: 'log', entry: record.id})}>
@@ -395,8 +397,7 @@ function ToolLog({tools}: {tools: ToolStatus[]}) {
 }
 
 function RecordDetail({id, close, open, onChanged, onChannel, onChat}: {onChat: OpenChat; id: string; close: () => void; open: Open; onChanged: () => void; onChannel: OpenChannel}) {
-    const {data, error, refresh, setData} = usePolling<ActivityRecord & {tools?: ToolStatus[]}>(`/activity/records/${encodeURIComponent(id)}`, true, 1800);
-    const item = error ? undefined : data;
+    const {data: item, error, refresh, accept} = usePrivatePolling<ActivityRecord & {tools?: ToolStatus[]}>(`/activity/records/${encodeURIComponent(id)}`, true, 1800);
     return <>
         <div className="activity-links activity-detail-nav">
             <button type="button" onClick={close}>返回记录</button>
@@ -422,8 +423,7 @@ function RecordDetail({id, close, open, onChanged, onChannel, onChat}: {onChat: 
                 {item.decisionText && <p className="activity-body">{item.decisionText}</p>}
                 {!!item.tools?.length && <ToolLog tools={item.tools}/>}
                 {item.canAnswer && <ChannelQuestion item={item} key={item.turn} onAnswered={() => {
-                    setData({...item, decision: null, decisionText: null, turnState: 'QUEUED', canAnswer: false});
-                    refresh();
+                    accept(() => ({...item, decision: null, decisionText: null, turnState: 'QUEUED', canAnswer: false}));
                     onChanged();
                 }}/>}
             </>}

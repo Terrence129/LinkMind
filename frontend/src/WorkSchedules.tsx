@@ -157,16 +157,24 @@ function ScheduleDetails({item}: {item: WorkItem}) {
             {destinationKind && <><dt>提醒到</dt><dd>{destinationKind === 'CHANNEL'
                 ? '原渠道会话，若为群聊则群内成员可见' : '原网页对话，仅你可见'}</dd></>}
             {scope && <>
-                <dt>授权范围</dt><dd>{scope.fixed ? '仅发送固定提醒' : scope.reads.length ? scope.reads.join('、') : '未指定应用读取'}
+                <dt>授权范围</dt><dd>{!scope.current
+                    ? <span role="status">请核对应用和来源权限后重新委托。</span>
+                    : <>{scope.fixed ? '仅发送固定提醒' : scope.reads.length ? scope.reads.join('、') : '未指定应用读取'}
                     {scope.events && ' · 已订阅来源变化'}
                     {scope.web && ' · 允许联网'}{scope.followUp && ' · 可自行安排跟进'}
-                    {scope.until && ' · 截至 ' + localTime(scope.until, zone) + ' ' + zone}
-                    {!scope.current && <p role="status">请核对应用和来源权限后重新委托。</p>}
+                    {scope.until && ' · 截至 ' + localTime(scope.until, zone) + ' ' + zone}</>}
                 </dd>
             </>}
             {scope?.quietStart && scope.quietEnd && <><dt>免打扰</dt><dd>{scope.quietStart} 至 {scope.quietEnd} {zone}</dd></>}
             {scope?.changesOnly && <><dt>通知条件</dt><dd>仅从不满足变为满足时提醒</dd></>}
-            {item.wakeAt && <><dt>主动跟进</dt><dd>{localTime(item.wakeAt, zone)} {zone}</dd></>}
+            {scope?.current && !!scope.confirmations?.length && <><dt>成员确认</dt><dd>
+                要求以下渠道成员 ID 全部确认
+                {scope.confirmations.map(({thread, senderId}) => <div key={thread + ':' + senderId}>
+                    {item.sources?.find(source => source.threadId === thread && source.available)?.title ?? '指定会话'} · <bdi>{senderId}</bdi>
+                </div>)}
+                {scope.remindIfMissing && <p>到期时若仍未收齐可核实的回复，仅私下提醒或拟稿。</p>}
+            </dd></>}
+            {scope?.current !== false && item.wakeAt && <><dt>主动跟进</dt><dd>{localTime(item.wakeAt, zone)} {zone}</dd></>}
         </dl>
         {goal && <details className="work-origin">
             <summary>原始委托</summary>
@@ -280,7 +288,7 @@ export function ScheduleControls({item, update, amend, open, disabled, status, d
     if (!closed && !stopped) {
         const origin = item.originConversationId;
         if (origin && item.destinationKind === 'OWNER_WEB') actions.push({label: '在对话中修改', icon: 'pencil', run: () =>
-            amend({workId: item.id, version: item.version, conversationId: origin, title: item.title})});
+            amend({workId: item.id, version: item.version, conversationId: origin, renew: item.scope?.current === false})});
         if (active && (item.turnState === 'RUNNING' || item.turnState === 'QUEUED'))
             actions.push({label: '停止本次运行', icon: 'stop', run: () => void submit({version: item.version, action: 'STOP'})});
         if (!paused && !active && !item.question && item.scope?.current !== false && previous !== 'UNKNOWN')
