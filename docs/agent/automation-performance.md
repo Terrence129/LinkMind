@@ -2,7 +2,59 @@
 
 [文档首页](../README.md) · [Web 验收](../frontend/README.md#自动化与持续任务) · [性能回放](../../scripts/replay-automation-perf.mjs)
 
-## 最新复核 · 2026-12-26
+## 同堆内存复核 · 2026-12-26
+
+独立验收两波短测中，忙时旧版与候选的 Java RSS 中位数分别为 255.8 和 964.5 MiB，相差 708.7 MiB。旧版在建单后的空闲期为 695.7 MiB，到仅聊天时已降至 225.4 MiB。验收包没有这两轮同期的堆与 GC 计数。为检查差异能否重现，本次复用验收包中的两份 JAR，核对原版本的 `backend/src/main` 和 `pom.xml`，固定 JVM 参数并交换先后顺序。
+
+| 源码 | JAR SHA-256 |
+| --- | --- |
+| 旧版 `4098c309` | `a39c7dd9cacf66b7af1df2421358ed62a1f42a8e006d2830b447045ddba677f2` |
+| 候选 `c7f60f6` | `02e2df73cdfd059bcdaeb29557d73a57e2341cc9af8dfa5d1e81404f0c5eef2f` |
+
+每轮用全新后端、浏览器和测试命名空间，共用冻结的 `c7f60f6` 前端源码及本机独立 PostgreSQL 18.7 实例，各用不同 schema。本机 OpenJDK 27.0.1.0.3，G1，初始和最大堆同为 512 MiB，开启 Native Memory Tracking（NMT）摘要。每轮在输入框建 28 项，关页空闲 10 秒，开 5 个聊天页并发预热一次，然后测两波纯聊天、两波叠加后台到期的聊天。每波到期 6 个固定提醒和 8 个动态任务，动态模型回放延迟 2.5 秒。仅修改本轮记录首次到期时间，模型均由本机模拟。
+
+四轮均按预期交付 28 项，每项一次。每轮 12 个固定提醒零模型调用，16 个动态任务各有一次 worker 模型调用，共 97 次模拟模型调用、166 条消息，无外部通知。测量脚本版本 `93c6b2d`。临时回放目录仅将启动前端口占用检查从进程查询换成本地绑定测试，未改动业务路径。
+
+### 驻留集和堆
+
+单位 MiB。忙时为两波后台到期与聊天叠加的计时窗口。窗口内每 500 毫秒读取后端 RSS，另取起止样本。全程峰值取 `jstat` 启动后到请求完整回收前的相邻 RSS 样本，不含启动前几秒。关页 10 秒后先取一组，再显式请求一次完整回收并复测。各行末三列按回收前 / 回收后列出。堆使用来自 `GC.heap_info`，回收后近似存活集。非堆为 NMT 的总提交量扣除 Java 堆，含元空间、代码、GC 等，无法覆盖所有第三方和操作系统分配，也不能与 RSS 直接相加。
+
+| 顺序 | 空闲 RSS P50 | 忙时 RSS P50 / 峰值 | 全程 RSS 峰值 | 关页 RSS | 关页堆使用 | 关页非堆提交 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 旧版 | 581 | 602.1 / 604.4 | 620.6 | 451.6 / 506 | 217.8 / 38.9 | 223.4 / 221.8 |
+| 2 候选 | 652.9 | 641.4 / 642.8 | 653.4 | 640.4 / 646.8 | 240.4 / 41.2 | 228.2 / 226.3 |
+| 3 候选 | 646.1 | 263.8 / 336.2 | 646.2 | 287.7 / 375.3 | 253.8 / 40.6 | 225.4 / 223.4 |
+| 4 旧版 | 646.1 | 329.3 / 361.3 | 646.1 | 364.9 / 436 | 214.8 / 39.4 | 223.5 / 221.2 |
+
+**相对旧版，候选的忙时 RSS 中位数在正序高 39.3 MiB，反序低 65.5 MiB。** 同阶段采样峰值分别高 38.4 MiB、低 25.1 MiB。完整回收后候选堆使用分别多 2.3、1.2 MiB，非堆提交分别多 4.5、2.2 MiB。其中 Code 多约 1.4、1.0 MiB，Metaspace 均多约 0.6 MiB。两组均有小幅增量，四个短进程无法判断是否会随运行时间累积。
+
+同一候选 JAR 的忙时 RSS 中位数相差 377.6 MiB，但回收后堆使用仅相差 0.6 MiB。第 3 轮预热时，相邻样本 RSS 从 618.1 降至 249.3 MiB，堆使用均为 140.8 MiB，老年代均为 24.8 MiB，年轻代、并发、完整回收计数均为 9、6、0。第 1 轮忙时 RSS 从 604.4 降到 448.8 MiB，堆使用却从 211.3 增至 213.3 MiB，回收计数也未变。原验收中 708.7 MiB 的差异未在固定堆复核中稳定重现。未采集操作系统页回收成因，无法从这些读数确定原测试的具体原因。
+
+### 回收、线程和连接
+
+以下 `jstat` 样本的堆容量均为 512 MiB。回收次数是 JVM 整轮累积，最后一次完整回收仅供诊断，未进入响应计时。NMT 线程数取六个检查点最大值，含 JVM 内部线程。分项为回收后 NMT 非堆提交中的部分分类，单位 MiB。
+
+| 顺序 | 样本数 | 堆使用峰值 MiB | 年轻代 / 并发 / 完整回收 | 完整回收 ms | 线程数 | Thread / Code / Metaspace / Arena Chunk |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 旧版 | 163 | 323 | 9 / 6 / 1 | 42 | 56 | 3.1 / 49.8 / 55.3 / 0.7 |
+| 2 候选 | 148 | 322.6 | 10 / 6 / 1 | 41 | 57 | 3.2 / 51.2 / 55.9 / 2.6 |
+| 3 候选 | 151 | 324.8 | 9 / 6 / 1 | 44 | 56 | 3.1 / 50.7 / 55.9 / 0.1 |
+| 4 旧版 | 165 | 328.9 | 10 / 6 / 1 | 48 | 56 | 3.1 / 49.7 / 55.3 / 0.1 |
+
+忙时 CPU 百分比按单核计算。连接峰值取专属应用的全部连接和活跃连接两列最大值。阻塞样本为采到至少一个阻塞方的活跃语句数，分母为全部活跃语句样本。模型并发按每波前台聊天建轮时尚未结束的 worker 模型请求统计。每轮忙时聊天只有 10 次，最近秩 P95 在这里就是最大值。
+
+| 顺序 | 主机 1 分钟负载起 / 止 | 忙时秒数 | CPU % | 连接峰值总 / 活跃 | 阻塞 / 活跃样本 | 两波模型并发 | 可见回复 P50 / P95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 旧版 | 3 / 3.1 | 17.2 | 8.8 | 10 / 7 | 8 / 53 | 7 / 7 | 582.8 / 996 |
+| 2 候选 | 2.8 / 2.8 | 15 | 9.7 | 10 / 6 | 10 / 52 | 5 / 6 | 514.9 / 600 |
+| 3 候选 | 4.7 / 5 | 14.3 | 12.3 | 10 / 6 | 12 / 63 | 6 / 5 | 581.8 / 681.7 |
+| 4 旧版 | 4 / 3.3 | 15.8 | 9.7 | 10 / 7 | 10 / 57 | 7 / 7 | 600.4 / 1040.3 |
+
+阻塞样本均带有 `conversation` 标签，等待类型为 `tuple` 或 `transactionid`。标签只表明语句中出现该名称，无法仅凭样本定位持锁事务。两版连接峰值相同。前台聊天创建轮次时，候选的 worker 请求并发更低。主机负载、并发量和采样器开销都会影响测量。候选的忙时可见回复 P95 两轮均较低，但无法据此分离各项改动的贡献，也未测连接池内部排队时间。
+
+**工程建议**　保留当前运行时。本次观察到的堆、线程或连接增量不足以支持生产重构。固定堆仅用于控制本次实验，不能据此指定生产堆上限。长期保留量、持续高并发、其他垃圾收集器和部署平台仍未验证。
+
+## 四波对照 · 2026-12-26
 
 候选 E（快照 11，`42839b6df90f52f88af34a72802d62d5667d60aa`）与旧版 B 按相同工作负载执行。每轮 56 项委托各交付一次。24 个固定提醒均未调用模型，32 个动态任务各调用一次。每轮 322 条会话消息、共 189 次模型调用记录，外部通知 0 条。下表为各轮 P50 / P95，单位毫秒。
 
@@ -36,7 +88,7 @@
 - 从建单结束到关页后 30 秒，堆容量保持 702 MiB，老年代使用保持约 36.9 MiB，年轻代、完整、并发回收计数分别保持 21、0、6。堆使用从 132.8 升至 334.8 MiB，增长的 202 MiB 都记录在 Eden 区，RSS 从 743.3 降至 629.2 MiB。
 - 短样本显示建单时出现堆扩容，后续分配尚未经历下一次回收。没有 B 的堆采样，无法确定两版内存差值的完整来源，也无法判断长期保留量或内存泄漏。未强制触发回收。
 
-## 测量方法
+## 四波对照测量方法
 
 正式对照使用同一台机器和同一受控 OpenAI Responses 协议。用真实浏览器、后端、PostgreSQL 和本机模型回放服务，所有账号和输入均为合成数据。后端用不同 JAR，每次使用全新专属 schema 和独立测试账号命名空间。
 
@@ -114,14 +166,14 @@
 
 ## 复跑
 
-仓库根目录需有前端依赖，JDK、Node、Python、Chrome 与 PostgreSQL 客户端已安装。示例使用 macOS。数据库必须为本机 **58438** 上的隔离测试实例 `linkmind_demo`，只使用 `lm_automation` 合成测试账号。先用 `git archive 4098c309 backend` 导出旧后端到单独临时目录，在导出的 `backend` 内执行 `./mvnw -o -DskipTests package`。候选运行使用集成构建的独立 JAR。各轮使用同一份 [测量脚本](../../scripts/replay-automation-perf.mjs)。对照同一前端时可统一使用最后一版。
+仓库根目录需有前端依赖，JDK、Node、Python、Chrome 与 PostgreSQL 客户端已安装。示例使用 macOS。四波对照使用本机 **58438** 上的隔离测试实例 `linkmind_demo`，两波内存复核另用 **58761** 上的独立测试实例。两者只使用 `lm_automation` 合成测试账号。先用 `git archive 4098c309 backend` 导出旧后端到单独临时目录，在导出的 `backend` 内执行 `./mvnw -o -DskipTests package`。候选运行使用集成构建的独立 JAR。各轮使用同一份 [测量脚本](../../scripts/replay-automation-perf.mjs)。对照同一前端时可统一使用最后一版。
 
 ```sh
 set -eu
 export JAVA_HOME="$(/usr/libexec/java_home -v 27)"
 export LINKMIND_DB_PORT=58438 LINKMIND_DB_USER=lm_automation LINKMIND_DB_PASSWORD=''
 export LINKMIND_REPLAY_PART=automation-perf LINKMIND_REPLAY_ONLY_MODEL=OpenAI
-export LINKMIND_PERF_HEAP=0
+export LINKMIND_PERF_HEAP=0 LINKMIND_PERF_NATIVE=0
 export LINKMIND_REPLAY_WEB_PORT=56144 LINKMIND_REPLAY_HTTP_PORT=58144 LINKMIND_REPLAY_FIXTURE_PORT=59144
 export LINKMIND_CHROMIUM='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 run_linkmind_perf() {
@@ -130,9 +182,9 @@ run_linkmind_perf() {
     export LINKMIND_REPLAY_NAMESPACE="$(node -e 'console.log(crypto.randomUUID())')"
     export LINKMIND_PERF_SCHEMA="perf_$(openssl rand -hex 10)"
     export PGOPTIONS="-c search_path=$LINKMIND_PERF_SCHEMA"
-    export SPRING_DATASOURCE_URL="jdbc:postgresql://127.0.0.1:58438/linkmind_demo?currentSchema=$LINKMIND_PERF_SCHEMA&ApplicationName=$LINKMIND_PERF_SCHEMA"
+    export SPRING_DATASOURCE_URL="jdbc:postgresql://127.0.0.1:$LINKMIND_DB_PORT/linkmind_demo?currentSchema=$LINKMIND_PERF_SCHEMA&ApplicationName=$LINKMIND_PERF_SCHEMA"
     export LINKMIND_REPLAY_ARTIFACTS="$(mktemp -d)"
-    psql -X -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 58438 -U lm_automation -d linkmind_demo \
+    PGPASSWORD="$LINKMIND_DB_PASSWORD" psql -X -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$LINKMIND_DB_PORT" -U lm_automation -d linkmind_demo \
         -c "CREATE SCHEMA $LINKMIND_PERF_SCHEMA"
     ./scripts/run-conversation-replay.sh --delivery
     printf '%s\n' "$LINKMIND_REPLAY_ARTIFACTS/automation-perf.json"
@@ -148,3 +200,20 @@ run_linkmind_perf "$SNAPSHOT_11_JAR"
 执行前将各 `*_JAR` 环境变量设为打包文件的绝对路径。只复核 B 和 E 时，保留 `BASELINE_JAR`、`SNAPSHOT_11_JAR` 对应的两次调用和两处采样开关。每次执行创建全新 schema，保留测试数据便于核对。各轮使用相同端口，需顺序执行。回放结束后查看输出的 JSON，保留逐笔时间、波次并发度、实际消息和调用数。同目录的 `automation-waits.json` 保留本次等待采样。请勿切换到真实模型回放模式。
 
 若需追踪后端内存，单独设置 `export LINKMIND_PERF_HEAP=1` 后执行一轮。可选采样器仅对这次回放启动的 Java 进程调用 `jstat -gc -t`，每 2 秒记录堆容量、堆使用量、GC 次数和相邻的 RSS 采样。关闭页面后再观察 30 秒，输出 `automation-heap.json`。不会主动触发 GC，也不采集堆内容。
+
+### 两波内存复核
+
+在相同的 `c7f60f6` 前端目录中使用本版测量脚本。准备仅监听本地回环、无真实账号的临时 PostgreSQL，确认专用端口 58761–58764 没有其他用途。沿用上面直到 `run_linkmind_perf` 定义结束的部分，把其后的执行段替换为下列命令。用本地环境变量提供临时测试密码和两个 JAR 的绝对路径。
+
+```sh
+export LINKMIND_DB_PORT=58761 LINKMIND_DB_PASSWORD="${TEST_DB_PASSWORD:?}"
+export LINKMIND_REPLAY_WEB_PORT=58762 LINKMIND_REPLAY_HTTP_PORT=58763 LINKMIND_REPLAY_FIXTURE_PORT=58764
+export LINKMIND_PERF_NATIVE=1
+export JDK_JAVA_OPTIONS='-Xms512m -Xmx512m -XX:+UseG1GC -XX:NativeMemoryTracking=summary'
+run_linkmind_perf "$BASELINE_JAR"
+run_linkmind_perf "$CANDIDATE_JAR"
+run_linkmind_perf "$CANDIDATE_JAR"
+run_linkmind_perf "$BASELINE_JAR"
+```
+
+此模式要求 `jcmd` 和 `jstat` 可用。脚本校验回放后端和测量进程由同一脚本启动，并核实堆上下限和 G1 参数。新生成的 `automation-native.json` 只含版本与分阶段聚合数据。每 500 毫秒采集一次的 `automation-heap.json` 用于核对 GC 计数及阶段波动。仅在全部计时结束且关页 10 秒后请求一次完整回收。忙时另存 `automation-connections.json`，每 200 毫秒记录本次应用的总连接和活跃数，与 `automation-waits.json` 一起解读。
