@@ -1,0 +1,52 @@
+# LinkMind 消息接口
+
+沿用登录会话、Origin 与 X-LinkMind-Owner 校验。以下路径相对 `/api/im`。写接口使用 JSON。标识符是 UUID 字符串，客户端请求号 clientId 是 1–100 字符的随机串，时间为 ISO 8601 UTC。除明确标出可空、可选的字段外，空文本为 ""，空集合为 []。失败保留 HTTP 状态码，返回 `{message}`。
+
+```ts
+type Card = {name:string, bio:string, avatar:string} // 头像是短文字或表情
+type Person = {owner:string, username:string, human:Card, agent:Card}
+type Contact = {peer:Person, status:'FRIEND'|'INCOMING'|'OUTGOING'|'NONE', note:string, greeting:string, blocked:boolean}
+type Role = 'OWNER'|'ADMIN'|'MEMBER'
+type Room = {
+  id:string, kind:'DIRECT'|'GROUP', peer:Person|null, title:string, announcement:string,
+  invitePolicy:'ALL'|'ADMINS', role:Role, memberCount:number, latestSeq:number, readSeq:number,
+  unread:number, pinned:boolean, muted:boolean, draft:string, draftVersion:number, updatedAt:string,
+  last:Message|null, epoch:number, canSend:boolean
+}
+type Identity = 'HUMAN'|'AGENT'
+type Message = {
+  id:string, roomId:string, seq:number, owner:string, senderKind:Identity, sender:Card,
+  clientId:string, kind:'TEXT'|'IMAGE'|'VIDEO'|'VOICE'|'FILE'|'EMOJI'|'LINK'|'LOCATION'|'CARD'|'BUNDLE'|'SYSTEM',
+  text:string, attachment:{id:string,name:string,mime:string,bytes:number,thumbnail:boolean}|null,
+  url:string, latitude:number|null, longitude:number|null, card:Person|null, cardKind:Identity|null,
+  items:Message[], reply:Message|null, favorite:boolean, createdAt:string, recalledAt:string|null
+}
+```
+
+## 联系人与会话
+
+| 方法和路径 | 请求与响应 |
+|---|---|
+| GET /state | 返回 {me:Person,contacts:Contact[],rooms:Room[]}，房间按置顶和最近活动排序 |
+| GET /people?q= | 按完整用户名查询，返回 Person[]，不列出自己和拉黑自己的人 |
+| PUT /profile | {kind:Identity,name,bio,avatar} 返回 Person，名字最长 40，简介 200，头像 12 |
+| POST /contacts/{peer} | {action:'REQUEST'\|'ACCEPT'\|'REJECT'\|'REMOVE'\|'BLOCK'\|'UNBLOCK'\|'NOTE',greeting?:string,note?:string} 返回 204。附言最多 200，备注最多 60。拉黑同时删除好友关系 |
+| POST /direct | {peer:string} 返回 Room，必须是好友 |
+| POST /groups | {title:string,members:string[],invitePolicy?:'ALL'\|'ADMINS'} 返回 Room。成员填好友 owner，不含本人。群 2–500 人，名称最多 60，默认 ALL |
+| GET /rooms/{id}/members | 返回 {person:Person,role:Role}[] |
+| POST /rooms/{id}/group | {action:'EDIT'\|'INVITE'\|'ROLE'\|'TRANSFER'\|'REMOVE'\|'LEAVE'\|'DISBAND',title?:string,announcement?:string,invitePolicy?:'ALL'\|'ADMINS',members?:string[],peer?:string,role?:'ADMIN'\|'MEMBER'} 返回 204。EDIT 可部分更新（公告最多 2000）。INVITE 用 members，ROLE 用 peer 和 role，TRANSFER 与 REMOVE 用 peer。群主移交后方可退出，管理员可改名称公告、邀请、移除普通成员。仅群主可改邀请策略 |
+| PATCH /rooms/{id} | {pinned?:boolean,muted?:boolean,readSeq?:number,draft?:string,draftVersion?:number} 返回 {draftVersion:number}。已读序号只增，草稿最多 10000，写草稿必须带版本，冲突返回 409。发出后客户端按原版本主动清空草稿 |
+
+## 消息
+
+| 方法和路径 | 请求与响应 |
+|---|---|
+| GET /rooms/{id}/messages | ?before=seq 或 ?after=seq（不含游标），可加 q 和 limit（默认 50，最多 100）。返回 Message[] 升序，默认最近一页，after 为从游标往后第一页面 |
+| POST /rooms/{id}/messages | {clientId,kind,text?,attachmentId?,url?,latitude?,longitude?,cardOwner?,cardKind?,replyId?} 返回 Message。TEXT、EMOJI 需要文本，IMAGE、VIDEO、VOICE、FILE 需要本人上传的附件，LINK 需要 http(s) 地址，LOCATION 需要经纬度，CARD 需要 owner 和身份类型。可附正文最多 10000 字和同会话 replyId。不能伪造发言身份或发送 SYSTEM、BUNDLE。重试复用相同 clientId |
+| POST /rooms/{id}/forward | {clientId:string,messageIds:string[],merged:boolean} 返回 Message[]。路径为目标房间。选 1–50 条同一来源会话、可见且未撤回的消息，合并发出一条 BUNDLE，逐条按所选顺序发出。禁止套娃合并 |
+| POST /messages/{id}/recall | 空请求，返回 204。本人可在 2 分钟内撤回本人发送的人类消息。撤回后正文清空，引用只能显示撤回状态 |
+| PUT /messages/{id}/favorite | {favorite:boolean} 返回 204 |
+| GET /favorites | ?before=上页末条消息 UUID，可加 q 和 limit，返回 Message[]，按收藏时间倒序 |
+| GET /search | ?q=关键词，before 与 limit 同收藏。返回所有可见会话内 Message[]，按消息时间倒序 |
+
+GET /events 只提示失效。重连、回到前台和收到变更后重取状态并刷新可见会话，跨页用 seq 补收，按 id 去重，删除退出的会话缓存。好友关系失效后私聊保留历史且 canSend=false。新成员从加入时可见，离群后不可再读。转发是使用者主动发送的独立副本，按发送当时的内容保存，引用和收藏随原消息撤回失效。
