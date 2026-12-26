@@ -1,10 +1,50 @@
-// Only run against an isolated lab started with a local model at 127.0.0.1:18768.
+// Starts a dedicated local backend and synthetic transport, including a real process restart.
 // No third-party runtime, browser storage, real recipients or external credentials.
 import {strict as assert} from 'node:assert';
 import {randomUUID} from 'node:crypto';
 import {createServer} from 'node:http';
 import {setTimeout as wait} from 'node:timers/promises';
 import {performance} from 'node:perf_hooks';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {mkdtemp} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+
+const dir=await mkdtemp(join(tmpdir(),'linkmind-im-http-'));
+assert.equal(process.env.LINKMIND_IM_LAB,'1','Configure only the isolated linkmind_im_acceptance database, see docs/channel/im.md');
+const jar=fileURLToPath(new URL('../backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar',import.meta.url));
+const env=process.env;
+let child;
+async function start() {
+    // No personal configuration directory, model credentials, public address or existing account cookies.
+    const command=env.JAVA_HOME?join(env.JAVA_HOME,'bin/java'):'java';
+    child=spawn(command,['-Xmx384m','-XX:ActiveProcessorCount=2','-Djava.awt.headless=true','-Duser.home='+dir,
+        '-jar',jar,'--server.address=127.0.0.1','--linkmind.memory.dreaming-enabled=false',
+        '--linkmind.im.translation-port=18768','--spring.datasource.hikari.maximum-pool-size=6'],
+        {cwd:dir,env:{HOME:dir,PATH:env.PATH,LANG:'en_US.UTF-8',LINKMIND_HTTP_PORT:'18767',
+            LINKMIND_WEB_ORIGIN:origin,LINKMIND_DB_NAME:'linkmind_im_acceptance',LINKMIND_DB_PORT:'15763',
+            LINKMIND_DB_USER:env.LINKMIND_DB_USER,LINKMIND_DB_PASSWORD:env.LINKMIND_DB_PASSWORD,
+            LINKMIND_MODEL_URL:'http://127.0.0.1:18768/v1/chat/completions',LINKMIND_MODEL_KEY:'synthetic',
+            LINKMIND_MODEL_ID:'im-fixture',LINKMIND_MODEL_PROVIDER:'ImLab',LINKMIND_MODEL_PROTOCOL:'deepseek-chat',
+            LINKMIND_CUSTOM_CONTEXT_WINDOW:'131072',LINKMIND_CUSTOM_MAX_OUTPUT:'8192',LINKMIND_MODEL_THINKING:'false'}});
+    let started=false;
+    const status=chunk=>{
+        const text=String(chunk);
+        if (text.includes('Started LinkMindApplication')) started=true;
+        if (/ ERROR |Caused by:/.test(text)) console.error(text.slice(0,260));
+    };
+    child.stdout.on('data',status);
+    child.stderr.on('data',status);
+    await until(()=>{assert.equal(child.exitCode,null,'Isolated backend stopped');return started;},30000);
+}
+async function stop() {
+    if(!child || child.exitCode!==null || child.signalCode!==null) return;
+    const done=once(child,'exit');
+    child.kill('SIGTERM');
+    await done;
+}
 
 const root='http://127.0.0.1:18767/api', origin='http://127.0.0.1:18764';
 const model=[], translations=[], uuid=randomUUID;
@@ -193,7 +233,31 @@ async function run() {
     assert.equal((await b.im(base+'/messages')).filter(m=>m.senderKind==='AGENT').length,1);
     assert.equal(model.length,2);
     console.log('PASS directed messages only, no private tools/history, revoked late answer suppressed');
+    const last=await send(a,{text:'从停机前的已提交操作恢复'});
+    await a.im(base,{draft:'跨端草稿',draftVersion:0,pinned:true,muted:true},'PATCH');
+    await stop();
+    await start();
+    const restored=await account(a), peer=await account(b);
+    const [view]= (await restored.im('/state')).rooms.filter(r=>r.id===room.id);
+    assert(view.pinned && view.muted && view.draft==='跨端草稿');
+    const receipt=await restored.im(base+'/sent/'+last.clientId);
+    assert.equal(receipt.length,1);
+    assert.equal(receipt[0].id,last.id);
+    assert.equal((await peer.im(base+'/messages?after='+(last.seq-1)))[0].id,last.id);
+    assert.equal((await restored.im(tasks+'/'+task.id+'/events')).length, task.version);
+    await peer.im(path,null,'GET',404,{'If-None-Match':tag});
+    assert.equal((await restored.im(base+'/agents')).grants.find(g=>g.owner===a.owner).mode,'OFF');
+    assert.equal(model.length,2);
+    console.log('PASS process restart, receipt lookup, offline catch-up, private draft and persisted revocation');
+    const afterRestart=await send(restored,{text:'保留撤销旧记忆的权利'});
+    const selection='/messages/'+afterRestart.id+'/memory';
+    await peer.im(selection,{enabled:true},'PUT');
+    assert.deepEqual(await peer.im(base+'/memory'),[afterRestart.id]);
+    await restored.im('/contacts/'+peer.owner,{action:'BLOCK'});
+    await peer.im(selection,{enabled:false},'PUT');
+    assert.deepEqual(await peer.im(base+'/memory'),[]);
+    console.log('PASS private memory withdrawal after a direct block');
 }
 fixture.listen(18768,'127.0.0.1');
-try { await run(); }
-finally { release?.();fixture.close();fixture.closeAllConnections(); }
+try { await once(fixture,'listening'); await start(); await run(); }
+finally { release?.(); await stop();fixture.close();fixture.closeAllConnections(); }
