@@ -75,6 +75,16 @@ public class WorkInbox {
         return lockOwnedWork(owner, id).orElseThrow(TurnJournal::notFound);
     }
 
+    public void requireChannelSource(WorkAccess.Item item, boolean reply) {
+        if (item.closed()) throw WorkView.workConflict("事项已结束");
+        if (item.scopeGrantId()!=null || item.observation()) throw WorkView.workConflict("范围观察不能添加渠道授权");
+        if (!item.recurring()) return;
+        var policy = triggers.restrictions(item.id());
+        if (policy.fixed()) throw WorkView.workConflict("固定提醒不能添加渠道授权");
+        if (reply && policy.requiresMembers())
+            throw WorkView.workConflict("等待成员确认的事项只接收消息，不能代为回复");
+    }
+
     public Optional<WorkAccess.Item> lockOwnedWork(String owner, UUID id) {
         return lockVisibleWork(owner,id).filter(guard::validGrant);
     }

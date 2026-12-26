@@ -378,6 +378,21 @@ class WorkEntryDatabaseTest {
         }
     }
 
+    @Test void memberConfirmationCannotBeUpgradedToAChannelReplyByEditingItsSubscription() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var g=new ConfirmationGroup();
+            UUID id=g.assignment();
+            var channels=app.getBean(com.linkmind.conversation.channel.ChannelTurns.class);
+            var version=works.find(id).orElseThrow().version();
+            var refusal=assertThrows(WorkView.WorkRejection.class,
+                    ()->channels.saveChannelSource(OTHER,id,g.room,version,"允许直接回复"));
+            assertEquals("等待成员确认的事项只接收消息，不能代为回复",refusal.getReason());
+            assertEquals(version,works.find(id).orElseThrow().version());
+            assertNull(app.getBean(ChannelMapper.class).watch(g.room,id).orElseThrow().replyScope());
+        });
+    }
+
     @Test void requiredMembersAreBoundToTheirThreadsAndOneConfirmationRound() {
         tx.executeWithoutResult(status->{
             status.setRollbackOnly();

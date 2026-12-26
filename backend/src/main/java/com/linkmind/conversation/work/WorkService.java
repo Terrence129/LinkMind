@@ -389,7 +389,7 @@ public class WorkService {
                 return journal.settle(row,new Outcome("SKIPPED","WAIT_FOR_CONNECTOR_REVIEW",null));
         }
         if (item.recurring() && (question!=null || WorkTools.HAND_BACK.equals(row.tool()))
-                && triggers.db().requiresMembers(item.id()))
+                && triggers.db().restrictions(item.id()).requiresMembers())
             return journal.settle(row,new Outcome("SKIPPED","CHECK_CONDITION_FIRST",null));
         String ending="WORK_REPORTED";
         switch (row.tool()) {

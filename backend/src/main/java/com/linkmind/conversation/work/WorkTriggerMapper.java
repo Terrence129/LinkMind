@@ -108,8 +108,13 @@ public interface WorkTriggerMapper {
         """)
     int requireMember(UUID work, WorkTriggers.Member member);
 
-    @Select("SELECT EXISTS(SELECT FROM work_trigger_policy WHERE work_id=#{work} AND confirmation_instance IS NOT NULL)")
-    boolean requiresMembers(UUID work);
+    record Restrictions(boolean fixed, boolean requiresMembers) {}
+
+    @Select("""
+        SELECT EXISTS(SELECT FROM work_schedule WHERE work_id=#{work} AND fixed_text IS NOT NULL) AS fixed,
+               EXISTS(SELECT FROM work_trigger_policy WHERE work_id=#{work} AND confirmation_instance IS NOT NULL) AS requires_members
+        """)
+    Restrictions restrictions(UUID work);
 
     @Select("""
         SELECT EXISTS(SELECT FROM work_trigger_policy WHERE work_id=#{work}

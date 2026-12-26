@@ -313,9 +313,6 @@ public interface ChannelMapper {
             """)
     int saveWatch(Watch watch);
 
-    @Select("SELECT EXISTS(SELECT FROM work_schedule WHERE work_id=#{work} AND fixed_text IS NOT NULL)")
-    boolean fixedReminder(UUID work);
-
     @Select("SELECT EXISTS(SELECT FROM channel_subscription WHERE id=#{watch} AND bound_version IS NOT NULL)")
     boolean eventOnly(UUID watch);
 
