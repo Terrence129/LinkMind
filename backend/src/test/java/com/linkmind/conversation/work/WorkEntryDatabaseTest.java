@@ -511,6 +511,118 @@ class WorkEntryDatabaseTest {
         });
     }
 
+    private record PublishedWatch(UUID work, UUID event, UUID report, ChannelMapper.Connection channel) {}
+
+    private PublishedWatch publishWatch(String marker,boolean finish) {
+        var channels=app.getBean(ChannelMapper.class);
+        var connection=new ChannelMapper.Connection(OTHER,"synthetic","local",true,1,0,
+                "fixture","fixture","test"+UUID.randomUUID().toString().substring(0,8),"test",UUID.randomUUID());
+        assertEquals(1,channels.enable(connection));
+        var thread=UUID.randomUUID();
+        var peer=new ChannelMapper.Thread(OTHER,"group",thread,"group","group","",null,true,null,0,connection.id());
+        channels.createConversation(peer);
+        channels.createThread(peer);
+        UUID id=watch(thread,true);
+        var message=new Incoming("group","group","group","first","author","原文"+marker,null,
+                OffsetDateTime.now(),ChannelMapper.Trigger.MENTION,true);
+        app.getBean(ChannelInbox.class).receive(connection,0,1,message,null);
+        UUID event=db.queryForObject("SELECT id FROM channel_event WHERE connection_id=?",UUID.class,connection.id());
+        var p=worker(id,WorkTools.CHECK);
+        assertTrue(mapper.appendMessageText(p.turn().turnId(),p.step().cutoff(),p.step().assistant().id(),"草稿"+marker));
+        assertTrue(mapper.appendReasoning(p.turn().turnId(),p.step().cutoff(),1,"block","分析"+marker));
+        var basis=List.of(Map.of("eventId",event,"senderId","author"));
+        var done=execute(p,finding("MATCH","COMPLETE",basis).put("text","报告"+marker).put("finish",finish));
+        assertEquals("SUCCEEDED",done.state(),done.reason());
+        return new PublishedWatch(id,event,p.operation(),connection);
+    }
+
+    @Test void freshLoginCannotReadWithdrawnChannelReportOrRawEventAndIndependentHistorySurvives() throws Exception {
+        String marker="sensitive"+UUID.randomUUID().toString().substring(0,8);
+        var sample=tx.execute(st->publishWatch(marker,false));
+        UUID id=sample.work(), origin=works.find(id).orElseThrow().originConversationId();
+        tx.executeWithoutResult(st->app.getBean(ChannelInbox.class).disable(OTHER,sample.channel().id(),sample.channel().version()));
+        request("/work/"+id,null,404);
+        try (var client=HttpClient.newBuilder().cookieHandler(new CookieManager()).build()) {
+            request(client,"/session",Map.of("username",OTHER,"password","beta"),200);
+            for (var path:List.of("/work/"+id,"/activity/work","/conversations/"+origin+"/work","/activity/records",
+                    "/activity/records?work="+id,"/activity/records/"+sample.report(),"/activity/records/"+sample.event())) {
+                var response=request(client,path,null,200);
+                assertFalse(response.toString().contains(marker),path);
+            }
+            var view=request(client,"/work/"+id,null,200);
+            assertTrue(view.path("deliveries").isEmpty());
+            assertFalse(view.path("scope").path("current").asBoolean());
+            assertEquals("RESULT",view.path("runs").get(0).path("status").asString());
+            assertEquals(1,db.queryForObject("SELECT count(*) FROM delegated_work_message WHERE id=?",Integer.class,sample.report()));
+            request(client,"/work/"+id+"/schedule",Map.of("operationId",UUID.randomUUID(),"version",
+                    view.path("version").asLong(),"action","RUN"),409);
+            var channels=app.getBean(ChannelMapper.class);
+            assertEquals(1,channels.enable(channels.connection(OTHER,sample.channel().id()).orElseThrow()));
+            assertFalse(request(client,"/work/"+id,null,200).toString().contains(marker));
+        }
+    }
+
+    @Test void withdrawalFollowsTheReadIntoChatSearchReasoningAndReplayWithoutRemovingTheOwnersWords() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            String marker="retired"+UUID.randomUUID().toString().substring(0,8);
+            var sample=publishWatch(marker,false);
+            var work=works.find(sample.work()).orElseThrow();
+            var chat=mapper.findOwnedConversation(OTHER,work.originConversationId(),false).orElseThrow();
+            var history=app.getBean(com.linkmind.conversation.session.ConversationHistory.class);
+            var read=proposal(OTHER,chat,true,WorkTools.READ);
+            var result=execute(read,JSON.valueToTree(Map.of("workId",work.id())));
+            assertEquals("SUCCEEDED",result.state(),result.reason());
+            assertTrue(result.receipt().toString().contains(marker));
+            var reply=mapper.newReply(read.turn());
+            UUID turn=read.turn().turnId();
+            mapper.insertModelCall(new ConversationMapper.ModelCall(turn,"FOLLOW_UP",reply.sequence()-1,
+                    JSON.writeValueAsString(List.of(read.message())),reply.id(),"[]",
+                    JSON.writeValueAsString(List.of(read.operation())),"[]",null,100,2,null,null));
+            mapper.acceptInput(turn,2,2);
+            assertTrue(mapper.appendMessageText(turn,reply.sequence()-1,reply.id(),"摘要"+marker));
+            assertTrue(mapper.appendReasoning(turn,reply.sequence()-1,2,"block","过程"+marker));
+            assertTrue(JSON.writeValueAsString(history.view(OTHER,turn)).contains(marker));
+            var before=history.events(OTHER,turn,0);
+            assertTrue(JSON.writeValueAsString(before).contains(marker));
+            assertTrue(JSON.writeValueAsString(sessions.search(OTHER,marker,null,null)).contains(marker));
+            app.getBean(ChannelInbox.class).disable(OTHER,sample.channel().id(),sample.channel().version());
+            assertNull(history.checkedTools(List.of(result)).getFirst().receipt());
+            assertFalse(app.getBean(com.linkmind.conversation.context.InputGuard.class)
+                    .currentOperations(read.turn(),List.of(read.operation())));
+            var after=history.events(OTHER,turn,0);
+            assertEquals(before.stream().map(Turn.Event::sequence).toList(),after.stream().map(Turn.Event::sequence).toList());
+            var snapshot=history.history(OTHER,chat.id());
+            assertTrue(snapshot.messages().stream().anyMatch(m->m.id().equals(read.message()) && m.text().equals("检查公开版本")));
+            for (var projection:List.of(snapshot,history.view(OTHER,turn),after,sessions.search(OTHER,marker,null,null),
+                    service.viewWork(OTHER,work.id()),mapper.listModelContext(chat.id(),turn,reply.sequence())))
+                assertFalse(JSON.writeValueAsString(projection).contains(marker),projection.getClass().getName());
+        });
+    }
+
+    @Test void aReplyRotationOrDateChangePreservesPublicationButSourceEditsAndResubscriptionCannotRestoreIt() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var sample=publishWatch("独立完成",true);
+            UUID id=sample.work();
+            assertEquals("COMPLETED",service.viewWork(OTHER,id).state());
+            assertEquals("报告独立完成",service.viewWork(OTHER,id).deliveries().getFirst().text());
+            var second=publishWatch("改期",false);
+            action(second.work(),WorkSchedule.Action.SKIP);
+            assertEquals("报告改期",service.viewWork(OTHER,second.work()).deliveries().getFirst().text());
+            db.update("INSERT INTO channel_source_change(connection_id,thread_id,message_id,event_cursor) VALUES(?,'group','first',2)",
+                    second.channel().id());
+            assertTrue(service.viewWork(OTHER,second.work()).deliveries().isEmpty());
+            assertEquals("报告独立完成",service.viewWork(OTHER,id).deliveries().getFirst().text());
+            var channels=app.getBean(ChannelMapper.class);
+            var thread=channels.watchSources(List.of(id)).getFirst().threadId();
+            channels.removeWatch(id,thread);
+            assertTrue(service.viewWork(OTHER,id).deliveries().isEmpty());
+            assertEquals(1,channels.saveWatch(new ChannelMapper.Watch(UUID.randomUUID(),id,thread,sample.channel().accountId(),null)));
+            assertTrue(service.viewWork(OTHER,id).deliveries().isEmpty());
+        });
+    }
+
     @Test void laterEvidenceStopsAnOutdatedFinalDecisionAndReschedulingRetiresConfirmations() {
         tx.executeWithoutResult(status->{
             status.setRollbackOnly();
