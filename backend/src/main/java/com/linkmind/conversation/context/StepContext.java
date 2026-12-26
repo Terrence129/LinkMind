@@ -54,6 +54,13 @@ public record StepContext(ConversationMapper mapper, WorkAccess works, SessionAc
             journal.endTurn(work.turnId(), "CANCELLED", "WORK_ACCESS_CHANGED");
             return Optional.empty();
         }
+        if (worker.isPresent()) {
+            var reason=guard.triggerDenial(work.turnId());
+            if (reason!=null) {
+                journal.endTurn(work.turnId(),"CANCELLED",reason);
+                return Optional.empty();
+            }
+        }
         boolean external = "EXTERNAL".equals(entry);
         if ((scope.ownerIngress() && !channel.ownerTurnAllowed(work.turnId()))
                 || (external && !guard.externalInputCurrent(work))) {

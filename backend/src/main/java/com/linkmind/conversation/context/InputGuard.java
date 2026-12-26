@@ -115,10 +115,14 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
             if (works.worker(work.conversationId()).filter(item -> "ACTIVE".equals(item.state())
                     && !item.observation() && validGrant(item) && !works.pendingOrigin(item.originConversationId()))
                     .isEmpty()) return "WORK_ACCESS_CHANGED";
-            if (!works.currentTrigger(work.turnId()))
-                return works.missedTrigger(work.turnId()) ? "WORK_TRIGGER_MISSED" : "WORK_ACCESS_CHANGED";
+            return triggerDenial(work.turnId());
         }
         return null;
+    }
+
+    String triggerDenial(UUID turn) {
+        if (works.currentTrigger(turn)) return null;
+        return works.missedTrigger(turn) ? "WORK_TRIGGER_MISSED" : "WORK_ACCESS_CHANGED";
     }
 
     public boolean admit(Turn work, Step step, Turn.Inputs inputs, boolean retry) {
