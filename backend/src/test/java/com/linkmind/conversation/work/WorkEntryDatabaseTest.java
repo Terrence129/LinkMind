@@ -314,12 +314,15 @@ class WorkEntryDatabaseTest {
     }
 
     private final class ConfirmationGroup {
-        private final ChannelMapper.Connection connection=new ChannelMapper.Connection(OTHER,"synthetic","local",
-                true,1,0,"fixture","fixture","test","test",UUID.randomUUID());
+        private final ChannelMapper.Connection connection;
         private final UUID room=UUID.randomUUID(),second=UUID.randomUUID();
         private int cursor;
 
-        ConfirmationGroup() {
+        ConfirmationGroup() { this("test"); }
+
+        ConfirmationGroup(String application) {
+            connection=new ChannelMapper.Connection(OTHER,"synthetic","local",true,1,0,
+                    "fixture","fixture",application,"test",UUID.randomUUID());
             var channels=app.getBean(ChannelMapper.class);
             assertEquals(1,channels.enable(connection));
             for (var id : List.of(room,second)) {
@@ -340,14 +343,18 @@ class WorkEntryDatabaseTest {
 
         UUID assignment(boolean draft) {
             var p=proposal(OTHER,sessions.create(OTHER),true,WorkTools.RECURRING);
+            return acceptScope(p,registration(p,draft,second,"b"));
+        }
+
+        JsonNode registration(Proposal p,boolean draft,UUID otherRoom,String sender) {
             recordDiscovery(p,"find_conversations",JSON.valueToTree(Map.of("conversations",List.of(
-                    Map.of("target",room,"watchVersion",1),Map.of("target",second,"watchVersion",1)))));
-            return acceptScope(p,JSON.valueToTree(Map.of("title","合成协作","goal","两位均同意当前安排后汇报","zone","UTC",
+                    Map.of("target",room,"watchVersion",1),Map.of("target",otherRoom,"watchVersion",1)))));
+            return JSON.valueToTree(Map.of("title","合成协作","goal","两位均同意当前安排后汇报","zone","UTC",
                     "triggers",List.of(JSON.createObjectNode().put("start","2098-02-02T11:00:00Z")
                             .putNull("rrule").set("except",JSON.createArrayNode())),
-                    "scope",Map.of("threads",List.of(room,second),"reads",List.of(),"followUp",false,"web",false,
+                    "scope",Map.of("threads",List.of(room,otherRoom),"reads",List.of(),"followUp",false,"web",false,
                             "changesOnly",false,"until","2099-01-01T00:00:00Z","remindIfMissing",draft,"confirmations",List.of(
-                                    Map.of("thread",room,"senderId","a"),Map.of("thread",second,"senderId","b"))))));
+                                    Map.of("thread",room,"senderId","a"),Map.of("thread",otherRoom,"senderId",sender)))));
         }
 
         Map<String,Object> message(UUID thread,String sender,String key) {
@@ -697,26 +704,67 @@ class WorkEntryDatabaseTest {
         }
     }
 
+    private record SummaryRead(Proposal read, Turn.ToolProgress result, UUID answer, long sequence, String marker) {}
+
+    private SummaryRead readAndSummarize(UUID id,String marker) {
+        var work=works.find(id).orElseThrow();
+        var chat=mapper.findOwnedConversation(OTHER,work.originConversationId(),false).orElseThrow();
+        var read=proposal(OTHER,chat,true,WorkTools.READ);
+        return summarize(read,execute(read,JSON.valueToTree(Map.of("workId",work.id()))),marker);
+    }
+
+    private SummaryRead summarize(Proposal read,Turn.ToolProgress result,String marker) {
+        assertEquals("SUCCEEDED",result.state(),result.reason());
+        assertTrue(result.receipt().toString().contains(marker));
+        var reply=mapper.newReply(read.turn());
+        UUID turn=read.turn().turnId();
+        mapper.insertModelCall(new ConversationMapper.ModelCall(turn,"FOLLOW_UP",reply.sequence()-1,
+                JSON.writeValueAsString(List.of(read.message())),reply.id(),"[]",
+                JSON.writeValueAsString(List.of(read.operation())),"[]",null,100,2,null,null));
+        mapper.acceptInput(turn,2,2);
+        assertTrue(mapper.appendMessageText(turn,reply.sequence()-1,reply.id(),"摘要"+marker));
+        assertTrue(mapper.appendReasoning(turn,reply.sequence()-1,2,"block","过程"+marker));
+        return new SummaryRead(read,result,reply.id(),reply.sequence(),marker);
+    }
+
+    private SummaryRead completedSummary(UUID id,String marker) {
+        var copy=readAndSummarize(id,marker);
+        app.getBean(TurnJournal.class).endTurn(copy.read().turn().turnId(),"COMPLETED","STOP");
+        checkSummary(copy,true,true);
+        return copy;
+    }
+
+    private void checkSummary(SummaryRead copy,boolean visible,boolean reusable) {
+        assertEquals(visible,db.queryForObject("SELECT work_receipt_readable(?)",Boolean.class,copy.read().operation()));
+        assertEquals(reusable,db.queryForObject("SELECT work_read_current(?)",Boolean.class,copy.read().operation()));
+        checkDerivedAnswer(copy,visible);
+    }
+
+    private void checkDerivedAnswer(SummaryRead copy,boolean visible) {
+        var read=copy.read();
+        var history=app.getBean(com.linkmind.conversation.session.ConversationHistory.class);
+        var snapshot=history.history(OTHER,read.turn().conversationId());
+        assertEquals(visible,JSON.writeValueAsString(history.view(OTHER,read.turn().turnId())).contains("过程"+copy.marker()));
+        assertTrue(snapshot.messages().stream().anyMatch(m->m.id().equals(read.message()) && m.text().equals("检查公开版本")));
+        assertEquals(visible,snapshot.messages().stream().anyMatch(m->m.id().equals(copy.answer()) && m.text().equals("摘要"+copy.marker())));
+        if (!visible) {
+            assertNull(history.checkedTools(List.of(copy.result())).getFirst().receipt());
+            for (var projection:List.of(history.view(OTHER,read.turn().turnId()),history.events(OTHER,read.turn().turnId(),0),
+                    mapper.listModelContext(read.turn().conversationId(),read.turn().turnId(),copy.sequence())))
+                assertFalse(JSON.writeValueAsString(projection).contains("摘要"+copy.marker()));
+        }
+    }
+
     @Test void withdrawalFollowsTheReadIntoChatSearchReasoningAndReplayWithoutRemovingTheOwnersWords() {
         tx.executeWithoutResult(status->{
             status.setRollbackOnly();
             String marker="retired"+UUID.randomUUID().toString().substring(0,8);
             var sample=publishWatch(marker,false);
-            var work=works.find(sample.work()).orElseThrow();
-            var chat=mapper.findOwnedConversation(OTHER,work.originConversationId(),false).orElseThrow();
+            var copy=readAndSummarize(sample.work(),marker);
             var history=app.getBean(com.linkmind.conversation.session.ConversationHistory.class);
-            var read=proposal(OTHER,chat,true,WorkTools.READ);
-            var result=execute(read,JSON.valueToTree(Map.of("workId",work.id())));
-            assertEquals("SUCCEEDED",result.state(),result.reason());
-            assertTrue(result.receipt().toString().contains(marker));
-            var reply=mapper.newReply(read.turn());
-            UUID turn=read.turn().turnId();
-            mapper.insertModelCall(new ConversationMapper.ModelCall(turn,"FOLLOW_UP",reply.sequence()-1,
-                    JSON.writeValueAsString(List.of(read.message())),reply.id(),"[]",
-                    JSON.writeValueAsString(List.of(read.operation())),"[]",null,100,2,null,null));
-            mapper.acceptInput(turn,2,2);
-            assertTrue(mapper.appendMessageText(turn,reply.sequence()-1,reply.id(),"摘要"+marker));
-            assertTrue(mapper.appendReasoning(turn,reply.sequence()-1,2,"block","过程"+marker));
+            var read=copy.read();
+            var result=copy.result();
+            var turn=read.turn().turnId();
             assertTrue(JSON.writeValueAsString(history.view(OTHER,turn)).contains(marker));
             var before=history.events(OTHER,turn,0);
             assertTrue(JSON.writeValueAsString(before).contains(marker));
@@ -727,11 +775,114 @@ class WorkEntryDatabaseTest {
                     .currentOperations(read.turn(),List.of(read.operation())));
             var after=history.events(OTHER,turn,0);
             assertEquals(before.stream().map(Turn.Event::sequence).toList(),after.stream().map(Turn.Event::sequence).toList());
-            var snapshot=history.history(OTHER,chat.id());
+            var snapshot=history.history(OTHER,read.turn().conversationId());
             assertTrue(snapshot.messages().stream().anyMatch(m->m.id().equals(read.message()) && m.text().equals("检查公开版本")));
             for (var projection:List.of(snapshot,history.view(OTHER,turn),after,sessions.search(OTHER,marker,null,null),
-                    service.viewWork(OTHER,work.id()),mapper.listModelContext(chat.id(),turn,reply.sequence())))
+                    service.viewWork(OTHER,sample.work()),mapper.listModelContext(read.turn().conversationId(),turn,copy.sequence())))
                 assertFalse(JSON.writeValueAsString(projection).contains(marker),projection.getClass().getName());
+        });
+    }
+
+    @Test void disablingOneOfTwoMemberSourcesBeforeAnyEventRevokesEveryDerivedCopy() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var left=new ConfirmationGroup();
+            var right=new ConfirmationGroup("testalt");
+            var chat=sessions.create(OTHER);
+            var marker="linkedMember17";
+            var register=proposal(OTHER,chat,true,WorkTools.RECURRING);
+            var grant=summarize(register,execute(register,left.registration(register,false,right.room,marker)),marker);
+            app.getBean(TurnJournal.class).endTurn(register.turn().turnId(),"COMPLETED","STOP");
+            var id=UUID.fromString(grant.result().receipt().path("workId").asString());
+            var read=completedSummary(id,marker);
+            var receipt=read.result().receipt();
+            assertEquals(2,receipt.path("sources").size());
+            assertEquals(2,receipt.path("scope").path("confirmations").size());
+            assertTrue(receipt.path("deliveries").isEmpty());
+            var edit=proposal(OTHER,chat,true,WorkTools.MANAGE);
+            var paused=summarize(edit,execute(edit,JSON.valueToTree(Map.of("workId",id,
+                    "version",works.find(id).orElseThrow().version(),"action","pause","text",""))),marker);
+            app.getBean(TurnJournal.class).endTurn(edit.turn().turnId(),"COMPLETED","STOP");
+            checkDerivedAnswer(grant,true);
+            checkDerivedAnswer(paused,true);
+            checkSummary(read,true,false);
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM delegated_work_input WHERE work_id=?",Integer.class,id));
+            var channels=app.getBean(ChannelMapper.class);
+            app.getBean(ChannelInbox.class).disable(OTHER,right.connection.id(),right.connection.version());
+            var disabled=channels.connection(OTHER,right.connection.id()).orElseThrow();
+            assertTrue(channels.connection(OTHER,left.connection.id()).orElseThrow().enabled());
+            assertFalse(disabled.enabled());
+            checkSummary(read,false,false);
+            checkDerivedAnswer(grant,false);
+            checkDerivedAnswer(paused,false);
+            assertEquals(1,channels.enable(disabled));
+            assertTrue(channels.connection(OTHER,right.connection.id()).orElseThrow().version()>disabled.version());
+            checkSummary(read,false,false);
+            checkDerivedAnswer(grant,false);
+            checkDerivedAnswer(paused,false);
+            assertFalse(JSON.writeValueAsString(sessions.search(OTHER,marker,null,null)).contains(marker));
+            assertFalse(JSON.writeValueAsString(service.viewWork(OTHER,id)).contains(marker));
+        });
+    }
+
+    @Test void historicalReadsRetainExactlyTheirOriginalSubscriptionsAcrossRemovalAndReplacement() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var g=new ConfirmationGroup();
+            var channel=app.getBean(com.linkmind.conversation.channel.ChannelTurns.class);
+            var id=observe(scoped(false));
+            var empty=completedSummary(id,"确认变化");
+            assertTrue(empty.result().receipt().path("sources").isEmpty());
+            var first=channel.saveChannelSource(OTHER,id,g.room,works.find(id).orElseThrow().version(),null);
+            var one=completedSummary(id,g.room.toString());
+            assertEquals(1,one.result().receipt().path("sources").size());
+            var both=channel.saveChannelSource(OTHER,id,g.second,first.version(),null);
+            var two=completedSummary(id,g.second.toString());
+            assertEquals(2,two.result().receipt().path("sources").size());
+            String history="SELECT history_id FROM channel_subscription WHERE work_id=? AND conversation_id=?";
+            UUID old=db.queryForObject(history,UUID.class,id,g.second);
+            var reduced=channel.removeChannelSource(OTHER,id,g.second,both.version());
+            checkSummary(empty,true,false);
+            checkSummary(one,true,false);
+            checkSummary(two,false,false);
+            channel.saveChannelSource(OTHER,id,g.second,reduced.version(),null);
+            assertNotEquals(old,db.queryForObject(history,UUID.class,id,g.second));
+            checkSummary(empty,true,false);
+            checkSummary(one,true,false);
+            checkSummary(two,false,false);
+            var fresh=completedSummary(id,g.second.toString());
+            assertEquals(2,fresh.result().receipt().path("sources").size());
+        });
+    }
+
+    @Test void retractingALaterEventPreservesEarlierAndFreshIndependentReadsOfTheSameWork() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var g=new ConfirmationGroup();
+            UUID id=watch(g.room,true);
+            app.getBean(com.linkmind.conversation.channel.ChannelTurns.class)
+                    .saveChannelSource(OTHER,id,g.second,works.find(id).orElseThrow().version(),null);
+            var a=g.message(g.room,"first","one");
+            assertEquals("SUCCEEDED",execute(worker(id,WorkTools.CHECK),
+                    finding("MATCH","COMPLETE",List.of(a)).put("text","verifiedFirst37")).state());
+            var early=completedSummary(id,"verifiedFirst37");
+            assertEquals(1,early.result().receipt().path("deliveries").size());
+            check(id,"CLEAR","COMPLETE");
+            var b=g.message(g.second,"second","two");
+            assertEquals("SUCCEEDED",execute(worker(id,WorkTools.CHECK),
+                    finding("MATCH","COMPLETE",List.of(b)).put("text","laterRemoved37")).state());
+            var mixed=completedSummary(id,"laterRemoved37");
+            assertEquals(2,mixed.result().receipt().path("deliveries").size());
+            checkSummary(early,true,false);
+            app.getBean(ChannelInbox.class).changed(g.connection,g.cursor,++g.cursor,g.second.toString(),List.of("two"));
+            var reports=service.viewWork(OTHER,id).deliveries();
+            assertEquals(List.of("verifiedFirst37"),reports.stream().map(WorkView.Delivery::text).toList());
+            checkSummary(early,true,false);
+            checkSummary(mixed,false,false);
+            assertFalse(JSON.writeValueAsString(sessions.search(OTHER,"laterRemoved37",null,null)).contains("laterRemoved37"));
+            var fresh=completedSummary(id,"verifiedFirst37");
+            assertEquals(1,fresh.result().receipt().path("deliveries").size());
+            assertFalse(fresh.result().receipt().toString().contains("laterRemoved37"));
         });
     }
 
