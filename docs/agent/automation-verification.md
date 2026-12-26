@@ -36,6 +36,7 @@ run_automation_replay() (
     export PGOPTIONS="-c search_path=$schema"
     export SPRING_DATASOURCE_URL="jdbc:postgresql://127.0.0.1:$PGPORT/linkmind_demo?currentSchema=$schema"
     export LINKMIND_REPLAY_PART="$1"
+    export LINKMIND_REPLAY_NAMESPACE="$(node -e 'console.log(crypto.randomUUID())')"
     ./scripts/run-conversation-replay.sh --delivery
 )
 run_automation_replay automation
@@ -46,6 +47,7 @@ run_automation_replay work-controls
 node scripts/replay-automation-ui.mjs
 node scripts/replay-turn-process.mjs
 python3 scripts/replay-wechat.py --isolated --owner --owner-delivery --scheduled-restart
+python3 scripts/replay-wechat.py --isolated --owner --owner-delivery --scheduled-unknown
 pg_ctl -D "$qa/db" -m fast -w stop
 ```
 
@@ -74,13 +76,13 @@ pg_ctl -D "$qa/db" -m fast -w stop
 
 ### 与其他开发线接合
 
-基线 `4098c309`，本线使用 V136 至 V138。对照 Network `9a5c049` 的 V170 至 V176，未占用相同编号。四个重叠文件为 backend/pom.xml、ChannelTurns、InputGuard、StepContext。用只读三方文本检查没有冲突，不证明联合行为正确。合并后要同时复核本地房间受众、当前绑定版本、事项输入修订、记忆材料与外部派发。Memory Lab `3b5d5a5` 在该次检查没有覆盖本线文件。尚未做跨线合并，也未验证组合构建。
+基线 `4098c309`，本线使用 V136 至 V140。对照 Network `b27dc30` 的 V170 至 V179，未占用相同编号。四个重叠文件为 backend/pom.xml、ChannelTurns、InputGuard、StepContext。发现 ChannelTurns 构造器冲突后，把对新增来源和回复权限的检查集中在 WorkInbox，避免 ChannelTurns 直接操作事项触发器。重新用临时文件做只读三方文本检查，四处均无冲突。Memory Lab `31eb0d8` 在该次检查没有覆盖本线文件。尚未合并或验证组合构建，仍须联测本地房间受众、当前绑定版本、事项输入修订、记忆材料与外部派发。
 
 ### 一次失败如何收敛
 
 最初在交付后沿用模型读记忆的 ACTIVE 条件，导致 Worker 结束后，即使授权仍有效，用户也看不到私人报告。受控事件回放抓到了这次回归。现在只有已经交付给本人的 Web 报告可以核对当时共享的字段。检查仍绑定本人、该事项、当前有效修订、原字段值、授权期限、来源片段和排除记录。这个入口不授权再次调用模型或向平台发送。同一条合成报告在完成后本人可见、模型不可复用，随后撤权时正文不可见，交付行仍存在。两个模型协议都验证了修订后发送、撤回后不带原字段、同事件并发两次只交付一份。性能对照 E 先于这项仅涉及已发布报告的读取修复。
 
-### 最后一轮浏览器和集成结果
+### 初次提交独立验收前的浏览器和集成结果
 
 后端和测试源码为 `fd8f3d451e6ed8203cefa551907f594c6b42fdb7` 下的 `backend/src`，与各自临时构建目录逐文件比对一致。合成浏览器回放包 SHA-256 为 `5b932e5f936fac68d2e88bcd720c911d5a28be300f5e55bec103a0f0e77bfabf`。前端 Git tree 为 `84616559e7d402f188a74249ec0f6668cbb0c920`。
 
@@ -95,3 +97,40 @@ pg_ctl -D "$qa/db" -m fast -w stop
 | 前端 | 构建和两组 Chromium 回放通过。页面宽度覆盖 320、390、760、761、1024、1440，100 项本地点击到可见 DOM 的中位数约 66 毫秒。Vite 仍报告大分包提示 |
 
 Java 21.0.4 运行 Maven verify，启用并发、账号、记忆数据库和唤醒基准。共 628 项，601 项通过，失败 0，错误 0，跳过 27。跳过分布为 MemoryStoreTest 6、WechatHostTest 1、WechatProcessTest 2、TelegramTest 1、FinanceReplayTest 17。未启用这些单独的环境或规模开关，不计作通过。真实模型此前的恢复失败、外部平台与跨线联合验收仍按上面的边界记录。
+
+## 独立验收退回后的复验 · 2026-12-26
+
+退回版本 `c7f60f6`。本次使用 `008ff6db84c3a855bfb7424ab2ff9a3e5447f45f` 的后端和前端，测试源码随项目保留。回放 JAR 的 SHA-256 为 `30342f20d4146da69549b393bfa25098b378b866f2c3241820a9fe99dda3d237`。前端 Git tree 为 `57bc11589186128bf1675d3cc1cc7d46c1b234a1`。重新执行了以下核验，全部是本地合成身份和受控模型。没有使用个人连接、真实渠道、付费推理或其他开发线的运行环境。
+
+### 授权与确认
+
+独立验收的原始补丁 `extra-tests.patch` SHA-256 为 `c2fad1acd05d8c82b3683c170471afc8b4c53db2e2a395f1ae7a4aa684e339ae`。上轮 2 项通过、3 项失败。本次在临时副本不修改补丁直接执行，5 项通过，零跳过。补丁未加入正式用例数。复跑时先按上文准备专用库，并在停库前从仓库根目录运行以下命令。REPORT_DIR 指向本机独立验收的 proof 目录。
+
+```sh
+(
+    set -eu
+    export QA="$(mktemp -d /tmp/linkmind-original-probe.XXXXXXXX)"
+    mkdir "$QA/backend" "$QA/proof"
+    cp -R backend/src backend/.mvn backend/pom.xml backend/mvnw "$QA/backend/"
+    cd "$QA"
+    git apply --check "$REPORT_DIR/extra-tests.patch"
+    git apply "$REPORT_DIR/extra-tests.patch"
+    cd backend
+    ./mvnw -o -B '-Dtest=WorkEntryDatabaseTest#eva*' test
+)
+```
+
+| 原反例 | 本次观测 |
+| --- | --- |
+| 用户停用群聊后，首次读取仍见旧报告 | 停用与初次读取分两个事务执行。新登录后本人可读事项状态，详情、活动列表、原对话及模型均无报告正文，撤权后立即运行返回 409，其他身份读取返回 404。Chrome 159.0.8154.113 的三个全新浏览器上下文还各查了全部与单项活动记录，共五个 HTTP 入口。洛杉矶设备时区下，1280 和 390 像素浅色视口及 320 像素深色窄屏的活动详情、原对话、刷新均不含测试字样。另用 Computer Use 在修订期间实际查看原对话及活动记录。缓存中用户已取得的副本不受此结论覆盖 |
+| 模型在改期后声称完成，但无新确认 | 旧依据和空数组都得到 SKIPPED / CHECK_CURRENT_EVIDENCE，交付 0。重放改期前的事件无新输入。新版本有效证据使事项完成，交付 1。补丁使用未显式登记成员的仅事件来源。项目另测指定两位成员、缺失其中一人、错误作者或会话、未核验身份、旧轮次、过期来件、重复消费和手动假冒截止点。尝试把接收确认的订阅升级为代回复，拒绝且不改变事项版本 |
+| 改期后新旧规则并列，键盘和窄屏不便 | 生效时区与次数优先，原话折叠。Worker 同时取得当前计划和调整后的时点。手动历史不再重复原定时刻，菜单关闭后等待按钮可用再还焦。独立前端夹具的任务回放 6 档、对话回放 21 项通过。覆盖相同版本撤权、慢响应、切页、恢复联网、引用和未发送草稿。100 项本地筛选到 DOM 可见 P50 / P95 为 67 / 68 毫秒。构建仍有大于 500 kB 的分包提示 |
+
+### 综合回归
+
+- Java 21.0.4 离线 Maven verify 共 642 项，615 项通过，失败和错误均为零。跳过 27 项，分布与上轮相同。与初次验收相比新增 14 项。新增的 HTTP 测试最初提交到了共享测试 schema，干扰了其他用例。改成单独的服务实例与 schema 后再跑全部用例。
+- 三个扫描者取得 57 个唯一结果，用时 1338 毫秒。锁等待对照 253.5 毫秒，跳过被锁行 0.3 毫秒。到期数量为 0、5、500 和 5000 时，旧扫描 P95 为 71.860、94.055、190.005 和 154.018 毫秒，分页查询为 0.635、0.878、1.293 和 1.433 毫秒。该回归同时有其他测试运行，两种查询的返回单位和上限不同，不能据此换算单用户吞吐或线上时延。
+- Chrome 回放用两种协议分别核对冷启动和记忆改口。首次重启前日历数量分别为 0 和 3，未登录时分别在到期后约 2371 和 1261 毫秒观察到自主唤醒结果。逐项 SQL 核对了固定提醒每项一份结果、零 Worker 模型调用。改日并撤销旧记忆后，旧提醒零份，新提醒一份，未丢失无关事实。变化通知每种协议各 6 次检查、2 次实际交付，部分覆盖没有重置此前命中状态。Worker 私人记忆的修订、撤销、已完成后撤销也通过。
+- 多事项控制和中断恢复分别通过两种协议。核对了切换模型、引用版本、旧操作号重投、原对话定位、隔离历史、漏交报告后的恢复和限定范围查询。五组回放各自的启动日志记录了同一份 JAR 校验值。
+- 模拟微信端两组各 6 项通过。接收端在重启后收到一次定时回报，延迟约 3.61 秒。另一组接收端先接收再断开连接，系统记录 UNKNOWN，重启并重复相同操作号三次仍只有一条运行、一笔平台提交、零次新增模型调用。
+- [同堆交叉对照与第五轮复测](automation-performance.md)使用冻结的前端与测量脚本。第五轮的后端为 `3d5fd09`，早于 `008ff6d` 对编辑来源和交回事项的权限查询整理。未复测这两处的性能。忙时 RSS 增量没有稳定复现，固定和动态任务的交付 P95 在第五轮更高。短测不能排除长期增长或生产容量风险。
