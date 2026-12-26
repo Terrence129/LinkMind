@@ -380,6 +380,12 @@ async function workerMemory(page, model, tag) {
             assert(!request.tools?.some(t=>(t.name??t.function?.name)==='memory_grant'));
         }
         assert.equal(payloads.some(r=>JSON.stringify(r.input??r.messages).includes(after)),!revoked);
+        if (!revoked) {
+            await ownerAction('完成后也撤回这个事项的读取授权。','memory_revoke',{grantId:grant.grantId});
+            const previous=(await works(page,mainId)).find(w=>w.id===work.id);
+            assert(previous && !JSON.stringify(previous.deliveries).includes(after),'revoked field remained in the Web result');
+            assert.equal(sql(`select count(*) from delegated_work_message where work_id='${work.id}' and kind='RESULT'`),'1');
+        }
         report.push({model:model.model,check:'Worker memory after '+(revoked?'revocation':'revision'),work:work.id,requests:payloads.length});
     }
 }

@@ -179,6 +179,42 @@ BEGIN
     RETURN title;
 END $$;
 
+-- V50 requires an ACTIVE worker to use a memory operation as model input. Closing the
+-- worker does not revoke a field already delivered to its owner. Limit this check to
+-- the Web owner's historical report. Never use it for a new model call or a dispatch.
+CREATE FUNCTION work_published_read(job uuid, operation uuid) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    op record;
+    part jsonb;
+BEGIN
+    SELECT w.owner_id,t.receipt INTO op FROM delegated_work w
+    JOIN conversation_turn run ON run.conversation_id=w.worker_id
+    JOIN conversation_tool_call t ON t.turn_id=run.id
+    WHERE w.id=job AND w.destination_kind='OWNER_WEB' AND w.state<>'ACTIVE'
+      AND t.operation_id=operation AND t.tool IN ('memory_get','memory_search') AND t.state='SUCCEEDED';
+    IF NOT FOUND OR NOT (op.receipt ? 'revisions') OR op.receipt ?| ARRAY['history','pendingReview','profiles','dateChoices']
+        THEN RETURN false; END IF;
+    FOR part IN SELECT value FROM jsonb_array_elements(op.receipt->'revisions') LOOP
+        IF (part->>'expiresAt')::timestamptz<=now() OR NOT EXISTS (
+            SELECT FROM memory_grant g JOIN memory_supported_revision r ON r.owner_id=g.owner_id AND r.item_id=g.item_id
+            JOIN memory_applicability a ON a.item_id=r.item_id AND a.revision=r.revision
+            WHERE g.owner_id=op.owner_id AND g.audience_id=job AND g.purpose='work' AND NOT g.revoked
+              AND (g.expires_at IS NULL OR g.expires_at>now()) AND r.state='PUBLISHED'
+              AND r.item_id=(part->>'itemId')::uuid AND r.revision=(part->>'revision')::integer
+              AND (g.revision=r.revision OR g.continuous AND g.revision<=r.revision)
+              AND r.fields->>g.field_name=part->>'statement'
+              AND a.starts=(part->>'validFrom')::timestamptz
+              AND a.ends IS NOT DISTINCT FROM (part->>'validUntil')::timestamptz
+              AND a.starts<=now() AND (a.ends IS NULL OR now()<a.ends)
+              AND EXISTS (SELECT FROM memory_fragment f WHERE f.owner_id=g.owner_id AND f.source_id=g.source_id
+                           AND f.source_version=g.source_version)
+              AND NOT EXISTS (SELECT FROM memory_source_exclusion h WHERE h.owner_id=g.owner_id
+                              AND h.source_id=g.source_id AND h.scope='PASSAGE'))
+        THEN RETURN false; END IF;
+    END LOOP;
+    RETURN true;
+END $$;
+
 -- A newly authorized replacement never revives earlier results. Keep the audit row,
 -- and check the original operation of each fixed reminder or dynamic report separately.
 CREATE FUNCTION work_report_current(report uuid, for_model boolean) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
@@ -188,9 +224,17 @@ DECLARE
 BEGIN
     SELECT turn_id INTO step_turn FROM conversation_tool_call WHERE operation_id=report;
     IF FOUND THEN
-        IF NOT work_material_current(report) THEN RETURN false; END IF;
-        IF for_model THEN RETURN work_inputs_current(step_turn) AND channel_reply_memory_current(step_turn); END IF;
-        RETURN true;
+        IF for_model THEN
+            RETURN work_material_current(report) AND work_inputs_current(step_turn) AND channel_reply_memory_current(step_turn);
+        END IF;
+        IF work_material_current(report) THEN RETURN true; END IF;
+        RETURN EXISTS (
+            SELECT FROM delegated_work_message m JOIN conversation_tool_call op ON op.operation_id=m.id
+            JOIN conversation_model_call mc ON mc.turn_id=op.turn_id AND mc.sequence=op.step
+            WHERE m.id=report AND memory_background_current(mc.assistant_message_id)
+              AND NOT EXISTS(SELECT FROM conversation_memory_material d WHERE d.message_id=mc.assistant_message_id
+                  AND (NOT channel_group_memory_current(d.operation_id)
+                    OR NOT (conversation_memory_operation_current(d.operation_id) OR work_published_read(m.work_id,d.operation_id)))));
     END IF;
     SELECT coalesce((SELECT g.operation_id FROM work_goal_revision g
                          WHERE g.work_id=r.work_id AND g.revision<r.revision ORDER BY g.revision DESC LIMIT 1),
