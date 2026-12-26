@@ -2,6 +2,7 @@
 // A second authenticated login changes grants while real browser requests wait in transit.
 import {strict as assert} from 'node:assert';
 import {randomUUID as id} from 'node:crypto';
+import {labPort} from './im-lab-ports.mjs';
 import {mkdtemp} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -9,8 +10,8 @@ import {chromium} from '../frontend/node_modules/playwright-core/index.mjs';
 
 assert.equal(process.env.LINKMIND_IM_LAB,'1','Use only an isolated IM lab');
 const preview=process.env.IM_REGRESSION_PREVIEW==='1';
-const origin='http://127.0.0.1:'+(preview?18771:18764);
-const root='http://127.0.0.1:'+(preview?18770:18763)+'/api';
+const origin='http://127.0.0.1:'+labPort('LINKMIND_IM_WEB_PORT',preview?18771:18764);
+const root='http://127.0.0.1:'+labPort('LINKMIND_IM_HTTP_PORT',preview?18770:18763)+'/api';
 const output=await mkdtemp(join(tmpdir(),'linkmind-im-revocation-'));
 console.log(output);
 async function account(){

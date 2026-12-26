@@ -5,8 +5,9 @@ import {randomUUID} from 'node:crypto';
 import {createServer} from 'node:http';
 import {setTimeout as wait} from 'node:timers/promises';
 import {performance} from 'node:perf_hooks';
-import {spawn} from 'node:child_process';
+import {spawn,execFileSync} from 'node:child_process';
 import {once} from 'node:events';
+import {labPort} from './im-lab-ports.mjs';
 import {mkdtemp} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {join} from 'node:path';
@@ -16,17 +17,19 @@ const dir=await mkdtemp(join(tmpdir(),'linkmind-im-http-'));
 assert.equal(process.env.LINKMIND_IM_LAB,'1','Configure only the isolated linkmind_im_acceptance database, see docs/channel/im.md');
 const jar=fileURLToPath(new URL('../backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar',import.meta.url));
 const env=process.env;
+const port=labPort('LINKMIND_IM_HTTP_PORT',18767), fixturePort=labPort('LINKMIND_IM_FIXTURE_PORT',18768);
+const dbPort=String(labPort('LINKMIND_DB_PORT',15763));
 let child;
 async function start() {
     // No personal configuration directory, model credentials, public address or existing account cookies.
     const command=env.JAVA_HOME?join(env.JAVA_HOME,'bin/java'):'java';
-    child=spawn(command,['-Xmx384m','-XX:ActiveProcessorCount=2','-Djava.awt.headless=true','-Duser.home='+dir,
+    child=spawn(command,['-Djava.net.preferIPv4Stack=true','-Xmx384m','-XX:ActiveProcessorCount=2','-Djava.awt.headless=true','-Duser.home='+dir,
         '-jar',jar,'--server.address=127.0.0.1','--linkmind.memory.dreaming-enabled=false',
-        '--linkmind.im.translation-port=18768','--spring.datasource.hikari.maximum-pool-size=6'],
-        {cwd:dir,env:{HOME:dir,PATH:env.PATH,LANG:'en_US.UTF-8',LINKMIND_HTTP_PORT:'18767',
-            LINKMIND_WEB_ORIGIN:origin,LINKMIND_DB_NAME:'linkmind_im_acceptance',LINKMIND_DB_PORT:'15763',
+        '--linkmind.im.translation-port='+fixturePort,'--spring.datasource.hikari.maximum-pool-size=6'],
+        {cwd:dir,env:{HOME:dir,PATH:env.PATH,LANG:'en_US.UTF-8',LINKMIND_HTTP_PORT:String(port),
+            LINKMIND_WEB_ORIGIN:origin,LINKMIND_DB_NAME:'linkmind_im_acceptance',LINKMIND_DB_PORT:dbPort,
             LINKMIND_DB_USER:env.LINKMIND_DB_USER,LINKMIND_DB_PASSWORD:env.LINKMIND_DB_PASSWORD,
-            LINKMIND_MODEL_URL:'http://127.0.0.1:18768/v1/chat/completions',LINKMIND_MODEL_KEY:'synthetic',
+            LINKMIND_MODEL_URL:'http://127.0.0.1:'+fixturePort+'/v1/chat/completions',LINKMIND_MODEL_KEY:'synthetic',
             LINKMIND_MODEL_ID:'im-fixture',LINKMIND_MODEL_PROVIDER:'ImLab',LINKMIND_MODEL_PROTOCOL:'deepseek-chat',
             LINKMIND_CUSTOM_CONTEXT_WINDOW:'131072',LINKMIND_CUSTOM_MAX_OUTPUT:'8192',LINKMIND_MODEL_THINKING:'false'}});
     let started=false;
@@ -46,7 +49,7 @@ async function stop() {
     await done;
 }
 
-const root='http://127.0.0.1:18767/api', origin='http://127.0.0.1:18764';
+const root='http://127.0.0.1:'+port+'/api', origin='http://127.0.0.1:'+labPort('LINKMIND_IM_WEB_PORT',18764);
 const model=[], translations=[], uuid=randomUUID;
 let release, held;
 const fixture=createServer(async (req,res)=>{
@@ -123,12 +126,29 @@ async function run() {
     assert.equal(translations.length,1);
     assert.deepEqual(translations[0],{format:'text',source:'auto',target:'zh',q:'可见的原文'});
     const memory='/messages/'+copies[0].id+'/memory';
+    // Compare only synthetic source identities in the isolated DB. No body,
+    // token or password leaves the process.
+    const evidence=()=>execFileSync('psql',['-XAtw','-h','127.0.0.1','-p',dbPort,'-d','linkmind_im_acceptance',
+        '-v','ON_ERROR_STOP=1','-v','owner='+b.owner,'-v','message='+copies[0].id],{
+        env:{PATH:env.PATH,HOME:dir,PGUSER:env.LINKMIND_DB_USER,PGPASSWORD:env.LINKMIND_DB_PASSWORD},
+        input:`SELECT s.source_id,s.source_version FROM memory_social_context s
+               JOIN memory_social_event e ON e.id=s.source_id JOIN im_selected_message m ON m.id=e.feed_id
+               WHERE s.owner_id=:'owner' AND m.message_id=:'message';`,encoding:'utf8'}).trim();
     await b.im(memory,{enabled:true},'PUT');
     assert.deepEqual(await b.im(base+'/memory'),[copies[0].id]);
     assert.deepEqual(await a.im(base+'/memory'),[]);
+    const before=evidence();
+    assert.match(before,/^[0-9a-f-]{36}\|[0-9a-f]{32}$/);
+    await b.im(memory,{enabled:true},'PUT');
+    assert.equal(evidence(),before);
     await b.im(memory,{enabled:false},'PUT');
+    assert.equal(evidence(),'');
     assert.deepEqual(await b.im(base+'/memory'),[]);
     await b.im(memory,{enabled:true},'PUT');
+    const after=evidence();
+    assert.equal(before.split('|')[0],after.split('|')[0]);
+    assert.notEqual(before,after);
+    console.log('PASS reselecting an IM source preserves forgetting identity and rotates evidence');
     await a.im('/messages/'+copies[0].id+'/recall',{});
     assert.deepEqual(await b.im(base+'/memory'),[]);
     assert.equal((await b.im('/messages/'+quote.id)).reply.text,'');
@@ -347,6 +367,6 @@ async function run() {
     assert.equal(model.length,5);
     console.log('PASS both block directions, two late replies canceled, stale mentions denied, fresh answer only after restart');
 }
-fixture.listen(18768,'127.0.0.1');
+fixture.listen(fixturePort,'127.0.0.1');
 try { await once(fixture,'listening'); await start(); await run(); }
 finally { release?.(); await stop();fixture.close();fixture.closeAllConnections(); }

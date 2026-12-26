@@ -1,12 +1,13 @@
 // Run only against the isolated native IM fixture and local Vite proxy. No existing browser profile.
 import assert from 'node:assert/strict';
+import {labPort} from './im-lab-ports.mjs';
 import {mkdtemp} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {chromium} from '../frontend/node_modules/playwright-core/index.mjs';
 
-const origin='http://127.0.0.1:18764';
+const origin='http://127.0.0.1:'+labPort('LINKMIND_IM_WEB_PORT',18764);
 const output=await mkdtemp(join(tmpdir(),'linkmind-im-ui-'));
 console.log(output);
 const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true,
