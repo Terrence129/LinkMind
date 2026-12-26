@@ -30,11 +30,13 @@ class MyBatisBoundaryTest {
                 Path name = classes.relativize(file);
                 // JVM class names and method descriptors record fully qualified references, including inferred types.
                 String bytecode = new String(Files.readAllBytes(file), StandardCharsets.ISO_8859_1);
+                // LISTEN is session transport only. No business reads or writes belong in this class.
+                boolean listener = name.equals(Path.of("com/linkmind/persistence/PostgresNotifications.class"));
                 boolean typeHandler = name.equals(Path.of("com/linkmind/persistence/PostgresUuidTypeHandler.class"));
                 boolean dataSourceConfiguration = name.equals(Path.of("com/linkmind/persistence/MyBatisConfiguration.class"))
                         || name.equals(Path.of("com/linkmind/conversation/ConversationSchema.class"));
                 if (bytecode.contains("org/springframework/jdbc/")
-                        || (!typeHandler && bytecode.contains("java/sql/"))
+                        || (!typeHandler && !listener && bytecode.contains("java/sql/"))
                         || (!dataSourceConfiguration && bytecode.contains("javax/sql/"))) {
                     violations.add(name.toString());
                 }
