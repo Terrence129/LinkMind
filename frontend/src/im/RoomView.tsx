@@ -9,7 +9,7 @@ import {Composer, type useOutbox} from './Composer';
 import {Body, localTranslation, Translate} from './Content';
 import {Forward, History} from './History';
 import {AgentPanel, taskState, type Snapshot} from './Agents';
-import {roomPath, summary, useAction, useRead, write, type Member, type Message, type Person, type Room, type Session} from './data';
+import {roomPath, summary, useAction, useRead, write, type AgentAddress, type Member, type Message, type Person, type Room, type Session} from './data';
 
 type Cursor={before?:number;after?:number;focus?:number};
 const pageSize=50;
@@ -23,7 +23,7 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
 }) {
     const [panel,show]=useState<'info'|'history'|'agents'|'forward'>();
     const [profile,inspect]=useState<{person:Person;agent:boolean}>();
-    const [reply,quote]=useState<string>();
+    const [reply,quote]=useState<{id:string;agent?:AgentAddress}>();
     const [translation,translate]=useState<string>();
     const [selected,select]=useState<string[]>([]);
     const [notice,report]=useState('');
@@ -48,10 +48,10 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
     const addressed=useRead<{messageId:string;state:keyof typeof delivery}[]>(
         rows.some(m=>m.agentOwner || m.reply?.senderKind==='AGENT')?path+'/addresses':undefined,session.revision);
     const statuses=new Map(addressed.data?.map(a=>[a.messageId,a.state]));
-    const grants=agents.data?.grants.filter(g=>g.mode==='ACTIVE') || [];
-    const allowed=grants.flatMap(g=>{
+    const grants=agents.data?.epoch===room.epoch?agents.data.grants.filter(g=>g.mode==='ACTIVE'):[];
+    const allowed=grants.filter(g=>g.canAddress).flatMap(g=>{
         const person=names.get(g.owner);
-        return person?[{...person,media:g.media,version:g.version}]:[];
+        return person?[{...person,media:g.media,version:g.version,audienceRevision:g.audienceRevision}]:[];
     });
     const task=agents.data?.tasks[0];
     const needsAction=agents.data?.pending.length || agents.data?.grants.some(g=>g.owner===session.me.owner && g.mode==='REQUESTED');
@@ -66,7 +66,7 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
     const latest=()=>{frozen.current=undefined;page({});end.current=true;follow(true);};
     const chosen=rows.filter(m=>selected.includes(m.id) && !m.recalledAt);
     const translated=rows.find(m=>m.id===translation && !m.recalledAt);
-    const replyTarget=rows.find(m=>m.id===reply && !m.recalledAt);
+    const replyTarget=rows.find(m=>m.id===reply?.id && !m.recalledAt);
     const firstUnread=useRef(room.unread?room.readSeq+1:undefined);
     useEffect(()=>{
         if(!feed.data || !reply || replyTarget)return;
@@ -142,7 +142,9 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
     }
     function actions(m:Message):MenuAction[] {
         const items:MenuAction[]=[];
-        if(room.canSend) items.push({label:'引用回复',icon:'reply',run:()=>quote(m.id)});
+        if(room.canSend) items.push({label:'引用回复',icon:'reply',run:()=>quote({
+            id:m.id,agent:m.senderKind==='AGENT'?allowed.find(p=>p.owner===m.owner):undefined,
+        })});
         if(m.text) items.push({label:'复制',icon:'copy',run:()=>void navigator.clipboard.writeText(m.text).then(()=>report('已复制'),()=>report('复制失败，请手动选择文字'))});
         items.push({label:'转发',icon:'forward',run:()=>{select([m.id]);show('forward');}},
             {label:'多选',icon:'select',run:()=>select([m.id])});
@@ -249,7 +251,8 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
             </button>
         </div>}
         <div hidden={selected.length>0}>
-            <Composer room={room} session={session} agents={allowed} reply={replyTarget} dismiss={()=>quote(undefined)} outbox={outbox} sent={latest}/>
+            <Composer room={room} session={session} members={{people:[...names.values()],error:members.error,retry:members.refresh}}
+                agents={allowed} reply={replyTarget} replyAgent={replyTarget && reply?.agent} dismiss={()=>quote(undefined)} outbox={outbox} sent={latest}/>
         </div>
         {panel==='history' && <History session={session} room={room} close={close}/>}
         {panel==='info' && <Details session={session} room={room} close={close} back={back}/>}

@@ -4,13 +4,14 @@ import {usePollingVisible} from '../usePolling';
 
 export type Card = {name:string; bio:string; avatar:string};
 export type Person = {owner:string; username:string; human:Card; agent:Card};
+export type AgentAddress = Person & {media:boolean;version:number;audienceRevision:number};
 export type Contact = {peer:Person; status:'FRIEND'|'INCOMING'|'OUTGOING'|'NONE'; note:string; greeting:string; blocked:boolean};
 export type Role = 'OWNER'|'ADMIN'|'MEMBER';
 export type Member = {person:Person; role:Role};
 export type Room = {
     id:string; kind:'DIRECT'|'GROUP'; peer:Person|null; title:string; announcement:string;
     invitePolicy:'ALL'|'ADMINS'; role:Role; memberCount:number; latestSeq:number; readSeq:number;
-    unread:number; pinned:boolean; muted:boolean; draft:string; draftVersion:number; updatedAt:string;
+    unread:number; pinned:boolean; muted:boolean; draft:string; draftVersion:number; draftEpoch:number|null; updatedAt:string;
     last:Message|null; epoch:number; membershipVersion:number; settingsVersion:number; canSend:boolean;
 };
 export type Identity = 'HUMAN'|'AGENT';
@@ -24,7 +25,7 @@ export type Message = {
 };
 export type Content = {
     kind:Exclude<Message['kind'],'SYSTEM'|'BUNDLE'>; text?:string; url?:string; latitude?:number; longitude?:number;
-    cardOwner?:string; cardKind?:Identity; attachmentId?:string; replyId?:string; agentOwner?:string; agentGrantVersion?:number;
+    cardOwner?:string; cardKind?:Identity; attachmentId?:string; replyId?:string; agentOwner?:string; agentGrantVersion?:number; agentAudienceRevision?:number;
 };
 export type State = {me:Person; contacts:Contact[]; rooms:Room[]};
 export type Session = State & {refresh:()=>void; revision:number; visit:(room:string,seq?:number)=>void};

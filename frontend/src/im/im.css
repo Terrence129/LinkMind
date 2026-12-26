@@ -145,6 +145,26 @@
 .im-toast { color: var(--bg); background: var(--ink); pointer-events: none; }
 .im .im-selection { padding: 16px; border-top: var(--line); }
 .im-foot { padding: 8px var(--padding) max(20px,env(safe-area-inset-bottom)); box-sizing: content-box; }
+.im .im-audience,.im .im-conflict {
+    margin-bottom: 6px; border-radius: 12px; background: var(--tint); color: var(--soft);
+    padding: 4px 6px 4px 12px; font-size: 13px;
+}
+.im .im-audience { gap: 6px; }
+.im .im-audience .im-link { gap: 3px; }
+.im .im-audience svg { width: 16px; height: 16px; }
+.im .im-conflict { padding: 10px 12px; }
+.im-conflict p { margin-block: 4px 8px; max-height: 12dvh; overflow: auto; white-space: pre-wrap; }
+.im .im-roster h3 { margin-bottom: 4px; }
+.im .im-replace { position: relative; border-radius: 10px; border: var(--line); padding: 12px; }
+.im .im-replace:hover { background: var(--hover); }
+.im .im-replace:focus-within { outline: 2px solid var(--blue); }
+.im .im-replace input { position: absolute; inset: 0; height: 100%; opacity: 0; cursor: pointer; }
+.im .im-replace svg,.im .im-replace strong { color: var(--blue); }
+.im .im-body:has(.im-roster) .im-choices { max-height: 46dvh; }
+@media (max-height: 540px) {
+    .im .im-body:has(.im-roster) { gap: 9px; }
+    .im .im-body:has(.im-roster) .im-choices .im-row { padding-block: 5px; }
+}
 .im-compose { border-radius: 18px; padding: 12px 10px 9px; border: var(--line); background: var(--raised);
     box-shadow: 0 3px 14px light-dark(rgb(24 24 27 / 6%), transparent); transition: border-color var(--quick); }
 .im-compose:focus-within { border-color: var(--faint); }

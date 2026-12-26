@@ -6,9 +6,9 @@ import {mediaUrl, roomPath, useAction, useRead, write, type Person, type Room, t
 
 export const taskState={SUBMITTED:'等待接受',WORKING:'协作中',INPUT_REQUIRED:'等待确认',COMPLETED:'双方已确认',
     REJECTED:'已拒绝',FAILED:'未完成',CANCELED:'已取消',EXPIRED:'已过期'};
-const actionNames:Record<string,string>={REVOKED:'授权失效',SUBMIT:'发起委托',ACCEPT:'接受',REJECT:'拒绝',PROGRESS:'更新进度',
+const actionNames:Record<string,string>={RECOVERED:'升级后恢复待办',REVOKED:'授权失效',SUBMIT:'发起委托',ACCEPT:'接受',REJECT:'拒绝',PROGRESS:'更新进度',
     PROPOSE:'提交方案',AVAILABILITY:'提供空闲时段',CONFIRM:'确认',CANCEL:'取消',FAIL:'报告失败',EXPIRED:'过期'};
-type Grant={owner:string;mode:'REQUESTED'|'ACTIVE'|'OFF';media:boolean;fromSeq:number;version:number};
+type Grant={owner:string;mode:'REQUESTED'|'ACTIVE'|'OFF';media:boolean;fromSeq:number;version:number;audienceRevision:number;canAddress:boolean};
 type Revision={epoch:number;version:number;myGrantVersion:number;peerGrantVersion:number};
 type Task=Omit<Revision,'epoch'> & {id:string;roomId:string;initiator:string;peer:string;goal:string;scope:string;state:keyof typeof taskState;
     action:string;canRevise:boolean;progress:string|null;result:string|null;startAt:string|null;endAt:string|null;confirmedBy:string[];expiresAt:string;updatedAt:string};
@@ -110,7 +110,7 @@ function TaskView({session,task:t,name,epoch,authorized}:{session:Session;task:T
         || edit.revision.myGrantVersion!==t.myGrantVersion || edit.revision.peerGrantVersion!==t.peerGrantVersion);
     const availability=edit?.action==='AVAILABILITY';
     const recipient=t.peer===me?'你':'对方';
-    const progress=t.action==='REJECT'?recipient+'已拒绝协作':
+    const progress=t.action==='RECOVERED'?t.progress:t.action==='REJECT'?recipient+'已拒绝协作':
         t.action==='ACCEPT'?recipient+'已接受协作，'+(t.state==='WORKING'?'等待方案':'等待双方确认'):
         t.state==='SUBMITTED'?(t.peer===me?'请核对目标和授权范围，再决定是否接受。':'等待对方接受'):t.progress;
     const stamp=[epoch,t.myGrantVersion,t.peerGrantVersion,t.version].join(':');
