@@ -19,7 +19,7 @@ import java.util.UUID;
 @Mapper
 interface WorkMapper extends WorkAccess {
     String WORK = """
-            SELECT w.id, w.main_id, w.worker_id, w.title, w.goal, w.grant_version, w.version, w.state,
+            SELECT w.id, w.main_id, w.worker_id, work_safe_title(w.accepted_operation,w.title) AS title, w.goal, w.grant_version, w.version, w.state,
                    w.question, w.event_key, w.last_turn_id, w.paused_from,
                    coalesce(t.provider,origin.provider,'local') AS provider,coalesce(t.model,origin.model,'observation') AS model,
                    coalesce(live.state, t.state) AS turn_state,
@@ -198,6 +198,15 @@ interface WorkMapper extends WorkAccess {
             """)
     void retire(String owner,UUID conversation);
 
+    @Select("""
+            <script>
+            SELECT w.id FROM delegated_work w WHERE w.id IN
+                <foreach collection="list" item="item" open="(" separator="," close=")">#{item.id}</foreach>
+                AND NOT work_instruction_current(w.id)
+            </script>
+            """)
+    Set<UUID> revokedInstructions(List<Item> items);
+
     @Select(WORK + " WHERE w.id = #{id}")
     Optional<Item> find(UUID id);
 
@@ -217,7 +226,9 @@ interface WorkMapper extends WorkAccess {
              WHERE v.origin_conversation_id=#{main} AND v.origin_grant_version=#{grant} AND w.destination_kind='OWNER_WEB'
                AND NOT EXISTS(SELECT FROM channel_history_invalid s WHERE s.worker_id=w.worker_id)
                AND (NOT #{openOnly} OR w.state IN ('ACTIVE','WAITING','PAUSED'))
-               AND (strpos(lower(w.title),lower(#{query}))>0 OR strpos(lower(w.goal),lower(#{query}))>0)
+               AND work_instruction_current(w.id)
+               AND (strpos(lower(work_safe_title(w.accepted_operation,w.title)),lower(#{query}))>0
+                    OR strpos(lower(w.goal),lower(#{query}))>0)
              ORDER BY (w.question IS NOT NULL) DESC,w.updated_at DESC,w.id LIMIT #{limit} OFFSET #{offset}
             """)
     List<Item> discover(UUID main, long grant, boolean openOnly, String query, int limit, int offset);
@@ -279,7 +290,9 @@ interface WorkMapper extends WorkAccess {
              JOIN work_authorized v ON v.id=w.id
              WHERE v.origin_conversation_id=#{main} AND v.origin_grant_version=#{grant} AND w.destination_kind='CHANNEL'
                AND NOT EXISTS(SELECT FROM channel_history_invalid s WHERE s.worker_id=w.worker_id)
-               AND (strpos(lower(w.title),lower(#{query}))>0 OR strpos(lower(w.goal),lower(#{query}))>0)
+               AND work_instruction_current(w.id)
+               AND (strpos(lower(work_safe_title(w.accepted_operation,w.title)),lower(#{query}))>0
+                    OR strpos(lower(w.goal),lower(#{query}))>0)
                AND w.id IN (
             """ + CHANNEL_WORK + ") ORDER BY (w.question IS NOT NULL) DESC,w.updated_at DESC,w.id LIMIT #{limit} OFFSET #{offset}")
     List<Item> discoverChannel(UUID main, long grant, UUID turn, String query, int limit, int offset);
@@ -302,6 +315,18 @@ interface WorkMapper extends WorkAccess {
 
     @Update("UPDATE delegated_work SET version = version + 1, updated_at = now() WHERE id = #{id}")
     void touch(UUID id);
+
+    @Update("""
+            WITH changed AS (
+                UPDATE work_schedule SET replaced_clock=true WHERE work_id=#{work} AND #{replace}
+            ), reset AS (
+                DELETE FROM work_clock_instruction WHERE work_id=#{work} AND #{replace}
+            )
+            INSERT INTO work_clock_instruction(work_id,operation_id)
+            SELECT #{work},op.operation_id FROM conversation_tool_call op
+            WHERE op.operation_id=#{operation} AND op.tool='manage_schedule'
+            """)
+    void markClock(UUID work, UUID operation, boolean replace);
 
     @Select("SELECT fingerprint FROM delegated_work_command WHERE work_id = #{id} AND operation_id = #{operation}")
     Optional<String> command(UUID id, UUID operation);

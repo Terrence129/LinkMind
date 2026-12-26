@@ -14,28 +14,66 @@ CREATE UNIQUE INDEX work_alarm_active ON work_alarm(work_id, (recheck_revision I
 -- An event can fan out to several assignments. Index the shared cause, without copying payloads.
 CREATE INDEX work_channel_cause ON delegated_work_input(source_id, turn_id) WHERE source='channel';
 
--- Revalidate only the materials of the model step that supplied the effective instruction.
--- A later time edit is not permission to reuse the old content. An explicit replacement goal
--- gets its own evidence. Do not invalidate every assignment on a global memory version bump.
-ALTER FUNCTION work_sources_current(uuid) RENAME TO work_scope_current;
-CREATE FUNCTION work_sources_current(job uuid) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
+-- Check the actual model step responsible for each retained instruction. An unrelated
+-- memory change does not revoke an assignment. Manual observations have no model step.
+CREATE FUNCTION work_material_current(operation uuid) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
 DECLARE
     response uuid;
 BEGIN
-    IF NOT work_scope_current(job) THEN RETURN false; END IF;
-    SELECT mc.assistant_message_id INTO response
-    FROM delegated_work w
-    JOIN conversation_tool_call op ON op.operation_id=coalesce(
-        (SELECT g.operation_id FROM work_goal_revision g WHERE g.work_id=w.id ORDER BY g.revision DESC LIMIT 1),
-        w.accepted_operation)
+    SELECT mc.assistant_message_id INTO response FROM conversation_tool_call op
     JOIN conversation_model_call mc ON mc.turn_id=op.turn_id AND mc.sequence=op.step
-    WHERE w.id=job;
-    -- Manually configured observations have no generating model step.
+    WHERE op.operation_id=operation;
     IF response IS NULL THEN RETURN true; END IF;
     RETURN memory_background_current(response) AND NOT EXISTS (
         SELECT FROM conversation_memory_material d WHERE d.message_id=response
           AND (NOT conversation_memory_operation_current(d.operation_id)
             OR NOT channel_group_memory_current(d.operation_id)));
+END $$;
+
+-- Full EDIT replaces the clock. MOVE and SKIP retain the underlying rule and its evidence.
+-- Web controls have an operation ID but no model read. No recipient, source or quiet policy
+-- can be restored by merely replacing a goal, a date, or both.
+ALTER TABLE work_schedule ADD COLUMN replaced_clock boolean NOT NULL DEFAULT false;
+CREATE TABLE work_clock_instruction (
+    work_id uuid NOT NULL REFERENCES work_schedule(work_id) ON DELETE CASCADE,
+    operation_id uuid NOT NULL REFERENCES conversation_tool_call(operation_id),
+    PRIMARY KEY(work_id,operation_id)
+);
+
+CREATE FUNCTION work_instruction_current(job uuid) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    accepted uuid;
+    latest uuid;
+BEGIN
+    SELECT w.accepted_operation, (SELECT g.operation_id FROM work_goal_revision g
+        WHERE g.work_id=w.id ORDER BY g.revision DESC LIMIT 1)
+    INTO accepted, latest FROM delegated_work w WHERE w.id=job;
+    IF NOT FOUND THEN RETURN false; END IF;
+    IF latest IS NOT NULL AND NOT work_material_current(latest) THEN RETURN false; END IF;
+    IF EXISTS(SELECT FROM work_clock_instruction c WHERE c.work_id=job AND NOT work_material_current(c.operation_id))
+        THEN RETURN false; END IF;
+    IF work_material_current(accepted) THEN RETURN true; END IF;
+    -- A fresh private reminder can reuse its identity only after BOTH independent replacements.
+    -- The original title is still redacted. Dynamic, scoped and channel work needs a new grant.
+    RETURN latest IS NOT NULL AND EXISTS (
+        SELECT FROM work_schedule s JOIN delegated_work w ON w.id=s.work_id
+        LEFT JOIN work_trigger_policy p ON p.work_id=s.work_id
+        WHERE s.work_id=job AND w.destination_kind='OWNER_WEB' AND w.scope_grant_id IS NULL
+          AND s.fixed_text IS NOT NULL AND s.replaced_clock
+          AND p.expires_at IS NULL AND p.quiet_start IS NULL AND NOT coalesce(p.web OR p.follow_up OR p.changes_only,false)
+          AND NOT EXISTS(SELECT FROM work_read_grant WHERE work_id=job)
+          AND NOT work_waits_for_events(job));
+END $$;
+
+CREATE FUNCTION work_safe_title(operation uuid, title text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN CASE WHEN work_material_current(operation) THEN title ELSE '原来源已撤回' END;
+END $$;
+
+ALTER FUNCTION work_sources_current(uuid) RENAME TO work_scope_current;
+CREATE FUNCTION work_sources_current(job uuid) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN work_instruction_current(job) AND work_scope_current(job);
 END $$;
 
 -- Do not expand the channel grant graph in every visibleMessages and recovery plan.
@@ -111,3 +149,20 @@ WHERE NOT EXISTS(SELECT FROM channel_thread h WHERE h.owner_conversation_id=src.
         AND t.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN' AND op.access_version=w.origin_grant_version
         AND w.origin_revision=encode(sha256(convert_to(m.text,'UTF8')),'hex')
         AND work_owner_entry_current(t.id,w.destination_kind='CHANNEL')));
+
+-- A read receipt is a snapshot, not a fresh grant. Full replacement of a withdrawn
+-- reminder may authorize a new read, but never the old title or report. Follow only
+-- the issuing operations' material, not the model history that consumed this receipt.
+CREATE FUNCTION work_read_current(operation uuid) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    job uuid;
+    seen_version text;
+    origin uuid;
+BEGIN
+    SELECT (op.receipt->>'id')::uuid,op.receipt->>'version',t.conversation_id INTO job,seen_version,origin
+    FROM conversation_tool_call op JOIN conversation_turn t ON t.id=op.turn_id
+    WHERE op.operation_id=operation AND op.tool='read_work' AND op.state='SUCCEEDED';
+    IF job IS NULL OR seen_version IS NULL THEN RETURN false; END IF;
+    RETURN EXISTS(SELECT FROM work_authorized w WHERE w.id=job AND w.origin_conversation_id=origin
+        AND w.version::text=seen_version AND work_instruction_current(w.id) AND work_material_current(operation));
+END $$;

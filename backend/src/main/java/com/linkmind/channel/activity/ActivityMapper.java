@@ -22,7 +22,9 @@ public interface ActivityMapper {
               WHERE r.conversation_id=activity.thread_id), application) AS label, thread_id, thread_title, thread_kind, coalesce(origin.turn_id,activity.turn) AS turn, text, decision, decision_text,
                    send_state, CASE WHEN decision='PRIVATE' THEN
                        (SELECT t.state FROM channel_event i JOIN conversation_turn t ON t.id=i.private_turn_id
-                        WHERE i.id=activity.id) ELSE coalesce(execution.state,turn_state) END, received_at, work_id, work_title,
+                        WHERE i.id=activity.id) ELSE coalesce(execution.state,turn_state) END, received_at, work_id,
+                   CASE WHEN work_title IS NOT NULL THEN (SELECT work_safe_title(w.accepted_operation,activity.work_title)
+                       FROM delegated_work w WHERE w.id=activity.work_id) END AS work_title,
                    CASE WHEN decision='ASK' THEN EXISTS(SELECT FROM channel_open_question q WHERE q.id=activity.id)
                      ELSE reply_allowed END AS reply_allowed,
                    execution.reason, (SELECT count(*) FROM conversation_model_call mc
@@ -104,7 +106,7 @@ public interface ActivityMapper {
     List<ThreadRef> recordedThreads(String owner);
 
     @Select("""
-            SELECT w.id, w.title FROM work_visible w JOIN conversation main ON main.id=w.main_id
+            SELECT w.id, work_safe_title(w.accepted_operation,w.title) AS title FROM work_visible w JOIN conversation main ON main.id=w.main_id
             WHERE main.owner_id=#{owner} AND w.grant_version=main.fixture_tools_version
               AND (EXISTS (SELECT 1 FROM delegated_work_message d WHERE d.work_id=w.id)
                 OR EXISTS (SELECT 1 FROM channel_delivery d WHERE d.work_id=w.id)

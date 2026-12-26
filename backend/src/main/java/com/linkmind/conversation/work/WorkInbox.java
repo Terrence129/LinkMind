@@ -248,6 +248,7 @@ public class WorkInbox {
                         && works.recordRun(UUID.randomUUID(),id,schedule.revision(),selected,"SKIPPED")!=1)
                     throw WorkView.workConflict();
                 works.changeSchedule(id,rule,next);
+                works.markClock(id,change.operationId(),edit);
                 scheduled(next);
                 works.clearRecheck(id);
                 finishSlot(item,next);
@@ -351,6 +352,7 @@ public class WorkInbox {
         var events = byWork(questions.isEmpty() ? List.of() : channel.watchEvents(questions), ChannelMapper.WatchEvent::workId);
         var runs = byWork(works.runs(items),WorkView.Run::workId);
         var scopes = triggers.scopes(items);
+        var revoked = works.revokedInstructions(items);
 
         var readers = scansByWork.isEmpty() ? null : json.writeValueAsString(items.stream()
                 .filter(item -> scansByWork.containsKey(item.id())).map(WorkAccess.Item::workerId).toList());
@@ -360,15 +362,15 @@ public class WorkInbox {
         return items.stream().map(item -> {
             var id = item.id();
             var worker = item.workerId();
-            boolean stale = staleWorkers.contains(worker);
+            boolean stale = staleWorkers.contains(worker) || revoked.contains(id);
             var p = scansByWork.get(id);
             var reading = p == null ? null : new WorkView.Reading(p.fromTime(), p.untilTime(), p.batches(), p.messages(),
                     p.finished(), p.partial(), !stale, reviews.contains(worker));
-            return new WorkView(id, item.title(), item.state(), item.version(), stale ? null : item.question(), item.eventKey(),
-                    item.turnState(), item.reason(), item.activeTurnId(), stale ? List.of() : deliveries.apply(id), receipts.apply(worker),
-                    stale ? List.of() : activity.apply(id), inputs.apply(id), item.closed() ? List.of() : queues.apply(worker),
+            return new WorkView(id, item.title(), item.state(), item.version(), stale ? null : item.question(), stale ? null : item.eventKey(),
+                    item.turnState(), item.reason(), item.activeTurnId(), stale ? List.of() : deliveries.apply(id), stale ? List.of() : receipts.apply(worker),
+                    stale ? List.of() : activity.apply(id), stale ? List.of() : inputs.apply(id), stale || item.closed() ? List.of() : queues.apply(worker),
                     item.provider(), item.model(), item.reasoningEffort(), stale ? List.of() : reasoning.apply(worker),
-                    sources.apply(id), events.apply(id), item.wakeAt(), reading,
+                    stale ? List.of() : sources.apply(id), stale ? List.of() : events.apply(id), item.wakeAt(), reading,
                     item.schedule().map(s -> s.view(item, runs.apply(id).stream().findFirst().orElse(null))).orElse(null),
                     item.originConversationId(),item.originMessageId(),item.observation(),item.destinationKind(),
                     stale ? null : item.goal(), scopes.get(id), runs.apply(id));
