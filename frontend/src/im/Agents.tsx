@@ -1,0 +1,191 @@
+import {useState, type FormEvent} from 'react';
+import {post} from '../api';
+import {formatDateTime} from '../dateTime';
+import {Avatar, Failure, Modal} from './Controls';
+import {mediaUrl, roomPath, useAction, useRead, write, type Person, type Room, type Session} from './data';
+
+export const taskState={SUBMITTED:'等待接受',WORKING:'协作中',INPUT_REQUIRED:'等待确认',COMPLETED:'双方已确认',
+    REJECTED:'已拒绝',FAILED:'未完成',CANCELED:'已取消',EXPIRED:'已过期'};
+const actionNames:Record<string,string>={SUBMIT:'发起委托',ACCEPT:'接受',REJECT:'拒绝',PROGRESS:'更新进度',
+    PROPOSE:'提交方案',AVAILABILITY:'提供空闲时段',CONFIRM:'确认',CANCEL:'取消',FAIL:'报告失败',EXPIRED:'过期'};
+type Grant={owner:string;mode:'REQUESTED'|'ACTIVE'|'OFF';media:boolean;fromSeq:number;version:number};
+type Task={id:string;roomId:string;initiator:string;peer:string;goal:string;scope:string;state:keyof typeof taskState;
+    version:number;progress:string|null;result:string|null;startAt:string|null;endAt:string|null;confirmedBy:string[];expiresAt:string;updatedAt:string};
+export type Snapshot={epoch:number;grants:Grant[];tasks:Task[];pending:{id:string;text:string;attachmentId?:string;expiresAt:string}[]};
+type Event={version:number;actor:string|null;action:string;state:keyof typeof taskState;at:string;start_at?:string;end_at?:string};
+const dateValue=(date:Date)=>new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
+const asInstant=(value:FormDataEntryValue|null)=>value ? new Date(String(value)).toISOString():undefined;
+
+function TimePair({required=false}:{required?:boolean}) {
+    return <div className="im-line im-dates">
+        <label>开始<input type="datetime-local" name="start" required={required}/></label>
+        <label>结束<input type="datetime-local" name="end" required={required}/></label>
+    </div>;
+}
+function Create({room,session,epoch,peers,close}:{room:Room;session:Session;epoch:number;peers:Person[];close:()=>void}) {
+    const [id]=useState(()=>crypto.randomUUID());
+    const [due]=useState(()=>dateValue(new Date(Date.now()+86400000)));
+    const {busy,error,run}=useAction(session.refresh);
+    function submit(event:FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        const form=new FormData(event.currentTarget);
+        void run(async()=>{
+            await post(roomPath(room.id)+'/tasks',{id,epoch,peer:form.get('peer'),goal:form.get('goal'),scope:form.get('scope'),
+                expiresAt:asInstant(form.get('due')),startAt:asInstant(form.get('start')),endAt:asInstant(form.get('end'))});
+            close();
+        });
+    }
+    return <Modal title="发起协作" close={close}>
+        <form className="im-stack" onSubmit={submit}>
+            <label>协作对象<select name="peer" required>{peers.map(p=>
+                <option key={p.owner} value={p.owner}>{p.agent.name} · @{p.username}</option>)}</select></label>
+            <label>目标<input name="goal" required maxLength={500} data-focus placeholder="希望双方一起完成什么？"/></label>
+            <label>授权范围<textarea name="scope" required maxLength={1000} rows={3} placeholder="约定可分享的内容和允许的行动"/></label>
+            <label>响应截止时间<input name="due" type="datetime-local" required defaultValue={due}/></label>
+            <details><summary>附上建议时间（可选）</summary><TimePair/></details>
+            <small>以上内容对双方可见。日程方案需要双方确认，不会自动写入外部日历。</small>
+            <Failure error={error}/>
+            <button className="im-primary" disabled={busy || !peers.length}>提交委托</button>
+        </form>
+    </Modal>;
+}
+
+function Evidence({path,name,version}:{path:string;name:(owner:string)=>string;version:number}) {
+    const [after,move]=useState(0);
+    const {data,error,refresh}=useRead<Event[]>(path+'/events?after='+after,version);
+    return <div className="im-review">
+        <Failure error={error} retry={refresh}/>
+        {data?.map(e=><small key={e.version}>第 {e.version} 版 · {e.actor?name(e.actor):'系统'} · {actionNames[e.action] || taskState[e.state]}
+            {e.start_at && ' · '+formatDateTime(e.start_at)} · {formatDateTime(e.at)}</small>)}
+        {after>0 && <button onClick={()=>move(0)}>回到开头</button>}
+        {data?.length===100 && <button onClick={()=>move(data.at(-1)!.version)}>下一页</button>}
+    </div>;
+}
+
+function TaskView({session,task:t,name}:{session:Session;task:Task;name:(owner:string)=>string}) {
+    const path=roomPath(t.roomId)+'/tasks/'+t.id;
+    const {busy,error,run}=useAction(session.refresh);
+    const [edit,choose]=useState<{action:string;version:number}>();
+    const [windows,count]=useState(1);
+    const [history,log]=useState(false);
+    const me=session.me.owner;
+    const peer=t.peer===me?t.initiator:t.peer;
+    const active=t.state==='WORKING'||t.state==='INPUT_REQUIRED';
+    const completed=t.state==='COMPLETED';
+    const stale=edit && edit.version!==t.version;
+    const availability=edit?.action==='AVAILABILITY';
+    function change(action:string,params?:object) {
+        void run(async()=>{
+            await post(path,{action,version:t.version,...params});
+            choose(undefined);
+        });
+    }
+    function submit(event:FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        if(!edit || stale) return;
+        const form=new FormData(event.currentTarget);
+        if(availability) change(edit.action,{minutes:Number(form.get('minutes')),
+            windows:form.getAll('start').map((s,i)=>({startAt:asInstant(s),endAt:asInstant(form.getAll('end')[i])}))});
+        else change(edit.action,{text:form.get('text'),startAt:asInstant(form.get('start')),endAt:asInstant(form.get('end'))});
+    }
+    return <section className="im-task-body">
+        <div className="im-line"><h3 className="im-grow">{t.goal}</h3><em>{taskState[t.state]}</em></div>
+        <small>与 {name(peer)} · 第 {t.version} 版 · 截止 {formatDateTime(t.expiresAt)}</small>
+        <p>{t.scope}</p>
+        {t.progress && <p>{t.progress}</p>}
+        {t.result && <strong>{t.result}</strong>}
+        {t.startAt && t.endAt && <div>{formatDateTime(t.startAt)} 至 {formatDateTime(t.endAt)}</div>}
+        {t.confirmedBy.length>0 && <small>已确认 · {t.confirmedBy.map(name).join('、')}</small>}
+        <Failure error={error}/>
+        {edit ? <form className="im-stack" onSubmit={submit}>
+            {availability ? <>
+                <small>时段仅供本轮匹配。对方只会看到双方共同的时间提议，双方填写的时长应一致。</small>
+                <label>时长（分钟）<input required type="number" min={1} max={1440} name="minutes" defaultValue={30}/></label>
+                {Array.from({length:windows},(_,i)=><TimePair required key={i}/>)}
+                <div className="im-actions">
+                    {windows>1 && <button type="button" onClick={()=>count(windows-1)}>删除末段</button>}
+                    {windows<16 && <button type="button" onClick={()=>count(windows+1)}>再加一段</button>}
+                </div>
+            </> : <>
+                <label>{actionNames[edit.action]}<textarea name="text" rows={2} maxLength={edit.action==='PROPOSE'?2000:500} required/></label>
+                {edit.action==='PROPOSE' && <><small>可附上新时间。新方案需双方重新确认。</small><TimePair/></>}
+            </>}
+            {stale && <Failure error="对方已更新协作，请取消并核对最新方案。"/>}
+            <div className="im-actions">
+                <button type="button" onClick={()=>choose(undefined)}>取消编辑</button>
+                <button className="im-primary" disabled={busy || stale}>{availability?'提交空闲时段':'提交'}</button>
+            </div>
+        </form> : <div className="im-actions">
+            {t.state==='SUBMITTED' && t.peer===me && <>
+                <button disabled={busy} onClick={()=>change('REJECT')}>拒绝协作</button>
+                <button className="im-primary" disabled={busy} onClick={()=>change('ACCEPT')}>接受协作</button>
+            </>}
+            {active && <><button disabled={busy} onClick={()=>choose({action:'PROGRESS',version:t.version})}>更新进度</button>
+                <button disabled={busy} onClick={()=>choose({action:'AVAILABILITY',version:t.version})}>匹配空闲时间</button>
+                <button disabled={busy} onClick={()=>choose({action:'FAIL',version:t.version})}>报告失败</button></>}
+            {(active || completed) && <button disabled={busy} onClick={()=>choose({action:'PROPOSE',version:t.version})}>
+                {t.state==='WORKING'?'提出方案':'修改方案'}</button>}
+            {t.state==='INPUT_REQUIRED' && !t.confirmedBy.includes(me) &&
+                <button disabled={busy} className="im-primary" onClick={()=>change('CONFIRM')}>确认此方案</button>}
+        </div>}
+        <div className="im-actions">
+            <button onClick={()=>log(!history)}>{history?'收起记录':'查看操作记录'}</button>
+            {(active || completed || t.state==='SUBMITTED') && <button className="im-danger" disabled={busy}
+                onClick={()=>confirm('取消本次协作？此操作不会变更外部日历。') && change('CANCEL')}>{completed?'撤销方案':'取消协作'}</button>}
+        </div>
+        {history && <Evidence path={path} name={name} version={t.version}/>}
+    </section>;
+}
+
+export function AgentPanel({session,room,snapshot,error,retry,names,close}:{
+    session:Session;room:Room;snapshot?:Snapshot;error?:string;retry:()=>void;names:Map<string,Person>;close:()=>void;
+}) {
+    const [creating,create]=useState(false);
+    const action=useAction(session.refresh);
+    const path=roomPath(room.id)+'/agents';
+    const me=session.me;
+    const mine=snapshot?.grants.find(g=>g.owner===me.owner);
+    const active=mine?.mode==='ACTIVE';
+    const peers=snapshot?.grants.flatMap(g=>g.owner!==me.owner && g.mode==='ACTIVE'?names.get(g.owner) || []:[]) ?? [];
+    const name=(owner:string)=>owner===me.owner?'我':names.get(owner)?'@'+names.get(owner)!.username:'原成员';
+    function authorize(mode:'ACTIVE'|'OFF',media:boolean) {
+        if(active && !confirm('更改授权会使尚未完成的协作和旧授权失效，确定继续？'))return;
+        void action.run(()=>write(path,{epoch:snapshot!.epoch,version:mine?.version ?? 0,mode,media},'PUT'));
+    }
+    return <Modal title="Agent 协作" close={close} wide>
+        <Failure error={error} retry={retry}/>
+        <Failure error={action.error}/>
+        {!snapshot && !error && <small>正在核对成员与授权…</small>}
+        {snapshot && <>
+            <div className="im-row">
+                <Avatar card={me.agent} agent/>
+                <div className="im-summary"><strong>{me.agent.name}</strong><small>我的私人 Agent · {active?'已加入':mine?.mode==='REQUESTED'?'申请加入':'未加入'}</small></div>
+                <button className={active?'im-danger':'im-primary'} disabled={action.busy}
+                    onClick={()=>authorize(active?'OFF':'ACTIVE',false)}>{active?'退出会话':'允许加入'}</button>
+                {mine?.mode==='REQUESTED' && <button disabled={action.busy} onClick={()=>authorize('OFF',false)}>拒绝</button>}
+            </div>
+            <small>加入后可按需读取「{room.title}」的新消息。通过输入框的加号选择 @Agent 或直接回复它时，会调用已配置的模型作答，所有会话成员可见。普通聊天不会调用模型。</small>
+            {active && <label className="im-toggle">允许按需读取和发送附件
+                <input role="switch" type="checkbox" checked={mine.media} disabled={action.busy}
+                    onChange={()=>authorize('ACTIVE',!mine.media)}/></label>}
+            {snapshot.pending.map(d=><div key={d.id} className="im-task-body">
+                <h3>待你核对 · {room.title}</h3>
+                <small>{room.peer?'@'+room.peer.username:room.memberCount+' 位成员'} · 截止 {formatDateTime(d.expiresAt)}</small>
+                <p>{d.text}</p>
+                {d.attachmentId && <a href={mediaUrl(d.attachmentId)} rel="noopener noreferrer" target="_blank">查看附件</a>}
+                <div className="im-actions">
+                    {[false,true].map(approve=><button key={String(approve)} className={approve?'im-primary':undefined} disabled={action.busy}
+                        onClick={()=>action.run(()=>post(path+'/drafts/'+d.id,{approve}))}>{approve?'同意执行':'放弃'}</button>)}
+                </div>
+            </div>)}
+            <div className="im-line">
+                <h3 className="im-grow">双方协作</h3>
+                {active && peers.length>0 && <button onClick={()=>create(true)}>发起协作</button>}
+            </div>
+            <small>{peers.length?'已加入 · '+peers.map(p=>p.agent.name+' (@'+p.username+')').join('、'):'双方分别允许自己的 Agent 加入后，即可发起协作。'}</small>
+            {snapshot.tasks.length>0 && <small>以下协作记录仅双方可见，确认方案不会写入外部日历。</small>}
+            {snapshot.tasks.map(t=><TaskView key={t.id} task={t} session={session} name={name}/>)}
+            {creating && <Create session={session} room={room} epoch={snapshot.epoch} peers={peers} close={()=>create(false)}/>}
+        </>}
+    </Modal>;
+}

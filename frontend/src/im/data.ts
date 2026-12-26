@@ -16,7 +16,7 @@ export type Room = {
 export type Identity = 'HUMAN'|'AGENT';
 export type Media = {id:string; name:string; mime:string; bytes:number; thumbnail:boolean};
 export type Message = {
-    id:string; roomId:string; seq:number; owner:string; senderKind:Identity; sender:Card;
+    id:string; roomId:string; seq:number; agentOwner:string|null; owner:string; senderKind:Identity; sender:Card;
     clientId:string; kind:'TEXT'|'IMAGE'|'VIDEO'|'VOICE'|'FILE'|'EMOJI'|'LINK'|'LOCATION'|'CARD'|'BUNDLE'|'SYSTEM';
     text:string; attachment:Media|null; url:string; latitude:number|null; longitude:number|null;
     card:Person|null; cardKind:Identity|null; items:Message[]; reply:Message|null; favorite:boolean;
@@ -24,7 +24,7 @@ export type Message = {
 };
 export type Content = {
     kind:Exclude<Message['kind'],'SYSTEM'|'BUNDLE'>; text?:string; url?:string; latitude?:number; longitude?:number;
-    cardOwner?:string; cardKind?:Identity; attachmentId?:string; replyId?:string;
+    cardOwner?:string; cardKind?:Identity; attachmentId?:string; replyId?:string; agentOwner?:string;
 };
 export type State = {me:Person; contacts:Contact[]; rooms:Room[]};
 export type Session = State & {refresh:()=>void; revision:number; visit:(room:string,seq?:number)=>void};
