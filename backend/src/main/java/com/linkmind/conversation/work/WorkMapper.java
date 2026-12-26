@@ -211,6 +211,15 @@ interface WorkMapper extends WorkAccess {
             """)
     Set<UUID> revokedInstructions(List<Item> items);
 
+    @Select("""
+            <script>
+            SELECT DISTINCT blocked FROM (VALUES
+                <foreach collection="list" item="item" separator=",">(#{item.id})</foreach>
+            ) w(id) CROSS JOIN LATERAL work_restricted_turns(w.id) blocked
+            </script>
+            """)
+    Set<UUID> restrictedTurns(List<Item> items);
+
     @Select(WORK + " WHERE w.id = #{id}")
     Optional<Item> find(UUID id);
 
@@ -386,9 +395,16 @@ interface WorkMapper extends WorkAccess {
             """;
 
     @Select(DETAILS + """
-            SELECT id, version, kind, text, created_at FROM delegated_work_message WHERE work_id=w.id
-              AND work_report_current(id,#{forModel})
-            ORDER BY version DESC LIMIT 30
+            WITH visibility AS MATERIALIZED (
+                SELECT work_instruction_current(w.id) AS allowed,
+                       ARRAY(SELECT work_restricted_turns(w.id)) AS denied
+            )
+            SELECT d.id,d.version,d.kind,d.text,d.created_at
+            FROM visibility v CROSS JOIN delegated_work_message d
+            LEFT JOIN conversation_tool_call op ON op.operation_id=d.id
+            WHERE d.work_id=w.id AND v.allowed AND (op.turn_id IS NULL OR op.turn_id != ALL(v.denied))
+              AND work_report_material_current(d.id,#{forModel})
+            ORDER BY d.version DESC LIMIT 30
             ) detail ORDER BY w.id, detail.version
             </script>
             """)

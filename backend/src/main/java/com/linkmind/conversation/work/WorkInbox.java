@@ -338,13 +338,17 @@ public class WorkInbox {
         if (items.isEmpty()) return List.of();
         var workers = items.stream().map(WorkAccess.Item::workerId).toList();
         var scansByWork = scans.progressByWork(workers);
-        var tools = works.recentTools(items);
-        var reasoning = byWork(forModel ? List.<Turn.ReasoningPart>of() : mapper.listReasoning(workers, null),
+        var restricted = works.restrictedTurns(items);
+        var tools = works.recentTools(items).stream().filter(t -> !restricted.contains(t.turnId())).toList();
+        var reasoning = byWork(forModel ? List.<Turn.ReasoningPart>of() : mapper.listReasoning(workers, null)
+                        .stream().filter(t -> !restricted.contains(t.turnId())).toList(),
                 Turn.ReasoningPart::conversationId);
-        var queues = byWork(mapper.listQueue(workers), ConversationMapper.QueueItem::conversationId);
+        var queues = byWork(mapper.listQueue(workers).stream().filter(t -> !restricted.contains(t.turnId())).toList(),
+                ConversationMapper.QueueItem::conversationId);
         var delivered = works.deliveries(items,forModel);
         var deliveries = byWork(forModel ? delivered : results.attach(delivered), WorkView.Delivery::workId);
-        var activity = byWork(works.activity(items), WorkView.Activity::workId);
+        var activity = byWork(works.activity(items).stream().filter(t -> !restricted.contains(t.turnId())).toList(),
+                WorkView.Activity::workId);
         var inputs = byWork(works.inputStatuses(items), WorkView.InputStatus::workId);
         var sources = byWork(channel.watchSources(items.stream().map(WorkAccess.Item::id).toList()), ChannelMapper.WatchSource::workId);
         var questions = items.stream().filter(item -> item.question() != null)
@@ -363,14 +367,15 @@ public class WorkInbox {
             var id = item.id();
             var worker = item.workerId();
             boolean stale = staleWorkers.contains(worker) || revoked.contains(id);
+            boolean hideQuestion = stale || item.lastTurnId()!=null && restricted.contains(item.lastTurnId());
             var p = scansByWork.get(id);
             var reading = p == null ? null : new WorkView.Reading(p.fromTime(), p.untilTime(), p.batches(), p.messages(),
                     p.finished(), p.partial(), !stale, reviews.contains(worker));
-            return new WorkView(id, item.title(), item.state(), item.version(), stale ? null : item.question(), stale ? null : item.eventKey(),
+            return new WorkView(id, item.title(), item.state(), item.version(), hideQuestion ? null : item.question(), hideQuestion ? null : item.eventKey(),
                     item.turnState(), item.reason(), item.activeTurnId(), stale ? List.of() : deliveries.apply(id), stale ? List.of() : receipts.apply(worker),
                     stale ? List.of() : activity.apply(id), stale ? List.of() : inputs.apply(id), stale || item.closed() ? List.of() : queues.apply(worker),
                     item.provider(), item.model(), item.reasoningEffort(), stale ? List.of() : reasoning.apply(worker),
-                    stale ? List.of() : sources.apply(id), stale ? List.of() : events.apply(id), item.wakeAt(), reading,
+                    stale ? List.of() : sources.apply(id), hideQuestion ? List.of() : events.apply(id), item.wakeAt(), reading,
                     item.schedule().map(s -> s.view(item, runs.apply(id).stream().findFirst().orElse(null))).orElse(null),
                     item.originConversationId(),item.originMessageId(),item.observation(),item.destinationKind(),
                     stale ? null : item.goal(), scopes.get(id), runs.apply(id));

@@ -19,7 +19,9 @@ public interface ActivityMapper {
 
     String RECORDS = """
             SELECT id, application, coalesce((SELECT c.label FROM channel_resource r JOIN channel_connection c ON c.id=r.connection_id
-              WHERE r.conversation_id=activity.thread_id), application) AS label, thread_id, thread_title, thread_kind, coalesce(origin.turn_id,activity.turn) AS turn, text, decision, decision_text,
+              WHERE r.conversation_id=activity.thread_id), application) AS label, thread_id, thread_title, thread_kind, coalesce(origin.turn_id,activity.turn) AS turn,
+                   CASE WHEN visibility.allowed THEN text ELSE '来源已失效' END AS text, decision,
+                   CASE WHEN visibility.allowed THEN decision_text END AS decision_text,
                    send_state, CASE WHEN decision='PRIVATE' THEN
                        (SELECT t.state FROM channel_event i JOIN conversation_turn t ON t.id=i.private_turn_id
                         WHERE i.id=activity.id) ELSE coalesce(execution.state,turn_state) END, received_at, work_id,
@@ -30,7 +32,8 @@ public interface ActivityMapper {
                    execution.reason, (SELECT count(*) FROM conversation_model_call mc
                         WHERE mc.turn_id=execution.execution_id AND mc.retry_of IS NOT NULL) AS retries,
                    voice.verified, voice.total,
-                   (SELECT i.send_detail FROM channel_event i WHERE i.id=activity.id AND i.owner_id=activity.owner_id) AS send_detail, activity.notice_kind
+                   CASE WHEN visibility.allowed THEN (SELECT i.send_detail FROM channel_event i
+                       WHERE i.id=activity.id AND i.owner_id=activity.owner_id) END AS send_detail, activity.notice_kind
             FROM (
                 SELECT a.*, NULL::text AS notice_kind FROM assistant_activity_record a WHERE a.owner_id=#{owner}
                   AND (a.work_id IS NULL OR EXISTS (SELECT FROM work_visible w WHERE w.owner_id=a.owner_id AND w.id=a.work_id))
@@ -50,11 +53,16 @@ public interface ActivityMapper {
                 JOIN channel_resource h ON h.conversation_id=n.target JOIN conversation_available m ON m.id=n.main_id AND m.owner_id=n.owner_id
                 LEFT JOIN work_visible w ON w.id=n.work_id AND w.owner_id=n.owner_id
                 LEFT JOIN conversation_turn t ON t.id=n.target_turn
-                CROSS JOIN LATERAL (
+                CROSS JOIN LATERAL (SELECT work_turn_restricted(n.source_turn) OR (
                 """ + NoticeMapper.USES_RESULT + """
-                ) privacy(restricted)
+                ) OFFSET 0) privacy(restricted)
                 WHERE n.owner_id=#{owner} AND (n.work_id IS NULL OR w.id IS NOT NULL)
-            ) activity LEFT JOIN channel_owner_origin origin ON origin.event_id=activity.id AND origin.initial
+            ) activity
+            CROSS JOIN LATERAL (SELECT CASE
+                WHEN activity.decision='NOTICE' THEN true
+                WHEN activity.thread_id IS NULL THEN work_report_current(activity.id,false)
+                ELSE channel_event_readable(activity.id) END AS allowed OFFSET 0) visibility
+            LEFT JOIN channel_owner_origin origin ON origin.event_id=activity.id AND origin.initial
             LEFT JOIN LATERAL (SELECT t.state,t.reason,t.id AS execution_id FROM conversation_turn t
                 WHERE t.id=coalesce(origin.turn_id,activity.turn)) execution ON true
             LEFT JOIN LATERAL (

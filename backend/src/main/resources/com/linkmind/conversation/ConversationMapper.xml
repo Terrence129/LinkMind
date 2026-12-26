@@ -39,6 +39,7 @@
         SELECT m.id, m.turn_id, m.sequence, m.role, m.text, m.model_step, m.client_message_id
         FROM conversation_message m JOIN conversation_turn t ON t.id = m.turn_id
         WHERE m.conversation_id = #{conversationId} AND t.reason IS DISTINCT FROM 'QUEUE_WITHDRAWN'
+          AND (m.role='user' AND m.fork_source_id IS NULL OR m.id NOT IN (SELECT work_restricted_messages(#{conversationId})))
         ORDER BY m.sequence
     </select>
 
@@ -55,7 +56,9 @@
 
     <select id="listReplies">
         SELECT id, turn_id, sequence, role, text, model_step, client_message_id
-        FROM conversation_message WHERE turn_id = #{turnId} AND role = 'assistant' ORDER BY sequence
+        FROM conversation_message WHERE turn_id = #{turnId} AND role = 'assistant'
+          AND id NOT IN (SELECT work_restricted_messages((SELECT conversation_id FROM conversation_turn WHERE id=#{turnId})))
+        ORDER BY sequence
     </select>
 
     <select id="findOwnedTurn">
@@ -71,6 +74,10 @@
     </sql>
 
     <select id="listReasoning">
+        WITH hidden AS MATERIALIZED (
+            SELECT work_restricted_messages(id) AS message FROM conversation
+            WHERE entry IN ('CHAT','MAIN') AND id IN <include refid="conversationIds"/>
+        )
         SELECT c.id AS conversation_id, part.turn_id, part.call_sequence, part.block, part.text, part.outcome
         FROM conversation c CROSS JOIN LATERAL (
             SELECT r.turn_id, r.call_sequence, r.block, r.text, t.first_sequence, r.created_at,
@@ -80,6 +87,7 @@
             JOIN conversation_turn t ON t.id = r.turn_id
             JOIN conversation_model_call mc ON mc.turn_id = r.turn_id AND mc.sequence = r.call_sequence
             WHERE t.conversation_id = c.id
+              AND mc.assistant_message_id NOT IN (SELECT message FROM hidden)
             <if test="turnId != null">AND t.id = #{turnId}</if>
             ORDER BY t.first_sequence DESC, r.call_sequence DESC, r.created_at, r.block LIMIT 120
         ) part WHERE c.id IN <include refid="conversationIds"/>
@@ -149,8 +157,20 @@
     </select>
 
     <select id="listEvents">
-        SELECT sequence, kind, payload FROM conversation_event
-        WHERE turn_id = #{turnId} AND sequence &gt; #{after} ORDER BY sequence LIMIT 100
+        <!-- Keep replay cursors contiguous even when a previously streamed answer loses its source. -->
+        WITH hidden AS MATERIALIZED (
+            SELECT mc.assistant_message_id::text AS id,mc.sequence::text AS step
+            FROM conversation_model_call mc JOIN conversation_turn t ON t.id=mc.turn_id
+            WHERE t.id=#{turnId} AND mc.assistant_message_id IN (SELECT work_restricted_messages(t.conversation_id))
+        )
+        SELECT sequence,kind,CASE
+            WHEN kind='delta' AND payload->>'messageId' IN (SELECT id FROM hidden)
+              OR kind='reasoning' AND payload->>'call' IN (SELECT step FROM hidden)
+            THEN jsonb_set(payload,'{text}','""'::jsonb)
+            WHEN kind='tool' AND payload->>'step' IN (SELECT step FROM hidden)
+            THEN jsonb_set(payload,'{receipt}','null'::jsonb)
+            ELSE payload END AS payload
+        FROM conversation_event WHERE turn_id=#{turnId} AND sequence &gt; #{after} ORDER BY sequence LIMIT 100
     </select>
 
     <select id="findSubmittedMessage">
@@ -429,6 +449,8 @@
                 WHERE EXISTS (SELECT FROM channel_stale_read r WHERE r.operation_id=tc.operation_id)
                    OR EXISTS (SELECT FROM connector_stale_read r WHERE r.operation_id=tc.operation_id)
                    OR (tc.tool='read_work' AND tc.state='SUCCEEDED' AND NOT work_read_current(tc.operation_id))
+                   OR (tc.tool IN ('accept_recurring_work','manage_work','manage_schedule') AND tc.state='SUCCEEDED'
+                       AND tc.receipt->'sources' IS NOT NULL AND NOT work_scope_receipt_current(tc.operation_id))
                    OR tc.memory_version IS NULL
                   AND tc.tool NOT IN ('get_agent_profile', 'search_activity', 'get_release_notes', 'get_engineering_notes')
                   <!-- External turns use the channel grant for their own live exchanges.
@@ -441,6 +463,7 @@
             SELECT m.id FROM required r JOIN conversation_message m ON m.id=r.id
             JOIN conversation c ON c.id=m.conversation_id WHERE c.id=#{conversationId} AND (
                 (c.entry='WORKER' AND work_stale_input(m.id))
+                OR (m.fork_source_id IS NOT NULL AND m.id IN (SELECT work_restricted_messages(#{conversationId})))
                 OR EXISTS (SELECT FROM necessary_background b JOIN invalid_background v USING(owner_id,item_id,revision)
                     WHERE b.message_id=m.id)
                 OR EXISTS (SELECT FROM material d JOIN invalid_operations op ON op.id=d.operation_id

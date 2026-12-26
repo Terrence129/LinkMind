@@ -169,6 +169,9 @@ public interface NoticeMapper {
     @Select("SELECT (" + USES_RESULT + ") FROM (SELECT #{owner} AS owner_id, #{turn} AS source_turn, #{operation} AS id) n")
     boolean usesResult(String owner, UUID turn, UUID operation);
 
+    @Select("SELECT work_turn_restricted(#{turn})")
+    boolean restrictedSource(UUID turn);
+
     @Select("""
             SELECT EXISTS(SELECT FROM channel_work_notice n
                 LEFT JOIN delegated_work_message d ON d.id=n.work_message_id

@@ -44,7 +44,10 @@ public interface ChannelMapper {
 
     record PendingSend(UUID id,String state,String text) {}
     @Select("""
-        SELECT d.id,d.state,CASE WHEN n.id IS NOT NULL AND (
+        SELECT d.id,d.state,CASE WHEN a.id IS NOT NULL AND NOT work_report_current(a.id,false) THEN NULL
+            WHEN e.id IS NOT NULL AND NOT channel_event_readable(e.id) THEN NULL
+            WHEN n.id IS NOT NULL AND work_turn_restricted(n.source_turn) THEN NULL
+            WHEN n.id IS NOT NULL AND (
             """ + NoticeMapper.USES_RESULT + """
             ) THEN NULL ELSE coalesce(e.decision_text,n.output,r.delivery_text,m.text,w.title || E'\\n' || a.text) END AS text
         FROM channel_dispatch_origin d
@@ -270,10 +273,11 @@ public interface ChannelMapper {
 
     @Insert("""
             <script>
-            INSERT INTO channel_delivery(event_id,work_id,subscription_id) VALUES
-            <foreach collection="watches" item="watch" separator=",">
-                (#{event},#{watch.workId},#{watch.id})
-            </foreach>
+            INSERT INTO channel_delivery(event_id,work_id,subscription_id,history_id)
+            SELECT #{event},s.work_id,s.id,s.history_id FROM channel_subscription s
+            JOIN (VALUES
+                <foreach collection="watches" item="watch" separator=",">(#{watch.workId},#{watch.id})</foreach>
+            ) selected(work_id,id) USING (work_id,id)
             </script>
             """)
     void deliver(UUID event,List<Watch> watches);
@@ -797,7 +801,7 @@ public interface ChannelMapper {
             JOIN delegated_work_input input USING (work_id,turn_id)
             JOIN channel_activity log ON log.id=CASE WHEN input.source='channel' THEN input.source_id::uuid END
             JOIN channel_delivery d ON d.event_id=log.id AND d.work_id=input.work_id
-            WHERE input.source='channel'
+            WHERE input.source='channel' AND work_event_readable(input.work_id,log.id)
             ORDER BY input.work_id, log.received_at DESC, log.id DESC
             </script>
             """)

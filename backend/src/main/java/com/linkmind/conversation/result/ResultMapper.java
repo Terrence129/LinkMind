@@ -42,6 +42,7 @@ interface ResultMapper {
               AND w.assistant_generation=coalesce(p.generation,1) AND t.assistant_generation=w.assistant_generation
               AND encode(sha256(convert_to(u.text,'UTF8')),'hex')=b.origin_revision
               AND encode(sha256(convert_to(m.text,'UTF8')),'hex')=b.message_revision
+              AND b.message_id NOT IN (SELECT work_restricted_messages(c.id))
               AND NOT EXISTS (SELECT FROM channel_owner_entry WHERE turn_id=t.id)
               AND NOT EXISTS (SELECT FROM channel_thread WHERE owner_conversation_id=c.id)
             """;
@@ -225,7 +226,7 @@ interface ResultMapper {
             JOIN conversation_result h ON h.owner_id=w.owner_id AND h.result_id=s.result_id
                 AND h.conversation_id=w.origin_conversation_id AND h.head_rev=s.rev
             WHERE w.destination_kind='OWNER_WEB' AND w.state IN ('ACTIVE','WAITING','COMPLETED')
-                AND d.kind='RESULT' AND d.id IN
+                AND d.kind='RESULT' AND work_report_current(d.id,false) AND d.id IN
                  <foreach collection="deliveries" item="id" open="(" separator="," close=")">#{id}</foreach>
             </script>
             """)

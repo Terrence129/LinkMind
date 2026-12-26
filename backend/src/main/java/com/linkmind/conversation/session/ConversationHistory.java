@@ -217,7 +217,8 @@ public class ConversationHistory {
 
     private boolean hasMemoryMaterial(String tool,JsonNode receipt) {
         return receipt!=null && !receipt.isNull() && (ConnectorTools.handles(tool) || ArchiveTools.NAME.equals(tool)
-                || WorkTools.READ.equals(tool) || MemoryTools.READS.contains(tool) || receipt.has("eligiblePassages"));
+                || WorkTools.READ.equals(tool) || receipt.has("sources") && receipt.has("workId")
+                || MemoryTools.READS.contains(tool) || receipt.has("eligiblePassages"));
     }
 
     private Set<UUID> unavailableMaterial(List<UUID> operations) {
