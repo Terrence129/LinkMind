@@ -1,28 +1,30 @@
 // Two backend builds, one browser and fixture protocol. See docs/agent/automation-performance.md.
 import assert from 'node:assert/strict';
-import {execFileSync, spawn} from 'node:child_process';
+import {execFile, execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {mkdir, writeFile} from 'node:fs/promises';
 import {availableParallelism, loadavg} from 'node:os';
 import {createInterface} from 'node:readline';
 import {setTimeout as sleep} from 'node:timers/promises';
+import {promisify} from 'node:util';
 
 const env = process.env;
 const schema = env.LINKMIND_PERF_SCHEMA;
+const native = env.LINKMIND_PERF_NATIVE === '1';
 assert.equal(process.argv[2], '--delivery');
 assert.match(schema ?? '', /^perf[a-z0-9_]{8,42}$/);
-assert.equal(env.LINKMIND_DB_PORT, '58438');
+assert.equal(env.LINKMIND_DB_PORT, native ? '58761' : '58438');
 assert.equal(env.LINKMIND_DB_USER, 'lm_automation');
 assert.equal(env.PGOPTIONS, '-c search_path=' + schema);
-assert.equal(env.SPRING_DATASOURCE_URL, 'jdbc:postgresql://127.0.0.1:58438/linkmind_demo?currentSchema=' + schema +
+assert.equal(env.SPRING_DATASOURCE_URL, 'jdbc:postgresql://127.0.0.1:' + env.LINKMIND_DB_PORT + '/linkmind_demo?currentSchema=' + schema +
     '&ApplicationName=' + schema);
-assert.equal(env.LINKMIND_REPLAY_WEB, 'http://127.0.0.1:56144');
-assert.equal(env.LINKMIND_REPLAY_BACKEND_PORT, '58144');
-assert.equal(env.LINKMIND_REPLAY_FIXTURE, 'http://127.0.0.1:59144');
+assert.equal(env.LINKMIND_REPLAY_WEB, 'http://127.0.0.1:' + (native ? '58762' : '56144'));
+assert.equal(env.LINKMIND_REPLAY_BACKEND_PORT, native ? '58763' : '58144');
+assert.equal(env.LINKMIND_REPLAY_FIXTURE, 'http://127.0.0.1:' + (native ? '58764' : '59144'));
 assert.equal(env.LINKMIND_MODEL_URL, env.LINKMIND_REPLAY_FIXTURE + '/v1/responses');
 assert.equal(env.LINKMIND_REPLAY_ONLY_MODEL, 'OpenAI');
 assert.match(env.LINKMIND_REPLAY_NAMESPACE ?? '', /^[a-f0-9-]{36}$/);
-const waves = 4, fixed = 6, dynamic = 8, tabs = 5, delaySeconds = 2.5;
+const waves = native ? 2 : 4, fixed = 6, dynamic = 8, tabs = 5, delaySeconds = 2.5;
 const total = waves * (fixed + dynamic);
 const idleMs = 10_000;
 const round = n => Math.round(n * 10) / 10;
@@ -53,13 +55,15 @@ async function traceContention(fn) {
     const labels = ['work_inputs_current', 'work_sources_current', 'work_authorized', 'work_visible',
         'work_schedule', 'work_alarm', 'delegated_work', 'conversation_model_call', 'conversation_message',
         'conversation_turn', 'conversation', 'channel_current_work_destination', 'work_channel_current'];
-    const query = `SELECT json_build_object('at', clock_timestamp(), 'ageMs',
+    const query = `WITH clients AS MATERIALIZED (
+        SELECT * FROM pg_stat_activity WHERE datname=current_database() AND application_name='${schema}'
+    ) SELECT json_build_object('at', statement_timestamp(), 'connections', count(*), 'active',
+        count(*) FILTER (WHERE state='active'), 'rows', json_agg(json_build_object('at', clock_timestamp(), 'ageMs',
             round(1000 * EXTRACT(epoch FROM clock_timestamp() - query_start)),
             'wait', wait_event_type, 'event', wait_event, 'blockers', cardinality(pg_blocking_pids(pid)),
             'labels', ARRAY(SELECT name FROM unnest(ARRAY[${labels.map(value => "'" + value + "'").join(',')}])
-                AS name WHERE position(name IN lower(query)) > 0))
-        FROM pg_stat_activity WHERE datname=current_database() AND application_name='${schema}' AND state='active'`;
-    const child = spawn('psql', ['-X', '-w', '-qAt', '-h', '127.0.0.1', '-p', '58438', '-U', 'lm_automation',
+                AS name WHERE position(name IN lower(query)) > 0))) FILTER (WHERE state='active')) FROM clients`;
+    const child = spawn('psql', ['-X', '-w', '-qAt', '-h', '127.0.0.1', '-p', env.LINKMIND_DB_PORT, '-U', 'lm_automation',
         '-d', 'linkmind_demo', '-v', 'ON_ERROR_STOP=1'],
         {stdio:['pipe','pipe','inherit'], env:{...env, PGPASSWORD:env.LINKMIND_DB_PASSWORD ?? '', PSQL_WATCH_PAGER:''}});
     child.stdin.end(query + '\n\\watch 0.2\n');
@@ -70,7 +74,10 @@ async function traceContention(fn) {
     finally {
         child.kill('SIGTERM');
         await closed;
-        const records = output.split('\n').filter(line => line.startsWith('{') && line.endsWith('}')).map(line => JSON.parse(line));
+        const ticks = output.split('\n').filter(line => line.startsWith('{') && line.endsWith('}')).map(line => JSON.parse(line));
+        const records = ticks.flatMap(t => t.rows ?? []);
+        await writeFile(env.LINKMIND_REPLAY_ARTIFACTS + '/automation-connections.json',
+            JSON.stringify(ticks.map(({at, connections, active}) => ({at, connections, active}))));
         await writeFile(env.LINKMIND_REPLAY_ARTIFACTS + '/automation-waits.json', JSON.stringify(records));
         console.log('Active backend samples', records.length, 'blocked', records.filter(row => row.blockers > 0).length);
     }
@@ -92,12 +99,46 @@ async function measured(sql, fn) {
     } finally { clearInterval(timer); }
 }
 
-// Optional HotSpot counters for the Java child started by this replay. No dump and no forced GC.
+// Collect aggregate counters only. Attach exclusively to the JVM started by the same replay shell.
+async function memoryProbe(pid) {
+    assert.equal(+execFileSync('ps', ['-p', pid, '-o', 'ppid=']), process.ppid);
+    const command = async (...args) => (await promisify(execFile)(env.JAVA_HOME + '/bin/jcmd', [pid, ...args],
+        {timeout:15_000})).stdout;
+    const flags = await command('VM.flags');
+    for (const expected of ['InitialHeapSize=536870912', 'MaxHeapSize=536870912', '+UseG1GC']) {
+        assert(flags.split(/\s+/).includes('-XX:' + expected), 'Expected JVM flag ' + expected);
+    }
+    const version = (await command('VM.version')).split('\n').slice(1).join('\n').trim();
+    const snapshots = [];
+    return async (phase) => {
+        if (phase === 'postGC') assert.match(await command('GC.run'), /Command executed successfully/);
+        const heap = await command('GC.heap_info');
+        const used = heap.match(/garbage-first heap\s+total [^\n]*?used (\d+)K/);
+        assert(used, 'Expected G1 heap usage');
+        const nmt = await command('VM.native_memory', 'summary', 'scale=KB');
+        const committedKiB = {};
+        for (const [,name,size] of nmt.matchAll(/^\s*-\s+(.+?)\s+\(reserved=\d+KB, committed=(\d+)KB/gm)) {
+            committedKiB[name] = +size;
+        }
+        const total = +nmt.match(/Total: reserved=\d+KB, committed=(\d+)KB/)?.[1];
+        const threads = +nmt.match(/\(threads? #(\d+)\)/)?.[1];
+        assert(total > committedKiB['Java Heap'] && threads > 0, 'Enable -XX:NativeMemoryTracking=summary');
+        snapshots.push({phase, rssMiB:round(javaSample().rssMiB), usedMiB:round(+used[1]/1024), threads,
+            nativeCommittedMiB:round((total-committedKiB['Java Heap'])/1024), committedKiB});
+        await writeFile(env.LINKMIND_REPLAY_ARTIFACTS + '/automation-native.json',
+            JSON.stringify({version, snapshots}, null, 2));
+    };
+}
+
+// The optional native profile requests a single GC after all timed stages and closed tabs.
 export async function benchmark(page, model, tag, helpers) {
-    if (env.LINKMIND_PERF_HEAP !== '1') return run(page, model, tag, helpers);
+    if (!native && env.LINKMIND_PERF_HEAP !== '1') return run(page, model, tag, helpers);
     const pid = env.LINKMIND_REPLAY_BACKEND_PID;
     assert.match(pid, /^[1-9][0-9]+$/);
-    const sampler = spawn(env.JAVA_HOME + '/bin/jstat', ['-gc', '-t', pid, '2000'], {stdio:['ignore','pipe','inherit']});
+    await mkdir(env.LINKMIND_REPLAY_ARTIFACTS, {recursive:true});
+    const snapshot = native ? await memoryProbe(pid) : null;
+    await snapshot?.('startup');
+    const sampler = spawn(env.JAVA_HOME + '/bin/jstat', ['-gc', '-t', pid, native ? '500' : '2000'], {stdio:['ignore','pipe','inherit']});
     const closed = once(sampler, 'close').catch(error => console.warn('jstat unavailable', error.code));
     let phase = 'setup', names;
     const samples = [];
@@ -111,9 +152,16 @@ export async function benchmark(page, model, tag, helpers) {
         }
     });
     try {
-        await run(page, model, tag, helpers, name => { phase = name; });
+        await run(page, model, tag, helpers, name => { phase = name; }, snapshot);
         phase = 'afterClose';
-        await sleep(30_000);
+        await sleep(native ? 10_000 : 30_000);
+        if (native) {
+            await snapshot('afterClose');
+            phase = 'postGC';
+            await snapshot(phase);
+            await sleep(600);
+            assert(samples.some(s => s.phase === phase && s.fields.FGC > 0), 'Expected full GC counter');
+        }
     } finally {
         sampler.kill('SIGTERM');
         await closed;
@@ -125,7 +173,7 @@ export async function benchmark(page, model, tag, helpers) {
 
 async function run(page, model, tag, {
     main, createChat, sendComplete, send, control, done, works, sql, waitFor, match, text, tool, freshPage,
-}, phase = () => {}) {
+}, phase = () => {}, snapshot = null) {
     assert.equal(sql('SELECT current_schema()'), schema);
     const chat = await main(page, model);
     assert.equal(sql('SELECT count(*) FROM work_schedule'), '0');
@@ -158,6 +206,7 @@ async function run(page, model, tag, {
     phase('idle');
     const idle = await measured(sql, () => sleep(idleMs));
     console.log('Backend idle without open tabs', JSON.stringify(idle));
+    await snapshot?.('idle');
 
     // One real composer per independent chat, with identical prompts and concurrency in both conditions.
     phase('warmup');
@@ -206,6 +255,7 @@ async function run(page, model, tag, {
         return samples;
     });
     console.log('Chat alone', JSON.stringify(metric(foregroundOnly.data)));
+    await snapshot?.('foreground');
 
     const active = () => Number(sql("SELECT count(*) FROM conversation_model_call c JOIN conversation_turn t ON t.id=c.turn_id WHERE t.entry='WORKER' AND c.finished_at IS NULL"));
     const delivered = () => Number(sql("SELECT count(*) FROM delegated_work_message WHERE kind='RESULT'"));
@@ -237,6 +287,7 @@ async function run(page, model, tag, {
         }
         return samples;
     }));
+    await snapshot?.('underLoad');
     const rows = JSON.parse(sql("SELECT json_agg(a) FROM (" +
         "SELECT (s.fixed_text IS NOT NULL) AS fixed, r.outcome, " +
         "EXTRACT(epoch FROM r.recorded_at-r.scheduled_for)*1000 AS recorded, " +
