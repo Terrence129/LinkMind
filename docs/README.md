@@ -18,7 +18,7 @@
 | 主题 | 文档 | 核对重点 |
 | --- | --- | --- |
 | Agent | [执行与恢复](agent/README.md) · [Dots 能力与技术调研](agent/dots.md) | 模型如何选工具，持续事项怎样唤醒、暂停与交付 |
-| 自动化 | [在原对话里安排和跟进](agent/automation.md) | 日程、事件、授权、条件、静默、恢复和交付证据 |
+| 自动化 | [在原对话里安排和跟进](agent/automation.md) · [隔离复验](agent/automation-verification.md) · [性能](agent/automation-performance.md) | 日程、事件、授权、条件、静默、恢复和交付证据 |
 | 记忆 | [记忆设计](memory/README.md) · [表结构](memory/schema.md) · [验收与缺口](memory/acceptance.md) | 谁说了什么，谁可以看到，如何更新和撤回 |
 | 本机与账号 | [本机骨架记录](local/README.md) · [账号与迁移](local/account-system.md) | 注册、密码恢复、身份边界与旧数据归属 |
 | 前端 | [Web 设计与验收](frontend/README.md) · [对话中的生成式界面](frontend/generative-ui.md) | 工作区、设置、记忆提示和活动体验 |

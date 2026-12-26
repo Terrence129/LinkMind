@@ -38,3 +38,26 @@ export LINKMIND_CONCURRENCY_TESTS=1 LINKMIND_WAKEUP_BENCHMARK=1
 ```
 
 输出中 WAKE_SCAN 是 JDBC 计时，WAKE_PLAN 是单页执行计划摘要，WAKE_LOCK 是锁竞争与重复领取的日志。默认不设置 LINKMIND_WAKEUP_BENCHMARK 时跳过耗时对照，仍可独立运行冷启动和锁测试。
+
+## 一次领取执行几条 SQL
+
+[WorkEntryDatabaseTest](../../backend/src/test/java/com/linkmind/conversation/work/WorkEntryDatabaseTest.java) 在单独的测试上下文统计当前测试线程上 MyBatis 调用 StatementHandler.prepare 的次数，不记录参数。每个样本都从真实 Web 范围的合成委托开始，临时调整第一次到期时刻。测量完回滚整个事务。这样可以分别核对固定正文已写入和动态委托已排队，不实际触发模型。
+
+在独立的 Java 21 回归中，先做 5 次预热，再保留 20 次样本。一次到期索引与维护查询共准备 2 条 SQL。处理同一账号的一次私有固定提醒需要 12 条，动态检查需要 23 条。对应的领取路径 P50 / P95 为 2.463 / 5.595 和 2.992 / 17.749 毫秒。计时从 WorkInbox.wake 开始到返回结束，已经处在外层测试事务中。没有计入独立提交、外层账号状态复核、连接初始化、存储函数内部语句、网络和后续模型轮次。此处使用更新后权限检查的测试树，未采用真实外发。
+
+在相同测试环境变量下，运行以下命令可得到 WAKE_CLAIM。按查询类型和具体授权区分样本，不把本次计数当作所有渠道的固定上限。
+
+```sh
+LINKMIND_WAKEUP_BENCHMARK=1 ./mvnw -B -Dtest=WorkEntryDatabaseTest#countStatementsForSingleOwnerClaimsWithoutRunningAModel test
+```
+
+## 最终源码复跑
+
+在 `fd8f3d4` 上完整执行 verify 并开启两组测量。临时数据库相同，schema 全新，此时其他回放已经退出。扫描数仍为 2，固定和动态每次分别准备 12 和 23 条语句，领取 P50 / P95 分别为 1.111 / 1.473 和 2.793 / 18.449 毫秒。行锁超时对照 252.6 毫秒，跳过锁 0.5 毫秒。三路并发重扫后仍为 57 个不同结果，耗时 1293 毫秒。重复样本差异较大，尤其要区分计划器和数据库缓存的影响。
+
+| 已到期数 | 旧查询 P50 / P95 毫秒 | 候选页 P50 / P95 毫秒 |
+| ---: | ---: | ---: |
+| 0 | 47.848 / 70.300 | 0.251 / 0.458 |
+| 5 | 113.373 / 116.654 | 0.551 / 0.694 |
+| 500 | 118.621 / 121.743 | 0.664 / 0.821 |
+| 5,000 | 125.663 / 128.953 | 0.617 / 0.758 |

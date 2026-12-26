@@ -1,0 +1,97 @@
+# 自动化独立复验
+
+[设计与授权](automation.md) · [到期队列和锁竞争](automation-wakeup-benchmark.md) · [前台聊天与后台交付](automation-performance.md)
+
+## 隔离启动
+
+用 Java 21、Node、Chromium、PostgreSQL 18 和 pgvector。以下命令从仓库根目录运行，使用新的临时集群。不要连接日常库。选择空闲的回环端口，沿用与后端相同的数据库名。若上一轮专用库仍在运行，另选端口。性能脚本为防误用，另有固定端口校验。
+
+```sh
+export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
+export LINKMIND_DB_PORT=58438 LINKMIND_DB_USER=lm_automation LINKMIND_DB_NAME=linkmind_demo
+export LINKMIND_DB_PASSWORD=''
+export PGUSER="$LINKMIND_DB_USER" PGPORT="$LINKMIND_DB_PORT" PGHOST=127.0.0.1
+qa="$(mktemp -d /tmp/linkmind-automation-qa.XXXXXXXX)"
+initdb -D "$qa/db" -U "$PGUSER" -A trust --locale=C -E UTF8
+pg_ctl -D "$qa/db" -l "$qa/db.log" -o "-p $PGPORT -h $PGHOST -k $qa" -w start
+createdb linkmind_demo
+psql -X -d linkmind_demo -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION vector'
+export LINKMIND_CONCURRENCY_TESTS=1 LINKMIND_ACCOUNT_TESTS=1 LINKMIND_MEMORY_DATABASE_TESTS=1
+export LINKMIND_WAKEUP_BENCHMARK=1
+export LINKMIND_MEMORY_TEST_SCHEMA="memory_test_$(openssl rand -hex 16)"
+(cd backend && ./mvnw verify)
+npm --prefix frontend ci
+npm --prefix frontend run build
+export LINKMIND_REPLAY_JAR="$PWD/backend/target/linkmind-backend-0.0.1-SNAPSHOT.jar"
+export LINKMIND_REPLAY_WEB_PORT=56141 LINKMIND_REPLAY_HTTP_PORT=58141 LINKMIND_REPLAY_FIXTURE_PORT=59141
+```
+
+这是仅存合成数据的短时本机实例。trust 允许本机进程访问，不能开放到非回环地址。若设备多人共用，请自行改用受保护的 PostgreSQL 实例。回放使用锁定的 playwright-core 和已安装的 Chromium，可用 LINKMIND_CHROMIUM 指向浏览器可执行文件。无需供应商 API 密钥。
+
+```sh
+run_automation_replay() (
+    set -eu
+    schema="qa_$(openssl rand -hex 10)"
+    psql -X -d linkmind_demo -v ON_ERROR_STOP=1 -c "CREATE SCHEMA $schema"
+    export PGOPTIONS="-c search_path=$schema"
+    export SPRING_DATASOURCE_URL="jdbc:postgresql://127.0.0.1:$PGPORT/linkmind_demo?currentSchema=$schema"
+    export LINKMIND_REPLAY_PART="$1"
+    ./scripts/run-conversation-replay.sh --delivery
+)
+run_automation_replay automation
+run_automation_replay automation-memory
+run_automation_replay worker-memory
+run_automation_replay runtime-contracts
+run_automation_replay work-controls
+node scripts/replay-automation-ui.mjs
+node scripts/replay-turn-process.mjs
+python3 scripts/replay-wechat.py --isolated --owner --owner-delivery --scheduled-restart
+pg_ctl -D "$qa/db" -m fast -w stop
+```
+
+每轮用独立 schema 和随机账号，串行执行。automation 需要第一轮数据库中没有已有日历。它会强制终止自己启动的后端再拉起，无人登录期间只读 SQL 观察结果。shell 可能在退出时显示原进程 Killed: 9，成功需同时核对脚本退出码、两组报告、持久实例和结果。服务健康检查最多等 45 秒，业务完成断言仍单独计时，不能把超时当作静默。
+
+## 验证边界
+
+- 受控模型按指定次序发工具提案，覆盖两种协议、同义输入、切换提供方、错误占位符被拒后纠正和控制面行为。不能证明真实模型在未知说法下的泛化率。一次早期获准的合成真模型测试能创建、改期和暂停，切换后的恢复提案含字符串占位符并超时。后续只使用本机夹具。真实模型恢复是否改善尚未验证。
+- 原生 Safari 在本机测试站点实际操作过新建、菜单、暂停、恢复、立即运行、仅移一次、刷新、回原输入框修改和撤回。使用合成用户与本机模型。修复了页面在后台打开时首次不读取的问题。较晚补的草稿失效、断网响应丢失、键盘还焦、窄屏和深色由 Chromium 回放覆盖。无真实移动终端或读屏器结果。
+- 模拟外部平台返回 ACCEPTED 只能证明接收端接受了消息，不推断人已读或同意。对外部接收方不承诺跨故障恰好一次。不可确认的派发保留 UNKNOWN。多人确认的含义交给模型，服务端核验事件、作者、订阅、计划版本和依据归属，不从文本猜发件人。
+- 外部事件、轮询只使用已授权的连接范围。来源不提供完整历史时不能证明离线期间无变化。时区、漏跑和停机以受控日期、隔离数据库和本机进程重启验证，未作生产长稳、真实多地域集群或真实平台联调。
+
+## 2026-12-26 实测与反例
+
+独立目录打包，所有数据库测试均使用回环 58438 上的合成身份和隔离 schema。各阶段均核对 Git 文件差异和实际运行 JAR。性能数据以单独报告中的版本为准。
+
+| 探针 | 观察与修正 |
+| --- | --- |
+| 冷启动仅有一次性自主唤醒 | 旧实现重启 30 秒后仍未消费，访问工作区才交付。候选在首次冷启动前断言日程表为空，强制退出后不打开浏览器，Worker 等待转为完成，只有一个结果 |
+| 提醒和跨协议控制 | 每天提醒三次，改动第一次，切换模型提供方，暂停和恢复，两个同操作 ID 的立即运行请求仅写一份，旧版本新 ID 返回 409，其他身份返回 404。错误占位符尝试被拒，纠正后的恢复只推进一次版本 |
+| 条件 | 完整命中、再次命中、覆盖不足、仍命中、解除、重新命中并结束，六条判断、两份通知。中间未能确认时不重置之前的命中 |
+| 改口和记忆 | 用实际 memory_get 回执创建旧任务，改日并撤销旧事实。仅换正文仍无权，重新指定完整时间后恢复同一私人固定提醒。旧时刻经过，未产生旧实例。三次迟到请求均为 409，只有一份新结果，原题和旧回执不复现。无关事实用独立的查询回执核实 |
+| 真实执行路径的模拟渠道 | 模拟微信的重启投递、固定群回报、暂停、恢复、立即执行和撤销通过。独立 Notice 测试从 ChannelInbox 到提案、领取、派发复核和回执。相同来信同目标同正文只有一份，正文不同可独立发送。已派发后撤销保留实际回执，未知状态不能从队列再次领取 |
+| 模型输入和授权计划 | 早期候选在 16 秒内仅交付 11/14 项。随后一轮虽已全部交付，忙时聊天 P95 仍为 2291.7 毫秒，差于旧版的 1443.1 毫秒。采样指向持有会话锁时反复规划的渠道与上下文查询。缩小规划范围后，候选 E 实测 P95 为 623 毫秒。详见[负载与限制](automation-performance.md) |
+| 数据库语义对照 | 针对同一合成 CHAT，使用旧、新 MyBatis 片段，双向 EXCEPT ALL 没有差集。隔离库上两次预热后各测十次，recoveryCandidates、turnAccess、listModelContext 的单次规划时间中位数分别由 170.376、41.166、86.708 降至 3.602、0.952、11.060 毫秒。该组是有其他进程争用的冷连接 EXPLAIN，不能代替实际连接池结果 |
+
+### 与其他开发线接合
+
+基线 `4098c309`，本线使用 V136 至 V138。对照 Network `9a5c049` 的 V170 至 V176，未占用相同编号。四个重叠文件为 backend/pom.xml、ChannelTurns、InputGuard、StepContext。用只读三方文本检查没有冲突，不证明联合行为正确。合并后要同时复核本地房间受众、当前绑定版本、事项输入修订、记忆材料与外部派发。Memory Lab `3b5d5a5` 在该次检查没有覆盖本线文件。尚未做跨线合并，也未验证组合构建。
+
+### 一次失败如何收敛
+
+最初在交付后沿用模型读记忆的 ACTIVE 条件，导致 Worker 结束后，即使授权仍有效，用户也看不到私人报告。受控事件回放抓到了这次回归。现在只有已经交付给本人的 Web 报告可以核对当时共享的字段。检查仍绑定本人、该事项、当前有效修订、原字段值、授权期限、来源片段和排除记录。这个入口不授权再次调用模型或向平台发送。同一条合成报告在完成后本人可见、模型不可复用，随后撤权时正文不可见，交付行仍存在。两个模型协议都验证了修订后发送、撤回后不带原字段、同事件并发两次只交付一份。性能对照 E 先于这项仅涉及已发布报告的读取修复。
+
+### 最后一轮浏览器和集成结果
+
+后端和测试源码为 `fd8f3d451e6ed8203cefa551907f594c6b42fdb7` 下的 `backend/src`，与各自临时构建目录逐文件比对一致。合成浏览器回放包 SHA-256 为 `5b932e5f936fac68d2e88bcd720c911d5a28be300f5e55bec103a0f0e77bfabf`。前端 Git tree 为 `84616559e7d402f188a74249ec0f6668cbb0c920`。
+
+| 入口 | 本轮观察 |
+| --- | --- |
+| automation | 两种协议均通过。无人登录的独立闹钟在到期后约 3.10 秒和 3.30 秒观测到结果，启动前分别有 0 和 3 个日历。每个一次性固定提醒只写入一份 |
+| automation-memory | 两种协议均通过，实际跨过原时刻后仍只有重新指定的新结果 |
+| worker-memory | 两种协议分别验证给 Worker 的字段被修订、撤权、完成后撤权。未将未授权的同句私人原因发给模型 |
+| runtime-contracts | 两种协议均通过。原消息待答、隔离、缺少报告的中断与恢复、最后一步交付、限定查询及自主唤醒 |
+| work-controls | 两种协议均通过。多事项控制、排队、调整顺序、暂停与后续执行 |
+| 微信隔离回放 | 6 项通过。重启后无需打开工作区，模拟接收端一次投递，延迟 3.58 秒。固定群回报立即执行时无模型推理 |
+| 前端 | 构建和两组 Chromium 回放通过。页面宽度覆盖 320、390、760、761、1024、1440，100 项本地点击到可见 DOM 的中位数约 66 毫秒。Vite 仍报告大分包提示 |
+
+Java 21.0.4 运行 Maven verify，启用并发、账号、记忆数据库和唤醒基准。共 628 项，601 项通过，失败 0，错误 0，跳过 27。跳过分布为 MemoryStoreTest 6、WechatHostTest 1、WechatProcessTest 2、TelegramTest 1、FinanceReplayTest 17。未启用这些单独的环境或规模开关，不计作通过。真实模型此前的恢复失败、外部平台与跨线联合验收仍按上面的边界记录。
