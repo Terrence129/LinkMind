@@ -100,8 +100,7 @@ interface WorkMapper extends WorkAccess {
             SELECT EXISTS(
               SELECT FROM conversation_turn t JOIN delegated_work w ON w.worker_id=t.conversation_id
               WHERE t.id=#{turn} AND work_sources_current(w.id) AND work_inputs_current(t.id)
-              AND (w.destination_kind='OWNER_WEB' OR EXISTS(
-                SELECT FROM channel_current_work_destination d WHERE d.work_id=w.id))
+              AND (w.destination_kind='OWNER_WEB' OR work_channel_current(w.id))
               AND NOT EXISTS(
                 SELECT
             """ + CLOCK_INPUT + """
