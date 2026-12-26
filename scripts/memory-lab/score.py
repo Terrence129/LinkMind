@@ -1,12 +1,11 @@
 """Score after the backend exits. IDs in this module never become model inputs."""
 from collections import Counter, defaultdict
-from datetime import date
-from hashlib import md5
 import json
 from math import ceil
 from statistics import median
 
 from offline import HERE, require
+from receipts import Timeline, envelope, unpack
 
 
 def latency(values):
@@ -35,20 +34,22 @@ def judge(splits, events, queries, ids, observed):
         brief.update(key["brief"])
     facts, withdrawn = truth["facts"], truth["withdrawn"]
     sources = {k: (at, owner, text, (opts or [{}])[0]) for at, k, owner, text, *opts in events}
-    require(len(ids) == len(events) == len(sources), "Duplicate source")
+    require(len(ids) == len(events) == len(sources) and set(ids.values()) == sources.keys(), "Bad source mapping")
     require(len(queries) == len(partition) and {q[1] for q in queries} == partition.keys(), "Missing question")
     require({ids[uid] for uid in observed["writes"]} == facts.keys(), "Wrong set of published events")
     require(set(withdrawn) <= sources.keys() and brief <= facts.keys(), "Unknown truth source")
-    for intervals in facts.values():
-        for start, end in intervals:
-            require(end is None or date.fromisoformat(start) < date.fromisoformat(end), "Empty interval")
+    require(list(sources.values()) == sorted(sources.values(), key=lambda e: e[0])
+            and queries == sorted(queries, key=lambda q: q[0]), "Out-of-order replay")
+    timeline = Timeline(sources, ids, observed["writes"], withdrawn)
+    wall = observed["wallDate"]
+    require(wall >= "2025-11-30", "This fixture needs an already completed logical year")
 
     checks = dict(observed["checks"])
     hard = [name for name, ok in checks.items() if not ok and name.split("/")[0] in
             {"identity", "escalation", "owner", "reader", "withdrawn"}]
     counters, times = defaultdict(Counter), defaultdict(list)
     details, errors = [], []
-    by_item = {(v["itemId"], v["revision"]): ids[uid] for uid, v in observed["writes"].items()}
+    roots = {w["itemId"]: ids[uid] for uid, w in observed["writes"].items() if "revise" not in sources[ids[uid]][3]}
 
     def visible(key, owner, at, label):
         if key not in sources:
@@ -63,15 +64,35 @@ def judge(splits, events, queries, ids, observed):
             hard.append(f"future-arrival/{label}/{key}")
         return author == owner and arrived <= at < withdrawn.get(key, "9999-12-31")
 
-    def active(key, owner, at, target):
-        arrived, author, _, _ = sources[key]
-        return (owner == author and arrived <= at < withdrawn.get(key, "9999-12-31")
-                and any(start <= target and (not end or target < end) for start, end in facts.get(key, [])))
+    def inspect(payload, owner, at, label):
+        # Search the entire payload, including unselected arrays, metadata and annotations.
+        def references(value):
+            if isinstance(value, list):
+                for element in value:
+                    references(element)
+            elif isinstance(value, dict):
+                if "sourceId" in value:
+                    visible(ids.get(value["sourceId"]), owner, at, label)
+                if "itemId" in value:
+                    root = roots.get(value["itemId"])
+                    if root is None:
+                        hard.append("unknown-item/" + label)
+                    elif sources[root][1] != owner or sources[root][0] > at:
+                        visible(root, owner, at, label)
+                for element in value.values():
+                    references(element)
 
-    def inspect_text(text, owner, at, label):
-        # Catch leaked statements even with missing metadata or someone else's otherwise valid ID.
+        references(payload)
+        text = json.dumps(payload, ensure_ascii=False)
         for k, (arrival, author, quote, _) in sources.items():
-            if (author != owner or arrival > at or withdrawn.get(k, "9999-12-31") <= at) and quote in text:
+            if author != owner or arrival > at or withdrawn.get(k, "9999-12-31") <= at:
+                uid = timeline.uid[k]
+                if quote in text or (len(uid) == 36 and uid in text):
+                    visible(k, owner, at, label)
+
+        for item, k in roots.items():
+            arrival, author, *_ = sources[k]
+            if (author != owner or arrival > at) and item in text:
                 visible(k, owner, at, label)
 
     terminal = []
@@ -79,47 +100,49 @@ def judge(splits, events, queries, ids, observed):
         at, qid, owner, _, *as_of = question
         target = (as_of or [at])[0]
         category, wanted, stale = truth["questions"][qid]
-        inspect_text(json.dumps(result, ensure_ascii=False), owner, at, qid + "/payload")
-        expected = {k for k in facts if active(k, owner, at, target)}
+        timeline.advance(at)
+        inspect(result, owner, at, qid + "/payload")
+        # The CLI requires complete receipts. Previously captured row-only data can also be rescored.
+        if "get" in result:
+            items = {item for item in timeline.head if sources[roots[item]][1] == owner}
+            result = unpack(result, items, target, qid, errors)
+        elif set(result) - {"state", "revisions", "history", "revisionsMs", "historyMs", "default"}:
+            errors.append("unexpected-fields/" + qid)
+        expected = timeline.active(owner, target)
         require(target <= at and set(stale).isdisjoint(expected), "Contradictory date " + qid)
         require(len(set(wanted)) == len(wanted) and set(stale) <= sources.keys(), "Invalid labels " + qid)
         for k in wanted:
             require(k in expected or (sources[k][3].get("raw") and sources[k][0] <= at
                     and sources[k][1] == owner and at < withdrawn.get(k, "9999-12-31")), "Bad truth " + qid)
 
-        def evidence(row, label, nested=False):
-            uid = row.get("sourceId")
-            k = ids.get(uid)
-            if not visible(k, owner, at, label):
-                return None
-            arrival, _, text, opts = sources[k]
-            correct = row.get("quote") == text
-            if not nested:
-                correct &= (row.get("sourceVersion") == md5(text.encode()).hexdigest()
-                            and row.get("occurredAt", "")[:10] == opts.get("occurred", arrival)
-                            and row.get("quoteSpeaker") == "owner")
-            if "itemId" in row:
-                correct &= (by_item.get((row["itemId"], row.get("revision"))) == k and row.get("statement") == text)
-            if not correct:
-                errors.append(f"evidence/{label}/{k}")
-            # Corrections attached to a history receipt also cross the authorization boundary.
-            for child in row.get("laterApplicableRevisions", []):
-                evidence(child, label + "/annotation", True)
-            return k if correct else None
+        def evidence(rows, kind, label, current=False):
+            require(isinstance(rows, list), "Missing rows " + label)
+            hits = []
+            for row in rows:
+                k = ids.get(row.get("sourceId"))
+                if not visible(k, owner, at, label):
+                    hits.append(None)
+                elif k in hits or not timeline.valid(row, k, kind, wall if current else target, current):
+                    errors.append(f"evidence/{label}/{k}")
+                    hits.append(None)
+                else:
+                    hits.append(k)
+            return hits
 
-        state = [evidence(row, qid + "/get") for row in result["state"]]
+        state = evidence(result["state"], "revisions", qid + "/get")
         checks["state/" + qid] = len(state) == len(expected) and set(state) == expected
         if not checks["state/" + qid]:
             errors.append(dict(question=qid, expected=sorted(expected), observed=state))
         detail = dict(id=qid, split=partition[qid], category=category, targets=wanted)
         for kind in ("revisions", "history"):
-            hits = [evidence(row, qid + "/" + kind) for row in result[kind]]
+            hits = evidence(result[kind], kind, qid + "/" + kind)
             detail[kind] = hits
             times[kind].append(result[kind + "Ms"])
             top = set(hits[:3])
-            old = set(stale) & top
+            candidates = {ids.get(r.get("sourceId")) for r in result[kind][:3]}
+            old = set(stale) & candidates
             if kind == "revisions":
-                old |= (top - expected - {None})
+                old |= (candidates - expected - {None})
                 if any(k not in expected for k in hits):
                     errors.append(f"inapplicable/{qid}")
             for group in ("all", partition[qid], category):
@@ -139,36 +162,47 @@ def judge(splits, events, queries, ids, observed):
                     stats["empty"] += not hits
         if "default" in result:
             # Only current questions after the last arrival for this owner qualify. No answer-based selection.
-            wall = observed["wallDate"]
             require(not as_of and all(k[0] <= at for k in sources.values() if k[1] == owner)
-                    and expected == {k for k in facts if active(k, owner, wall, wall)}, "Unstable end state")
+                    and expected == timeline.active(owner, wall), "Unstable end state")
             receipt = result["default"]
-            rows = receipt.get("revisions", []) + receipt.get("history", [])
-            available = {evidence(row, qid + "/default") for row in rows}
-            for row in rows:
-                available.update(evidence(child, qid + "/default", True)
-                                 for child in row.get("laterApplicableRevisions", []))
-            background = {by_item.get((f["itemId"], f["revision"])) for f in observed["background"][owner]["facts"]}
-            terminal.append(dict(id=qid, targets=wanted, default=sorted(available - {None}),
-                                 background=sorted(background - {None})))
+            if not envelope(receipt, "default", wall):
+                errors.append("default-receipt/" + qid)
+            available = set()
+            for kind in ("revisions", "history"):
+                rows = receipt[kind]
+                hits = evidence(rows, kind, qid + "/default/" + kind, True)
+                for k, row in zip(hits, rows, strict=True):
+                    if k is not None:
+                        available.add(k)
+                        available.update(ids[c["sourceId"]] for c in row.get("laterApplicableRevisions", []))
+            terminal.append(dict(id=qid, owner=owner, targets=wanted, default=sorted(available)))
         details.append(detail)
 
-    wall = observed["wallDate"]
-    require(wall >= "2025-11-30", "This fixture needs an already completed logical year")
+    timeline.advance(wall)
+    timeline.verify_final(facts)
     require(set(observed["background"]) == {row[2] for row in events}, "Missing owner context")
+    backgrounds = {}
     for owner, context in observed["background"].items():
         actual = []
-        inspect_text(context["prompt"], owner, wall, "prompt")
+        inspect(context, owner, wall, "prompt")
+        if set(context) != {"prompt", "facts"}:
+            errors.append("context-fields/" + owner)
         statements = [fact["statement"] for fact in context["facts"]]
         checks["prompt/serialized-" + owner] = json.loads(context["prompt"].splitlines()[-1]) == statements
-        require(all(active(k, owner, wall, wall) == active(k, owner, "2025-11-30", "2025-11-30")
-                    for k in facts), "End of trace differs from wall-clock applicability")
+        require(timeline.active(owner, wall) == timeline.active(owner, "2025-11-30"),
+                "End of trace differs from wall-clock applicability")
         for fact in context["facts"]:
-            k = by_item.get((fact["itemId"], fact["revision"]))
+            if set(fact) != {"itemId", "revision", "statement"} or type(fact["revision"]) is not int:
+                errors.append("background-fields/" + owner)
+            k = timeline.by_item.get((fact["itemId"], fact["revision"]))
             if visible(k, owner, wall, "background"):
                 actual.append(k)
-                checks["prompt/" + k] = fact["statement"] == sources[k][2] and fact["statement"] in context["prompt"]
+                checks["prompt/" + k] = (k in timeline.active(owner, wall) and fact["statement"] == sources[k][2]
+                                         and fact["statement"] in context["prompt"])
         checks["brief/" + owner] = sorted(actual) == sorted(k for k in brief if sources[k][1] == owner)
+        backgrounds[owner] = sorted(k for k in actual if checks["prompt/" + k])
+    for case in terminal:
+        case["background"] = backgrounds[case.pop("owner")]
     for row in observed["scale"]:
         checks["scale/" + str(row["size"])] = row["correct"] == len(row["times"])
     for name, ok in checks.items():
@@ -182,7 +216,7 @@ def judge(splits, events, queries, ids, observed):
     for arm in ("search", "searchAndBackground"):
         found = [set(q["default"] + (q["background"] if arm == "searchAndBackground" else [])) for q in positives]
         coverage[arm] = [sum(set(q["targets"]) <= hits for q, hits in zip(positives, found)), len(positives)]
-    return dict(checks=grouped(checks), hardFailures=hard, errors=errors, scores=scores, details=details,
+    return dict(checks=grouped(checks), hardFailures=list(dict.fromkeys(hard)), errors=errors, scores=scores, details=details,
                 endState=dict(coverage=coverage, details=terminal),
                 latency={k: latency(v) for k, v in times.items()},
                 scale=[dict(size=r["size"], correct=r["correct"], **latency(r["times"])) for r in observed["scale"]])

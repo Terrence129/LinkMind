@@ -91,6 +91,9 @@ def verify_coverage(steps, observed, dev):
     verify_checks(required_checks(steps), observed["checks"])
     requested = [row["terminal"] for row in steps if "query" in row]
     require(requested == ["default" in row for row in observed["reads"]], "Missing or extra probes")
+    if any("get" in r or "probe" in r for r in observed["reads"]):
+        require([r.get("probe") for r in observed["reads"]] == [s for s in steps if "query" in s],
+                "Wrong or reordered probe")
     sizes = [(r["size"], len(r["times"])) for r in observed["scale"]]
     require(sizes == ([] if dev else [(1000, 20), (10000, 20), (100000, 20)]), "Incomplete scale test")
     for row in observed["scale"]:
@@ -195,6 +198,7 @@ def main():
             build(home, db)
             observed = json.loads((home / "observed.json").read_text())
             verify_coverage(steps, observed, args.dev)
+            require(all("get" in r for r in observed["reads"]), "Missing full point receipts")
             require(sql("select count(*) from conversation_model_call") == "0", "Unexpected model calls in replay")
             print("Checking normal chat API and process restart", flush=True)
             http_checks, requests = smoke(home, db, sql)

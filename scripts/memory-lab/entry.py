@@ -131,13 +131,15 @@ def smoke(home, db, sql):
                 checks["http/past"] = [r["statement"] for r in old["revisions"]] == [first]
                 current, _ = a.turn("帮我查一下工具柜。", "search", query="工具柜")
                 checks["http/current"] = [r["statement"] for r in current["revisions"]] == [second]
+                original = current["revisions"][0]["sourceId"]
                 foreign, transcript = b.turn("查一下柜子。", "get", itemId=item)
-                checks["owner/http"] = foreign["revisions"] == [] and all(t not in transcript for t in (first, second))
+                checks["owner/http"] = (foreign["revisions"] == [] and
+                                        all(t not in transcript for t in (first, second, original)))
                 mine = a.http("memory/overview?view=notes")
                 other = b.http("memory/overview?view=notes")
                 checks["http/settings"] = [r["statement"] for r in mine["revisions"]] == [second]
-                checks["owner/settings"] = other["revisions"] == [] and other["background"] == []
-                original = current["revisions"][0]["sourceId"]
+                checks["owner/settings"] = (other["revisions"] == [] and other["background"] == []
+                                            and original not in json.dumps(other))
                 copy, _ = a.turn(second, "support", itemId=item, expectedRevision=2, quote=second)
                 checks["duplicate/another-source"] = copy["sourceId"] != original and copy["revision"] == 2
                 a.turn("只撤回第二次重复的说明。", "revoke_source", sourceId=copy["sourceId"])
@@ -150,7 +152,8 @@ def smoke(home, db, sql):
             # Same cluster, new JVM and login. Inspect tool receipts as well as actual model payloads.
             with backend(home, db, server) as (a, _):
                 after, transcript = a.turn("再核对现在的柜子位置。", "get", itemId=item)
-                checks["withdrawn/http-restart"] = after["revisions"] == [] and second not in transcript
+                checks["withdrawn/http-restart"] = (after["revisions"] == [] and
+                                                    all(t not in transcript for t in (second, original, copy["sourceId"])))
                 past, _ = a.turn("年初的原记录还在吗？", "get", itemId=item, asOf="2025-01-20")
                 checks["http/independent-history"] = [r["statement"] for r in past["revisions"]] == [first]
             require(server.invalid == 0 and not server.pending, "Unexpected model requests")

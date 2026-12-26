@@ -164,14 +164,16 @@ class MemoryEvaluationLab {
         var s=session(owner,step.get("at").asString());
         var target=json.createObjectNode().put("from",step.get("date").asString());
         var output=json.createObjectNode();
+        output.set("probe",step);
         // Point reads across the whole owner's history evaluate storage independently of ranking.
-        var state=output.putArray("state");
+        // Retain complete receipts, including empty results and extra metadata, for offline auditing.
+        var points=output.putObject("get");
         for (var item:owners.getOrDefault(owner,Set.of())) {
             var request=json.createObjectNode().put("itemId",item);
             request.set("targetPeriod",target);
             var result=invoke(s,UUID.randomUUID(),"get",request);
             assertEquals("SUCCEEDED",result.path("status").asString(),result::toString);
-            result.path("revisions").forEach(state::add);
+            points.set(item,result);
         }
         // Same incoming evidence, owner and text. Alternate execution order to reduce warm-cache bias.
         var order=reads.size()%2==0 ? List.of("revisions","history") : List.of("history","revisions");
@@ -183,7 +185,7 @@ class MemoryEvaluationLab {
             var result=invoke(s,UUID.randomUUID(),"search",args);
             output.put(kind+"Ms",(System.nanoTime()-start)/1e6);
             assertEquals("SUCCEEDED",result.path("status").asString(),result::toString);
-            output.set(kind,result.path(kind));
+            output.set(kind,result);
         }
         // Post-hoc ablation on unchanged end states. The normal private query has no kind or date selector.
         if (step.path("terminal").asBoolean()) {
