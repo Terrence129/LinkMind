@@ -212,6 +212,10 @@ class WorkEntryDatabaseTest {
             var id=observe(scoped(false));
             var policy=app.getBean(WorkTriggerMapper.class);
             assertTrue(service.viewWork(OTHER,id).scope().changesOnly());
+            assertNull(works.find(id).orElseThrow().lastTurnId());
+            assertNull(service.viewWork(OTHER,id).turnState());
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM conversation_turn WHERE conversation_id=?",
+                    Integer.class,works.find(id).orElseThrow().workerId()));
             assertEquals(1,check(id,"MATCH","COMPLETE").deliveries().size());
             assertTrue(policy.notified(id));
             assertEquals(1,check(id,"MATCH","COMPLETE").deliveries().size());
@@ -307,6 +311,11 @@ class WorkEntryDatabaseTest {
             var basis=List.of(Map.of("eventId",event,"senderId","member-1"));
             var finding=finding("MATCH","COMPLETE",basis);
             var worker=worker(events,WorkTools.CHECK);
+            var archives=app.getBean(com.linkmind.channel.archive.ArchiveMapper.class);
+            db.update("UPDATE channel_resource SET history_allowed=true WHERE conversation_id=?",thread);
+            assertNull(archives.subscription(worker.turn().conversationId(),thread));
+            assertFalse(archives.available(OTHER,connection.id(),"WORKER",worker.turn().conversationId()));
+            assertTrue(policy.context(events).orElseThrow().contains("DIRECT"));
             assertFalse(policy.validBasis(events,JSON.writeValueAsString(List.of(Map.of("eventId",event,"senderId","member-2")))));
             assertTrue(policy.validBasis(events,JSON.writeValueAsString(basis)));
             assertFalse(policy.validBasis(combined,JSON.writeValueAsString(basis)));
@@ -320,8 +329,51 @@ class WorkEntryDatabaseTest {
             assertFalse(policy.current(events));
             assertFalse(works.currentTrigger(other.turn().turnId()));
             assertFalse(policy.validBasis(combined,JSON.writeValueAsString(basis)));
+            assertEquals(1,channels.enable(channels.connection(OTHER,connection.id()).orElseThrow()));
+            assertFalse(policy.current(events));
+            assertFalse(policy.validBasis(events,JSON.writeValueAsString(basis)));
+            assertFalse(policy.validBasis(combined,JSON.writeValueAsString(basis)));
             assertEquals("SKIPPED",execute(other,finding).state());
             assertTrue(service.viewWork(OTHER,combined).deliveries().isEmpty());
+        });
+    }
+
+    @Test void onlyDiscoveredExactAutomaticReadsSurviveScopeAndPolicyChecks() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var account=UUID.randomUUID();
+            var toolId=account+":1:0";
+            db.update("""
+                    INSERT INTO app_connection(id,owner_id,name,account,endpoint,auth,status,tools,allowed,automatic)
+                    VALUES(?,?,'合成来源','测试','https://test.invalid/unused','NONE','READY',
+                      '[{"name":"read","description":"合成测试","inputSchema":{"type":"object"},"readOnly":true}]',
+                      '["read"]','["read"]')
+                    """,account,OTHER);
+            var args=JSON.valueToTree(Map.of("title","观察","goal","观察变化","zone","UTC","days",List.of(2),"time","08:00",
+                    "scope",Map.of("web",false,"followUp",false,"changesOnly",true,"until","2099-01-01T00:00:00Z",
+                            "threads",List.of(),"reads",List.of(Map.of("id",toolId,"arguments","{\"key\":123,\"limit\":1}")))));
+            var denied=proposal(OTHER,sessions.create(OTHER),true,WorkTools.RECURRING);
+            assertEquals("CHECK_TRIGGER_SCOPE",execute(denied,args).reason());
+            var p=proposal(OTHER,sessions.create(OTHER),true,WorkTools.RECURRING);
+            recordDiscovery(p,"connector_describe",JSON.valueToTree(Map.of("id",toolId)));
+            var id=acceptScope(p,args);
+            var worker=works.find(id).orElseThrow().workerId();
+            var policy=app.getBean(WorkTriggerMapper.class);
+            assertTrue(policy.hasReads(worker));
+            assertTrue(policy.permits(worker,toolId,"{\"limit\":1,\"key\":123}"));
+            assertFalse(policy.permits(worker,toolId,"{\"limit\":2,\"key\":123}"));
+            assertFalse(policy.permits(worker,toolId,"{\"key\":123}"));
+            assertFalse(policy.permits(worker,account+":1:1","{\"limit\":1,\"key\":123}"));
+            assertEquals(List.of("合成来源 · read"),service.viewWork(OTHER,id).scope().reads());
+            var connectors=app.getBean(com.linkmind.connector.ConnectorMapper.class);
+            assertEquals(1,connectors.setApproval(OTHER,"account/"+account,"ASK",null));
+            assertFalse(policy.current(id));
+            assertFalse(policy.hasReads(worker));
+            assertThrows(WorkView.WorkRejection.class,()->action(id,WorkSchedule.Action.RUN));
+            db.update("UPDATE app_connection SET version=version+1 WHERE id=?",account);
+            db.update("DELETE FROM connector_approval WHERE owner_id=?",OTHER);
+            assertFalse(policy.current(id));
+            assertTrue(policy.context(id).isEmpty());
         });
     }
 

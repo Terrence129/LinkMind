@@ -25,11 +25,6 @@ import java.util.Optional;
 @org.springframework.context.annotation.Profile("!replay")
 public record WebTools(DeepSeekWeb web, ToolExecution actions, ConversationMapper mapper, ObjectMapper json,
                        ChannelMapper channels, WorkTriggerMapper triggers) implements AgentTool.Provider, ConversationContext.Source {
-    @org.springframework.beans.factory.annotation.Autowired public WebTools {}
-
-    WebTools(DeepSeekWeb web, ToolExecution actions, ConversationMapper mapper, ObjectMapper json, ChannelMapper channels) {
-        this(web,actions,mapper,json,channels,null);
-    }
     private static final String SEARCH = "web_search";
     private static final String FETCH = "web_fetch";
     private static final Definition SEARCH_TOOL = definition(SEARCH, "query", "Search the public web for current evidence. Send concise public terms only, "

@@ -269,7 +269,8 @@ public class ChannelInbox {
                 boolean accepted = watches.isEmpty();
                 String event = watches.isEmpty() ? null : json.writeValueAsString(content.put("application",current.application())
                         .put("conversation",selected.title()).put("conversationKind",selected.kind()).put("replyHandledInChannel",mayRespond)
-                        .put("eventId",id.toString()).put("verifiedSender",message.verifiedSender()));
+                        .put("eventId",id.toString()).put("target",selected.conversationId().toString())
+                        .put("verifiedSender",message.verifiedSender()));
                 for (var watch : watches) {
                     mapper.deliver(id,watch.workId(),watch.id());
                     boolean watching=watch.accountId().equals(current.accountId()) && channels.receiveWatchedChannel(

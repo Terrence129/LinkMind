@@ -49,9 +49,11 @@ public class WorkTools {
                     Reports return to the origin (public in a group). Confirm actual timing, coverage and audience.
                     """, "title", "goal", "zone", "triggers", "fixedText", "scope"),
             tool(json, CHANGE_SCHEDULE, """
-                    Change the current version. EDIT replaces timing. MOVE to moveTo or SKIP one occurrence at targetAt
-                    (default next). RUN now preserves timing. STOP only this run. PAUSE_TRIGGER / RESUME_TRIGGER control
-                    time triggers. PAUSE / RESUME / CANCEL control the entire assignment. Unused fields null.
+                    Use the current workId and version. PAUSE, RESUME, CANCEL affect the entire assignment.
+                    PAUSE_TRIGGER and RESUME_TRIGGER control time triggers. RUN once now. STOP only this run.
+                    For all those actions, always use "zone":null,"triggers":null,"targetAt":null,"moveTo":null.
+                    EDIT replaces zone and triggers. MOVE sets moveTo. MOVE or SKIP may select a targetAt (default next).
+                    Unused values must be JSON null. Strings "null", "" and placeholder dates are invalid.
                     """, "workId", "version", "action", "zone", "triggers", "targetAt", "moveTo"),
             tool(json, HISTORY, "Delegate a long review of one authorized thread. Use target UUID from find_conversations as thread. ISO offsets, from inclusive, "
                     + "until exclusive. Include exact delivery audience and limits. No subscription.",
@@ -166,7 +168,9 @@ public class WorkTools {
         var definition = AgentTool.define(name, description, key -> {
             if ("observation".equals(key)) return ObservationSpec.schema(json);
             if ("scope".equals(key)) return WorkTriggers.schema(json);
-            if ("triggers".equals(key)) return WorkSchedule.triggerSchema(json);
+            if ("triggers".equals(key)) return WorkSchedule.triggerSchema(json).put("description",CHANGE_SCHEDULE.equals(name)
+                    ? "EDIT only. For every other action use JSON null, never [] or a string."
+                    : "One or more time triggers, or [] for event-only work.");
             var field = json.createObjectNode();
             boolean edit = CHANGE_SCHEDULE.equals(name);
             String type = switch (key) {
@@ -177,6 +181,9 @@ public class WorkTools {
             if ("fixedText".equals(key) || WAIT.equals(name) || edit && Set.of("zone","targetAt","moveTo").contains(key))
                 field.putArray("type").add(type).add("null");
             else field.put("type", type);
+            if (edit && "zone".equals(key)) field.put("description","IANA zone only for EDIT. Otherwise use JSON null.");
+            if (edit && "targetAt".equals(key)) field.put("description","Original ISO date-time with offset for a selected MOVE or SKIP. Otherwise use JSON null.");
+            if (edit && "moveTo".equals(key)) field.put("description","Destination ISO date-time with offset for MOVE only. Otherwise use JSON null.");
             if ("days".equals(key)) field.putObject("items").put("type", "integer").put("minimum", 1).put("maximum", 7);
             if ("action".equals(key)) field.set("enum", json.valueToTree(edit
                     ? List.of(WorkSchedule.Action.values())

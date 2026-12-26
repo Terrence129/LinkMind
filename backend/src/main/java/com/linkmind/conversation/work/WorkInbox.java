@@ -254,6 +254,7 @@ public class WorkInbox {
         // A user's decision is passed before any events buffered while the worker waited for it.
         var pending = works.pending(item.id()).stream()
                 .sorted(java.util.Comparator.comparing(input -> !input.source().equals("human"))).toList();
+        if (pending.isEmpty()) return;
         for (var input : pending) {
             String content = workInputText(input);
             var receipt = sessions.deliver(new Input(item.workerId(), "WORKER", owner, new Choice(item.provider(), item.model()),
@@ -261,7 +262,7 @@ public class WorkInbox {
             works.delivered(item.id(), input.source(), input.sourceId(), receipt.turnId(), receipt.messageId());
             last = receipt.turnId();
         }
-        if (item.state().equals("WAITING") && !last.equals(item.lastTurnId())) mapper.prioritizeTurn(item.workerId(), last);
+        if (item.state().equals("WAITING") && !java.util.Objects.equals(last,item.lastTurnId())) mapper.prioritizeTurn(item.workerId(), last);
         works.transition(item.id(), "ACTIVE", null, item.eventKey(), last);
     }
 

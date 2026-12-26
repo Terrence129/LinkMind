@@ -31,7 +31,8 @@ record ConnectorCapabilities(ConnectorRuntime runtime, Connections connections, 
         AgentTool.Handler single=c -> runtime.batch(List.of(c),ids,Runnable::run).getFirst();
         AgentTool.Group batch=(calls,workers)->runtime.batch(calls,ids,workers);
         if ("WORKER".equals(scope.entry()) && runtime.actions().scoped(scope.conversationId()))
-            return List.of(new AgentTool(ConnectorTools.CALL,Policy.WRITE,single));
+            return runtime.actions().hasReads(scope.conversationId())
+                    ? List.of(new AgentTool(ConnectorTools.CALL,Policy.WRITE,single)) : List.of();
         if (scope.ownerIngress() && scope.personal()) {
             var turn=scope.turn().turnId();
             var review=runtime.guard().channel().reviewState(turn);

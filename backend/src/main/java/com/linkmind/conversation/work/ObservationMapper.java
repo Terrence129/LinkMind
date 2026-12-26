@@ -27,18 +27,11 @@ interface ObservationMapper {
     void grant(String owner, UUID id, long rev, UUID origin, UUID operation, String fingerprint, String scope,
                OffsetDateTime expires);
 
-    // An inert scheduling receipt satisfies the existing work history contract. It cannot run a model.
     @Insert("""
-            INSERT INTO conversation_turn(id,conversation_id,entry,first_sequence,provider,model,configuration,state,reason)
-            VALUES(#{turn},#{worker},'WORKER',1,'local','observation','{}','COMPLETED','WORK_SCHEDULED')
-            """)
-    void receipt(UUID worker, UUID turn);
-
-    @Insert("""
-            INSERT INTO delegated_work(id,main_id,worker_id,title,goal,grant_version,state,last_turn_id,
+            INSERT INTO delegated_work(id,main_id,worker_id,title,goal,grant_version,state,
                 owner_id,origin_conversation_id,origin_grant_version,assistant_generation,destination_kind,
                 scope_grant_id,scope_grant_rev)
-            SELECT #{work},a.id,#{worker},#{title},#{title},a.fixture_tools_version,'WAITING',#{turn},
+            SELECT #{work},a.id,#{worker},#{title},#{title},a.fixture_tools_version,'WAITING',
                    #{owner},src.id,src.fixture_tools_version,coalesce(p.generation,1),'OWNER_WEB',g.id,g.rev
             FROM work_scope_grant g
             JOIN conversation_available a ON a.id=#{main} AND a.owner_id=g.owner_id AND a.entry='MAIN'
@@ -49,7 +42,7 @@ interface ObservationMapper {
               AND src.entry IN ('MAIN','CHAT') AND src.fixture_tools_allowed AND a.fixture_tools_allowed
               AND NOT EXISTS (SELECT FROM channel_thread WHERE owner_conversation_id=src.id)
             """)
-    int create(String owner, UUID work, UUID main, UUID worker, UUID turn, UUID grant, long rev, String title);
+    int create(String owner, UUID work, UUID main, UUID worker, UUID grant, long rev, String title);
 
     @Insert("""
             INSERT INTO finance_followup(owner_id,work_id,scope,research_id,research_rev,rights_ref,
@@ -181,8 +174,8 @@ interface ObservationMapper {
 
     // Local delivery and its source input are settled together, with no pending input for a model.
     @Insert("""
-            INSERT INTO delegated_work_input(work_id,source,source_id,text,accepted_version,turn_id)
-            SELECT id,'observation',#{source},#{text},version,last_turn_id FROM work_authorized
+            INSERT INTO delegated_work_input(work_id,source,source_id,text,accepted_version)
+            SELECT id,'observation',#{source},#{text},version FROM work_authorized
             WHERE owner_id=#{owner} AND id=#{work} AND state='WAITING' AND destination_kind='OWNER_WEB'
             """)
     int input(String owner, UUID work, String source, String text);

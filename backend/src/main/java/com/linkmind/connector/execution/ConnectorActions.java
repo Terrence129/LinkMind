@@ -184,6 +184,10 @@ public class ConnectorActions {
         return "LOW".equals(risk) && ownerInstruction.getAsBoolean();
     }
 
+    public boolean hasReads(UUID worker) {
+        return inbox.triggers().hasReads(worker);
+    }
+
     public boolean scoped(UUID worker) {
         return inbox.triggers().scoped(worker);
     }

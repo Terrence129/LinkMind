@@ -296,6 +296,12 @@ public interface ChannelMapper {
             """)
     int saveWatch(Watch watch);
 
+    @Select("SELECT EXISTS(SELECT FROM work_schedule WHERE work_id=#{work} AND fixed_text IS NOT NULL)")
+    boolean fixedReminder(UUID work);
+
+    @Select("SELECT EXISTS(SELECT FROM channel_subscription WHERE id=#{watch} AND bound_version IS NOT NULL)")
+    boolean eventOnly(UUID watch);
+
     @Delete("DELETE FROM channel_subscription WHERE work_id=#{work} AND conversation_id=#{thread}")
     void removeWatch(UUID work, UUID thread);
 
@@ -987,16 +993,21 @@ public interface ChannelMapper {
 
     @Select("""
             SELECT work_sources_current(#{work}) AND
-                (NOT EXISTS(SELECT FROM channel_work_destination WHERE work_id=#{work})
+                (EXISTS(SELECT FROM delegated_work WHERE id=#{work} AND destination_kind='OWNER_WEB')
                 OR EXISTS(SELECT FROM channel_current_work_destination WHERE work_id=#{work}))
             """)
     boolean workDestinationCurrent(UUID work);
 
     @Insert("""
             INSERT INTO channel_work_notice(id, owner_id, thread_id, grant_version, source_turn_id, connection_id,work_message_id,origin_event)
-            SELECT d.id,b.owner_id,b.thread_id,b.grant_version,#{turn},b.connection_id,d.id,b.origin_event
+            SELECT d.id,b.owner_id,b.thread_id,b.grant_version,coalesce(#{turn},origin.turn_id),b.connection_id,d.id,b.origin_event
             FROM delegated_work_message d JOIN channel_current_work_destination b ON b.work_id=d.work_id
-            WHERE d.id=#{id} ON CONFLICT (id) DO NOTHING
+            JOIN work_authorized w ON w.id=d.work_id AND w.owner_id=b.owner_id
+            JOIN conversation_message origin ON origin.id=w.origin_message_id AND origin.conversation_id=w.origin_conversation_id
+            WHERE d.id=#{id} AND (CAST(#{turn} AS uuid) IS NOT NULL OR EXISTS (
+                SELECT FROM work_schedule_run r JOIN work_schedule s ON s.work_id=r.work_id
+                WHERE r.id=d.id AND r.work_id=w.id AND r.revision=s.revision AND s.fixed_text IS NOT NULL))
+            ON CONFLICT (id) DO NOTHING
             """)
     void queueWorkNotice(UUID id, UUID turn);
 

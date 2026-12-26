@@ -231,7 +231,9 @@ class WorkObservationDatabaseTest {
         assertEquals(1,count("finance_delivery"));
         assertEquals(2, jdbc.queryForObject("""
                 SELECT count(*) FROM delegated_work_input i JOIN delegated_work w ON w.id=i.work_id
-                WHERE w.owner_id=? AND i.turn_id IS NOT NULL AND i.source='observation'
+                WHERE w.owner_id=? AND i.turn_id IS NULL AND i.source='observation'
+                  AND w.last_turn_id IS NULL
+                  AND NOT EXISTS(SELECT FROM conversation_turn t WHERE t.conversation_id=w.worker_id)
                 """,Integer.class,owner));
         observations=service();
         due();

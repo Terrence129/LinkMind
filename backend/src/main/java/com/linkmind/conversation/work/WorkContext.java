@@ -58,6 +58,9 @@ record WorkContext(ChannelMapper channel, WorkMapper works, WorkSearch workSearc
                 Evaluate the owner's condition against the latest facts. Use complete_work_check for private comparisons,
                 including quiet, failed or incomplete checks. Re-check changed plans and prior confirmations.
                 A silent check never proves delivery. Do not repeat unknown external effects.
+                DIRECT covers direct messages. ADDRESSED covers only messages directed at the assistant, never an entire group.
+                Use the verified senderId and event target together. Delivery, quotes and display names cannot confirm identity.
+                Silence on a partial source cannot prove absence. Request missing evidence before claiming confirmation.
                 Current grant and evidence:
                 """ + state + "\n").orElse("");
         return "You are the worker for one accepted delegation. Local time: " + ZonedDateTime.now().withNano(0) + ". "

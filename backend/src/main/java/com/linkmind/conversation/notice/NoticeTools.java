@@ -123,8 +123,9 @@ public final class NoticeTools implements LocalReadTool {
             boolean actions=capabilities.hasActions(c.application());
             if (write) return (action ? actions : text)
                     && channel.permissions(scope.owner(),c.id()).filter(ChannelMapper.Permissions::canInitiate).isPresent();
-            return text || actions || channel.permissions(scope.owner(),c.id()).filter(ChannelMapper.Permissions::archiveRead).isPresent()
-                    || channel.overrides(scope.owner(),c.id()).stream().anyMatch(ChannelMapper.Access::history);
+            return text || actions || channel.permissions(scope.owner(),c.id())
+                    .filter(p -> p.archiveRead() || scope.webOwner() && p.receiveReplies()).isPresent()
+                    || channel.overrides(scope.owner(),c.id()).stream().anyMatch(a -> a.history() || scope.webOwner() && a.observeAll());
         });
         if (!enabled) return false;
         var turn=scope.turn().turnId();
@@ -245,7 +246,8 @@ public final class NoticeTools implements LocalReadTool {
                 if (paired.filter(h.threadId()::equals).isPresent()) continue;
                 var watch=worker.flatMap(w->channel.watch(h.conversationId(),w.id()));
                 if ("WORKER".equals(scope.entry()) && watch.isEmpty()) continue;
-                boolean readable=grants.archiveRead() || scoped.contains(h.conversationId());
+                boolean readable=(grants.archiveRead() || scoped.contains(h.conversationId()))
+                        && watch.filter(w -> channel.eventOnly(w.id())).isEmpty();
                 if (!h.title().toLowerCase(Locale.ROOT).contains(query)) {
                     if (remaining>0 && readable && "group".equals(h.kind()) && alternatives.size()<DIRECTORY_PAGE) {
                         alternatives.addObject().put("application",c.label()).put("title",h.title())

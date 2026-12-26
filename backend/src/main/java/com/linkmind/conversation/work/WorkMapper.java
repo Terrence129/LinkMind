@@ -20,7 +20,8 @@ import java.util.UUID;
 interface WorkMapper extends WorkAccess {
     String WORK = """
             SELECT w.id, w.main_id, w.worker_id, w.title, w.goal, w.grant_version, w.version, w.state,
-                   w.question, w.event_key, w.last_turn_id, w.paused_from, t.provider, t.model,
+                   w.question, w.event_key, w.last_turn_id, w.paused_from,
+                   coalesce(t.provider,origin.provider,'local') AS provider,coalesce(t.model,origin.model,'observation') AS model,
                    coalesce(live.state, t.state) AS turn_state,
                    CASE WHEN live.id IS NULL THEN t.reason ELSE live.reason END AS reason,
                    CASE WHEN live.state = 'RUNNING' THEN live.id END AS active_turn_id, w.reasoning_effort,
@@ -30,7 +31,9 @@ interface WorkMapper extends WorkAccess {
                    w.destination_kind,w.scope_grant_id,w.scope_grant_rev,w.origin_message_id,
                    EXISTS(SELECT FROM finance_followup f WHERE f.owner_id=w.owner_id AND f.work_id=w.id) AS observation,
                    s.calendar::text AS calendar,coalesce(s.paused,false) AS trigger_paused
-            FROM delegated_work w JOIN conversation_turn t ON t.id = w.last_turn_id
+            FROM delegated_work w LEFT JOIN conversation_turn t ON t.id=w.last_turn_id AND t.conversation_id=w.worker_id
+            LEFT JOIN conversation_message request ON t.id IS NULL AND request.id=w.origin_message_id
+            LEFT JOIN conversation_turn origin ON origin.id=request.turn_id AND origin.conversation_id=w.origin_conversation_id
             LEFT JOIN work_schedule s ON s.work_id=w.id
             LEFT JOIN LATERAL (
                 SELECT id, state, reason FROM conversation_turn
@@ -113,7 +116,7 @@ interface WorkMapper extends WorkAccess {
                 WHERE w.id=a.id AND w.owner_id=#{owner} AND w.state IN ('ACTIVE','WAITING','PAUSED') RETURNING w.id
             )
             UPDATE delegated_work_input SET discarded_at=now()
-            WHERE work_id IN (SELECT id FROM affected) AND turn_id IS NULL AND discarded_at IS NULL
+            WHERE work_id IN (SELECT id FROM affected) AND turn_id IS NULL AND discarded_at IS NULL AND source<>'observation'
             """)
     void suspend(String owner);
 
@@ -128,7 +131,7 @@ interface WorkMapper extends WorkAccess {
                   AND NOT consumed AND due_at<=clock_timestamp()
             )
             UPDATE delegated_work_input SET discarded_at=now()
-            WHERE work_id IN (SELECT id FROM renewed) AND turn_id IS NULL AND discarded_at IS NULL
+            WHERE work_id IN (SELECT id FROM renewed) AND turn_id IS NULL AND discarded_at IS NULL AND source<>'observation'
             """)
     void renew(String owner,long generation);
 
@@ -282,7 +285,7 @@ interface WorkMapper extends WorkAccess {
 
     @Select("""
             SELECT input.source, input.source_id, input.text, input.turn_id FROM delegated_work_input input
-            WHERE input.work_id = #{id} AND input.turn_id IS NULL AND input.discarded_at IS NULL
+            WHERE input.work_id = #{id} AND input.turn_id IS NULL AND input.discarded_at IS NULL AND input.source<>'observation'
               AND (input.source <> 'channel' OR NOT EXISTS (
                   SELECT FROM work_stale_channel_input bad
                   WHERE bad.work_id=input.work_id AND bad.source_id=input.source_id
@@ -540,7 +543,7 @@ interface WorkMapper extends WorkAccess {
                         i.source,i.turn_id,NULL::uuid
                  FROM delegated_work_input i LEFT JOIN work_alarm a ON i.source='alarm'
                     AND a.id=CASE WHEN i.source='alarm' THEN i.source_id::uuid END
-                 WHERE i.work_id=w.id AND i.source NOT IN ('human','schedule','reading')
+                 WHERE i.work_id=w.id AND i.source NOT IN ('human','schedule','reading','observation')
                  ORDER BY i.created_at DESC LIMIT 10)
                 UNION ALL
                 (SELECT a.id::text,a.due_at,a.due_at,a.outcome,'alarm',NULL::uuid,NULL::uuid
@@ -562,24 +565,11 @@ interface WorkMapper extends WorkAccess {
             """)
     List<WorkView.Run> runs(List<Item> items);
 
-    @Select("SELECT to_regclass('finance_followup') IS NOT NULL")
-    boolean observationTableInstalled();
+    @Select("SELECT to_regclass('flyway_schema_history') IS NOT NULL AND to_regclass('conversation') IS NOT NULL")
+    boolean workspaceInstalled();
 
-    @Select("SELECT EXISTS(SELECT FROM finance_followup WHERE owner_id=#{owner} AND ended_at IS NULL)")
-    boolean hasObservations(String owner);
-
-    @Select("SELECT to_regclass('work_schedule') IS NOT NULL")
-    boolean scheduleTableInstalled();
-
-    @Select("""
-            SELECT EXISTS(SELECT FROM work_schedule s JOIN delegated_work w ON w.id=s.work_id
-                JOIN conversation_available m ON m.id=w.main_id AND m.fixture_tools_version=w.grant_version
-                WHERE m.owner_id=#{owner} AND w.state IN ('WAITING','ACTIVE','PAUSED'))
-                OR EXISTS(SELECT FROM work_alarm a JOIN delegated_work w ON w.id=a.work_id
-                    JOIN conversation m ON m.id=w.main_id WHERE NOT a.consumed AND m.owner_id=#{owner}
-                    AND w.state IN ('WAITING','ACTIVE'))
-            """)
-    boolean hasScheduledWork(String owner);
+    @Select("SELECT EXISTS(SELECT FROM conversation WHERE owner_id=#{owner})")
+    boolean hasWorkspace(String owner);
 
     @Update("""
             UPDATE work_schedule SET day_mask=#{rule.dayMask},local_time=#{rule.time},zone=#{rule.zone},

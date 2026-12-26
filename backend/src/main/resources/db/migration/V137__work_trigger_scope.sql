@@ -1,3 +1,8 @@
+-- Registration is a delegation, not a completed worker run. Turn IDs only refer to real executions.
+ALTER TABLE delegated_work ALTER COLUMN last_turn_id DROP NOT NULL;
+UPDATE delegated_work w SET last_turn_id=NULL FROM conversation_turn t
+    WHERE w.last_turn_id=t.id AND t.conversation_id=w.worker_id AND t.reason='WORK_SCHEDULED';
+
 -- The work's existing message, operation and grant version remain the only authority.
 -- These are restrictions on that grant, never credentials or independent permissions.
 CREATE TABLE work_trigger_policy (
@@ -15,6 +20,7 @@ CREATE TABLE work_read_grant (
     work_id uuid NOT NULL REFERENCES work_trigger_policy(work_id) ON DELETE CASCADE,
     connection_id uuid NOT NULL REFERENCES app_connection(id),
     revision bigint NOT NULL,
+    app_scope text NOT NULL,
     tool_id text NOT NULL,
     tool_name text NOT NULL,
     arguments jsonb NOT NULL CHECK (jsonb_typeof(arguments)='object'),
@@ -44,16 +50,24 @@ WHERE w.state IN ('ACTIVE','WAITING') AND h.available AND c.enabled
   AND NOT coalesce(account.paused OR account.deleted,false) AND w.assistant_generation=coalesce(account.generation,1)
   AND (s.bound_version IS NULL OR c.version=s.bound_version)
   AND (p.expires_at IS NULL OR p.expires_at>now())
-  AND NOT EXISTS (SELECT FROM channel_owner_link o WHERE o.connection_id=h.connection_id AND o.thread_id=h.thread_id);
+  AND NOT EXISTS (SELECT FROM channel_owner_link o WHERE o.connection_id=h.connection_id AND o.thread_id=h.thread_id)
+  AND EXISTS (SELECT FROM conversation src JOIN conversation main ON main.id=w.main_id
+      WHERE src.id=w.origin_conversation_id AND src.fixture_tools_allowed AND src.deleted_at IS NULL
+        AND main.fixture_tools_allowed AND main.deleted_at IS NULL AND main.fixture_tools_version=w.grant_version
+        AND src.fixture_tools_version=w.origin_grant_version);
 
 CREATE FUNCTION work_sources_current(job uuid) RETURNS boolean LANGUAGE sql STABLE AS $$
     SELECT NOT EXISTS (SELECT FROM work_trigger_policy p WHERE p.work_id=job AND p.expires_at<=now())
       AND NOT EXISTS (
         SELECT FROM work_read_grant g JOIN delegated_work w ON w.id=g.work_id
         WHERE g.work_id=job AND NOT EXISTS (
-             SELECT FROM app_connection a WHERE a.id=g.connection_id AND a.owner_id=w.owner_id
+             SELECT FROM app_connection a LEFT JOIN connector_approval pref ON pref.owner_id=a.owner_id
+             WHERE a.id=g.connection_id AND a.owner_id=w.owner_id
                  AND a.status='READY' AND a.version=g.revision
-                 AND a.allowed::jsonb ? g.tool_name AND a.automatic::jsonb ? g.tool_name))
+                 AND a.allowed::jsonb ? g.tool_name AND a.automatic::jsonb ? g.tool_name
+                 -- Match Connections.reviewMode. A stricter owner preference is immediately effective.
+                 AND coalesce(pref.modes->>('account/'||coalesce(a.credential_id,a.id)::text),
+                              pref.modes->>g.app_scope,pref.modes->>'default','LOW') IN ('LOW','READ')))
       AND NOT EXISTS (
         SELECT FROM channel_subscription s JOIN delegated_work w ON w.id=s.work_id
         WHERE s.work_id=job AND s.bound_version IS NOT NULL AND NOT EXISTS (
@@ -82,6 +96,7 @@ WHERE i.source='channel' AND NOT EXISTS (
     JOIN channel_route c ON c.id=e.connection_id AND c.account_id=s.account_id AND c.version=e.grant_version
     WHERE d.work_id=i.work_id AND d.event_id=CASE WHEN i.source='channel' THEN i.source_id::uuid END
        AND h.available AND c.enabled AND (s.bound_version IS NULL OR s.bound_version=c.version)
+       AND NOT EXISTS (SELECT FROM channel_owner_link o WHERE o.connection_id=h.connection_id AND o.thread_id=h.thread_id)
        AND (i.trigger_revision IS NULL OR EXISTS(SELECT FROM work_schedule p WHERE p.work_id=i.work_id
                 AND p.revision=i.trigger_revision))
        AND (e.trigger_kind IS DISTINCT FROM 'OBSERVE' OR h.observe_all)
@@ -90,9 +105,12 @@ WHERE i.source='channel' AND NOT EXISTS (
 
 CREATE FUNCTION work_inputs_current(run uuid) RETURNS boolean LANGUAGE sql STABLE AS $$
     SELECT NOT EXISTS (SELECT FROM work_stale_channel_input i WHERE i.turn_id=run)
-        AND NOT EXISTS (SELECT FROM conversation_model_call mc
-            JOIN work_stale_channel_input i ON mc.message_ids ? i.message_id::text OR mc.source_message_ids ? i.message_id::text
-            WHERE mc.turn_id=run AND mc.accepted_at IS NOT NULL)
+        AND NOT EXISTS (SELECT FROM conversation_turn t
+            JOIN delegated_work w ON w.worker_id=t.conversation_id
+            JOIN conversation_model_call mc ON mc.turn_id=t.id
+            JOIN work_stale_channel_input i ON i.work_id=w.id
+               AND (mc.message_ids ? i.message_id::text OR mc.source_message_ids ? i.message_id::text)
+            WHERE t.id=run AND mc.accepted_at IS NOT NULL)
         AND NOT EXISTS (SELECT FROM connector_stale_read r JOIN conversation_tool_call op USING(operation_id)
             WHERE op.turn_id=run)
 $$;

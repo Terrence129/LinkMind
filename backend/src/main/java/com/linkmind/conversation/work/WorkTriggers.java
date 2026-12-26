@@ -21,7 +21,7 @@ import static com.linkmind.connector.Connections.check;
 @Component
 record WorkTriggers(WorkTriggerMapper db, ChannelMapper channels, Connections connections, ConnectorTransport transport) {
     record Channel(UUID thread, String account, long version) {}
-    record Read(UUID connection, long version, String id, String tool, String arguments) {}
+    record Read(UUID connection, long version, String appScope, String id, String tool, String arguments) {}
     record Selection(boolean web, boolean followUp, OffsetDateTime until, List<Channel> threads, List<Read> reads,
                      boolean changesOnly, String quietStart, String quietEnd) {
         static Selection empty() { return new Selection(false,false,null,List.of(),List.of(),false,null,null); }
@@ -115,7 +115,8 @@ record WorkTriggers(WorkTriggerMapper db, ChannelMapper channels, Connections co
                         && ConnectorActions.permitted(target,"LOW",()->false,connections.reviewMode(target.account())));
                 var args=ConnectorTransport.parseArguments(node.path("arguments").asString());
                 transport.validate(target.tool(),args);
-                reads.add(new Read(target.account().id(),target.account().version(),target.key(),target.tool().name(),args.toString()));
+                reads.add(new Read(target.account().id(),target.account().version(),connections.appScope(target.account()),
+                        target.key(),target.tool().name(),args.toString()));
             }
             check(first!=null || !threads.isEmpty());
             return Optional.of(new Selection(web,scope.path("followUp").asBoolean(false),until,threads,List.copyOf(reads),

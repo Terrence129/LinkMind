@@ -187,7 +187,13 @@ public class WorkService {
         if (reason == null && WorkTools.scheduleTool(name) && channel.ownerIngress(work.turnId())
                 && works.origin(work.turnId(),step.number()).filter(id -> scheduleAllowed(work,id)).isEmpty())
             reason = "SCHEDULE_AUTHORITY_REQUIRED";
-        if (reason == null && !workTools.valid(name, args)) reason = "TOOL_ARGUMENTS";
+        if (reason == null && !workTools.valid(name, args)) {
+            if ("PROPOSED".equals(row.state()) && WorkTools.CHANGE_SCHEDULE.equals(name))
+                return journal.settle(row,new Outcome("SKIPPED","TOOL_ARGUMENTS",json.createObjectNode()
+                        .put("message","Only EDIT sets zone and triggers. Only MOVE sets moveTo. Only MOVE or SKIP may select targetAt. "
+                                + "For all other actions use \"zone\":null,\"triggers\":null,\"targetAt\":null,\"moveTo\":null. Use unquoted JSON null.")));
+            reason = "TOOL_ARGUMENTS";
+        }
         if (!"PROPOSED".equals(row.state())) return reason == null ? journal.progress(row) : redacted(row, reason);
         if (reason != null) return journal.settle(row, new Outcome("SKIPPED", reason, null));
         return switch (name) {
@@ -259,16 +265,9 @@ public class WorkService {
         String title = args.path("title").asString();
         String goal = args.path("goal").asString();
         Session conversation = works.createWorker(UUID.randomUUID(),origin.mainId(),title);
-        UUID first;
-        if (recurring || observe) {
-            // A durable scheduling receipt records the route, but only a real trigger submits worker input.
-            first = journal.createTurn(conversation.id(), "WORKER", mapper.nextMessageSequence(conversation.id()),
-                    main.choice(), main.settings());
-            journal.endTurn(first, "COMPLETED", "WORK_SCHEDULED");
-        } else {
-            first = sessions.deliver(new Input(conversation.id(), "WORKER", main.owner(), main.choice(),
-                    "Accepted assignment. Goal and limits:\n" + goal, id), Optional.empty()).turnId();
-        }
+        UUID first = recurring || observe ? null : sessions.deliver(
+                new Input(conversation.id(), "WORKER", main.owner(), main.choice(),
+                        "Accepted assignment. Goal and limits:\n" + goal, id), Optional.empty()).turnId();
         works.create(id,conversation.id(),origin,title,goal,first,recurring || observe ? "WAITING" : "ACTIVE",
                 recurring ? main.settings().reasoningEffort() : null);
         if (observe) observations.follow(main.owner(),id,args.path("observation"));
@@ -668,9 +667,9 @@ public class WorkService {
         if (input.text() != null) saveHumanInput(item, input);
         List<WorkMapper.Inbox> pending = works.pending(item.id());
         boolean instructed = pending.stream().anyMatch(message -> message.source().equals("human"));
-        if ("WAITING".equals(item.pausedFrom()) && !instructed) {
+        if (item.lastTurnId()==null || "WAITING".equals(item.pausedFrom()) && !instructed) {
             works.transition(item.id(), "WAITING", item.question(), item.eventKey(), item.lastTurnId());
-            if (item.question() == null && !pending.isEmpty()) inbox.drain(works.find(item.id()).orElseThrow(), owner);
+            if ((item.question()==null || instructed) && !pending.isEmpty()) inbox.drain(works.find(item.id()).orElseThrow(), owner);
             return;
         }
         var stopped = mapper.findScopedTurn(item.workerId(), item.lastTurnId()).orElseThrow();

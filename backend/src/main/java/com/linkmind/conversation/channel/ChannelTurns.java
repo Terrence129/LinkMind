@@ -74,7 +74,8 @@ public class ChannelTurns {
             throw workConflict("这个会话所属账号已变化");
         }
         if (item.closed()) throw workConflict("事项已结束");
-        if (item.scopeGrantId()!=null || item.observation()) throw workConflict("范围观察不能添加渠道授权");
+        if (item.scopeGrantId()!=null || item.observation() || channel.fixedReminder(id))
+            throw workConflict("范围观察或固定提醒不能添加渠道授权");
         if (previous != null && java.util.Objects.equals(previous.replyScope(), replyScope)) return inbox.workView(item);
         if (item.version() != version) throw workConflict();
         if (channel.saveWatch(new ChannelMapper.Watch(UUID.randomUUID(), id, threadId, connection.accountId(), replyScope)) != 1) {

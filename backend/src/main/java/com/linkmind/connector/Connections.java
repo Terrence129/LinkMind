@@ -166,7 +166,7 @@ public class Connections {
         };
     }
 
-    String appScope(Account a) {
+    public String appScope(Account a) {
         var bundle=a.serviceId()==null?null:catalog.bundle(a.serviceId());
         if (bundle!=null) return "bundle/"+bundle.id();
         // Different OpenAPI contracts can share a gateway. Account labels and credentials never define an app.

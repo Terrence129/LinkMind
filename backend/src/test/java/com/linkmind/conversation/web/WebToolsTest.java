@@ -4,6 +4,7 @@ import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.conversation.RuntimeSettings;
 import com.linkmind.conversation.turn.Turn;
+import com.linkmind.conversation.work.WorkTriggerMapper;
 import com.linkmind.conversation.turn.Turn.WebSearch;
 import com.linkmind.model.ModelCatalog.Protocol;
 import com.linkmind.model.ModelCatalog.Settings;
@@ -28,7 +29,13 @@ class WebToolsTest {
                         case "canDelegate" -> args[0].equals(delegatedTurn);
                         default -> throw new AssertionError(method.getName());
                     });
-    private final WebTools tools = new WebTools(web, null, null, json, channels);
+    private UUID researchWorker;
+    private final WorkTriggerMapper triggers = (WorkTriggerMapper) java.lang.reflect.Proxy.newProxyInstance(
+            WorkTriggerMapper.class.getClassLoader(), new Class<?>[]{WorkTriggerMapper.class}, (proxy, method, args) -> {
+                if ("publicWeb".equals(method.getName())) return args[0].equals(researchWorker);
+                throw new AssertionError(method.getName());
+            });
+    private final WebTools tools = new WebTools(web, null, null, json, channels,triggers);
 
     private AgentTool.Scope scope(String entry, WebSearch mode, boolean ownerChannel, boolean allowed, Protocol protocol) {
         var settings = new Settings("", 20, protocol, false, 5, 60, 3, null, null, null, null, List.of(),
@@ -57,8 +64,25 @@ class WebToolsTest {
                 scope("WORKER", WebSearch.SEARCH, false, true, Protocol.OPENAI_RESPONSES),
                 scope("EXTERNAL", WebSearch.SEARCH, false, true, Protocol.OPENAI_RESPONSES)))
             assertTrue(tools.tools(denied).isEmpty());
-        var missing = new WebTools(new DeepSeekWeb(json, " "), null, null, json, channels);
+        var missing = new WebTools(new DeepSeekWeb(json, " "), null, null, json, channels,triggers);
         assertTrue(missing.tools(scope("CHAT", WebSearch.SEARCH, false, true, Protocol.DEEPSEEK_CHAT)).isEmpty());
+    }
+
+    @Test
+    void workerResearchRequiresTheSpecificCurrentDelegationAndAutomaticTurnMode() {
+        for (var protocol:List.of(Protocol.DEEPSEEK_CHAT,Protocol.OPENAI_RESPONSES)) {
+            var scoped=scope("WORKER",WebSearch.AUTO,false,true,protocol);
+            assertTrue(tools.tools(scoped).isEmpty());
+            researchWorker=scoped.conversationId();
+            assertEquals(List.of("web_search","web_fetch"),tools.tools(scoped).stream()
+                    .map(t->t.definition().name()).toList());
+            assertTrue(tools.tools(scope("WORKER",WebSearch.AUTO,false,true,protocol)).isEmpty());
+            researchWorker=null;
+            assertTrue(tools.tools(scoped).isEmpty());
+            var forced=scope("WORKER",WebSearch.SEARCH,false,true,protocol);
+            researchWorker=forced.conversationId();
+            assertTrue(tools.tools(forced).isEmpty());
+        }
     }
 
     @Test

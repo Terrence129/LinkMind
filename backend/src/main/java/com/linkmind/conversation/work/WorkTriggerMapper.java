@@ -13,19 +13,22 @@ import java.util.UUID;
 @Mapper
 public interface WorkTriggerMapper {
     record Scope(@JsonIgnore UUID workId, boolean web, boolean followUp, OffsetDateTime until,
-                 @JsonIgnore String labels, boolean current, boolean changesOnly, String quietStart, String quietEnd) {
+                 @JsonIgnore String labels, boolean current, boolean changesOnly, String quietStart, String quietEnd,
+                 boolean events, boolean fixed) {
         @JsonProperty public List<String> reads() { return labels == null ? List.of() : labels.lines().toList(); }
     }
 
     @MapKey("workId")
     @Select("""
         <script>
-        SELECT p.work_id,p.web,p.follow_up,p.expires_at,
+        SELECT s.work_id,coalesce(p.web,false) AS web,coalesce(p.follow_up,false) AS follow_up,p.expires_at,
             (SELECT string_agg(a.name || ' · ' || g.tool_name,chr(10) ORDER BY g.position)
              FROM work_read_grant g JOIN app_connection a ON a.id=g.connection_id AND a.owner_id=w.owner_id
              WHERE g.work_id=p.work_id AND g.revision=a.version),
-            work_sources_current(p.work_id),p.changes_only,p.quiet_start,p.quiet_end
-        FROM work_trigger_policy p JOIN delegated_work w ON w.id=p.work_id WHERE p.work_id IN
+            work_sources_current(s.work_id) AS current,coalesce(p.changes_only,false) AS changes_only,p.quiet_start,p.quiet_end,
+            work_waits_for_events(s.work_id) AS events,s.fixed_text IS NOT NULL AS fixed
+        FROM work_schedule s JOIN delegated_work w ON w.id=s.work_id
+        LEFT JOIN work_trigger_policy p ON p.work_id=s.work_id WHERE s.work_id IN
             <foreach collection="list" item="item" open="(" separator="," close=")">#{item.id}</foreach>
         </script>
         """)
@@ -38,8 +41,9 @@ public interface WorkTriggerMapper {
     void bind(UUID work, WorkTriggers.Selection scope);
 
     @Insert("""
-        INSERT INTO work_read_grant(work_id,position,connection_id,revision,tool_id,tool_name,arguments)
-        VALUES(#{work},#{index},#{source.connection},#{source.version},#{source.id},#{source.tool},#{source.arguments}::jsonb)
+        INSERT INTO work_read_grant(work_id,position,connection_id,revision,app_scope,tool_id,tool_name,arguments)
+        VALUES(#{work},#{index},#{source.connection},#{source.version},#{source.appScope},
+               #{source.id},#{source.tool},#{source.arguments}::jsonb)
         """)
     void bindRead(UUID work, int index, WorkTriggers.Read source);
 
@@ -103,6 +107,12 @@ public interface WorkTriggerMapper {
 
     @Select("""
         SELECT EXISTS(SELECT FROM work_read_grant g JOIN delegated_work w ON w.id=g.work_id
+            WHERE w.worker_id=#{worker} AND work_sources_current(w.id))
+        """)
+    boolean hasReads(UUID worker);
+
+    @Select("""
+        SELECT EXISTS(SELECT FROM work_read_grant g JOIN delegated_work w ON w.id=g.work_id
             WHERE w.worker_id=#{worker} AND g.tool_id=#{id} AND g.arguments=CAST(#{args} AS jsonb)
               AND work_sources_current(w.id))
         """)
@@ -113,6 +123,11 @@ public interface WorkTriggerMapper {
           'allowedReads',coalesce((SELECT jsonb_agg(jsonb_build_object('id',g.tool_id,'arguments',g.arguments::text)
               ORDER BY g.position) FROM work_read_grant g WHERE g.work_id=p.work_id),'[]'),
           'hasEvents',work_waits_for_events(p.work_id),
+          'eventSources',coalesce((SELECT jsonb_agg(jsonb_build_object('target',h.conversation_id,
+              'application',c.application,'conversation',h.title,'coverage',CASE WHEN h.observe_all THEN 'ALL'
+                    WHEN h.kind='direct' THEN 'DIRECT' ELSE 'ADDRESSED' END) ORDER BY h.conversation_id)
+              FROM work_active_subscription s JOIN channel_thread h ON h.conversation_id=s.conversation_id
+              JOIN channel_route c ON c.id=h.connection_id WHERE s.work_id=p.work_id),'[]'),
           'changesOnly',p.changes_only,
           'previousCheck',(SELECT jsonb_build_object('note',n.note,'basis',n.basis,'condition',n.condition,
               'coverage',n.coverage,'notified',n.notified,'at',n.recorded_at)
