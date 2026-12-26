@@ -4,6 +4,7 @@ import {api, ApiError, errorMessage, post} from './api';
 import {EffortPicker, ReasoningDetails, visibleReasoning} from './Reasoning';
 import type {AvailableModel, WorkAction, WorkCommand, WorkItem, WorkTarget} from './api';
 import {usePrivatePolling} from './usePolling';
+import {RefreshSearch} from './HistorySearch';
 import {Icon} from './WorkspaceControls';
 import {PendingQueue} from './PendingQueue';
 import {localTime, ObservationSettings, RunHistory, ScheduleControls} from './WorkSchedules';
@@ -270,6 +271,28 @@ export function WorkCard({item, model, update, openActivity, openChat, results, 
     </article>;
 }
 
+// Permissions can change without advancing the task version. Keep only identifiers between reads.
+export function useWorkDisclosure(data: WorkItem[] | WorkItem | undefined, error?: string, recheckHistory?: () => void) {
+    const refreshSearch = useContext(RefreshSearch);
+    const visibleIds = useRef(new Set<string>());
+    useLayoutEffect(() => {
+        if ((!data && !error) || (!refreshSearch && !recheckHistory)) return;
+        const current = new Set<string>();
+        for (const item of !data ? [] : Array.isArray(data) ? data : [data]) {
+            if (item.scope?.current !== false && item.reading?.current !== false) current.add(item.id);
+            for (const row of item.deliveries) {
+                current.add(row.id);
+                if (row.result) current.add(row.result.resultId);
+            }
+        }
+        if (Array.from(visibleIds.current).some(id => !current.has(id))) {
+            recheckHistory?.();
+            refreshSearch?.();
+        }
+        visibleIds.current = current;
+    }, [data, error, recheckHistory, refreshSearch]);
+}
+
 export function WorkItems({owner, conversationId, models, openActivity, focusDelivery, focusRevision, onLocate, amend,
     reference, invalidate, title, recheckHistory}: {
     owner: string; conversationId: string; models: AvailableModel[]; openActivity: (workId: string) => void;
@@ -306,22 +329,7 @@ export function WorkItems({owner, conversationId, models, openActivity, focusDel
         title(reference.renew ? '重新委托原任务' : selected.title);
     }, [reference, selected, invalidate, data, conversationId, title, outside, detail.error]);
 
-    // Work evidence can be withdrawn at the same work version, including while the chat was hidden.
-    // Keep only IDs for comparison. Let the server re-project any dependent chat replies and tools.
-    const visibleIds = useRef(new Set<string>());
-    useLayoutEffect(() => {
-        if (!data && !error) return;
-        const current = new Set<string>();
-        for (const item of data ?? []) {
-            if (item.scope?.current !== false && item.reading?.current !== false) current.add(item.id);
-            for (const row of item.deliveries) {
-                current.add(row.id);
-                if (row.result) current.add(row.result.resultId);
-            }
-        }
-        if (Array.from(visibleIds.current).some(id => !current.has(id))) recheckHistory();
-        visibleIds.current = current;
-    }, [data, error, recheckHistory]);
+    useWorkDisclosure(data, error, recheckHistory);
     const [all, showAll] = useState(false);
     const linked = !error && items.some(item => item.originConversationId === conversationId &&
         item.deliveries.some(d => d.result && validLink(d.result)));

@@ -1,12 +1,12 @@
 import type {ComposerPreferences} from './followUp';
 import {Brand, Splash} from './Brand';
-import {useEffect, useLayoutEffect, useRef, useState} from 'react';
+import {useEffect, useLayoutEffect, useReducer, useRef, useState} from 'react';
 import type {CSSProperties, KeyboardEvent, PointerEvent} from 'react';
 import {createRoot} from 'react-dom/client';
 import {api, ApiError, bindOwner, errorMessage, post} from './api';
 import type {AvailableModel, Choice, Conversation, WorkTarget} from './api';
 import {Chat, type ChatModelContext} from './Chat';
-import {HistorySearch} from './HistorySearch';
+import {HistorySearch, RefreshSearch} from './HistorySearch';
 import {AssistantAvatar, AssistantStopped, useAssistantProfile} from './AssistantSettings';
 import {SettingsDialog, fontSizes, type Appearance, type SettingsSection} from './SettingsDialog';
 import {ActionMenu, Icon} from './WorkspaceControls';
@@ -99,6 +99,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     const [overlayOpen, setOverlayOpen] = useState(false);
     const [showConversations, setShowConversations] = useState(() => preference('conversations-folded') !== 'true');
     const [showSearch, setShowSearch] = useState(false);
+    const [searchRevision, refreshSearch] = useReducer((n: number) => n + 1, 0);
     const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
     const [composerPreferences, setComposerPreferences] = useState<ComposerPreferences>(() => {
         const enter = preference('enter');
@@ -543,6 +544,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                 onDoubleClick={() => changeSidebarWidth(defaultSidebarWidth)} onKeyDown={sizeFromKeyboard}/>
         </aside>
         {mobileSidebar && <div className="sidebar-scrim" onClick={toggleSidebar} aria-hidden="true"/>}
+        <RefreshSearch value={showSearch ? refreshSearch : null}>
         <main className="workspace-main" inert={mobileSidebar}>
             {error && <div className="workspace-error" role="alert">{error}</div>}
             {(conversationError || modelError) && <div className="workspace-error" role="alert">
@@ -580,6 +582,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                 onChanged={activityChanged} onSettings={() => openSettings('connections')} onChannel={openChannel}
                 onChat={(id, message, delivery) => navigate(id, message, false, false, delivery)} onCreate={() => void create()}/>}
         </main>
+        </RefreshSearch>
         {releases.dialog(destination => {
             setOverlayOpen(false);
             if (destination === 'activity') openActivity({tab: 'pending'});
@@ -590,7 +593,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                 navigate(current, null, true);
             } else void create(false, text);
         })}
-        <HistorySearch shown={showSearch} open={navigate} close={() => setShowSearch(false)} revision={revision}
+        <HistorySearch shown={showSearch} open={navigate} close={() => setShowSearch(false)} revision={revision + searchRevision}
             actions={[
                 {title: '新建对话', detail: '开始新话题', shortcut: `${modifier}N`, run: () => void create()},
                 ...(assistant.profile && !assistant.profile.deleted ? [{title: assistantName, detail: '打开私人助手', run: openAssistant}] : []),

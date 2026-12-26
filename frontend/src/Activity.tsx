@@ -9,7 +9,7 @@ import {toolStatus} from './TurnProcess';
 import {DirectoryStatus, ChannelQuestion, channelRecordStatus} from './Channel';
 import type {ChannelRecord, ChannelStatus} from './Channel';
 import type {ChannelLocation} from './ChannelView';
-import {WorkCard, workStateLabel} from './WorkItems';
+import {WorkCard, workStateLabel, useWorkDisclosure} from './WorkItems';
 import {AssistantStopped} from './AssistantSettings';
 import {NoticeDetail, noticeState} from './Notices';
 import {ConnectorActivity, ConnectorRequests} from './Connectors';
@@ -83,6 +83,7 @@ export function Activity({selection, open, onChat, onCreate, onSettings, onChann
     const filter = selection.tab === 'pending' ? 'pendingOnly=true' : 'openOnly=' + !recent;
     const work = usePrivatePolling<WorkItem[]>(`/activity/work?${filter}`, listsWork, 2500);
     const available = work.data;
+    useWorkDisclosure(available, work.error);
     const waiting = available?.filter(item => item.state === 'WAITING' && item.question) ?? [];
     const scroll = useRef<HTMLDivElement>(null);
     const returnTo = useRef<string | undefined>(undefined);
@@ -169,6 +170,7 @@ function WatchDetail({id, models, open, onSettings, onChanged, onChat, amend}: {
 }) {
     const stopped = useContext(AssistantStopped);
     const {data: item, error, refresh, accept} = usePrivatePolling<WorkItem>(`/work/${encodeURIComponent(id)}`, true, 2400);
+    useWorkDisclosure(item, error);
     const [editor, setEditor] = useState<string>();
     const selected = item?.sources?.find(source => source.threadId === editor);
     function update(next: WorkItem) {
