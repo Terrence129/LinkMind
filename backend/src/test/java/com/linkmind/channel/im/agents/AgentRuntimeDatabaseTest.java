@@ -240,6 +240,24 @@ class AgentRuntimeDatabaseTest {
         });
     }
 
+    @Test void missingMemoryEvidenceVoidsPendingOwnerApproval() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            setup();
+            var draft=proposal("linkmind_im_review",Map.of(
+                    "action","MESSAGE","room",room,"epoch",1,"version",1,"text","已失效的材料"));
+            execute(draft);
+            // Simulate a source operation removed since generation, preserving its provenance link.
+            assertEquals(1,db.update("""
+                    INSERT INTO conversation_memory_material(message_id,operation_id)
+                    SELECT id,? FROM conversation_message WHERE turn_id=? AND role='assistant'
+                    """, UUID.randomUUID(),draft.turn().turnId()));
+            assertFalse(db.queryForObject("SELECT channel_reply_memory_current(?)",Boolean.class,draft.turn().turnId()));
+            assertThrows(ResponseStatusException.class,()->agents.review(a,room,draft.operation(),true));
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM im_message WHERE room_id=?",Integer.class,room));
+        });
+    }
+
     @Test void correctionBeforeReviewCannotDispatchOldDraft() {
         tx.executeWithoutResult(status->{
             status.setRollbackOnly();

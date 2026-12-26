@@ -91,6 +91,7 @@ interface AgentMapper {
             SELECT FROM conversation_turn t JOIN conversation_tool_call op ON t.id=op.turn_id
             JOIN conversation_model_call mc ON mc.turn_id=t.id AND mc.sequence=op.step
             WHERE t.id=d.turn_id AND op.operation_id=d.id AND op.state='SUCCEEDED' AND t.state='COMPLETED'
+            AND channel_reply_memory_current(t.id)
             AND NOT EXISTS(SELECT FROM conversation_message m JOIN conversation_web_input u ON u.message_id=m.id
                 WHERE m.conversation_id=t.conversation_id AND m.sequence>mc.input_cutoff))
           AND NOT EXISTS (

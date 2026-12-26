@@ -32,7 +32,7 @@ Java SDK 的 spec、client、JSON-RPC、server-common 适合跨进程协议互�
 ## 权限与数据流
 
 - [私人入口工具](../../backend/src/main/java/com/linkmind/channel/im/agents/AgentRuntime.java) 仅在有可见房间的个人 Web 轮次声明，使用 OriginMapper.web、ToolExecution、InputGuard 和现有模型循环。read_linkmind_im 只传当前轮次的投影，持久记录保存消息 ID、任务版本和授权版本。派发前按 im_agent_stale_read 重验，撤回消息或重新授权会使旧读取消。模型不获好友备注、收藏、私人草稿或历史引用正文。
-- 读取图片、语音、视频和文档复用 MediaReader，先按消息 ID 核对附件和媒体权限，解析前与返回前再次检查。linkmind_im_review 只能提议当前轮次通过 create_image 或 create_document 实际生成的文件。服务器使用生成回执与原始字节构建附件，审核时重新检查用户、房间、来源、媒体和当前投影。事务失败或未审核不会产生房间消息。
+- 读取图片、语音、视频和文档复用 MediaReader，先按消息 ID 核对附件和媒体权限，解析前与返回前再次检查。linkmind_im_review 只能提议当前轮次通过 create_image 或 create_document 实际生成的文件。服务器使用生成回执与原始字节构建附件，审核时重新检查用户、房间、来源、媒体和当前投影，并以 channel_reply_memory_current 核对该轮记忆材料仍然有效。事务失败或未审核不会产生房间消息。
 - [定向回复](../../backend/src/main/java/com/linkmind/channel/im/ingress/DirectedReply.java) 走独立的 EXTERNAL 输入，只有当前授权消息及可见的直接引文，无私人会话、私人工具或记忆。媒体授权另验。真实发送由 ImService.sendAgent 写入同一消息表，保留 AGENT 身份和原消息引用。
 - 人与助手只共用归属关系。私人读取不等于记忆授权。消息原文、撤回与跨身份关联由 Memory 的选择和来源合同负责，协作侧不会创建另一套人物库或复制整段历史。
 
@@ -69,7 +69,7 @@ cd backend
 LINKMIND_IM_AGENT_TEST=1 ./mvnw -o -Dtest=DelegationDatabaseTest,AgentRuntimeDatabaseTest test
 ```
 
-[数据库用例](../../backend/src/test/java/com/linkmind/channel/im/agents/DelegationDatabaseTest.java) 验证实际事务、双边匹配、重复与乱序、改期、撤销、过期、第三人拒绝和成员变更。[运行时用例](../../backend/src/test/java/com/linkmind/channel/im/agents/AgentRuntimeDatabaseTest.java) 使用本机回环地址、隔离账号、合成模型工具调用和真实授权校验，覆盖来源撤回、审核发送、Work 单次唤醒和晚结果拒绝。没有实际日历写入、付费模型或跨部署 A2A 对端。
+[数据库用例](../../backend/src/test/java/com/linkmind/channel/im/agents/DelegationDatabaseTest.java) 验证实际事务、双边匹配、重复与乱序、改期、撤销、过期、第三人拒绝和成员变更。[运行时用例](../../backend/src/test/java/com/linkmind/channel/im/agents/AgentRuntimeDatabaseTest.java) 使用本机回环地址、隔离账号、合成模型工具调用和真实授权校验，覆盖来源撤回、记忆依据失效、审核发送、Work 单次唤醒和晚结果拒绝。没有实际日历写入、付费模型或跨部署 A2A 对端。
 
 
-本机 PostgreSQL 18.7、Java 27、Spring Boot 4.1.2 在 139 个迁移脚本（至 V176）上通过两组 11 个测试，未跳过。HTTP 测试走真实注册、主助手提交、模型工具调用、私人审核及另一账号收件。模型端是 [本机合成流](../../backend/src/test/java/com/linkmind/channel/im/agents/PrivateAssistantFixture.java)，三次请求分别返回读取、拟稿和停止。测试断言原始请求中没有授权前消息，收件人看不到待审草稿。生成附件用例在工具台账中注入合成生成回执和 PNG，验证真实附件重绑定、审批与接收字节，不证明外部生成模型质量。Work 收件用例针对当前基线的实际 WorkInbox，跨分支合并后仍需再跑。
+本机 PostgreSQL 18.7、Java 27、Spring Boot 4.1.2 在 139 个迁移脚本（至 V176）上通过两组 12 个测试，未跳过。HTTP 测试走真实注册、主助手提交、模型工具调用、私人审核及另一账号收件。模型端是 [本机合成流](../../backend/src/test/java/com/linkmind/channel/im/agents/PrivateAssistantFixture.java)，三次请求分别返回读取、拟稿和停止。测试断言原始请求中没有授权前消息，收件人看不到待审草稿。生成附件用例在工具台账中注入合成生成回执和 PNG，验证真实附件重绑定、审批与接收字节，不证明外部生成模型质量。Work 收件用例针对当前基线的实际 WorkInbox，跨分支合并后仍需再跑。
