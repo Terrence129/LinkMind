@@ -1,10 +1,10 @@
 import {formatDateTime} from './dateTime';
-import {NewObservation, ObservationSettings, WorkSchedules} from './WorkSchedules';
+import {NewObservation, ObservationSettings, ScheduleControls} from './WorkSchedules';
 import {reasons} from './turnReasons';
 import {useContext, useLayoutEffect, useRef, useState} from 'react';
 import type {ReactNode} from 'react';
 import {api, errorMessage} from './api';
-import type {AvailableModel, Conversation, ToolProgress, WorkItem, WorkSource} from './api';
+import type {AvailableModel, Conversation, ToolProgress, WorkItem, WorkSource, WorkTarget} from './api';
 import {toolStatus} from './TurnProcess';
 import {DirectoryStatus, ChannelQuestion, channelRecordStatus} from './Channel';
 import type {ChannelRecord, ChannelStatus} from './Channel';
@@ -71,26 +71,43 @@ function OriginLink({item, onChat}: {item: WorkItem; onChat: OpenChat}) {
         打开原对话<Icon name="chevron"/></button> : null;
 }
 
-export function Activity({selection, open, onChat, onCreate, onSettings, onChannel, onChanged, sidebarButton, models, conversations, current}: {
+export function Activity({selection, open, onChat, onCreate, onSettings, onChannel, onChanged, sidebarButton, models, conversations, current, amend}: {
+    amend: (target: WorkTarget) => void;
     selection: ActivityLocation; open: Open; onChat: OpenChat; onCreate: () => void; onSettings: () => void; onChannel: OpenChannel;
     onChanged: () => void; sidebarButton: ReactNode; models: AvailableModel[]; conversations: Conversation[]; current: string | null;
 }) {
     const stopped = useContext(AssistantStopped);
     const [connectorCount, setConnectorCount] = useState(0);
+    const [recent, setRecent] = useState(false);
     const listsWork = selection.tab === 'pending' || (selection.tab === 'watching' && !selection.work);
-    const filter = selection.tab === 'pending' ? 'pendingOnly' : 'openOnly';
-    const work = usePolling<WorkItem[]>(`/activity/work?${filter}=true`, listsWork, 2500);
+    const filter = selection.tab === 'pending' ? 'pendingOnly=true' : 'openOnly=' + !recent;
+    const work = usePolling<WorkItem[]>(`/activity/work?${filter}`, listsWork, 2500);
     const available = work.error ? undefined : work.data;
     const waiting = available?.filter(item => item.state === 'WAITING' && item.question) ?? [];
-    const assignments = available?.filter(item => !item.schedule);
     const scroll = useRef<HTMLDivElement>(null);
+    const returnTo = useRef<string | undefined>(undefined);
     useLayoutEffect(() => {
         if (scroll.current) scroll.current.scrollTop = 0;
     }, [selection.tab, selection.entry, selection.work, selection.thread, selection.app]);
+    useLayoutEffect(() => {
+        if (selection.tab !== 'watching' || selection.work) {
+            returnTo.current = selection.tab === 'watching' ? selection.work : undefined;
+            return;
+        }
+        if (!returnTo.current || !available) return;
+        const id = returnTo.current;
+        const frame = requestAnimationFrame(() => {
+            const row = scroll.current?.querySelector<HTMLElement>(`li[data-work-id="${CSS.escape(id)}"] button`);
+            row?.focus({preventScroll: true});
+            row?.scrollIntoView({block: 'nearest'});
+            returnTo.current = undefined;
+        });
+        return () => cancelAnimationFrame(frame);
+    }, [selection.tab, selection.work, available]);
 
     function update(item: WorkItem) {
         work.setData(items => items?.flatMap(current => current.id !== item.id || current.version > item.version
-            ? [current] : isOpen(item) ? [item] : []));
+            ? [current] : isOpen(item) || (recent && selection.tab === 'watching') ? [item] : []));
         onChanged();
     }
 
@@ -115,25 +132,30 @@ export function Activity({selection, open, onChat, onCreate, onSettings, onChann
                                 onClick={() => open({tab: 'log', work: item.id, entry: source.id})}>{source.threadTitle}<Icon name="chevron"/></button>)}
                             <button type="button" onClick={() => open({tab: 'watching', work: item.id})}>查看委托<Icon name="chevron"/></button>
                         </div>
-                        <WorkCard item={item} model={modelFor(item, models)} update={update} openChat={onChat}/>
+                        <WorkCard item={item} model={modelFor(item, models)} update={update} openChat={onChat} amend={amend}/>
                     </details>)}
                     <Entries onChat={onChat} path="/activity/records?pending=true" open={open} onChannel={onChannel} onChanged={onChanged} empty={!connectorCount && !waiting.length && !!available
                         ? '当前没有需要你处理的操作。' : undefined} pending/>
                 </>}
-                {selection.tab === 'watching' && !selection.work && available && <>
+                {selection.tab === 'watching' && !selection.work && <div className="work-toolbar">
+                    <h2>{recent ? '最近的任务' : '任务'}</h2>
+                    <label><input type="checkbox" checked={recent} onChange={event => setRecent(event.target.checked)}/>包含已结束</label>
                     {!stopped && conversations.length > 0 && <NewObservation conversations={conversations} current={current}
                         saved={id => {onChanged(); open({tab: 'watching', work: id});}}/>}
-                    <WorkSchedules items={available} update={update} open={id => open({tab: 'watching', work: id})}/>
-                </>}
+                    {recent && available?.length === 100 && <small className="muted">仅显示最近 100 项</small>}
+                </div>}
                 {selection.tab === 'watching' && (selection.work
-                    ? <WatchDetail key={selection.work} id={selection.work} models={models} open={open} onChat={onChat} onSettings={() => onChannel({settings: 'account'})} onChanged={onChanged}/>
-                    : assignments && (assignments.length ? <ul className="activity-list" aria-label="委托事项">
-                        {assignments.map(item => <li key={item.id}><button type="button" className="activity-row"
+                    ? <WatchDetail key={selection.work} id={selection.work} models={models} open={open} onChat={onChat} amend={amend} onSettings={() => onChannel({settings: 'account'})} onChanged={onChanged}/>
+                    : available && (available.length ? <ul className="activity-list" aria-label="委托事项">
+                        {available.map(item => <li key={item.id} data-work-id={item.id}>
+                            {item.schedule ? <ScheduleControls list item={item} status={workStateLabel(item)} update={update}
+                                amend={amend} open={() => open({tab: 'watching', work: item.id})}/>
+                                : <button type="button" className="activity-row"
                             onClick={() => open({tab: 'watching', work: item.id})}>
                             <span><strong>{item.title}</strong><small>{item.observation ? '本人私下提醒' : item.reading ? '一次性历史读取 · ' + item.reading.messages + ' 条' : item.sources?.length ? item.sources.map(source => source.title).join('、') : '未添加应用来源'}</small></span>
                             <small>{workStateLabel(item)}</small><Icon name="chevron"/>
-                        </button></li>)}
-                    </ul> : !work.data?.length && <Empty action={<button type="button" onClick={onCreate}>开始对话</button>}>
+                        </button>}</li>)}
+                    </ul> : <Empty action={<button type="button" onClick={onCreate}>开始对话</button>}>
                         {stopped ? '助手当前不可用，你仍然可以聊天。' : '在对话里交代要跟进的事，或在这里选择需要关注的来源。'}</Empty>))}
                 {selection.tab === 'log' && <Records onChat={onChat} selection={selection} open={open} onChanged={onChanged} onChannel={onChannel}/>}
             </div>
@@ -141,7 +163,8 @@ export function Activity({selection, open, onChat, onCreate, onSettings, onChann
     </section>;
 }
 
-function WatchDetail({id, models, open, onSettings, onChanged, onChat}: {
+function WatchDetail({id, models, open, onSettings, onChanged, onChat, amend}: {
+    amend: (target: WorkTarget) => void;
     id: string; models: AvailableModel[]; open: Open; onSettings: () => void; onChanged: () => void; onChat: OpenChat;
 }) {
     const stopped = useContext(AssistantStopped);
@@ -161,11 +184,12 @@ function WatchDetail({id, models, open, onSettings, onChanged, onChat}: {
         </div>
         <Wait data={item} error={error} retry={refresh}/>
         {item && <>
+            <WorkCard item={item} model={modelFor(item, models)} update={update} openChat={onChat} amend={amend} detail/>
             {item.observation && item.originConversationId && isOpen(item) && <ObservationSettings
                 key={item.version} conversation={item.originConversationId} work={item}
                 saved={next => {onChanged(); open({tab: 'watching', work: next});}}/>}
-            {!item.observation && !item.reading && <section className="activity-sources" aria-label="关注来源">
-                <header><h2>关注来源</h2>
+            {!item.observation && !item.reading && !item.scope?.fixed && <section className="activity-sources" aria-label="关注来源">
+                <header><h2>{item.schedule ? '关注外部会话' : '关注来源'}</h2>
                     {!stopped && isOpen(item) && !editor && <button type="button" onClick={() => setEditor('new')}><Icon name="plus"/>添加来源</button>}
                 </header>
                 <ul className="activity-list">
@@ -176,12 +200,11 @@ function WatchDetail({id, models, open, onSettings, onChanged, onChat}: {
                         <button type="button" disabled={stopped} onClick={() => setEditor(source)} aria-label={`管理 ${source.title}`}>管理</button>
                     </li>)}
                 </ul>
-                {!item.sources?.length && !editor && <p className="muted">还未添加应用来源。</p>}
+                {!item.sources?.length && !editor && <p className="muted">{item.schedule ? '还未添加好友或群聊。' : '还未添加应用来源。'}</p>}
                 {!stopped && editor && <SourceEditor key={editor === 'new' ? 'new' : editor.threadId} item={item}
                     source={editor === 'new' ? undefined : editor} onSettings={onSettings} onClose={() => setEditor(undefined)}
                     onSaved={result => {update(result); setEditor(undefined);}} onFailure={refresh}/>}
             </section>}
-            <WorkCard item={item} model={modelFor(item, models)} update={update} openChat={onChat}/>
         </>}
     </>;
 }

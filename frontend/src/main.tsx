@@ -4,7 +4,7 @@ import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {CSSProperties, KeyboardEvent, PointerEvent} from 'react';
 import {createRoot} from 'react-dom/client';
 import {api, ApiError, bindOwner, errorMessage, post} from './api';
-import type {AvailableModel, Choice, Conversation} from './api';
+import type {AvailableModel, Choice, Conversation, WorkTarget} from './api';
 import {Chat, type ChatModelContext} from './Chat';
 import {HistorySearch} from './HistorySearch';
 import {AssistantAvatar, AssistantStopped, useAssistantProfile} from './AssistantSettings';
@@ -89,6 +89,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     const attention = usePolling<{pending: number}>('/activity/attention', true, 5000, focused ? '?foreground=true' : '');
     const [focusMessage, setFocusMessage] = useState(() => new URLSearchParams(location.search).get('message'));
     const [focusRevision, setFocusRevision] = useState(0);
+    const [workTarget, setWorkTarget] = useState<WorkTarget>();
     const [revision, setRevision] = useState(0);
     const [error, setError] = useState('');
     const [creating, setCreating] = useState<'CHAT' | 'MAIN'>();
@@ -175,6 +176,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     useEffect(() => {
         const pop = () => {
             setError('');
+            setWorkTarget(undefined);
             setSelected(locationChat());
             if (locationChat() === null) setRevision(value => value + 1);
             setActivity(activityLocation());
@@ -255,6 +257,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
     }
 
     function navigate(id: string, message?: string | null, writing = false, replace = false, delivery?: string) {
+        setWorkTarget(undefined);
         setError('');
         setAccessError('');
         focusTarget.current = message || delivery ? null : writing ? 'message' : 'chat-title';
@@ -562,6 +565,8 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                     onActivity={activityChanged}
                     navigate={navigate} focusMessage={focusMessage} focusRevision={focusRevision}
                     focusDelivery={chatting ? new URLSearchParams(location.search).get('delivery') : null}
+                    workTarget={chatting && workTarget?.conversationId === current ? workTarget : undefined}
+                    clearTarget={() => setWorkTarget(undefined)}
                     selectedModel={choices[current]} onSelectModel={selectModel} onModelContext={setChatModel}
                     openSettings={openSettings} organize={action => void organize(current, action)}
                     organizationVersion={organized?.id === current ? organized.version : 0}
@@ -570,6 +575,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
             </div></PollingEnabled>}
             {channel && <ChannelView owner={owner} selection={channel} open={openChannel} models={models} sidebarButton={sidebarButton}/>}
             {activity && <Activity selection={activity} open={openActivity} models={models} conversations={conversations} current={current} sidebarButton={sidebarButton}
+                amend={target => {navigate(target.conversationId, null, true); setWorkTarget(target);}}
                 onChanged={activityChanged} onSettings={() => openSettings('connections')} onChannel={openChannel}
                 onChat={(id, message, delivery) => navigate(id, message, false, false, delivery)} onCreate={() => void create()}/>}
         </main>

@@ -767,6 +767,7 @@ async function workControls(page, model, tag) {
         await visiblePrefix(B, b);
         assert((await itemById(A.id)).reasoning.every(part => part.turnId === A.activeTurnId));
         await card(A.id).locator(`[data-reasoning-call^="${A.activeTurnId}:"]`).first().waitFor();
+        await card(A.id).getByText('直接控制执行', {exact: true}).click();
         const effortAck = page.waitForResponse(response => response.url().endsWith(`/work/${A.id}/reasoning`));
         await card(A.id).getByLabel('下一轮思考强度', {exact: true}).selectOption('high');
         assert.equal((await body(await effortAck)).reasoningEffort, 'high');
@@ -843,6 +844,7 @@ async function workControls(page, model, tag) {
         await card(B.id).locator('[data-work-delivery="RESULT"]').waitFor();
 
         await draft(a, resumed, resumed);
+        await card(A.id).getByText('直接控制执行', {exact: true}).click();
         const resumedView = await sendToCard(A, '继续事项', resumed);
         assert.equal(resumedView.item.state, 'ACTIVE');
         await visiblePrefix(A, resumed);

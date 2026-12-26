@@ -23,7 +23,7 @@ import {ModelControl} from './ModelControl';
 import {MemoryIndicator} from './MemoryIndicator';
 import {ActionMenu, CopyButton, Icon} from './WorkspaceControls';
 import type {SettingsSection} from './SettingsDialog';
-import type {AvailableModel, Choice, Delivery, EntryCapabilities, History, Message, Quote, ReasoningPart, StreamEvent, Submission, ToolProgress, Turn, TurnView} from './api';
+import type {AvailableModel, Choice, Delivery, EntryCapabilities, History, Message, Quote, ReasoningPart, StreamEvent, Submission, ToolProgress, Turn, TurnView, WorkTarget} from './api';
 
 const MessageResult = lazy(() => import('./results/MessageResult'));
 
@@ -268,7 +268,7 @@ export type ChatModelContext = {conversationId: string; main: boolean; choice?: 
 export type ChatAccess = Pick<EntryCapabilities, 'send' | 'fork' | 'organize' | 'work' | 'notices' | 'reason'>;
 
 export function Chat({composerPreferences, access, assistant, releaseIntro, releasePrompt, clearPrompt, conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, focusDelivery, sidebarButton,
-    openSettings, selectedModel, onSelectModel, onModelContext, organize, organizationVersion, openWorkActivity, openReceipt}: {
+    openSettings, selectedModel, onSelectModel, onModelContext, organize, organizationVersion, openWorkActivity, openReceipt, workTarget, clearTarget}: {
     composerPreferences: ComposerPreferences; access?: ChatAccess;
     assistant: AssistantState;
     releaseIntro: ReactNode; releasePrompt?: string; clearPrompt: () => void;
@@ -276,6 +276,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     openReceipt: (id: string) => void;
     openWorkActivity: (workId: string) => void;
     focusDelivery: string | null;
+    workTarget?: WorkTarget; clearTarget: () => void;
     navigate: (conversation: string, message?: string | null) => void; focusMessage: string | null; focusRevision: number; sidebarButton: ReactNode;
     openSettings: (section: SettingsSection) => void;
     selectedModel?: Choice; onSelectModel: (choice: Choice) => void; onModelContext: (context: ChatModelContext) => void;
@@ -291,6 +292,8 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const [selectedRange, setSelectedRange] = useState<{start: number; end: number}>();
     const [draftReader, setDraftReader] = useState('');
     const [quote, setQuote] = useState<Quote | null>(pending?.quote ?? null);
+    const [reference, setReference] = useState<WorkTarget | undefined>(() => pending?.workReference &&
+        {...pending.workReference, title: '原任务', conversationId});
     const [editing, setEditing] = useState<{message: Message; text: string} | null>(null);
     const [forking, setForking] = useState(false);
     const forkRequest = useRef<{signature: string; operationId: string} | null>(null);
@@ -379,11 +382,11 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const chosen = results.selection;
     const selection = chosen && history?.results?.some(link => validLink(link) && link.resultId === chosen.resultId
         && link.rev === chosen.rev && link.status !== 'expired' && Date.parse(link.expiresAt) > Date.now()) ? chosen : undefined;
-    const localConflict = media.privateRefs && (media.ids || quote || requiredToolResult || selectedRange && draftReader.trim());
+    const localConflict = media.privateRefs && (media.ids || quote || reference || requiredToolResult || selectedRange && draftReader.trim());
     const hasInput = !localConflict && (draft.trim() || !media.privateRefs && media.has);
     const canChooseDelivery = Boolean(hasInput && choice && !pending && !pendingStop && !sending);
     const {followUp, enter} = composerPreferences;
-    const canSteer = !selection && !media.has && running && !externalRunning && steerChoice && running.webSearch === webMode;
+    const canSteer = !reference && !selection && !media.has && running && !externalRunning && steerChoice && running.webSearch === webMode;
     const primary = canSteer ? followUp : active.length ? 'QUEUE' : undefined;
     const alternate = canSteer ? (followUp === 'STEER' ? 'QUEUE' : 'STEER') : undefined;
     const requiresModifier = enter === 'always' || (enter === 'multiline' && draft.includes('\n'));
@@ -396,6 +399,23 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const isChoiceLocked = pending !== null;
     const outbound = useNotices(conversationId, allowed.notices, openReceipt);
     const displayTitle = (mainEntry && assistant.profile?.displayName) || history?.conversation.title;
+
+    function amend(target: WorkTarget) {
+        if (target.conversationId !== conversationId || !allowed.send) return;
+        if (pending || media.privateRefs || quote || selection) {
+            setFeedback('请先处理输入框中的引用、材料或待发送消息，再修改任务。');
+        } else {
+            setReference(target);
+            setFeedback('');
+        }
+        focusComposer();
+    }
+
+    useEffect(() => {
+        if (!workTarget || !allowed.send || !history) return;
+        amend(workTarget);
+        clearTarget();
+    }, [workTarget, allowed.send, history]);
 
     useLayoutEffect(() => {
         onModelContext({conversationId, main: mainEntry, choice: sendingChoice ?? choice, locked: isChoiceLocked});
@@ -419,6 +439,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
             setDraft('');
             setRequiredToolResult(undefined);
             setQuote(null);
+            setReference(undefined);
             setFeedback('');
         }
     }, [history, pending, storageKey]);
@@ -529,6 +550,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
             provider: model!.provider, model: model!.model, clientMessageId: crypto.randomUUID(), text: note?.text ?? draft, voiceClip: note?.clip, attachments: media.ids,
             draftSelection: selectedRange && draftReader.trim() ? {reader: draftReader.trim(), ...selectedRange} : undefined,
             requiredToolResult, quote: quote ?? undefined, delivery, targetTurnId, renderedThrough,
+            workReference: reference && {workId: reference.workId, version: reference.version},
             webSearch: webMode,
             reasoningEffort: delivery === 'STEER' ? undefined : effort || undefined,
         };
@@ -561,6 +583,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
             setPending(null);
             setRequiredToolResult(undefined);
             setQuote(null);
+            setReference(undefined);
             followTail.current = true;
             changed();
             onActivity();
@@ -806,7 +829,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                     </div>}
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
                     {allowed.send && !active.length && !draft && releaseIntro}
-                    {allowed.work && <WorkItems owner={owner} conversationId={conversationId} models={models}
+                    {allowed.work && <WorkItems owner={owner} conversationId={conversationId} models={models} amend={amend}
                         openActivity={openWorkActivity} focusDelivery={focusDelivery} focusRevision={focusRevision}
                         onLocate={() => {followTail.current = false;}}/>}
                     {allowed.notices && outbound.prompts}
@@ -845,6 +868,13 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                 {feedback && <p className="composer-notice form-error" role="alert">{feedback}</p>}
                 {releasePrompt && (pending || draft.trim()) && <p className="muted">
                     已保留原消息。清空后可填入版本问题。 <button onClick={clearPrompt}>取消填入</button></p>}
+                {reference && <div className="quote-preview" role="group" aria-label="引用任务">
+                    <Icon name="activity"/><blockquote>{reference.title}</blockquote>
+                    <button type="button" disabled={!!pending} className="work-activity-link"
+                        onClick={() => openWorkActivity(reference.workId)}>查看任务</button>
+                    <button type="button" className="icon-button" disabled={!!pending} aria-label="移除任务引用"
+                        onClick={() => {setReference(undefined); focusComposer();}}><Icon name="close"/></button>
+                </div>}
                 {quote && <div className="quote-preview" role="group" aria-label={quote.feedback ? '纠正回复' : '引用内容'}>
                     <Icon name="quote"/>
                     <blockquote>{quotedMessage?.text.slice(quote.start, quote.end) ?? '引用原文暂不可用'}</blockquote>
@@ -862,10 +892,10 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                     onPaste={e=>{if (e.clipboardData.files.length) {e.preventDefault();media.add(e.clipboardData.files);}}}>
                     {media.uploads}
                     {localConflict && <p className="composer-notice form-error" role="status">
-                        请将本机材料与普通附件、文字引用、回执或对外草稿分开发送。
+                        请将本机材料与普通附件、文字或任务引用、回执和对外草稿分开发送。
                     </p>}
                     <label htmlFor="message" className="sr-only">消息</label>
-                    <textarea id="message" ref={editor} placeholder={quote?.feedback ? '这次怎么改？以后也要这样吗？' :
+                    <textarea id="message" ref={editor} placeholder={reference ? '想怎么调整这项任务？' : quote?.feedback ? '这次怎么改？以后也要这样吗？' :
                         media.privateRefs ? '想用这份材料核对什么？' : '输入消息…'} value={draft} maxLength={20000} rows={1} enterKeyHint="send"
                         onKeyDown={composerShortcut}
                         onSelect={event => {

@@ -14,6 +14,7 @@ const toolNames: Record<string, string> = {
     schedule_work: '安排下次跟进', wait_for_work_input: '等待后续变化', report_work: '报告结果',
     report_work_update: '报告进展', hand_back_work_input: '交回原对话', read_work: '查看事项',
     manage_work: '调整事项', search_work: '查找事项', accept_history_work: '承接历史查询',
+    complete_work_check: '记录观察结论',
     resolve_channel_question: '处理渠道请示', group_memory_search: '检索群记忆', use_personal_assistant: '调用私人助手',
     web_search: '网页搜索', web_fetch: '读取网页',
     connector_search: '查找应用工具', connector_describe: '查看工具说明', connector_request: '请求连接应用',
