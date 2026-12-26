@@ -180,8 +180,15 @@ export function Details({session,room,close,back}:Props & {room:Room; back:()=>v
     const [person,select] = useState<Person>();
     const [invite,showInvite] = useState(false);
     const [q,search] = useState('');
-    const {busy,error,run} = useAction(()=>{session.refresh();members.refresh();});
-    const edit = (body:object) => run(()=>post(path+'/group',{...body,epoch:room.epoch}));
+    // A role mutation advances the room version. Fetch the roster only after that version arrives.
+    const [awaiting,waitFor]=useState<number>();
+    const action=useAction(session.refresh);
+    const {error,run}=action;
+    const busy=action.busy || awaiting===room.epoch;
+    const edit = (body:{action:string;[field:string]:unknown}) => run(async()=>{
+        await post(path+'/group',{...body,epoch:room.epoch});
+        if (body.action!=='EDIT') waitFor(room.epoch);
+    });
     const exit = (action:string) => run(async () => {await post(path+'/group',{action,epoch:room.epoch}); close();back();});
     function save(event:FormEvent<HTMLFormElement>) {
         event.preventDefault();
@@ -205,7 +212,7 @@ export function Details({session,room,close,back}:Props & {room:Room; back:()=>v
                 <button disabled={busy}>保存群资料</button>
             </form> : <div><h3>{room.title}</h3><p>{room.announcement || '暂无群公告'}</p></div>}
             <div className="im-line"><h3 className="im-grow">群成员 · {room.memberCount}</h3>
-                {(admin || room.invitePolicy==='ALL') && <button disabled={!members.data} onClick={()=>showInvite(true)}>邀请好友</button>}
+                {(admin || room.invitePolicy==='ALL') && <button disabled={busy || !members.data} onClick={()=>showInvite(true)}>邀请好友</button>}
             </div>
             <Failure error={members.error} retry={members.refresh}/>
             {members.data && members.data.length>8 && <input aria-label="搜索群成员" type="search" value={q} onChange={e=>search(e.target.value)} placeholder="搜索群成员"/>}
