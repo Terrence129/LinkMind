@@ -166,3 +166,35 @@ BEGIN
     RETURN EXISTS(SELECT FROM work_authorized w WHERE w.id=job AND w.origin_conversation_id=origin
         AND w.version::text=seen_version AND work_instruction_current(w.id) AND work_material_current(operation));
 END $$;
+
+-- Untracked prompt summaries contain only a non-sensitive label. Use read_work for
+-- questions and for any material derived from a memory read, under a revocable receipt.
+CREATE FUNCTION work_summary_title(operation uuid, title text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    IF EXISTS(SELECT FROM conversation_tool_call op JOIN conversation_model_call mc
+            ON mc.turn_id=op.turn_id AND mc.sequence=op.step WHERE op.operation_id=operation AND (
+                EXISTS(SELECT FROM conversation_memory_material d WHERE d.message_id=mc.assistant_message_id)
+                OR EXISTS(SELECT FROM conversation_background b WHERE b.message_id=mc.assistant_message_id AND NOT b.independent)))
+    THEN RETURN '需读取后确认的事项'; END IF;
+    RETURN title;
+END $$;
+
+-- A newly authorized replacement never revives earlier results. Keep the audit row,
+-- and check the original operation of each fixed reminder or dynamic report separately.
+CREATE FUNCTION work_report_current(report uuid, for_model boolean) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    step_turn uuid;
+    instruction uuid;
+BEGIN
+    SELECT turn_id INTO step_turn FROM conversation_tool_call WHERE operation_id=report;
+    IF FOUND THEN
+        IF NOT work_material_current(report) THEN RETURN false; END IF;
+        IF for_model THEN RETURN work_inputs_current(step_turn) AND channel_reply_memory_current(step_turn); END IF;
+        RETURN true;
+    END IF;
+    SELECT coalesce((SELECT g.operation_id FROM work_goal_revision g
+                         WHERE g.work_id=r.work_id AND g.revision<r.revision ORDER BY g.revision DESC LIMIT 1),
+                    w.accepted_operation)
+    INTO instruction FROM work_schedule_run r JOIN delegated_work w ON w.id=r.work_id WHERE r.id=report;
+    RETURN instruction IS NULL OR work_material_current(instruction);
+END $$;

@@ -43,6 +43,8 @@ ALTER TABLE channel_event ADD COLUMN sender_verified boolean NOT NULL DEFAULT fa
 ALTER TABLE delegated_work_input ADD COLUMN trigger_revision bigint;
 -- Legacy scheduled events lack a provable plan revision. Retain their receipts but never count
 -- them as current confirmations. Ordinary unscheduled work keeps its original delivery contract.
+UPDATE delegated_work_input i SET trigger_revision=r.revision FROM work_schedule_run r
+    WHERE i.source='schedule' AND r.work_id=i.work_id AND r.id::text=i.source_id;
 UPDATE delegated_work_input i SET trigger_revision=0 FROM work_schedule s
     WHERE s.work_id=i.work_id AND i.source='channel';
 CREATE FUNCTION stamp_work_event_revision() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -51,7 +53,7 @@ BEGIN
     RETURN NEW;
 END $$;
 CREATE TRIGGER work_event_revision BEFORE INSERT ON delegated_work_input
-    FOR EACH ROW WHEN (NEW.source='channel') EXECUTE FUNCTION stamp_work_event_revision();
+    FOR EACH ROW WHEN (NEW.source NOT IN ('human','observation','reading')) EXECUTE FUNCTION stamp_work_event_revision();
 CREATE INDEX work_channel_input ON delegated_work_input(message_id) WHERE source='channel';
 
 -- Never let a paused or withdrawn subscription consume an ordinary incoming message.
@@ -131,6 +133,11 @@ CREATE FUNCTION work_inputs_current(run uuid) RETURNS boolean LANGUAGE plpgsql S
     -- Follow the indexed path from this turn to its evidence, even with nested route views.
     SET join_collapse_limit = 1 SET from_collapse_limit = 1 AS $$
 BEGIN
+    -- Outbox claims may happen after the generating turn finished. A clock or goal edit
+    -- invalidates that turn's pending actions even when its author remains authorized.
+    IF EXISTS(SELECT FROM delegated_work_input i LEFT JOIN work_schedule s ON s.work_id=i.work_id
+              WHERE i.turn_id=run AND i.trigger_revision IS NOT NULL AND s.revision IS DISTINCT FROM i.trigger_revision)
+    THEN RETURN false; END IF;
     -- Look for inputs, not subscriptions. Revocation can remove a subscription while an
     -- accepted model step still depends on the corresponding historical message.
     IF EXISTS (SELECT FROM delegated_work_input i WHERE i.turn_id=run AND i.source='channel') THEN

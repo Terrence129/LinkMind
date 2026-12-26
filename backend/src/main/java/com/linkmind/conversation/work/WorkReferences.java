@@ -56,7 +56,7 @@ interface WorkReferenceMapper {
     @Select("""
             SELECT r.work_id,r.version,
                 CASE WHEN w.id IS NOT NULL AND work_instruction_current(w.id)
-                     THEN work_safe_title(w.accepted_operation,w.title) END AS title,
+                     THEN work_summary_title(w.accepted_operation,w.title) END AS title,
                 w.id IS NOT NULL AND
                 i.revision=encode(sha256(convert_to(m.text,'UTF8')),'hex') AS current
             FROM conversation_message m JOIN conversation_web_input i ON i.message_id=m.id

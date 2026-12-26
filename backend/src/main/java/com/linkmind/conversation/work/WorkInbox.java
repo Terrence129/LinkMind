@@ -342,7 +342,7 @@ public class WorkInbox {
         var reasoning = byWork(forModel ? List.<Turn.ReasoningPart>of() : mapper.listReasoning(workers, null),
                 Turn.ReasoningPart::conversationId);
         var queues = byWork(mapper.listQueue(workers), ConversationMapper.QueueItem::conversationId);
-        var delivered = works.deliveries(items);
+        var delivered = works.deliveries(items,forModel);
         var deliveries = byWork(forModel ? delivered : results.attach(delivered), WorkView.Delivery::workId);
         var activity = byWork(works.activity(items), WorkView.Activity::workId);
         var inputs = byWork(works.inputStatuses(items), WorkView.InputStatus::workId);

@@ -18,8 +18,9 @@ import java.util.UUID;
 
 @Mapper
 interface WorkMapper extends WorkAccess {
-    String WORK = """
-            SELECT w.id, w.main_id, w.worker_id, work_safe_title(w.accepted_operation,w.title) AS title, w.goal, w.grant_version, w.version, w.state,
+    String HEAD = "SELECT w.id, w.main_id, w.worker_id, ";
+    String COLUMNS = """
+            (w.accepted_operation,w.title) AS title, w.goal, w.grant_version, w.version, w.state,
                    w.question, w.event_key, w.last_turn_id, w.paused_from,
                    coalesce(t.provider,origin.provider,'local') AS provider,coalesce(t.model,origin.model,'observation') AS model,
                    coalesce(live.state, t.state) AS turn_state,
@@ -42,6 +43,9 @@ interface WorkMapper extends WorkAccess {
                 LIMIT 1
             ) live ON true
             """;
+
+    String WORK = HEAD + "work_safe_title" + COLUMNS;
+    String DISCOVERY = HEAD + "work_summary_title" + COLUMNS;
 
     @Options(timeout=5)
     @Select("SELECT EXISTS(SELECT FROM connector_operation o WHERE conversation_id=#{worker} AND " + ConnectorMapper.PENDING + ")")
@@ -221,7 +225,7 @@ interface WorkMapper extends WorkAccess {
             """)
     List<Item> list(String owner,UUID id, boolean openOnly, boolean pendingOnly);
 
-    @Select(WORK + """
+    @Select(DISCOVERY + """
              JOIN work_authorized v ON v.id=w.id
              WHERE v.origin_conversation_id=#{main} AND v.origin_grant_version=#{grant} AND w.destination_kind='OWNER_WEB'
                AND NOT EXISTS(SELECT FROM channel_history_invalid s WHERE s.worker_id=w.worker_id)
@@ -286,7 +290,7 @@ interface WorkMapper extends WorkAccess {
     @Select("SELECT EXISTS(" + CHANNEL_WORK + " AND d.work_id=#{id})")
     boolean sameDestination(UUID id, UUID turn);
 
-    @Select(WORK + """
+    @Select(DISCOVERY + """
              JOIN work_authorized v ON v.id=w.id
              WHERE v.origin_conversation_id=#{main} AND v.origin_grant_version=#{grant} AND w.destination_kind='CHANNEL'
                AND NOT EXISTS(SELECT FROM channel_history_invalid s WHERE s.worker_id=w.worker_id)
@@ -349,6 +353,7 @@ interface WorkMapper extends WorkAccess {
     @Select("""
             SELECT input.source, input.source_id, input.text, input.turn_id FROM delegated_work_input input
             WHERE input.work_id = #{id} AND input.turn_id IS NULL AND input.discarded_at IS NULL AND input.source<>'observation'
+              AND (input.trigger_revision IS NULL OR input.trigger_revision=(SELECT s.revision FROM work_schedule s WHERE s.work_id=input.work_id))
               AND (input.source <> 'channel' OR NOT EXISTS (
                   SELECT FROM work_stale_channel_input bad
                   WHERE bad.work_id=input.work_id AND bad.source_id=input.source_id
@@ -382,11 +387,12 @@ interface WorkMapper extends WorkAccess {
 
     @Select(DETAILS + """
             SELECT id, version, kind, text, created_at FROM delegated_work_message WHERE work_id=w.id
+              AND work_report_current(id,#{forModel})
             ORDER BY version DESC LIMIT 30
             ) detail ORDER BY w.id, detail.version
             </script>
             """)
-    List<WorkView.Delivery> deliveries(List<Item> items);
+    List<WorkView.Delivery> deliveries(@Param("list") List<Item> items, @Param("forModel") boolean forModel);
 
     @Select("""
             <script>

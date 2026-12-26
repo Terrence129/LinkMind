@@ -41,12 +41,7 @@ public record WorkSearch(WorkMapper works, ObjectMapper json) implements LocalRe
         var summary = json.createObjectNode().put("workId", item.id().toString()).put("version", item.version())
                 .put("title", item.title()).put("status", item.state());
         item.schedule().ifPresent(schedule -> summary.set("schedule", json.valueToTree(schedule.view(item, null))));
-        if (item.question() != null) {
-            String question = item.question();
-            summary.put("question", question.substring(0, question.offsetByCodePoints(0,
-                    Math.min(180, question.codePointCount(0, question.length())))));
-            if (question.length() > summary.path("question").asString().length()) summary.put("truncated", true);
-        }
+        if (item.question()!=null) summary.put("awaitingDecision",true);
         if ("WORK_REPORT_MISSING".equals(item.reason())) summary.put("attention", item.reason());
         return summary;
     }

@@ -693,7 +693,9 @@ class WorkEntryDatabaseTest {
             assertTrue(works.missedTrigger(turn));
             db.update("UPDATE work_schedule_run SET scheduled_for=now() WHERE work_id=?",id);
             assertTrue(works.currentTrigger(turn));
+            assertTrue(db.queryForObject("SELECT work_inputs_current(?)",Boolean.class,turn));
             db.update("UPDATE work_schedule SET revision=revision+1 WHERE work_id=?",id);
+            assertFalse(db.queryForObject("SELECT work_inputs_current(?)",Boolean.class,turn));
             assertFalse(works.currentTrigger(turn));
             db.update("UPDATE work_schedule SET revision=revision-1 WHERE work_id=?",id);
             db.update("UPDATE work_schedule_run SET scheduled_for=now()-interval '3 minutes' WHERE work_id=?",id);
@@ -741,6 +743,11 @@ class WorkEntryDatabaseTest {
             assertTrue(mapper.listModelContext(source.id(),read.turn().turnId(),answer.sequence()).stream()
                     .anyMatch(m -> answer.id().equals(m.id())));
 
+            var previous=UUID.randomUUID();
+            assertEquals(1,works.recordRun(previous,id,item.scheduleRevision(),OffsetDateTime.now(),"MANUAL"));
+            works.publish(previous,id,item.version(),"RESULT","已交付的旧提醒");
+            assertTrue(db.queryForObject("SELECT work_report_current(?,true)",Boolean.class,previous));
+
             // The instruction's original memory revision disappeared after a successful read.
             db.update("INSERT INTO conversation_background(message_id,item_id,revision) VALUES(?,?,1)",
                     command.step().assistant().id(),UUID.randomUUID());
@@ -769,6 +776,9 @@ class WorkEntryDatabaseTest {
             assertTrue(references.db().readable(id));
             assertNotEquals(item.title(),edited.title());
             assertEquals("新的独立提醒",edited.goal());
+            assertTrue(edited.deliveries().isEmpty());
+            assertFalse(db.queryForObject("SELECT work_report_current(?,true)",Boolean.class,previous));
+            assertEquals(1,db.queryForObject("SELECT count(*) FROM delegated_work_message WHERE id=?",Integer.class,previous));
             assertFalse(guard.currentOperations(read.turn(),List.of(read.operation())));
             assertNull(history.checkedTools(List.of(result)).getFirst().receipt());
             var fresh=execute(proposal(OTHER,source,true,WorkTools.READ),args);
