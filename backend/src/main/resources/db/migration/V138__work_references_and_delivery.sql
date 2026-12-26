@@ -7,6 +7,9 @@ CREATE TABLE work_reference (
 
 -- A muted report leaves no outgoing payload. An ordinary alarm can ask for a fresh check.
 ALTER TABLE work_alarm ADD COLUMN recheck_revision bigint;
+-- One autonomous follow-up and one quiet-window check can coexist without losing either deadline.
+DROP INDEX work_alarm_active;
+CREATE UNIQUE INDEX work_alarm_active ON work_alarm(work_id, (recheck_revision IS NOT NULL)) WHERE NOT consumed;
 
 -- An event can fan out to several assignments. Index the shared cause, without copying payloads.
 CREATE INDEX work_channel_cause ON delegated_work_input(source_id, turn_id) WHERE source='channel';

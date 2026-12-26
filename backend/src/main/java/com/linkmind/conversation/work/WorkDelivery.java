@@ -6,6 +6,7 @@ import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Select;
 import org.springframework.stereotype.Component;
+import org.springframework.context.ApplicationEventPublisher;
 
 import java.time.*;
 import java.util.Optional;
@@ -13,7 +14,7 @@ import java.util.UUID;
 
 /** Runs in the owner/worker transaction. Muting never puts rendered, possibly stale text in an outbox. */
 @Component
-public record WorkDelivery(WorkDeliveryMapper db, WorkMapper works, ChannelMapper channel) {
+public record WorkDelivery(WorkDeliveryMapper db, WorkMapper works, ChannelMapper channel, ApplicationEventPublisher events) {
     public boolean quiet(UUID work) {
         return db.window(work).map(Window::recheck).isPresent();
     }
@@ -26,7 +27,8 @@ public record WorkDelivery(WorkDeliveryMapper db, WorkMapper works, ChannelMappe
         if (item.recurring()) {
             var wake = db.window(item.id()).map(Window::recheck);
             if (wake.isPresent()) {
-                db.recheck(operation, item.id(), wake.get());
+                if (db.recheck(operation, item.id(), wake.get())>0)
+                    events.publishEvent(new WorkWakeups.Deadline(wake.get()));
                 return false;
             }
         }
@@ -74,7 +76,7 @@ interface WorkDeliveryMapper {
         """)
     Optional<WorkDelivery.Window> window(UUID work);
 
-    // Coalesce repeated muted checks. An existing autonomous wake is itself a reason to re-evaluate.
+    // Coalesce repeated muted checks. Keep the independently authorized follow-up deadline.
     @Insert("""
         INSERT INTO work_alarm(id,work_id,due_at,reason,recheck_revision)
         SELECT #{id},s.work_id,#{due},'Quiet time ended. Recheck the current request and sources. Only report still-relevant changes.',s.revision
@@ -82,7 +84,7 @@ interface WorkDeliveryMapper {
         WHERE s.work_id=#{work} AND (p.expires_at IS NULL OR p.expires_at>#{due})
         ON CONFLICT DO NOTHING
         """)
-    void recheck(UUID id, UUID work, OffsetDateTime due);
+    int recheck(UUID id, UUID work, OffsetDateTime due);
 
     @Select("""
         SELECT EXISTS (SELECT FROM work_alarm a LEFT JOIN work_schedule s ON s.work_id=a.work_id
@@ -119,8 +121,8 @@ interface WorkDeliveryMapper {
             WHERE n.id=#{notice} AND sent.id<>n.id AND sent.owner_id=n.owner_id
               AND sent.connection_id=n.connection_id AND sent.account_id=n.account_id AND sent.target=n.target
               AND sent.material=n.material AND sent.state IN ('DISPATCHED','ACCEPTED','UNKNOWN')
-              AND (sent.composition-'auto'-'reportToOrigin'-'preview'-'sources')
-                    =(n.composition-'auto'-'reportToOrigin'-'preview'-'sources'))
+              AND (sent.composition-'auto'-'reportToOrigin'-'preview'-'evidence'-'voiceCheckUntil')
+                    =(n.composition-'auto'-'reportToOrigin'-'preview'-'evidence'-'voiceCheckUntil'))
         """)
     boolean repeatedEffect(UUID notice);
 }
