@@ -50,7 +50,11 @@ async function stop() {
 }
 
 const root='http://127.0.0.1:'+port+'/api', origin='http://127.0.0.1:'+labPort('LINKMIND_IM_WEB_PORT',18764);
-const model=[], translations=[], uuid=randomUUID;
+const model=[], translations=[], planned=[], uuid=randomUUID;
+function planTool(name,args) {
+    const fn={name,arguments:JSON.stringify(args)};
+    planned.push([{delta:{tool_calls:[{index:0,id:uuid(),type:'function',function:fn}]},finish_reason:'tool_calls'}]);
+}
 let release, held;
 const fixture=createServer(async (req,res)=>{
     const chunks=[];
@@ -63,9 +67,11 @@ const fixture=createServer(async (req,res)=>{
     }
     if (req.url!=='/v1/chat/completions') {res.writeHead(404);return res.end();}
     model.push(data);
+    const response=planned.shift() || [{delta:{role:'assistant',content:'定向合成回复'},finish_reason:null},
+        {delta:{},finish_reason:'stop'}];
     if(held) await held;
     res.writeHead(200,{'Content-Type':'text/event-stream'});
-    for (const choice of [{delta:{role:'assistant',content:'定向合成回复'},finish_reason:null},{delta:{},finish_reason:'stop'}]) {
+    for (const choice of response) {
         res.write('data: '+JSON.stringify({choices:[{index:0,...choice}]})+'\n\n');
     }
     res.end('data: [DONE]\n\n');
@@ -281,6 +287,65 @@ async function run() {
     assert.equal((await a.im(tasks+'/'+task.id+'/events')).length,task.version);
     assert.equal(model.length,0);
     console.log('PASS two-agent scoped scheduling, private windows, independent confirmations, revision, cancellation, late results');
+    // A real status event reaches Work while the fixture holds its model response.
+    // Human messages and ordinary chat must finish before that response is released.
+    const submit=async (conversation,text)=>{
+        const turn=await a.api('/conversations/'+conversation+'/turns',{
+            text,clientMessageId:uuid(),provider:'ImLab',model:'im-fixture'});
+        const finished=await until(async()=>{
+            const snapshot=await a.api('/turns/'+turn.turnId);
+            return !['QUEUED','RUNNING'].includes(snapshot.turn.state) && snapshot;
+        });
+        assert.equal(finished.turn.state,'COMPLETED',finished.turn.reason);
+        return finished;
+    };
+    const main=await a.api('/conversations/main',{});
+    const goal='检查私有工作 '+uuid();
+    planTool('accept_recurring_work',{title:goal,goal,zone:'UTC',fixedText:null,scope:null,
+        triggers:[{start:new Date(Date.now()+86400000).toISOString().split('.')[0]+'Z',rrule:null,except:[]}]});
+    const registered=await submit(main.id,goal);
+    assert(registered.tools.some(t=>t.tool==='accept_recurring_work' && t.state==='SUCCEEDED'));
+    const [work]=await a.api('/conversations/'+main.id+'/work');
+    assert.equal(work.title,goal);
+    const pair=await a.im(tasks,{...proposal,id:uuid(),goal:'核对时间'});
+    const endpoint=tasks+'/'+pair.id, subscription=endpoint+'/work';
+    const choices=await a.im(subscription);
+    assert.equal(choices.choices[0].id,work.id);
+    assert.deepEqual((await b.im(subscription)).choices,[]);
+    await b.api('/work/'+work.id,null,'GET',404);
+    const selectionRequest={...consent(a),version:pair.version,workId:work.id,workVersion:work.version,
+        selectionVersion:choices.selectionVersion};
+    await a.im(subscription,selectionRequest,'PUT');
+    await a2.im(subscription,selectionRequest,'PUT',409);
+    assert.equal((await a.im(subscription)).selected,work.id);
+    const accepted=await b.im(endpoint,{...consent(b),version:pair.version,action:'ACCEPT'});
+    const initialCalls=model.length;
+    const lateText='迟到结果 '+uuid();
+    planTool('report_work',{text:lateText});
+    held=new Promise(resolve=>{release=resolve;});
+    const offer=await b.im(endpoint,{...consent(b),version:accepted.version,action:'PROPOSE',text:'私人提议内容'});
+    await until(()=>model.length===initialCalls+1,20000);
+    held=null;
+    assert(!JSON.stringify(model.at(-1)).includes('私人提议内容'));
+    const started=performance.now();
+    const human=await send(b,{text:'并发测试，原文送达'});
+    assert.equal((await a.im('/messages/'+human.id)).text,human.text);
+    const humanMs=Math.round(performance.now()-started);
+    assert.equal(model.length,initialCalls+1);
+    const other=await a.api('/conversations',{});
+    await submit(other.id,'普通聊天仍能回答');
+    assert.equal(model.length,initialCalls+2);
+    const elapsed=Math.round(performance.now()-started);
+    const busyWork=await a.api('/work/'+work.id);
+    assert(busyWork.activeTurnId);
+    await a.im(endpoint,{...consent(a),version:offer.version,action:'CANCEL'});
+    release();
+    await until(async()=>!(await a.api('/work/'+work.id)).activeTurnId);
+    assert(!(await a.api('/work/'+work.id)).deliveries.some(row=>row.text===lateText));
+    assert.equal(model.length,initialCalls+2);
+    console.log('PASS held IM-triggered worker, zero-call human IM, concurrent chat and canceled late report',
+        {humanMs,throughChatMs:elapsed});
+    const priorCalls=model.length;
     await send(b,{text:'@助手 此文本只给人看'});
     const turn=await send(b,{agentOwner:a.owner,agentGrantVersion:av,agentAudienceRevision:0,text:'请给出一条公开回复'});
     const status=async id=>(await b.im(base+'/addresses')).find(it=>it.messageId===id)?.state;
@@ -290,18 +355,18 @@ async function run() {
     assert.equal(replies.length,1);
     assert.equal(replies[0].reply.id,turn.id);
     assert.equal(replies[0].owner,a.owner);
-    assert.equal(model.length,1);
-    assert(!model[0].tools?.length);
-    assert(JSON.stringify(model[0]).includes('请给出一条公开回复'));
-    assert(!JSON.stringify(model[0]).includes('此文本只给人看'));
+    assert.equal(model.length,priorCalls+1);
+    assert(!model[priorCalls].tools?.length);
+    assert(JSON.stringify(model[priorCalls]).includes('请给出一条公开回复'));
+    assert(!JSON.stringify(model[priorCalls]).includes('此文本只给人看'));
     held=new Promise(resolve=>{release=resolve;});
     const stale=await send(b,{text:'测试撤权',replyId:replies[0].id,agentOwner:a.owner,agentGrantVersion:av,agentAudienceRevision:0});
-    await until(()=>model.length===2);
+    await until(()=>model.length===priorCalls+2);
     await grant(a,1,'OFF');
     release();
     await until(async()=>['CANCELED','FAILED'].includes(await status(stale.id)));
     assert.equal((await b.im(base+'/messages')).filter(m=>m.senderKind==='AGENT').length,1);
-    assert.equal(model.length,2);
+    assert.equal(model.length,priorCalls+2);
     console.log('PASS directed messages only, no private tools/history, revoked late answer suppressed');
     const last=await send(a,{text:'从停机前的已提交操作恢复'});
     await a.im(base,{membershipVersion:room.membershipVersion,draftEpoch:room.epoch,draft:'跨端草稿',draftVersion:0,pinned:true,muted:true},'PATCH');
@@ -317,7 +382,7 @@ async function run() {
     assert.equal((await restored.im(tasks+'/'+task.id+'/events')).length, task.version);
     await peer.im(path,null,'GET',404,{'If-None-Match':tag});
     assert.equal((await restored.im(base+'/agents')).grants.find(g=>g.owner===a.owner).mode,'OFF');
-    assert.equal(model.length,2);
+    assert.equal(model.length,priorCalls+2);
     console.log('PASS process restart, receipt lookup, offline catch-up, private draft and persisted revocation');
     const afterRestart=await send(restored,{text:'保留撤销旧记忆的权利'});
     const selection='/messages/'+afterRestart.id+'/memory';
@@ -364,7 +429,7 @@ async function run() {
     await stop();await start();
     const observer=await account(c);
     assert.deepEqual((await responses(observer)).map(m=>m.id),[positive.id]);
-    assert.equal(model.length,5);
+    assert.equal(model.length,priorCalls+5);
     console.log('PASS both block directions, two late replies canceled, stale mentions denied, fresh answer only after restart');
 }
 fixture.listen(fixturePort,'127.0.0.1');
