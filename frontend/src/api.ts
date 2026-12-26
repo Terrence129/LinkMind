@@ -116,13 +116,16 @@ export type WorkSource = {application: string; label: string; observeAll: boolea
     available: boolean; replyScope: string | null};
 export type WorkItem = {
     originConversationId?: string; originMessageId?: string | null; observation?: boolean;
+    destinationKind?: 'OWNER_WEB' | 'CHANNEL'; goal?: string;
+    scope?: {web: boolean; followUp: boolean; until: string | null; reads: string[]; current: boolean} | null;
     schedule?: import('./WorkSchedules').Schedule | null;
     wakeAt?: string | null;
     reading?: {from: string; until: string; batches: number; messages: number; finished: boolean; partial: boolean; current: boolean; awaitingReview: boolean} | null;
     id: string; title: string; state: 'ACTIVE' | 'WAITING' | 'PAUSED' | 'COMPLETED' | 'WITHDRAWN';
     version: number; question: string | null; eventKey: string | null; turnState: Turn['state']; reason: string | null;
     activeTurnId?: string | null; provider: string; model: string; reasoningEffort?: string | null; reasoning?: ReasoningPart[];
-    deliveries: {id: string; version: number; kind: 'QUESTION' | 'RESULT' | 'REPLY' | 'HAND_BACK'; text: string}[];
+    deliveries: {id: string; version: number; kind: 'QUESTION' | 'RESULT' | 'REPLY' | 'HAND_BACK'; text: string;
+        createdAt?: string; result?: ResultLink | null}[];
     receipts: ToolProgress[];
     activity?: {id: string; turnId: string; text: string}[];
     inputs?: {sourceId: string; turnId: string | null; text: string; status: 'APPLIED' | 'QUEUED' | 'NOT_APPLIED' | 'RECEIVED'}[];

@@ -1,4 +1,4 @@
-import {useContext, useId, useRef, useState} from 'react';
+import {lazy, Suspense, useContext, useId, useLayoutEffect, useRef, useState} from 'react';
 import type {FormEvent} from 'react';
 import {api, ApiError, errorMessage, post} from './api';
 import {EffortPicker, ReasoningDetails, visibleReasoning} from './Reasoning';
@@ -8,22 +8,24 @@ import {Icon} from './WorkspaceControls';
 import {PendingQueue} from './PendingQueue';
 import {ObservationSettings, ScheduleControls} from './WorkSchedules';
 import {AssistantStopped} from './AssistantSettings';
+import {MessageBody} from './WebSearch';
+import {formatDateTime} from './dateTime';
+import {validLink} from './results/schema';
+import {useResultSession, type ResultSession} from './results/session';
 
-export type OwnedWork = WorkItem & {
-    originConversationId?: string; originMessageId?: string | null; observation?: boolean;
-};
+const MessageResult = lazy(() => import('./results/MessageResult'));
 
-export function workStateLabel(item: OwnedWork) {
+export function workStateLabel(item: WorkItem) {
     if (item.reading && !item.reading.current) return '来源已失效';
-    if (item.state === 'COMPLETED') return '已交付';
+    if (item.state === 'COMPLETED') return '已结束';
     if (item.state === 'PAUSED') return '已暂停';
     if (item.state === 'WITHDRAWN') return '已撤回';
     if (item.observation) return '只读观察中';
     if (item.reading?.awaitingReview) return '等待应用操作确认';
     if (item.state === 'WAITING' && item.wakeAt && !item.question)
-        return '将在 ' + new Date(item.wakeAt).toLocaleString('zh-CN', {hour12: false}) + ' 继续';
+        return '将在 ' + formatDateTime(item.wakeAt) + ' 继续';
     if (item.state === 'WAITING' && !item.question && item.schedule?.nextAt)
-        return '下次执行 ' + new Date(item.schedule.nextAt).toLocaleString('zh-CN', {hour12: false});
+        return '下次执行 ' + formatDateTime(item.schedule.nextAt);
     if (item.state === 'WAITING') return item.question ? '等你答复' : '等待后续事件';
     if (item.turnState === 'RUNNING') {
         if (item.receipts.some(receipt => receipt.turnId === item.activeTurnId && receipt.state === 'DISPATCHED')) return '正在执行工具';
@@ -49,8 +51,9 @@ function readCommand(key: string): WorkCommand | null {
     }
 }
 
-export function WorkCard({item, model, update, openActivity}: {
-    item: OwnedWork; model?: AvailableModel; update: (item: WorkItem) => void; openActivity?: (workId: string) => void;
+export function WorkCard({item, model, update, openActivity, openChat, results}: {
+    item: WorkItem; model?: AvailableModel; update: (item: WorkItem) => void; openActivity?: (workId: string) => void;
+    openChat?: (conversation: string, message: null, delivery: string) => void; results?: ResultSession;
 }) {
     const stopped = useContext(AssistantStopped);
     const storage = `linkmind.work.control.${item.id}`;
@@ -165,9 +168,16 @@ export function WorkCard({item, model, update, openActivity}: {
         {openActivity && <button type="button" className="work-activity-link" onClick={() => openActivity(item.id)}>在活动中查看<Icon name="chevron"/></button>}
         <ReasoningDetails groups={visibleReasoning(item.reasoning ?? [])}/>
         {item.deliveries.map(delivery => <div key={delivery.id} className="work-delivery" data-work-delivery={delivery.kind}
-            data-delivery-id={delivery.id}>
-            <span className="muted">{deliveryLabel[delivery.kind]}</span>
-            <div className="message-text">{delivery.text}</div>
+            data-delivery-id={delivery.id} tabIndex={-1}>
+            <span className="muted">{deliveryLabel[delivery.kind]}{delivery.createdAt &&
+                <> · <time dateTime={delivery.createdAt}>{formatDateTime(delivery.createdAt)}</time></>}</span>
+            <div className="message-text message-markdown"><MessageBody text={delivery.text}/></div>
+            {delivery.result && validLink(delivery.result) && item.originConversationId && (results
+                ? <Suspense fallback={<p role="status">正在打开结果…</p>}>
+                    <MessageResult link={delivery.result} session={results} canSelect={false} onSelect={() => {}}/>
+                </Suspense>
+                : openChat && <button type="button" className="work-activity-link"
+                    onClick={() => openChat(item.originConversationId!, null, delivery.id)}>在原对话中查看结果<Icon name="chevron"/></button>)}
         </div>)}
         {!!item.activity?.length && <details className="work-activity">
             <summary>查看执行进展</summary>
@@ -222,11 +232,27 @@ export function WorkCard({item, model, update, openActivity}: {
     </article>;
 }
 
-export function WorkItems({conversationId, models, openActivity}: {
-    conversationId: string; models: AvailableModel[]; openActivity: (workId: string) => void;
+export function WorkItems({owner, conversationId, models, openActivity, focusDelivery, focusRevision, onLocate}: {
+    owner: string; conversationId: string; models: AvailableModel[]; openActivity: (workId: string) => void;
+    focusDelivery: string | null; focusRevision: number; onLocate: () => void;
 }) {
-    const {data: items = [], setData: setItems, error} = usePolling<WorkItem[]>(
+    const {data: items = [], setData: setItems, error, refresh} = usePolling<WorkItem[]>(
         `/conversations/${conversationId}/work`, true, 1000);
+    const section = useRef<HTMLElement>(null);
+    const located = useRef<number | null>(null);
+    const linked = !error && items.some(item => item.originConversationId === conversationId &&
+        item.deliveries.some(d => d.result && validLink(d.result)));
+    const results = useResultSession(owner, conversationId, linked, refresh);
+
+    useLayoutEffect(() => {
+        if (!focusDelivery || located.current === focusRevision) return;
+        const target = section.current?.querySelector<HTMLElement>(`[data-delivery-id="${CSS.escape(focusDelivery)}"]`);
+        if (!target) return;
+        located.current = focusRevision;
+        onLocate();
+        target.scrollIntoView({block: 'center'});
+        target.focus({preventScroll: true});
+    }, [items, focusDelivery, focusRevision, onLocate]);
 
     function update(item: WorkItem) {
         setItems(previous => previous?.map(current => current.id === item.id && current.version <= item.version ? item : current));
@@ -234,9 +260,10 @@ export function WorkItems({conversationId, models, openActivity}: {
 
     if (error) return <p role="alert">{error}，正在重新读取事项。</p>;
     if (!items.length) return null;
-    return <section className="work-items" aria-label="委托事项">
+    return <section ref={section} className="work-items" aria-label="委托事项">
         <h2>委托事项</h2>
         {items.map(item => <WorkCard key={item.id} item={item}
+            results={item.originConversationId === conversationId ? results : undefined}
             model={models.find(model => model.provider === item.provider && model.model === item.model)}
             update={update} openActivity={openActivity}/>)}
     </section>;

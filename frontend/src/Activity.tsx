@@ -9,17 +9,18 @@ import {toolStatus} from './TurnProcess';
 import {DirectoryStatus, ChannelQuestion, channelRecordStatus} from './Channel';
 import type {ChannelRecord, ChannelStatus} from './Channel';
 import type {ChannelLocation} from './ChannelView';
-import {WorkCard, workStateLabel, type OwnedWork} from './WorkItems';
+import {WorkCard, workStateLabel} from './WorkItems';
 import {AssistantStopped} from './AssistantSettings';
 import {NoticeDetail, noticeState} from './Notices';
 import {ConnectorActivity, ConnectorRequests} from './Connectors';
 import {Icon} from './WorkspaceControls';
 import {usePolling} from './usePolling';
+import {MessageBody} from './WebSearch';
 
 const tabs = {pending: '待我处理', watching: '正在关注', log: '记录'} as const;
 type Tab = keyof typeof tabs;
 type Open = (destination: ActivityLocation) => void;
-type OpenChat = (id: string, message?: string | null) => void;
+type OpenChat = (id: string, message?: string | null, delivery?: string) => void;
 type OpenChannel = (destination: ChannelLocation) => void;
 type Application = string;
 export type ActivityLocation = {tab: Tab; work?: string; entry?: string; app?: Application; thread?: string};
@@ -64,7 +65,7 @@ function Wait({data, error, retry}: {data: unknown; error?: string; retry: () =>
     return data === undefined ? <p className="muted" role="status">正在读取…</p> : null;
 }
 
-function OriginLink({item, onChat}: {item: OwnedWork; onChat: OpenChat}) {
+function OriginLink({item, onChat}: {item: WorkItem; onChat: OpenChat}) {
     const {originConversationId, originMessageId} = item;
     return originConversationId ? <button type="button" onClick={() => onChat(originConversationId, originMessageId)}>
         打开原对话<Icon name="chevron"/></button> : null;
@@ -78,7 +79,7 @@ export function Activity({selection, open, onChat, onCreate, onSettings, onChann
     const [connectorCount, setConnectorCount] = useState(0);
     const listsWork = selection.tab === 'pending' || (selection.tab === 'watching' && !selection.work);
     const filter = selection.tab === 'pending' ? 'pendingOnly' : 'openOnly';
-    const work = usePolling<OwnedWork[]>(`/activity/work?${filter}=true`, listsWork, 2500);
+    const work = usePolling<WorkItem[]>(`/activity/work?${filter}=true`, listsWork, 2500);
     const available = work.error ? undefined : work.data;
     const waiting = available?.filter(item => item.state === 'WAITING' && item.question) ?? [];
     const assignments = available?.filter(item => !item.schedule);
@@ -114,7 +115,7 @@ export function Activity({selection, open, onChat, onCreate, onSettings, onChann
                                 onClick={() => open({tab: 'log', work: item.id, entry: source.id})}>{source.threadTitle}<Icon name="chevron"/></button>)}
                             <button type="button" onClick={() => open({tab: 'watching', work: item.id})}>查看委托<Icon name="chevron"/></button>
                         </div>
-                        <WorkCard item={item} model={modelFor(item, models)} update={update}/>
+                        <WorkCard item={item} model={modelFor(item, models)} update={update} openChat={onChat}/>
                     </details>)}
                     <Entries onChat={onChat} path="/activity/records?pending=true" open={open} onChannel={onChannel} onChanged={onChanged} empty={!connectorCount && !waiting.length && !!available
                         ? '当前没有需要你处理的操作。' : undefined} pending/>
@@ -144,7 +145,7 @@ function WatchDetail({id, models, open, onSettings, onChanged, onChat}: {
     id: string; models: AvailableModel[]; open: Open; onSettings: () => void; onChanged: () => void; onChat: OpenChat;
 }) {
     const stopped = useContext(AssistantStopped);
-    const {data, error, refresh, setData} = usePolling<OwnedWork>(`/work/${encodeURIComponent(id)}`, true, 2400);
+    const {data, error, refresh, setData} = usePolling<WorkItem>(`/work/${encodeURIComponent(id)}`, true, 2400);
     const item = error ? undefined : data;
     const [editor, setEditor] = useState<WorkSource | 'new'>();
     function update(next: WorkItem) {
@@ -180,7 +181,7 @@ function WatchDetail({id, models, open, onSettings, onChanged, onChat}: {
                     source={editor === 'new' ? undefined : editor} onSettings={onSettings} onClose={() => setEditor(undefined)}
                     onSaved={result => {update(result); setEditor(undefined);}} onFailure={refresh}/>}
             </section>}
-            <WorkCard item={item} model={modelFor(item, models)} update={update}/>
+            <WorkCard item={item} model={modelFor(item, models)} update={update} openChat={onChat}/>
         </>}
     </>;
 }
@@ -385,7 +386,8 @@ function RecordDetail({id, close, open, onChanged, onChannel, onChat}: {onChat: 
         : item && <article className="activity-question activity-record">
             <RecordMeta record={item}/>
             <h2>{item.threadId !== null ? '收到的消息' : recordState(item)}</h2>
-            <p className="activity-body">{item.text}</p>
+            {item.threadId !== null ? <p className="activity-body">{item.text}</p>
+                : <div className="message-text message-markdown"><MessageBody text={item.text}/></div>}
             {item.threadId !== null && <>
                 <h2>{recordState(item)}</h2>
                 {item.sendDetail && <p className="muted">{item.sendDetail}</p>}

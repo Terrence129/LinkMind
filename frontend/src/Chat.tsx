@@ -267,7 +267,7 @@ export type ChatModelContext = {conversationId: string; main: boolean; choice?: 
 // histories rely on the old entry defaults; the server rechecks every action.
 export type ChatAccess = Pick<EntryCapabilities, 'send' | 'fork' | 'organize' | 'work' | 'notices' | 'reason'>;
 
-export function Chat({composerPreferences, access, assistant, releaseIntro, releasePrompt, clearPrompt, conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, sidebarButton,
+export function Chat({composerPreferences, access, assistant, releaseIntro, releasePrompt, clearPrompt, conversationId, owner, models, onActivity, navigate, focusMessage, focusRevision, focusDelivery, sidebarButton,
     openSettings, selectedModel, onSelectModel, onModelContext, organize, organizationVersion, openWorkActivity, openReceipt}: {
     composerPreferences: ComposerPreferences; access?: ChatAccess;
     assistant: AssistantState;
@@ -275,6 +275,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     conversationId: string; owner: string; models: AvailableModel[]; onActivity: () => void;
     openReceipt: (id: string) => void;
     openWorkActivity: (workId: string) => void;
+    focusDelivery: string | null;
     navigate: (conversation: string, message?: string | null) => void; focusMessage: string | null; focusRevision: number; sidebarButton: ReactNode;
     openSettings: (section: SettingsSection) => void;
     selectedModel?: Choice; onSelectModel: (choice: Choice) => void; onModelContext: (context: ChatModelContext) => void;
@@ -805,7 +806,9 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
                     </div>}
                     {reconnecting && <p className="muted" role="status">正在重新连接回复…</p>}
                     {allowed.send && !active.length && !draft && releaseIntro}
-                    {allowed.work && <WorkItems conversationId={conversationId} models={models} openActivity={openWorkActivity}/>}
+                    {allowed.work && <WorkItems owner={owner} conversationId={conversationId} models={models}
+                        openActivity={openWorkActivity} focusDelivery={focusDelivery} focusRevision={focusRevision}
+                        onLocate={() => {followTail.current = false;}}/>}
                     {allowed.notices && outbound.prompts}
                     {history && allowed.send && <ConnectorRequests conversationId={conversationId} changed={changed}/>}
                 </section>

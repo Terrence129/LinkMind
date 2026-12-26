@@ -254,15 +254,17 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
         attention.refresh();
     }
 
-    function navigate(id: string, message?: string | null, writing = false, replace = false) {
+    function navigate(id: string, message?: string | null, writing = false, replace = false, delivery?: string) {
         setError('');
         setAccessError('');
-        focusTarget.current = message ? null : writing ? 'message' : 'chat-title';
+        focusTarget.current = message || delivery ? null : writing ? 'message' : 'chat-title';
         const url = new URL(location.href);
         for (const key of ['activity', 'channel', 'kind', 'work', 'entry', 'thread', 'app']) url.searchParams.delete(key);
         url.searchParams.set('chat', id);
         if (message) url.searchParams.set('message', message);
         else url.searchParams.delete('message');
+        if (delivery) url.searchParams.set('delivery', delivery);
+        else url.searchParams.delete('delivery');
         if (url.href !== location.href) {
             if (replace) history.replaceState(null, '', url);
             else history.pushState(null, '', url);
@@ -559,6 +561,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
                     releasePrompt={releasePrompt?.id === current ? releasePrompt.text : undefined} clearPrompt={() => setReleasePrompt(undefined)} conversationId={current} owner={owner} models={models}
                     onActivity={activityChanged}
                     navigate={navigate} focusMessage={focusMessage} focusRevision={focusRevision}
+                    focusDelivery={chatting ? new URLSearchParams(location.search).get('delivery') : null}
                     selectedModel={choices[current]} onSelectModel={selectModel} onModelContext={setChatModel}
                     openSettings={openSettings} organize={action => void organize(current, action)}
                     organizationVersion={organized?.id === current ? organized.version : 0}
@@ -568,7 +571,7 @@ function Workspace({session, onSignOut}: {session: Session; onSignOut: () => voi
             {channel && <ChannelView owner={owner} selection={channel} open={openChannel} models={models} sidebarButton={sidebarButton}/>}
             {activity && <Activity selection={activity} open={openActivity} models={models} conversations={conversations} current={current} sidebarButton={sidebarButton}
                 onChanged={activityChanged} onSettings={() => openSettings('connections')} onChannel={openChannel}
-                onChat={navigate} onCreate={() => void create()}/>}
+                onChat={(id, message, delivery) => navigate(id, message, false, false, delivery)} onCreate={() => void create()}/>}
         </main>
         {releases.dialog(destination => {
             setOverlayOpen(false);
