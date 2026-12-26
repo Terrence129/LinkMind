@@ -21,7 +21,17 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Replay one arrival at a time. No oracle, benchmark IDs, intent classifier or model client. */
 @EnabledIfEnvironmentVariable(named="MEMORY_LAB", matches=".+")
 class MemoryEvaluationLab {
-    private final ObjectMapper json=new ObjectMapper();
+    // Observe the actual wire payload at the Java caller, independently of the Python worker.
+    // LocalInference serializes a single immutable map immediately before each pipe write.
+    private final List<String> dispatch=Collections.synchronizedList(new ArrayList<>());
+    private final ObjectMapper json=new ObjectMapper() {
+        @Override public String writeValueAsString(Object value) {
+            var line=super.writeValueAsString(value);
+            if (value instanceof Map<?,?> request && (request.keySet().equals(Set.of("text"))
+                    || request.keySet().equals(Set.of("query","documents")))) dispatch.add(line);
+            return line;
+        }
+    };
     private final Map<String,Boolean> checks=new LinkedHashMap<>();
     private final Map<UUID,JsonNode> saved=new LinkedHashMap<>();
     private final Map<UUID,Write> writes=new HashMap<>();
@@ -65,6 +75,8 @@ class MemoryEvaluationLab {
             } finally {
                 memory.closeInference();
             }
+            if (models) Files.write(home.resolve("models/dispatch"),dispatch);
+            else assertTrue(dispatch.isEmpty());
             // Fresh service and database reads. No query-local cache, scoring key or stored candidate list.
             memory=new MemoryService(mapper,json,"Asia/Singapore");
             var briefs=new LinkedHashMap<String,Object>();

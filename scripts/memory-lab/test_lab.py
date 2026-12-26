@@ -1,6 +1,6 @@
 """Negative controls for the evaluator itself. No DB or model needed."""
 from contextlib import redirect_stderr, redirect_stdout
-from hashlib import md5
+from hashlib import md5, sha256
 from io import StringIO
 import json
 from pathlib import Path
@@ -327,7 +327,11 @@ class EvaluationTest(unittest.TestCase):
             home = Path(temp)
             models = home / "models"
             models.mkdir()
-            (models / "requests").write_text("embed 1\nrank 5\n")
+            text = '{"text":"fruit"}'
+            docs = '{"documents":["a","b","c","d","e"],"query":"fruit"}'
+            (models / "dispatch").write_text(text + "\n" + docs + "\n")
+            (models / "requests").write_text("embed 1 " + sha256(text.encode()).hexdigest() + "\nrank 5 " +
+                                             sha256(docs.encode()).hexdigest() + "\n")
             calls = models / "calls"
             embed = "embed 1 3\nembedRequest 1 0\n"
             rank = "rank 4 40\nrank 1 8\nrankRequest 5 0\n"
@@ -344,6 +348,38 @@ class EvaluationTest(unittest.TestCase):
                 calls.write_text(journal)
                 with self.subTest(journal=journal), self.assertRaises(RuntimeError):
                     lab.usage(home, True, 1, 0)
+
+    def test_matched_worker_omission_and_equal_size_substitution(self):
+        with TemporaryDirectory() as temp:
+            home = Path(temp)
+            models = home / "models"
+            models.mkdir()
+            wire = ['{"text":"fruit"}', '{"documents":["apple"],"query":"fruit"}',
+                    '{"documents":["pear"],"query":"fruit"}']
+            dispatch, requests, calls = [models / name for name in ("dispatch", "requests", "calls")]
+            entries = [f"{kind} 1 {sha256(doc.encode()).hexdigest()}\n"
+                       for kind, doc in zip(("embed", "rank", "rank"), wire, strict=True)]
+            batch = "embed 1 3\nembedRequest 1 0\n"
+            rank = "rank 1 8\nrankRequest 1 0\n"
+            dispatch.write_text("\n".join(wire))
+            requests.write_text("".join(entries))
+            calls.write_text(batch + rank * 2)
+            self.assertEqual(lab.usage(home, True, 1, 24)["rank"]["requests"], 2)
+            calls.write_text(batch + rank)
+            requests.write_text("".join(entries[:-1]))
+            with self.assertRaisesRegex(RuntimeError, "Caller and completed"):
+                lab.usage(home, True, 1, 24)
+            calls.write_text(batch + rank * 2)
+            requests.write_text(entries[0] + entries[2] + entries[1])
+            with self.assertRaisesRegex(RuntimeError, "Caller and worker"):
+                lab.usage(home, True, 1, 24)
+            requests.write_text("".join(entries))
+            dispatch.write_text("\n".join(wire).replace("pear", "plum"))
+            with self.assertRaisesRegex(RuntimeError, "Caller and worker"):
+                lab.usage(home, True, 1, 24)
+            dispatch.write_text("")
+            with self.assertRaisesRegex(RuntimeError, "Caller and completed"):
+                lab.usage(home, True, 1, 24)
 
     def test_seed_and_percentile(self):
         self.assertEqual(lab.inputs(["dev"], 1), lab.inputs(["dev"], 1))

@@ -1,4 +1,6 @@
 """Observe actual CPU forward passes and non-padding tokens in the unmodified local worker."""
+from hashlib import sha256
+import json
 from pathlib import Path
 import runpy
 import sys
@@ -15,7 +17,8 @@ def count(frame, event, result):
         name, n = ("embed", 1) if docs is None else ("rank", len(docs))
         if event == "call":
             with (root / "requests").open("a") as log:
-                print(name, n, file=log)
+                payload = json.dumps(frame.f_locals["req"], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                print(name, n, sha256(payload.encode()).hexdigest(), file=log)
         elif result is not None:
             with (root / "calls").open("a") as log:
                 print(name + "Request", n, 0, file=log)
