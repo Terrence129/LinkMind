@@ -63,6 +63,15 @@ class EvaluationTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     budget.main(args + [ceiling])
 
+    def test_missing_measurements_fail_closed(self):
+        steps = [dict(query="fruit", terminal=True)]
+        with self.assertRaises(RuntimeError):
+            lab.verify_coverage(steps, self.data, True)
+        self.read["default"] = {}
+        lab.verify_coverage(steps, self.data, True)
+        with self.assertRaises(RuntimeError):
+            lab.verify_coverage(steps, self.data, False)
+
     def test_seed_and_percentile(self):
         self.assertEqual(lab.inputs(["dev"], 1), lab.inputs(["dev"], 1))
         self.assertNotEqual(lab.source(1, "a"), lab.source(2, "a"))

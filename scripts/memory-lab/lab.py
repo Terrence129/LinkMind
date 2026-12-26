@@ -52,6 +52,13 @@ def inputs(splits, seed):
     return events, queries, steps
 
 
+def verify_coverage(steps, observed, dev):
+    requested = [row["terminal"] for row in steps if "query" in row]
+    require(requested == ["default" in row for row in observed["reads"]], "Missing or extra probes")
+    sizes = [(r["size"], len(r["times"])) for r in observed["scale"]]
+    require(sizes == ([] if dev else [(1000, 20), (10000, 20), (100000, 20)]), "Incomplete scale test")
+
+
 def usage(home, model, expected, requests):
     counts = dict(fixtureHttp=requests, paidRequests=0, paidTokens=0, paidUSD=0, generativeModelCalls=0)
     for name in ("embed", "rank"):
@@ -130,6 +137,7 @@ def main():
             report["postgres"] = sql("show server_version")
             build(home, db)
             observed = json.loads((home / "observed.json").read_text())
+            verify_coverage(steps, observed, args.dev)
             print("Checking normal chat API and process restart", flush=True)
             http_checks, requests = smoke(home, db, sql)
         observed["checks"].update(http_checks)

@@ -143,6 +143,9 @@ def smoke(home, db, sql):
                 a.turn("只撤回第二次重复的说明。", "revoke_source", sourceId=copy["sourceId"])
                 kept, _ = a.turn("重查工具柜。", "get", itemId=item)
                 checks["duplicate/keep-original"] = [r["sourceId"] for r in kept["revisions"]] == [original]
+                removed, _ = a.turn("核对第二份资料还能不能读到。", "get", sourceId=copy["sourceId"], quote=second)
+                checks["withdrawn/duplicate-source"] = (removed["history"] == [] and
+                                                       copy["sourceId"] not in json.dumps(kept))
                 a.turn("请撤回地点变更的原话。", "revoke_source", sourceId=original)
             # Same cluster, new JVM and login. Inspect tool receipts as well as actual model payloads.
             with backend(home, db, server) as (a, _):
