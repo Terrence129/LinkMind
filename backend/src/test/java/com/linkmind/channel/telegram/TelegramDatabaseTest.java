@@ -220,6 +220,11 @@ class TelegramDatabaseTest {
             assertEquals(1,db.queryForObject("SELECT count(*) FROM channel_event WHERE owner_turn",Integer.class));
             assertEquals(1,bot.sent.size());
             assertEquals(71,bot.sent.getFirst().path("chat_id").asLong());
+            var delivery=context.getBean(TelegramDelivery.class);
+            var route=channels.connection("replay-a",id).orElseThrow();
+            assertEquals("CANCELLED",delivery.sendText(route,UUID.randomUUID(),"71","撤销授权",()->false).state());
+            assertEquals("UNKNOWN",delivery.sendText(route,UUID.randomUUID(),"71",null,()->true).state());
+            assertEquals(1,bot.sent.size());
             var grants=(tools.jackson.databind.node.ObjectNode)request("channel?app=telegram",null).path("permissions");
             request("channel/permissions?app=telegram",grants.put("receiveReplies",true));
             String handle="@Team"+UUID.randomUUID().toString().substring(0,8)+"Bot";
