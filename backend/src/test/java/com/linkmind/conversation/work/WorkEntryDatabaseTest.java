@@ -118,12 +118,17 @@ class WorkEntryDatabaseTest {
         return propose(owner,source,receipt,name);
     }
 
-    private Proposal propose(String owner, Session source, Session.Receipt receipt, String name) {
+    private Turn running(String owner, Session source, Session.Receipt receipt) {
         var turn=new Turn(receipt.turnId(),source.id(),owner,CHOICE,app.getBean(ModelCatalog.class).settings(CHOICE),null);
         db.update("""
                 UPDATE conversation_turn SET state='RUNNING',execution_sequence=first_sequence,
                     worker_until=now()+interval '5 minutes' WHERE id=?
                 """,turn.turnId());
+        return turn;
+    }
+
+    private Proposal propose(String owner, Session source, Session.Receipt receipt, String name) {
+        var turn=running(owner,source,receipt);
         var reply=mapper.newReply(turn);
         var ids=JSON.writeValueAsString(List.of(receipt.messageId()));
         mapper.insertModelCall(new ConversationMapper.ModelCall(turn.turnId(),"INITIAL",reply.sequence()-1,ids,
@@ -855,6 +860,26 @@ class WorkEntryDatabaseTest {
         });
     }
 
+    private UUID answerFromSummary(SummaryRead source) {
+        var chat=mapper.findOwnedConversation(OTHER,source.read().turn().conversationId(),false).orElseThrow();
+        var input=sessions.submit(OTHER,chat.id(),JSON.convertValue(input("汇总刚才的结论"),Session.Submission.class));
+        var turn=running(OTHER,chat,input);
+        var reply=mapper.newReply(turn);
+        var evidence=JSON.writeValueAsString(List.of(source.answer()));
+        int summaryCall=mapper.insertModelCall(new ConversationMapper.ModelCall(turn.turnId(),"SUMMARY",reply.sequence()-1,
+                evidence,null,"[]","[]","[]",null,100,0,null,null));
+        mapper.acceptInput(turn.turnId(),summaryCall,0);
+        UUID summary=UUID.randomUUID();
+        mapper.insertSummary(new ConversationMapper.SummaryRow(summary,chat.id(),turn.turnId(),summaryCall,evidence,
+                "fixture",source.sequence(),source.sequence(),source.read().step().accessVersion(),"合成压缩"+source.marker()));
+        int answer=mapper.insertModelCall(new ConversationMapper.ModelCall(turn.turnId(),"INITIAL",reply.sequence()-1,
+                JSON.writeValueAsString(List.of(input.messageId())),reply.id(),"[]","[]",evidence,summary,100,1,null,null));
+        mapper.acceptInput(turn.turnId(),answer,1);
+        assertTrue(mapper.appendMessageText(turn.turnId(),reply.sequence()-1,reply.id(),"后续汇总"+source.marker()));
+        app.getBean(TurnJournal.class).endTurn(turn.turnId(),"COMPLETED","STOP");
+        return reply.id();
+    }
+
     @Test void retractingALaterEventPreservesEarlierAndFreshIndependentReadsOfTheSameWork() {
         tx.executeWithoutResult(status->{
             status.setRollbackOnly();
@@ -873,12 +898,23 @@ class WorkEntryDatabaseTest {
                     finding("MATCH","COMPLETE",List.of(b)).put("text","laterRemoved37")).state());
             var mixed=completedSummary(id,"laterRemoved37");
             assertEquals(2,mixed.result().receipt().path("deliveries").size());
+            var history=app.getBean(com.linkmind.conversation.session.ConversationHistory.class);
+            var chat=mixed.read().turn().conversationId();
+            UUID derived=answerFromSummary(mixed);
+            assertTrue(history.history(OTHER,chat).messages().stream()
+                    .anyMatch(m->m.id().equals(derived) && m.text().equals("后续汇总laterRemoved37")));
             checkSummary(early,true,false);
             app.getBean(ChannelInbox.class).changed(g.connection,g.cursor,++g.cursor,g.second.toString(),List.of("two"));
             var reports=service.viewWork(OTHER,id).deliveries();
             assertEquals(List.of("verifiedFirst37"),reports.stream().map(WorkView.Delivery::text).toList());
             checkSummary(early,true,false);
             checkSummary(mixed,false,false);
+            var hidden=db.queryForList("SELECT work_restricted_messages(?)",UUID.class,chat);
+            assertFalse(hidden.contains(null));
+            assertTrue(hidden.containsAll(List.of(mixed.answer(),derived)));
+            assertFalse(hidden.contains(early.answer()));
+            assertFalse(history.history(OTHER,chat).messages().stream()
+                    .anyMatch(m->m.id().equals(derived) && m.text().contains("laterRemoved37")));
             assertFalse(JSON.writeValueAsString(sessions.search(OTHER,"laterRemoved37",null,null)).contains("laterRemoved37"));
             var fresh=completedSummary(id,"verifiedFirst37");
             assertEquals(1,fresh.result().receipt().path("deliveries").size());
