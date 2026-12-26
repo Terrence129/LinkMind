@@ -1,0 +1,167 @@
+package com.linkmind.channel.im.agents;
+
+import com.linkmind.channel.im.ImService;
+import com.linkmind.channel.im.media.ImMedia;
+import com.linkmind.conversation.ConversationSchema;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.databind.ObjectMapper;
+
+import javax.sql.DataSource;
+import java.time.Instant;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Supplier;
+
+import static com.linkmind.channel.im.agents.AgentMapper.Mode;
+import static com.linkmind.channel.im.agents.Delegation.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+@EnabledIfEnvironmentVariable(named="LINKMIND_IM_AGENT_TEST",matches="1")
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class DelegationDatabaseTest {
+    private final String schema="im_agents_"+UUID.randomUUID().toString().replace("-","");
+    private final AnnotationConfigApplicationContext context=new AnnotationConfigApplicationContext();
+    private final UUID a=UUID.randomUUID(), b=UUID.randomUUID(), c=UUID.randomUUID();
+    private UUID room;
+    private AgentRooms agents;
+    private AgentMapper db;
+    private JdbcTemplate sql;
+    private TransactionTemplate tx;
+
+    @BeforeAll void prepare() throws Exception {
+        var env=System.getenv();
+        var data=new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:"+env.getOrDefault("LINKMIND_DB_PORT","15763")
+                +"/linkmind_im_agents?currentSchema="+schema,env.getOrDefault("LINKMIND_DB_USER",System.getProperty("user.name")),
+                env.getOrDefault("LINKMIND_DB_PASSWORD",""));
+        sql=new JdbcTemplate(data);
+        sql.execute("CREATE SCHEMA "+schema);
+        Flyway.configure().dataSource(data).schemas(schema).load().migrate();
+        context.registerBean(DataSource.class,()->data);
+        context.registerBean(ObjectMapper.class,()->new ObjectMapper());
+        tx=new TransactionTemplate(new DataSourceTransactionManager(data));
+        context.registerBean(TransactionTemplate.class,()->tx);
+        context.scan("com.linkmind.persistence");
+        context.register(ConversationSchema.class,ImMedia.class,ImService.class,AgentRooms.class,
+                Class.forName("com.linkmind.channel.im.ImMessages"));
+        context.refresh();
+        agents=context.getBean(AgentRooms.class);
+        db=context.getBean(AgentMapper.class);
+        for (var owner:List.of(a,b,c))
+            sql.update("INSERT INTO user_account(id,username,password_hash) VALUES(?,?,?)",owner,"s"+owner.toString().substring(0,8),"synthetic");
+    }
+
+    @AfterAll void cleanup() {
+        context.close();
+        if (sql!=null) sql.execute("DROP SCHEMA IF EXISTS "+schema+" CASCADE");
+    }
+
+    @BeforeEach void room() {
+        room=UUID.randomUUID();
+        sql.update("INSERT INTO im_room(id,kind,title,latest_seq) VALUES(?,'GROUP','合成测试',7)",room);
+        for (var owner:List.of(a,b,c))
+            sql.update("INSERT INTO im_member(room_id,owner,role,first_seq,read_seq) VALUES(?,?,'MEMBER',1,0)",room,owner);
+        authorize(a,Mode.ACTIVE,0);
+        authorize(b,Mode.ACTIVE,0);
+    }
+
+    private <T> T call(Supplier<T> run) { return tx.execute(status -> run.get()); }
+    private AgentRooms.Snapshot authorize(UUID who,Mode mode,long version) {
+        return call(()->agents.authorize(who,room,new AgentRooms.Access(1,version,mode,true)));
+    }
+    private Create create() {
+        return new Create(UUID.randomUUID(),1,b,"安排会面","仅共享候选时间",Instant.now().plusSeconds(3600),null,null);
+    }
+    private Task submit(Create req) { return call(()->agents.submit(a,room,req)); }
+    private Task change(UUID who,Task task,Action action) {
+        return call(()->agents.update(who,room,task.id(),new Change(task.version(),action,"新方案",null,null,null,null)));
+    }
+    private Task schedule(UUID who,Task task,Window window) {
+        return call(()->agents.update(who,room,task.id(),new Change(task.version(),Action.AVAILABILITY,null,null,null,List.of(window),30)));
+    }
+    private Task view(UUID who) { return call(()->agents.snapshot(who,room).tasks().getFirst()); }
+
+    @Test void privateSlotsMatchOnceAndOldAcceptanceCannotAuthorizeAnotherSlot() {
+        var request=create();
+        var submitted=submit(request);
+        assertEquals(submitted,submit(request));
+        assertThrows(ResponseStatusException.class,()->change(a,submitted,Action.ACCEPT));
+        assertThrows(ResponseStatusException.class,()->change(c,submitted,Action.ACCEPT));
+        assertTrue(call(()->agents.snapshot(c,room)).tasks().isEmpty());
+        assertEquals(List.of(),call(()->agents.events(c,room,submitted.id(),0)));
+        var accepted=change(b,submitted,Action.ACCEPT);
+        var start=Instant.now().plusSeconds(7200).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var first=schedule(a,accepted,new Window(start,start.plusSeconds(5400)));
+        assertNull(view(b).startAt());
+        assertNull(view(b).result());
+        var proposed=schedule(b,first,new Window(start.plusSeconds(900),start.plusSeconds(4500)));
+        assertEquals(start.plusSeconds(900),proposed.startAt());
+        assertEquals(proposed.startAt().plusSeconds(1800),proposed.endAt());
+        assertEquals(State.INPUT_REQUIRED,proposed.state());
+        assertEquals(0,sql.queryForObject("SELECT count(*) FROM im_free_window WHERE task_id=?",Integer.class,first.id()));
+        var partial=change(a,proposed,Action.CONFIRM);
+        assertEquals(List.of(a),partial.confirmedBy());
+        assertThrows(ResponseStatusException.class,()->change(a,partial,Action.CONFIRM));
+        var revised=call(()->agents.update(b,room,partial.id(),new Change(partial.version(),Action.PROPOSE,"改期",
+                start.plusSeconds(7200),start.plusSeconds(9000),null,null)));
+        assertTrue(revised.confirmedBy().isEmpty());
+        assertThrows(ResponseStatusException.class,()->change(b,partial,Action.CONFIRM));
+        var once=change(b,revised,Action.CONFIRM);
+        var completed=change(a,once,Action.CONFIRM);
+        assertEquals(State.COMPLETED,completed.state());
+        assertEquals("改期",completed.result());
+        var amended=change(a,completed,Action.PROPOSE);
+        assertNotEquals(completed.episode(),amended.episode());
+        var canceled=change(a,amended,Action.CANCEL);
+        assertEquals(State.CANCELED,canceled.state());
+        assertThrows(ResponseStatusException.class,()->change(b,amended,Action.CONFIRM));
+        assertEquals(canceled.version(),call(()->agents.events(a,room,submitted.id(),0)).size());
+        assertEquals(0,sql.queryForObject("SELECT count(*) FROM im_message WHERE room_id=?",Integer.class,room));
+    }
+
+    @Test void activeGrantStartsAfterHistoryAndRevocationIsFinal() {
+        var grant=call(()->db.grant(a,room));
+        assertEquals(8,grant.fromSeq());
+        assertTrue(db.directory(a,0).stream().anyMatch(row->row.id().equals(room)));
+        var task=submit(create());
+        assertTrue(db.attention(b).contains(room));
+        authorize(b,Mode.OFF,1);
+        authorize(b,Mode.ACTIVE,2);
+        assertEquals(State.CANCELED,view(a).state());
+        assertThrows(ResponseStatusException.class,()->change(b,task,Action.ACCEPT));
+        var next=submit(create());
+        sql.update("UPDATE im_room SET membership_epoch=membership_epoch+1 WHERE id=?",room);
+        assertEquals(State.CANCELED,view(a).state());
+        assertEquals(Mode.OFF,call(()->db.grant(a,room)).mode());
+        assertThrows(ResponseStatusException.class,()->change(b,next,Action.ACCEPT));
+    }
+
+    @Test void expiredTaskNeverRevivesAndDuplicateResponseWinsOnlyOnce() throws Exception {
+        var expired=submit(create());
+        sql.update("UPDATE im_delegation SET expires_at=now()-interval '1 minute',version=version+1 WHERE id=?",expired.id());
+        assertEquals(State.EXPIRED,view(a).state());
+        assertThrows(ResponseStatusException.class,()->change(b,expired,Action.ACCEPT));
+        var task=submit(create());
+        try (var executor=Executors.newVirtualThreadPerTaskExecutor()) {
+            Callable<Boolean> attempt=()-> {
+                try { change(b,task,Action.ACCEPT);return true; }
+                catch(ResponseStatusException conflict) { assertEquals(409,conflict.getStatusCode().value());return false; }
+            };
+            var one=executor.submit(attempt);
+            var two=executor.submit(attempt);
+            assertNotEquals(one.get(5,TimeUnit.SECONDS),two.get(5,TimeUnit.SECONDS));
+        }
+        var working=view(a);
+        assertEquals(State.WORKING,working.state());
+        assertEquals(State.FAILED,change(b,working,Action.FAIL).state());
+        var rejected=change(b,submit(create()),Action.REJECT);
+        assertThrows(ResponseStatusException.class,()->change(a,rejected,Action.PROPOSE));
+    }
+}
