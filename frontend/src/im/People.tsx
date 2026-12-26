@@ -126,6 +126,8 @@ export function Directory({session,close}:Props) {
 }
 
 export function AddMembers({session,room,existing,close}:Props & {room?:Room; existing?:Member[]}) {
+    const [epoch]=useState(room?.epoch);
+    const stale=room?.epoch!==epoch;
     const [q,search] = useState('');
     const [members,pick] = useState<string[]>([]);
     const [title,setTitle] = useState('');
@@ -135,8 +137,9 @@ export function AddMembers({session,room,existing,close}:Props & {room?:Room; ex
     const items = list.filter(c=>[c.peer.human.name,c.peer.username,c.note].some(v=>v.toLowerCase().includes(q.trim().toLowerCase())));
     function submit(event:FormEvent) {
         event.preventDefault();
+        if(stale) return;
         void run(async () => {
-            if (room) await post(roomPath(room.id)+'/group',{action:'INVITE',members});
+            if (room) await post(roomPath(room.id)+'/group',{action:'INVITE',members,epoch});
             else {
                 const created=await post<Room>('/im/groups',{title,members,invitePolicy:policy});
                 session.visit(created.id);
@@ -160,8 +163,8 @@ export function AddMembers({session,room,existing,close}:Props & {room?:Room; ex
                         onChange={e=>pick(e.target.checked?[...members,p.owner]:members.filter(id=>id!==p.owner))}/>
                 </label>)}
             </div>
-            <Failure error={error}/>
-            <button className="im-primary" disabled={busy || !members.length || (!room && !title.trim())}>
+            <Failure error={stale?'群成员已变化，请关闭后重新选择邀请对象。':error}/>
+            <button className="im-primary" disabled={busy || stale || !members.length || (!room && !title.trim())}>
                 {room?'邀请':'创建群聊'}{members.length ? ' · '+members.length+' 人':''}
             </button>
         </form>
@@ -171,30 +174,30 @@ export function AddMembers({session,room,existing,close}:Props & {room?:Room; ex
 export function Details({session,room,close,back}:Props & {room:Room; back:()=>void}) {
     const path=roomPath(room.id);
     const group=room.kind==='GROUP';
-    const members=useRead<Member[]>(group ? path+'/members':undefined,room.epoch);
+    const members=useRead<Member[]>(group ? path+'/members':undefined,0,room.epoch);
     const owner = room.role==='OWNER';
     const admin = room.role!=='MEMBER';
     const [person,select] = useState<Person>();
     const [invite,showInvite] = useState(false);
     const [q,search] = useState('');
     const {busy,error,run} = useAction(()=>{session.refresh();members.refresh();});
-    const edit = (body:object) => run(()=>post(path+'/group',body));
-    const exit = (action:string) => run(async () => {await post(path+'/group',{action}); close();back();});
+    const edit = (body:object) => run(()=>post(path+'/group',{...body,epoch:room.epoch}));
+    const exit = (action:string) => run(async () => {await post(path+'/group',{action,epoch:room.epoch}); close();back();});
     function save(event:FormEvent<HTMLFormElement>) {
         event.preventDefault();
         const fields = new FormData(event.currentTarget);
-        void edit({action:'EDIT',title:fields.get('title'),announcement:fields.get('announcement'),
+        void edit({action:'EDIT',settingsVersion:room.settingsVersion,title:fields.get('title'),announcement:fields.get('announcement'),
             ...(owner?{invitePolicy:fields.get('policy')}:{})});
     }
     return <Modal title={group?'群聊信息':'聊天信息'} close={close}>
         {room.peer && <PersonRow person={room.peer} onClick={()=>select(room.peer!)}/>}
         {(['pinned','muted'] as const).map(k=><label key={k} className="im-toggle">
             {k==='pinned'?'置顶会话':'消息免打扰'}
-            <input type="checkbox" role="switch" checked={room[k]} disabled={busy} onChange={()=>run(()=>write(path,{[k]:!room[k]},'PATCH'))}/>
+            <input type="checkbox" role="switch" checked={room[k]} disabled={busy} onChange={()=>run(()=>write(path,{[k]:!room[k],membershipVersion:room.membershipVersion},'PATCH'))}/>
         </label>)}
         <Failure error={error}/>
         {group && <>
-            {admin ? <form key={room.epoch} className="im-stack" onSubmit={save}>
+            {admin ? <form key={room.epoch+':'+room.settingsVersion} className="im-stack" onSubmit={save}>
                 <label>群名称<input required name="title" maxLength={60} defaultValue={room.title}/></label>
                 <label>群公告<textarea name="announcement" rows={3} maxLength={2000} defaultValue={room.announcement}/></label>
                 {owner && <label>谁能邀请好友<select name="policy" defaultValue={room.invitePolicy}>
@@ -208,10 +211,10 @@ export function Details({session,room,close,back}:Props & {room:Room; back:()=>v
             {members.data && members.data.length>8 && <input aria-label="搜索群成员" type="search" value={q} onChange={e=>search(e.target.value)} placeholder="搜索群成员"/>}
             <div className="im-choices">
                 {members.data?.filter(({person:p})=>(p.human.name+' '+p.username).toLowerCase().includes(q.trim().toLowerCase()))
-                    .map(({person:p,role})=><div key={p.owner} className="im-line">
+                    .map(({person:p,role})=><div key={p.owner} className="im-line im-member">
                         <PersonRow person={p} detail={roleLabels[role]+' · @'+p.username} onClick={()=>select(p)}/>
                         {admin && role!=='OWNER' && (owner || role==='MEMBER') &&
-                            <select value="" aria-label={'管理 '+p.human.name} disabled={busy} onChange={e=>{
+                            <select value="" aria-label={'管理 '+p.human.name+' @'+p.username} disabled={busy} onChange={e=>{
                                 const action=e.target.value;
                                 if (action==='ROLE') void edit({action,peer:p.owner,role:role==='ADMIN'?'MEMBER':'ADMIN'});
                                 else if (confirm((action==='TRANSFER'?'将群主转让给 ':'移出群成员 ')+'@'+p.username+'？')) void edit({action,peer:p.owner});

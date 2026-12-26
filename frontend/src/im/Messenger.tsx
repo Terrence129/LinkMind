@@ -19,7 +19,7 @@ export default function Messenger({owner,selection,open,sidebarButton}:Props) {
     const [panel,show]=useState<'profile'|'group'|'contacts'|'favorites'|'history'>();
     const [filter,change]=useState<'all'|'unread'|'group'>('all');
     const [q,search]=useState('');
-    const [jump,locate]=useState<{id:string; seq:number}>();
+    const [jump,locate]=useState<{id:string; seq:number; membershipVersion:number}>();
     const [compact,resize]=useState<boolean>();
     const root=useRef<HTMLElement>(null);
     const previous=useRef<string>(undefined);
@@ -40,7 +40,8 @@ export default function Messenger({owner,selection,open,sidebarButton}:Props) {
     const close=()=>show(undefined);
     function visit(id:string,seq?:number) {
         close();
-        locate(seq ? {id,seq}:undefined);
+        const destination=state?.rooms.find(r=>r.id===id);
+        locate(seq && destination ? {id,seq,membershipVersion:destination.membershipVersion}:undefined);
         open({app:'im',thread:id});
     }
     const back=()=>{locate(undefined);open({app:'im'},true);};
@@ -61,7 +62,7 @@ export default function Messenger({owner,selection,open,sidebarButton}:Props) {
             (row || document.getElementById('channel-title'))?.focus();
         }
         previous.current=selection.thread;
-    },[room?.id,selection.thread,compact]);
+    },[room?.id,room?.membershipVersion,selection.thread,compact]);
     useEffect(()=>{
         if (state && (!selection.thread || room)) {
             try {sessionStorage.setItem('linkmind.channel.'+owner,JSON.stringify({app:'im',thread:room?.id}));}
@@ -116,8 +117,8 @@ export default function Messenger({owner,selection,open,sidebarButton}:Props) {
                         </div>)}
                 </div>
             </section>
-            {room ? <RoomView key={room.id} room={room} session={session} compact={!!compact} back={back}
-                jump={jump?.id===room.id?jump:undefined} outbox={outbox}/> :
+            {room ? <RoomView key={room.id+':'+room.membershipVersion} room={room} session={session} compact={!!compact} back={back}
+                jump={jump?.id===room.id && jump.membershipVersion===room.membershipVersion?jump:undefined} outbox={outbox}/> :
                 (!compact || !!selection.thread) && <div className="im-empty">
                     {selection.thread ? <><p>此会话暂不可用</p><button onClick={back}>返回列表</button></> :
                         <><div className="im-mark"><Glyph name="chat"/></div>

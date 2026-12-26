@@ -40,7 +40,7 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
     const query=cursor.before?'&before='+cursor.before:cursor.after!==undefined?'&after='+cursor.after:'';
     const feed=useRead<Message[]>(path+'/messages?limit='+pageSize+query,session.revision);
     const rows=feed.data || [];
-    const members=useRead<Member[]>(path+'/members',room.epoch);
+    const members=useRead<Member[]>(path+'/members',0,room.epoch);
     const names=new Map(members.data?.map(m=>[m.person.owner,m.person]));
     const memory=useRead<string[]>(path+'/memory',session.revision);
     const translations=useRead<{available:boolean}>('/im/translation');
@@ -51,14 +51,14 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
     const grants=agents.data?.grants.filter(g=>g.mode==='ACTIVE') || [];
     const allowed=grants.flatMap(g=>{
         const person=names.get(g.owner);
-        return person?[{...person,media:g.media}]:[];
+        return person?[{...person,media:g.media,version:g.version}]:[];
     });
     const task=agents.data?.tasks[0];
     const needsAction=agents.data?.pending.length || agents.data?.grants.some(g=>g.owner===session.me.owner && g.mode==='REQUESTED');
     const action=useAction(session.refresh);
     const first=rows[0]?.seq;
     const last=rows.at(-1)?.seq;
-    const older=first>1 && (rows.length===pageSize || cursor.after!==undefined);
+    const older=first>room.membershipVersion && (rows.length===pageSize || cursor.after!==undefined);
     const newer=last!==undefined && last<room.latestSeq;
     const dialog=!!panel || !!profile || !!translation || selected.length>0;
     const close=()=>show(undefined);
@@ -125,7 +125,7 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
         if (last<room.latestSeq && (cursor.after===undefined || cursor.after>room.readSeq || cursor.focus)) return;
         const timer=setTimeout(()=>{
             if(document.hasFocus() && !document.hidden && !document.querySelector('dialog[open]') && end.current)
-                void write(path,{readSeq:last},'PATCH').then(session.refresh,()=>report('已读状态暂未同步'));
+                void write(path,{readSeq:last,membershipVersion:room.membershipVersion},'PATCH').then(session.refresh,()=>report('已读状态暂未同步'));
         },450);
         return ()=>clearTimeout(timer);
     },[last,room.latestSeq,room.readSeq,atEnd,visible,focused,dialog,feed.error,cursor]);
@@ -253,7 +253,7 @@ export function RoomView({session,room,compact,back,jump,outbox}:{
         </div>
         {panel==='history' && <History session={session} room={room} close={close}/>}
         {panel==='info' && <Details session={session} room={room} close={close} back={back}/>}
-        {panel==='agents' && <AgentPanel session={session} room={room} snapshot={agents.data} error={agents.error}
+        {panel==='agents' && room.canSend && <AgentPanel session={session} room={room} snapshot={agents.data} error={agents.error}
             retry={agents.refresh} names={names} close={close}/>}
         {panel==='forward' && <Forward session={session} messages={chosen.length===selected.length?chosen:[]}
             close={()=>{close();select([]);}} done={()=>{close();select([]);report('已转发');}}/>}

@@ -11,7 +11,7 @@ export type Room = {
     id:string; kind:'DIRECT'|'GROUP'; peer:Person|null; title:string; announcement:string;
     invitePolicy:'ALL'|'ADMINS'; role:Role; memberCount:number; latestSeq:number; readSeq:number;
     unread:number; pinned:boolean; muted:boolean; draft:string; draftVersion:number; updatedAt:string;
-    last:Message|null; epoch:number; canSend:boolean;
+    last:Message|null; epoch:number; membershipVersion:number; settingsVersion:number; canSend:boolean;
 };
 export type Identity = 'HUMAN'|'AGENT';
 export type Media = {id:string; name:string; mime:string; bytes:number; thumbnail:boolean};
@@ -24,7 +24,7 @@ export type Message = {
 };
 export type Content = {
     kind:Exclude<Message['kind'],'SYSTEM'|'BUNDLE'>; text?:string; url?:string; latitude?:number; longitude?:number;
-    cardOwner?:string; cardKind?:Identity; attachmentId?:string; replyId?:string; agentOwner?:string;
+    cardOwner?:string; cardKind?:Identity; attachmentId?:string; replyId?:string; agentOwner?:string; agentGrantVersion?:number;
 };
 export type State = {me:Person; contacts:Contact[]; rooms:Room[]};
 export type Session = State & {refresh:()=>void; revision:number; visit:(room:string,seq?:number)=>void};
@@ -44,8 +44,8 @@ export function write<T>(path:string, body:unknown, method:'PUT'|'PATCH'|'POST'=
 }
 
 // Every refresh is server-authoritative. Never display a different query's stale results.
-export function useRead<T>(path:string|undefined, revision = 0) {
-    const [result,setResult] = useState<{path:string; data?:T; error?:string}>();
+export function useRead<T>(path:string|undefined, revision = 0, scope?:number) {
+    const [result,setResult] = useState<{path:string; scope?:number; data?:T; error?:string}>();
     const trigger=useRef<()=>void>(()=>{});
     const refresh=useCallback(()=>{trigger.current();},[]);
     useEffect(() => {
@@ -61,18 +61,18 @@ export function useRead<T>(path:string|undefined, revision = 0) {
                 dirty=false;
                 try {
                     const data=await api<T>(path,{signal:controller.signal});
-                    if(!controller.signal.aborted) setResult({path,data});
+                    if(!controller.signal.aborted) setResult({path,scope,data});
                 } catch(failure) {
-                    if(!controller.signal.aborted) setResult(prev=>({path,error:errorMessage(failure),
-                        data:prev?.path===path && !(failure instanceof ApiError && failure.status<500)?prev.data:undefined}));
+                    if(!controller.signal.aborted) setResult(prev=>({path,scope,error:errorMessage(failure),
+                        data:prev?.path===path && prev.scope===scope && !(failure instanceof ApiError && failure.status<500)?prev.data:undefined}));
                 }
             }
             loading=false;
         };
         return () => {controller.abort();trigger.current=()=>{};};
-    },[path]);
-    useEffect(refresh,[refresh,path,revision]);
-    return {...(result?.path===path ? result:undefined),refresh};
+    },[path,scope]);
+    useEffect(refresh,[refresh,path,revision,scope]);
+    return {...(result?.path===path && result?.scope===scope ? result:undefined),refresh};
 }
 
 export function useLive() {

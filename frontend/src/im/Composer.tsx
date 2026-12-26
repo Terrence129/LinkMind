@@ -5,9 +5,10 @@ import {useAnchoredPopup} from '../WorkspaceControls';
 import {Failure, Glyph, Modal, Tool} from './Controls';
 import {friends, roomPath, summary, write, type Content, type Media, type Message, type Room, type Person, type Session} from './data';
 
-type Pending = {id:string; room:string; epoch:number; content:Content; file?:File; reduce?:boolean; error?:string; upload?:boolean; uncertain?:boolean};
+type Pending = {id:string; room:string; membershipVersion:number; epoch:number; content:Content; file?:File; reduce?:boolean; error?:string; upload?:boolean; uncertain?:boolean};
 
 const storageKey=(owner:string)=>'linkmind.pending.'+owner+'.im.';
+const draftKey=(owner:string,room:Room)=>storageKey(owner)+'draft.'+room.id+'.'+room.membershipVersion;
 function stored<T>(key:string):T|undefined {
     try {return JSON.parse(sessionStorage.getItem(key) ?? 'null') ?? undefined;}
     catch {return undefined;}
@@ -34,25 +35,37 @@ async function smallerImage(file:File) {
 // Submit only on a user action. Reopening the tab can check an uncertain receipt, never dispatch it.
 export function useOutbox(owner:string,refresh:()=>void,rooms?:Room[]) {
     const key=storageKey(owner)+'receipts';
-    const [items,update]=useState<Pending[]>(()=>stored<Pending[]>(key) || []);
+    const [queued,update]=useState<Pending[]>(()=>stored<Pending[]>(key) || []);
     const pending=useRef(new Map<string,AbortController>());
+    const restored=useRef(false);
+    const current=new Map(rooms?.map(r=>[r.id,r.membershipVersion]));
+    const items=queued.filter(i=>current.has(i.room) && current.get(i.room)===i.membershipVersion);
     function forget(id:string) {
         pending.current.get(id)?.abort();
         update(items=>items.filter(item=>item.id!==id));
     }
     useEffect(()=>{
         if(!rooms)return;
-        const ids=new Set(rooms.map(r=>r.id));
-        update(prev=>prev.every(i=>ids.has(i.room))?prev:prev.filter(i=>ids.has(i.room)));
+        for (const item of queued) {
+            if (!items.includes(item)) forget(item.id);
+            else if (!restored.current && item.uncertain) void check(item);
+        }
+        restored.current=true;
     },[rooms]);
+    // A room ID may remain present throughout a leave/rejoin on a second device.
     useEffect(()=>{
-        const receipts=items.filter(i=>!i.upload).map(({id,room,epoch,content})=>({id,room,epoch,content,uncertain:true,error:'发送结果待核对'}));
+        if (!rooms) return;
+        const valid=new Set(rooms.map(r=>draftKey(owner,r)));
+        try {
+            for (const k of Object.keys(sessionStorage))
+                if (k.startsWith(storageKey(owner)+'draft.') && !valid.has(k)) remember(k);
+        } catch { /* Saving and restoring in-memory drafts still works. */ }
+    },[owner,rooms?.map(r=>r.id+'.'+r.membershipVersion).join()]);
+    useEffect(()=>{
+        const receipts=queued.filter(i=>!i.upload).map(({id,room,membershipVersion,epoch,content})=>({id,room,membershipVersion,epoch,content,uncertain:true,error:'发送结果待核对'}));
         remember(key,receipts.length ? receipts:undefined);
-    },[items,key]);
-    useEffect(()=>{
-        items.filter(i=>i.uncertain).forEach(item=>void check(item));
-        return ()=>pending.current.forEach(controller=>controller.abort());
-    },[]);
+    },[queued,key]);
+    useEffect(()=>()=>pending.current.forEach(controller=>controller.abort()),[]);
     async function check(item:Pending) {
         if (pending.current.has(item.id)) return;
         const controller=new AbortController();
@@ -103,9 +116,8 @@ export function useOutbox(owner:string,refresh:()=>void,rooms?:Room[]) {
 
 // Serialize draft writes. A different device may have advanced the version while this tab was offline.
 function useDraft(room:Room,owner:string,refresh:()=>void) {
-    const key=storageKey(owner)+'draft.'+room.id;
-    const [restored]=useState(()=>stored<{text:string;version:number;epoch:number}>(key));
-    const resume=restored?.epoch===room.epoch ? restored:undefined;
+    const key=draftKey(owner,room);
+    const [resume]=useState(()=>stored<{text:string;version:number;epoch:number}>(key));
     const [text,show]=useState(resume?.text ?? room.draft);
     const [problem,warn]=useState('');
     const local=useRef({text,saved:room.draft,version:resume?.version ?? room.draftVersion,saving:false,conflict:false});
@@ -116,7 +128,7 @@ function useDraft(room:Room,owner:string,refresh:()=>void) {
         const submitted=d.text;
         d.saving=true;
         try {
-            const result=await write<{draftVersion:number}>(roomPath(room.id),{draft:submitted,draftVersion:d.version},'PATCH');
+            const result=await write<{draftVersion:number}>(roomPath(room.id),{draft:submitted,draftVersion:d.version,membershipVersion:room.membershipVersion},'PATCH');
             d.version=result.draftVersion;
             d.saved=submitted;
             if(stored<{text:string}>(key)?.text===submitted)remember(key);
@@ -165,14 +177,14 @@ function useDraft(room:Room,owner:string,refresh:()=>void) {
         warn('');
         void flush();
     }
-    return {text,edit,issue:problem && <div className="im-error" role="alert">{problem}
+    return {text,edit,epoch:resume?.epoch ?? room.epoch,issue:problem && <div className="im-error" role="alert">{problem}
         {local.current.conflict ? <><button onClick={()=>adopt(false)}>使用云端草稿</button>
             <button onClick={()=>adopt(true)}>保留本机草稿</button></> : <button onClick={flush}>重试</button>}
     </div>};
 }
 
 type Extra='CARD'|'LINK'|'LOCATION';
-function ExtraContent({kind,session,send,close}:{kind:Extra; session:Session; send:(content:Content)=>void; close:()=>void}) {
+function ExtraContent({kind,session,send,close}:{kind:Extra; session:Session; send:(content:Content)=>boolean; close:()=>void}) {
     const [problem,warn]=useState('');
     const [locating,wait]=useState(false);
     const [latitude,lat]=useState('');
@@ -187,13 +199,15 @@ function ExtraContent({kind,session,send,close}:{kind:Extra; session:Session; se
         e.preventDefault();
         const fields=new FormData(e.currentTarget);
         const text=String(fields.get('text') || '');
+        let content:Content;
         if (kind==='LINK') {
             const url=new URL(String(fields.get('url')));
             if (!['https:','http:'].includes(url.protocol) || url.username || url.password) return warn('请使用不含账号信息的 http 或 https 链接。');
-            send({kind,url:url.href,text});
-        } else if (kind==='LOCATION') send({kind,text,latitude:Number(latitude),longitude:Number(longitude)});
-        else send({kind,cardOwner:String(fields.get('owner')),cardKind:fields.get('kind')==='AGENT'?'AGENT':'HUMAN'});
-        close();
+            content={kind,url:url.href,text};
+        } else if (kind==='LOCATION') content={kind,text,latitude:Number(latitude),longitude:Number(longitude)};
+        else content={kind,cardOwner:String(fields.get('owner')),cardKind:fields.get('kind')==='AGENT'?'AGENT':'HUMAN'};
+        if (send(content)) close();
+        else warn('会话成员或助手授权已变化，请返回消息页重新核对。');
     }
     return <Modal title={'发送'+{CARD:'名片',LOCATION:'位置',LINK:'链接'}[kind]} close={close}>
         <form className="im-stack" onSubmit={submit}>
@@ -223,10 +237,11 @@ function ExtraContent({kind,session,send,close}:{kind:Extra; session:Session; se
 const emoji='😀 😄 🥹 😅 😂 🤣 😊 🥰 😘 🤓 😎 🤩 🥳 🙂 🤔 🤫 😴 😪 😭 😤 🤯 😱 🫡 🙈 👍 👏 💪 🤝 🙌 🫶 🙏 👌 👋 ✌️ 🫰 🤞 ❤️ 💚 💙 💜 ✨ 🌻 🌈 ☀️ 🌙 ⭐ 🎉 🎁 💡 📍 🔥 🚀 🎂 ☕ 🍵 🍰 🐶 🐱 🐼 🌱'.split(' ');
 
 export function Composer({session,room,agents,reply,dismiss,outbox,sent}:{
-    session:Session; room:Room; agents:(Person & {media:boolean})[]; reply?:Message; dismiss:()=>void; outbox:ReturnType<typeof useOutbox>; sent:()=>void;
+    session:Session; room:Room; agents:(Person & {media:boolean;version:number})[]; reply?:Message; dismiss:()=>void; outbox:ReturnType<typeof useOutbox>; sent:()=>void;
 }) {
-    const [target,address]=useState<Person>();
+    const [target,address]=useState<Person & {version:number}>();
     const draft=useDraft(room,session.me.owner,session.refresh);
+    const [epoch,review]=useState(draft.epoch);
     const editor=useRef<HTMLTextAreaElement>(null);
     const picker=useRef<HTMLInputElement>(null);
     const [file,attach]=useState<File>();
@@ -242,9 +257,12 @@ export function Composer({session,room,agents,reply,dismiss,outbox,sent}:{
     const type=audio?'VOICE':file?.type.startsWith('image/')?'IMAGE':file?.type.startsWith('video/')?'VIDEO':'FILE';
     const recipient=target?.owner ?? (reply?.senderKind==='AGENT'?reply.owner:undefined);
     const permission=agents.find(p=>p.owner===recipient);
-    const restriction=target && !permission?'该 Agent 已退出，请取消提及。':
+    const restriction=target && target.version!==permission?.version?'助手授权已变化，请取消提及后重新选择。':
         recipient && file && !permission?.media?'该 Agent 未获附件权限，请移除附件或取消提及和引用。':'';
     const pending=outbox.items.filter(i=>i.room===room.id);
+    const composing=!!(draft.text || target || file || recording || extra || reply);
+    const changed=composing && epoch!==room.epoch;
+    useEffect(()=>{if (!composing) review(room.epoch);},[composing,room.epoch]);
     useLayoutEffect(()=>{
         const area=editor.current;
         if (area) {area.style.height='auto';area.style.height=area.scrollHeight+'px';}
@@ -256,13 +274,16 @@ export function Composer({session,room,agents,reply,dismiss,outbox,sent}:{
         attach(files[0]);voice(false);setOriginal(true);warn('');
     }
     function dispatch(content:Content,attachment?:File) {
-        void outbox.send({id:crypto.randomUUID(),room:room.id,epoch:room.epoch,content:{...content,replyId:reply?.id,agentOwner:target?.owner},file:attachment,reduce:type==='IMAGE' && !original});
+        if (restriction || changed) return false;
+        void outbox.send({id:crypto.randomUUID(),room:room.id,membershipVersion:room.membershipVersion,epoch:room.epoch,
+            content:{...content,replyId:reply?.id,agentOwner:target?.owner,agentGrantVersion:target?.version},file:attachment,reduce:type==='IMAGE' && !original});
         address(undefined);dismiss();sent();
+        return true;
     }
     function send() {
         if (restriction || (!draft.text.trim() && !file)) return;
         const text=draft.text;
-        dispatch({kind:file ? type : emoji.includes(text)?'EMOJI':'TEXT',text},file);
+        if (!dispatch({kind:file ? type : emoji.includes(text)?'EMOJI':'TEXT',text},file)) return;
         attach(undefined);voice(false);draft.edit('');warn('');
         editor.current?.focus();
     }
@@ -272,12 +293,15 @@ export function Composer({session,room,agents,reply,dismiss,outbox,sent}:{
             {pending.map(item=><div key={item.id} className="im-line">
                 <small className="im-grow">{item.file?.name || item.content.text || item.content.url || '消息'}</small>
                 {item.error ? <><span role="alert">{item.error}</span>{item.uncertain ? <button onClick={()=>outbox.check(item)}>核对回执</button> :
-                    item.epoch!==room.epoch ? <span>成员有变化，请重新发送。</span> : <button onClick={()=>outbox.send(item)}>重试发送</button>}
+                    item.epoch!==room.epoch || (item.content.agentOwner && item.content.agentGrantVersion!==agents.find(g=>g.owner===item.content.agentOwner)?.version)
+                        ? <span>成员或授权已变化，请重新发送。</span> : <button onClick={()=>outbox.send(item)}>重试发送</button>}
                     <Tool name="close" label="移除失败消息" onClick={()=>outbox.forget(item.id)}/></> : item.upload ? <><span role="status">正在上传…</span>
                     <button onClick={()=>outbox.forget(item.id)}>取消上传</button></> : <span role="status">正在发送…</span>}
             </div>)}
         </div>
         {draft.issue}
+        {changed && <div role="alert" className="im-error">会话成员已变化，请核对接收人。
+            <button onClick={()=>review(room.epoch)}>确认发给当前 {room.memberCount} 人</button></div>}
         <Failure error={restriction || error}/>
         <div className="im-compose"  data-drag={drag || undefined} onDragOver={e=>{e.preventDefault();hover(true);}}
             onDragLeave={()=>hover(false)} onDrop={e=>{e.preventDefault();hover(false);choose(e.dataTransfer.files);}}>
@@ -322,7 +346,7 @@ export function Composer({session,room,agents,reply,dismiss,outbox,sent}:{
                     </div>
                     <Tool name="image" label="图片和视频" onClick={()=>{picker.current!.accept='image/*,video/*';picker.current!.click();}}/>
                     {typeof MediaRecorder!=='undefined' && <Tool name="mic" label="录制语音" disabled={!!file} onClick={()=>record(true)}/>}
-                    <Tool name="send" label="发送消息" className="icon-button im-send" disabled={!!restriction || (!draft.text.trim() && !file)} onClick={send}/>
+                    <Tool name="send" label="发送消息" className="icon-button im-send" disabled={changed || !!restriction || (!draft.text.trim() && !file)} onClick={send}/>
                 </div>
                 {extra && <ExtraContent session={session} kind={extra} send={dispatch} close={()=>show(undefined)}/>}
             </>}
