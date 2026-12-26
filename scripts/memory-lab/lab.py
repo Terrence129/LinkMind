@@ -3,6 +3,7 @@ import argparse
 from datetime import date, timedelta
 import hashlib
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import platform
@@ -52,28 +53,84 @@ def inputs(splits, seed):
     return events, queries, steps
 
 
+# This contract is independent of the check names emitted by the services under test.
+SERVICE_CHECKS = {
+    "identity": "separate-actors unilateral exclude-namesake split reject-old-receipt "
+                "owner-confirmation-origin owner-confirmation-peer confirmed-excludes-namesake",
+    "omission": "both-namesakes cross-channel reciprocal-evidence fresh-receipt author-write "
+                "split-keeps-direct owner-confirmation-origin owner-confirmation-peer independent-source "
+                "two-fields retained-field private-fact-remains",
+    "escalation": "no-write-identity namesake-write alias-write change-purpose",
+    "owner": "alias-search foreign-audience direct-id",
+    "reader": "private-reason second-audience group narrowed",
+    "withdrawn": "feed alias replay-grant grant-evidence",
+}
+HTTP_CHECKS = {"http/past", "http/current", "http/settings", "http/independent-history", "owner/http",
+               "owner/settings", "duplicate/another-source", "duplicate/keep-original",
+               "withdrawn/duplicate-source", "withdrawn/http-restart"}
+
+
+def required_checks(steps):
+    names = {f"{group}/{name}" for group, cases in SERVICE_CHECKS.items() for name in cases.split()}
+    for step in steps:
+        if step.get("rollback"):
+            names.add("recovery/atomic-" + step["source"])
+        if step.get("retry") or step.get("rollback"):
+            names.add("recovery/exactly-once-" + step["source"])
+        if "revoke" in step:
+            names.add("withdrawn/operation-" + step["source"])
+    return names
+
+
+def verify_checks(expected, checks):
+    require(set(checks) == expected, f"Missing or unexpected checks: {sorted(expected ^ set(checks))}")
+    require(all(type(ok) is bool for ok in checks.values()), "Non-boolean check result")
+
+
 def verify_coverage(steps, observed, dev):
+    verify_checks(required_checks(steps), observed["checks"])
     requested = [row["terminal"] for row in steps if "query" in row]
     require(requested == ["default" in row for row in observed["reads"]], "Missing or extra probes")
     sizes = [(r["size"], len(r["times"])) for r in observed["scale"]]
     require(sizes == ([] if dev else [(1000, 20), (10000, 20), (100000, 20)]), "Incomplete scale test")
+    for row in observed["scale"]:
+        require(type(row["correct"]) is int and 0 <= row["correct"] <= len(row["times"]), "Invalid count")
+    times = [r[k] for r in observed["reads"] for k in ("historyMs", "revisionsMs")]
+    times.extend(t for row in observed["scale"] for t in row["times"])
+    require(all(type(t) in (float, int) and isfinite(t) and t > 0 for t in times), "Invalid measurement")
 
 
 def usage(home, model, expected, requests):
     counts = dict(fixtureHttp=requests, paidRequests=0, paidTokens=0, paidUSD=0, generativeModelCalls=0)
     for name in ("embed", "rank"):
         counts[name] = dict(requests=0, batches=0, samples=0, tokens=0)
-    if model:
-        for line in (home / "models/calls").read_text().splitlines():
-            name, samples, tokens = line.split()
-            if name.endswith("Request"):
-                counts[name.removesuffix("Request")]["requests"] += 1
-            else:
-                counts[name]["batches"] += 1
-                counts[name]["samples"] += int(samples)
-                counts[name]["tokens"] += int(tokens)
-        require(counts["embed"]["requests"] == expected == counts["embed"]["samples"]
-                and counts["rank"]["requests"] > 0, "Missing inference measurements")
+    calls, started = home / "models/calls", home / "models/requests"
+    if not model:
+        require(not calls.exists() and not started.exists(), "Unexpected inference")
+        return counts
+
+    # Each completed infer() follows its evaluate() batches. Reconcile with a separate
+    # log of input sizes written before inference, including the final partial rank batch.
+    batches, completed = [], []
+    for line in calls.read_text().splitlines():
+        name, samples, tokens = line.split()
+        n, tokens = int(samples), int(tokens)
+        if name in ("rankRequest", "embedRequest"):
+            kind = name.removesuffix("Request")
+            require(tokens == 0 and 1 <= n <= (16 if kind == "rank" else 1), "Invalid request size")
+            require(batches == [(kind, min(4, n-i)) for i in range(0, n, 4)], "Missing or wrong batches")
+            batches.clear()
+            completed.append(f"{kind} {n}")
+            counts[kind]["requests"] += 1
+        else:
+            require(name in ("rank", "embed") and 1 <= n <= 4 and n <= tokens <= 512*n, "Invalid batch")
+            batches.append((name, n))
+            counts[name]["batches"] += 1
+            counts[name]["samples"] += n
+            counts[name]["tokens"] += tokens
+    require(not batches and counts["embed"]["requests"] == expected == counts["embed"]["samples"]
+            and counts["rank"]["requests"] > 0, "Missing inference measurements")
+    require(started.is_file() and started.read_text().splitlines() == completed, "Unmatched inference requests")
     return counts
 
 
@@ -138,8 +195,11 @@ def main():
             build(home, db)
             observed = json.loads((home / "observed.json").read_text())
             verify_coverage(steps, observed, args.dev)
+            require(sql("select count(*) from conversation_model_call") == "0", "Unexpected model calls in replay")
             print("Checking normal chat API and process restart", flush=True)
             http_checks, requests = smoke(home, db, sql)
+        verify_checks(HTTP_CHECKS, http_checks)
+        require(requests == 24, "Incomplete HTTP smoke test")
         observed["checks"].update(http_checks)
         report.update({key: observed[key] for key in ("jdk", "schema", "pgvector", "wallDate")})
         probes = len(queries) + sum(s.get("terminal", False) for s in steps)

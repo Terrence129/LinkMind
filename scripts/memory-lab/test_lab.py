@@ -3,6 +3,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from hashlib import md5
 from io import StringIO
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -21,7 +23,8 @@ class EvaluationTest(unittest.TestCase):
         self.hit = dict(sourceId="a", sourceVersion=md5(b"apple").hexdigest(), occurredAt="2025-01-01",
                         quote="apple", quoteSpeaker="owner", itemId="a", revision=1, statement="apple")
         self.read = dict(state=[self.hit], revisions=[self.hit], history=[], revisionsMs=1, historyMs=2)
-        self.data = dict(writes={k: dict(itemId=k, revision=1) for k in "abc"}, checks={}, reads=[self.read],
+        self.data = dict(writes={k: dict(itemId=k, revision=1) for k in "abc"}, checks=dict.fromkeys(lab.required_checks([]), True),
+                         reads=[self.read],
                          background={owner: dict(facts=[], prompt="[]") for owner in ("one", "two")},
                          scale=[], wallDate="2026-01-01")
 
@@ -71,6 +74,56 @@ class EvaluationTest(unittest.TestCase):
         lab.verify_coverage(steps, self.data, True)
         with self.assertRaises(RuntimeError):
             lab.verify_coverage(steps, self.data, False)
+
+    def test_coverage_requires_exact_names_and_boolean_results(self):
+        steps = [dict(query="fruit", terminal=False), dict(source="z", rollback=True),
+                 dict(source="y", retry=True), dict(source="x", revoke="z")]
+        names = lab.required_checks(steps)
+        identity = {k for k in names if k.startswith("identity/")}
+        self.assertEqual(len(identity), 8)
+        checks = self.data["checks"] = dict.fromkeys(names, True)
+        lab.verify_coverage(steps, self.data, True)
+        for removed in (identity, {"recovery/exactly-once-y"}, {"recovery/atomic-z"},
+                        {"withdrawn/operation-x"}, {"reader/narrowed"}):
+            with self.subTest(removed=removed), self.assertRaisesRegex(RuntimeError, "checks"):
+                lab.verify_coverage(steps, dict(self.data, checks=dict.fromkeys(names - removed, True)), True)
+        checks["identity/split"] = 1
+        with self.assertRaisesRegex(RuntimeError, "boolean"):
+            lab.verify_coverage(steps, self.data, True)
+        checks["identity/substitute"] = bool(checks.pop("identity/split"))
+        with self.assertRaisesRegex(RuntimeError, "checks"):
+            lab.verify_coverage(steps, self.data, True)
+        with self.assertRaisesRegex(RuntimeError, "owner/http"):
+            lab.verify_checks(lab.HTTP_CHECKS, dict.fromkeys(lab.HTTP_CHECKS - {"owner/http"}, True))
+
+    def test_reject_invalid_latency(self):
+        for value in (0, True, -1, float("nan"), float("inf")):
+            self.read["historyMs"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "measurement"):
+                lab.verify_coverage([dict(query="fruit", terminal=False)], self.data, True)
+
+    def test_meter_requires_matching_batches_and_requests(self):
+        with TemporaryDirectory() as temp:
+            home = Path(temp)
+            models = home / "models"
+            models.mkdir()
+            (models / "requests").write_text("embed 1\nrank 5\n")
+            calls = models / "calls"
+            embed = "embed 1 3\nembedRequest 1 0\n"
+            rank = "rank 4 40\nrank 1 8\nrankRequest 5 0\n"
+            calls.write_text(embed + rank)
+            stats = lab.usage(home, True, 1, 24)
+            self.assertEqual(stats["rank"], dict(requests=1, batches=2, samples=5, tokens=48))
+            with self.assertRaisesRegex(RuntimeError, "Unexpected inference"):
+                lab.usage(home, False, 1, 24)
+            for journal in ("embedRequest 0 0\nembed 1 3\nrankRequest 0 0\n", embed + "rankRequest 5 0\n",
+                            embed + rank.replace("4 40", "0 40"), embed + rank.replace("1 8", "1 0"),
+                            embed + rank.replace("1 8", "1 513"), embed + rank.replace("rank 1", "embed 1"),
+                            embed + rank.replace("5 0", "4 0"), embed + rank + "rank 1 2\n",
+                            rank + embed, embed + rank + rank, rank, embed):
+                calls.write_text(journal)
+                with self.subTest(journal=journal), self.assertRaises(RuntimeError):
+                    lab.usage(home, True, 1, 0)
 
     def test_seed_and_percentile(self):
         self.assertEqual(lab.inputs(["dev"], 1), lab.inputs(["dev"], 1))

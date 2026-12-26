@@ -8,12 +8,18 @@ worker = str(root / "worker.py")
 
 
 def count(frame, event, result):
-    if event != "return" or frame.f_code.co_filename != worker:
+    if event not in ("call", "return") or frame.f_code.co_filename != worker:
         return
     if frame.f_code.co_name == "infer":
-        with (root / "calls").open("a") as log:
-            print("rankRequest" if "documents" in frame.f_locals["req"] else "embedRequest", 0, 0, file=log)
-    elif frame.f_code.co_name == "evaluate":
+        docs = frame.f_locals["req"].get("documents")
+        name, n = ("embed", 1) if docs is None else ("rank", len(docs))
+        if event == "call":
+            with (root / "requests").open("a") as log:
+                print(name, n, file=log)
+        elif result is not None:
+            with (root / "calls").open("a") as log:
+                print(name + "Request", n, 0, file=log)
+    elif event == "return" and frame.f_code.co_name == "evaluate":
         if result is None:
             raise RuntimeError("Inference failed")
         mask = result[1]

@@ -132,7 +132,7 @@ def smoke(home, db, sql):
                 current, _ = a.turn("帮我查一下工具柜。", "search", query="工具柜")
                 checks["http/current"] = [r["statement"] for r in current["revisions"]] == [second]
                 foreign, transcript = b.turn("查一下柜子。", "get", itemId=item)
-                checks["owner/http"] = not foreign.get("revisions") and all(t not in transcript for t in (first, second))
+                checks["owner/http"] = foreign["revisions"] == [] and all(t not in transcript for t in (first, second))
                 mine = a.http("memory/overview?view=notes")
                 other = b.http("memory/overview?view=notes")
                 checks["http/settings"] = [r["statement"] for r in mine["revisions"]] == [second]
@@ -150,7 +150,7 @@ def smoke(home, db, sql):
             # Same cluster, new JVM and login. Inspect tool receipts as well as actual model payloads.
             with backend(home, db, server) as (a, _):
                 after, transcript = a.turn("再核对现在的柜子位置。", "get", itemId=item)
-                checks["withdrawn/http-restart"] = not after.get("revisions") and second not in transcript
+                checks["withdrawn/http-restart"] = after["revisions"] == [] and second not in transcript
                 past, _ = a.turn("年初的原记录还在吗？", "get", itemId=item, asOf="2025-01-20")
                 checks["http/independent-history"] = [r["statement"] for r in past["revisions"]] == [first]
             require(server.invalid == 0 and not server.pending, "Unexpected model requests")
