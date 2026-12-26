@@ -327,7 +327,7 @@ async function replay(width) {
     assert.equal(requests.at(-1)[1].action, 'CANCEL');
     // One list query, no per-row detail reads. Closed tasks are still discoverable without a delivery.
     const statuses = ['ACCEPTED', 'GENERATED', 'DELIVERY_FAILED', 'NO_ACCESS', 'PARTIAL', 'BUDGET',
-        'MISSED', 'INTERRUPTED', 'MUTED', 'FAILED', 'BACKOFF', 'TOO_CLOSE'];
+        'MISSED', 'INTERRUPTED', 'MUTED', 'FAILED', 'BACKOFF', 'TOO_CLOSE', 'WAITING', 'COMPLETED'];
     item.title = title.repeat(7);
     item.deliveries = [];
     rows = [item, ...Array.from({length: 99}, (_, index) => ({...item, id: crypto.randomUUID(),
@@ -342,7 +342,8 @@ async function replay(width) {
     await fits(page.locator('.activity-scroll'));
     await take(page, 'many-' + width);
     const list = await activity.innerText();
-    for (const status of ['已撤回', '渠道已接受', '已生成，尚未送达', '发送失败', '无权限', '部分来源', '未补发', '已中断', '免打扰', '稍后再查']) {
+    for (const status of ['已撤回', '渠道已接受', '已生成，尚未送达', '发送失败', '无权限', '部分来源', '未补发', '已中断',
+        '免打扰', '稍后再查', '等待下一次跟进或输入', '该次运行已结束']) {
         assert(list.includes(status), status);
     }
     if (width === 1440) {

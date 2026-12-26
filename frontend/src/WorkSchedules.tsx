@@ -18,6 +18,7 @@ type Request = Change & {operationId: string};
 const outcomes: Record<string, string> = {
     SKIPPED: '已跳过', BUSY: '上次尚未结束，本次跳过', MISSED: '错过时刻，未补发', QUESTION: '待答复，本次跳过',
     TRIGGERED: '已触发', MANUAL: '已请求运行', QUEUED: '已排队', RUNNING: '执行中', ASKED: '待你决定',
+    WAITING: '等待下一次跟进或输入', COMPLETED: '该次运行已结束',
     QUIET: '已检查，未提醒', RESULT: '已在原对话交付', HAND_BACK: '已交回原对话', MUTED: '免打扰，未发送',
     CANCELLED: '已取消', FAILED: '执行失败', INTERRUPTED: '已中断', PARTIAL: '仅核对了部分来源',
     ACCEPTED: '渠道已接受', DISPATCHED: '已提交，等待回执', UNKNOWN: '回执未知，请勿重发',
@@ -285,7 +286,7 @@ export function ScheduleControls({item, update, amend, open, disabled, status, d
     const next = stopped ? '' : nextCheck(item);
     const summary = <><strong>{item.title}</strong>
         <span data-work-state={item.state}>{stopped && !closed ? '助手不可用' : status}</span>
-        <small>{next && <span>{next}</span>}<span>{previous ? '上次' + outcome(previous) : '尚未运行'}</span></small></>;
+        <small>{next && <span>{next}</span>}<span>{previous ? '最近 · ' + outcome(previous) : '尚未运行'}</span></small></>;
     return <div className="schedule-controls" ref={root} tabIndex={-1}>
         <div className="schedule-head" onClickCapture={event => {
             if (!(event.target instanceof Element)) return;
