@@ -4,6 +4,7 @@ import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {mkdir, writeFile} from 'node:fs/promises';
 import {availableParallelism, loadavg} from 'node:os';
+import {createInterface} from 'node:readline';
 import {setTimeout as sleep} from 'node:timers/promises';
 
 const env = process.env;
@@ -91,9 +92,40 @@ async function measured(sql, fn) {
     } finally { clearInterval(timer); }
 }
 
-export async function benchmark(page, model, tag, {
+// Optional HotSpot counters for the Java child started by this replay. No dump and no forced GC.
+export async function benchmark(page, model, tag, helpers) {
+    if (env.LINKMIND_PERF_HEAP !== '1') return run(page, model, tag, helpers);
+    const pid = env.LINKMIND_REPLAY_BACKEND_PID;
+    assert.match(pid, /^[1-9][0-9]+$/);
+    const sampler = spawn(env.JAVA_HOME + '/bin/jstat', ['-gc', '-t', pid, '2000'], {stdio:['ignore','pipe','inherit']});
+    const closed = once(sampler, 'close').catch(error => console.warn('jstat unavailable', error.code));
+    let phase = 'setup', names;
+    const samples = [];
+    createInterface({input:sampler.stdout}).on('line', line => {
+        const columns = line.trim().split(/\s+/);
+        if (columns.includes('YGC')) names = columns;
+        else if (names && columns.length === names.length && Number.isFinite(+columns[0])) {
+            const fields = Object.fromEntries(names.map((name, index) => [name, Number(columns[index])]));
+            const mib = key => round(['S0','S1','E','O'].reduce((sum, group) => sum + fields[group+key], 0) / 1024);
+            samples.push({phase, rssMiB:round(javaSample().rssMiB), capacityMiB:mib('C'), usedMiB:mib('U'), fields});
+        }
+    });
+    try {
+        await run(page, model, tag, helpers, name => { phase = name; });
+        phase = 'afterClose';
+        await sleep(30_000);
+    } finally {
+        sampler.kill('SIGTERM');
+        await closed;
+        await mkdir(env.LINKMIND_REPLAY_ARTIFACTS, {recursive:true});
+        await writeFile(env.LINKMIND_REPLAY_ARTIFACTS + '/automation-heap.json', JSON.stringify(samples));
+        console.log('HotSpot samples for the replay process', samples.length);
+    }
+}
+
+async function run(page, model, tag, {
     main, createChat, sendComplete, send, control, done, works, sql, waitFor, match, text, tool, freshPage,
-}) {
+}, phase = () => {}) {
     assert.equal(sql('SELECT current_schema()'), schema);
     const chat = await main(page, model);
     assert.equal(sql('SELECT count(*) FROM work_schedule'), '0');
@@ -123,10 +155,12 @@ export async function benchmark(page, model, tag, {
     assert.equal(Number(sql('SELECT count(*) FROM work_schedule WHERE fixed_text IS NOT NULL')), fixed * waves);
     await page.close();
     await sleep(2000);
+    phase('idle');
     const idle = await measured(sql, () => sleep(idleMs));
     console.log('Backend idle without open tabs', JSON.stringify(idle));
 
     // One real composer per independent chat, with identical prompts and concurrency in both conditions.
+    phase('warmup');
     const pages = [];
     for (let i=0; i<tabs; i++) {
         const p = await freshPage();
@@ -165,6 +199,7 @@ export async function benchmark(page, model, tag, {
         }));
     }
     await foreground();
+    phase('foreground');
     const foregroundOnly = await measured(sql, async () => {
         const samples = [];
         for (let i=0; i<waves; i++) samples.push(...await foreground());
@@ -175,6 +210,7 @@ export async function benchmark(page, model, tag, {
     const active = () => Number(sql("SELECT count(*) FROM conversation_model_call c JOIN conversation_turn t ON t.id=c.turn_id WHERE t.entry='WORKER' AND c.finished_at IS NULL"));
     const delivered = () => Number(sql("SELECT count(*) FROM delegated_work_message WHERE kind='RESULT'"));
     const atSubmit = [];
+    phase('underLoad');
     await mkdir(env.LINKMIND_REPLAY_ARTIFACTS, {recursive:true});
     const underLoad = await traceContention(() => measured(sql, async () => {
         const samples = [];
