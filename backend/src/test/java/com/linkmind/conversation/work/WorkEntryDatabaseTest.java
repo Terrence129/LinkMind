@@ -313,6 +313,139 @@ class WorkEntryDatabaseTest {
                         "changesOnly",true,"until","2099-01-01T00:00:00Z"))));
     }
 
+    private final class ConfirmationGroup {
+        private final ChannelMapper.Connection connection=new ChannelMapper.Connection(OTHER,"synthetic","local",
+                true,1,0,"fixture","fixture","test","test",UUID.randomUUID());
+        private final UUID room=UUID.randomUUID(),second=UUID.randomUUID();
+        private int cursor;
+
+        ConfirmationGroup() {
+            var channels=app.getBean(ChannelMapper.class);
+            assertEquals(1,channels.enable(connection));
+            for (var id : List.of(room,second)) {
+                var peer=new ChannelMapper.Thread(OTHER,id.toString(),id,id.toString(),"group","",null,true,null,0,connection.id());
+                channels.createConversation(peer);
+                channels.createThread(peer);
+            }
+        }
+
+        UUID assignment() {
+            var p=proposal(OTHER,sessions.create(OTHER),true,WorkTools.RECURRING);
+            recordDiscovery(p,"find_conversations",JSON.valueToTree(Map.of("conversations",List.of(
+                    Map.of("target",room,"watchVersion",1),Map.of("target",second,"watchVersion",1)))));
+            return acceptScope(p,JSON.valueToTree(Map.of("title","合成协作","goal","两位均同意当前安排后汇报","zone","UTC",
+                    "triggers",List.of(JSON.createObjectNode().put("start","2098-02-02T11:00:00Z")
+                            .putNull("rrule").set("except",JSON.createArrayNode())),
+                    "scope",Map.of("threads",List.of(room,second),"reads",List.of(),"followUp",false,"web",false,
+                            "changesOnly",false,"until","2099-01-01T00:00:00Z","confirmations",List.of(
+                                    Map.of("thread",room,"senderId","a"),Map.of("thread",second,"senderId","b"))))));
+        }
+
+        Map<String,Object> message(UUID thread,String sender,String key) {
+            var input=new Incoming(thread.toString(),"group",thread.toString(),key,sender,"合成消息",null,
+                    OffsetDateTime.now(),ChannelMapper.Trigger.MENTION,true);
+            app.getBean(ChannelInbox.class).receive(connection,cursor,++cursor,input,null);
+            return Map.of("eventId",db.queryForObject("SELECT id FROM channel_event WHERE connection_id=? AND message_id=?",
+                    UUID.class,connection.id(),key),"senderId",sender);
+        }
+
+        JsonNode context(UUID id) {
+            return JSON.readTree(app.getBean(WorkTriggerMapper.class).context(id).orElseThrow());
+        }
+
+        void submit(UUID id,JsonNode context,List<?> facts,boolean finish,boolean success) {
+            var p=worker(id,WorkTools.CHECK);
+            assertTrue(p.step().definitions().stream().noneMatch(d->Set.of(WorkTools.REPORT,WorkTools.UPDATE,
+                    WorkTools.HAND_BACK).contains(d.name())));
+            var proposal=finding("MATCH","COMPLETE",facts).put("finish",finish);
+            if (context!=null) proposal.put("revision",context.path("revision").asLong())
+                    .put("instance",context.path("instance").asString());
+            var result=execute(p,proposal);
+            assertEquals(success ? "SUCCEEDED" : "SKIPPED",result.state(),result.reason());
+            if (!success) {
+                assertEquals("CHECK_CURRENT_EVIDENCE",result.reason());
+                action(id,WorkSchedule.Action.STOP);
+            }
+        }
+    }
+
+    @Test void requiredMembersAreBoundToTheirThreadsAndOneConfirmationRound() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var g=new ConfirmationGroup();
+            UUID id=g.assignment();
+            var current=g.context(id);
+            assertEquals(2,current.path("confirmations").size());
+            assertEquals(2,JSON.valueToTree(service.viewWork(OTHER,id)).path("scope").path("confirmations").size());
+            var a=g.message(g.room,"a","first");
+            g.submit(id,current,List.of(a),true,false);
+            var wrong=g.message(g.room,"b","wrong-room");
+            g.submit(id,current,List.of(a,wrong),false,false);
+            var b=g.message(g.second,"b","second");
+            g.submit(id,null,List.of(a,b),true,false);
+            action(id,WorkSchedule.Action.RUN);
+            g.submit(id,current,List.of(a,b),false,true);
+            assertEquals(1,service.viewWork(OTHER,id).deliveries().size());
+            var next=g.context(id);
+            assertNotEquals(current.path("instance"),next.path("instance"));
+            assertEquals(current.path("revision"),next.path("revision"));
+            g.message(g.room,"a","first");
+            assertEquals("WAITING",works.find(id).orElseThrow().state());
+            action(id,WorkSchedule.Action.RUN);
+            g.submit(id,next,List.of(a,b),true,false);
+            var freshA=g.message(g.room,"a","new-a");
+            var p=worker(id,WorkTools.CHECK);
+            assertEquals("SUCCEEDED",execute(p,finding("CLEAR","COMPLETE",List.of(freshA))
+                    .put("revision",next.path("revision").asLong()).put("instance",next.path("instance").asString())).state());
+            var freshB=g.message(g.second,"b","new-b");
+            g.submit(id,current,List.of(freshA,freshB),true,false);
+            action(id,WorkSchedule.Action.RUN);
+            g.submit(id,next,List.of(freshA,freshB),true,true);
+            assertEquals("COMPLETED",works.find(id).orElseThrow().state());
+        });
+    }
+
+    @Test void movingThePlanRetiresMembersPriorEvidenceAndUngatedPathsCannotPublish() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var g=new ConfirmationGroup();
+            UUID id=g.assignment();
+            var old=g.context(id);
+            var a=g.message(g.room,"a","initial");
+            g.submit(id,old,List.of(),true,false);
+            action(id,WorkSchedule.Action.SKIP);
+            var revised=g.context(id);
+            assertNotEquals(old.path("revision"),revised.path("revision"));
+            assertNotEquals(old.path("instance"),revised.path("instance"));
+            var b=g.message(g.second,"b","after-edit");
+            g.submit(id,revised,List.of(a,b),true,false);
+            action(id,WorkSchedule.Action.RUN);
+            var wait=worker(id,WorkTools.WAIT);
+            var result=execute(wait,JSON.createObjectNode().putNull("eventKey").put("question","合成绕过"));
+            assertEquals("SKIPPED",result.state());
+            action(id,WorkSchedule.Action.STOP);
+            assertTrue(service.viewWork(OTHER,id).deliveries().isEmpty());
+            var latest=g.message(g.room,"a","after-edit-a");
+            g.submit(id,revised,List.of(latest,b),true,true);
+            assertEquals(1,service.viewWork(OTHER,id).deliveries().size());
+            assertEquals("COMPLETED",works.find(id).orElseThrow().state());
+        });
+    }
+
+    @Test void eventOnlyAssignmentsRequireANonEmptyBasisToMatchButCanStayQuiet() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var g=new ConfirmationGroup();
+            var id=watch(g.room,false);
+            action(id,WorkSchedule.Action.RUN);
+            assertEquals("SUCCEEDED",execute(worker(id,WorkTools.CHECK),finding("CLEAR","COMPLETE",List.of())).state());
+            action(id,WorkSchedule.Action.RUN);
+            var denied=execute(worker(id,WorkTools.CHECK),finding("MATCH","COMPLETE",List.of()));
+            assertEquals("CHECK_CURRENT_EVIDENCE",denied.reason());
+            assertTrue(service.viewWork(OTHER,id).deliveries().isEmpty());
+        });
+    }
+
     @Test void eventIdentityIsBoundPerWorkAndRevocationPreventsAnInFlightReport() {
         tx.executeWithoutResult(status->{
             status.setRollbackOnly();
