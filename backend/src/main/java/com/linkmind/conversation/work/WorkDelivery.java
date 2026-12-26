@@ -44,15 +44,23 @@ public record WorkDelivery(WorkDeliveryMapper db, WorkMapper works, ChannelMappe
     record Window(String start, String end, String zone, OffsetDateTime now) {
         OffsetDateTime recheck() {
             var local = now.atZoneSameInstant(ZoneId.of(zone));
-            var time = local.toLocalTime();
             var from = LocalTime.parse(start);
             var to = LocalTime.parse(end);
+            // A quiet interval is continuous in real time, including both copies of a repeated hour.
             boolean overnight = from.isAfter(to);
-            boolean muted = overnight ? !time.isBefore(from) || time.isBefore(to)
-                    : !time.isBefore(from) && time.isBefore(to);
-            if (!muted) return null;
-            var day = local.toLocalDate().plusDays(overnight && !time.isBefore(from) ? 1 : 0);
-            return day.atTime(to).atZone(local.getZone()).withLaterOffsetAtOverlap().toOffsetDateTime();
+            for (int n = overnight ? -1 : 0; n <= 0; n++) {
+                var day = local.toLocalDate().plusDays(n);
+                var begins = boundary(day.atTime(from),local.getZone(),false);
+                var ends = boundary(day.plusDays(overnight ? 1 : 0).atTime(to),local.getZone(),true);
+                if (!now.isBefore(begins) && now.isBefore(ends)) return ends;
+            }
+            return null;
+        }
+
+        private static OffsetDateTime boundary(LocalDateTime time, ZoneId zone, boolean end) {
+            var offsets = zone.getRules().getValidOffsets(time);
+            if (offsets.isEmpty()) return zone.getRules().getTransition(time).getInstant().atZone(zone).toOffsetDateTime();
+            return time.atOffset(end ? offsets.getLast() : offsets.getFirst());
         }
     }
 }
