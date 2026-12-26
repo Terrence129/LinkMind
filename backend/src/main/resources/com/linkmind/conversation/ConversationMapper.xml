@@ -451,7 +451,8 @@
             UNION
             SELECT m.id FROM required r JOIN conversation_message m ON m.id=r.id
             JOIN conversation c ON c.id=m.conversation_id WHERE c.id=#{conversationId} AND (
-                EXISTS (SELECT FROM necessary_background b JOIN invalid_background v USING(owner_id,item_id,revision)
+                (c.entry='WORKER' AND EXISTS(SELECT FROM work_stale_channel_input i WHERE i.message_id=m.id))
+                OR EXISTS (SELECT FROM necessary_background b JOIN invalid_background v USING(owner_id,item_id,revision)
                     WHERE b.message_id=m.id)
                 OR EXISTS (SELECT FROM material d JOIN invalid_operations op ON op.id=d.operation_id
                     WHERE d.message_id=m.id)

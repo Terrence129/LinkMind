@@ -99,7 +99,8 @@ public class ChannelTurns {
 
     public boolean receiveWatchedChannel(String owner, ChannelMapper.Watch watch, UUID eventId, String text) {
         var item = inbox.lockOwnedWork(owner, watch.workId()).filter(ChannelTurns::watching).orElse(null);
-        if (item == null || channel.watch(watch.conversationId(),watch.workId()).filter(current -> current.id().equals(watch.id())).isEmpty()) {
+        if (item == null || !channel.workDestinationCurrent(item.id())
+                || channel.watch(watch.conversationId(),watch.workId()).filter(current -> current.id().equals(watch.id())).isEmpty()) {
             return false;
         }
         inbox.receive(item, owner, "channel", eventId.toString(), text, item.question() == null);

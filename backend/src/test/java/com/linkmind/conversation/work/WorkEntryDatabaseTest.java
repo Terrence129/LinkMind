@@ -3,6 +3,7 @@ package com.linkmind.conversation.work;
 import com.linkmind.LinkMindApplication;
 import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.channel.ChannelMapper;
+import com.linkmind.channel.ChannelInbox;
 import com.linkmind.conversation.ConversationMapper;
 import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.assistant.OriginMapper;
@@ -114,6 +115,10 @@ class WorkEntryDatabaseTest {
                 : sessions.deliver(new Session.Input(source.id(),source.entry(),owner,CHOICE,"后台回执",UUID.randomUUID()),
                     null,Turn.WebSearch.OFF);
         if (user) assertEquals(receipt,sessions.submit(owner,source.id(),data));
+        return propose(owner,source,receipt,name);
+    }
+
+    private Proposal propose(String owner, Session source, Session.Receipt receipt, String name) {
         var turn=new Turn(receipt.turnId(),source.id(),owner,CHOICE,app.getBean(ModelCatalog.class).settings(CHOICE),null);
         db.update("""
                 UPDATE conversation_turn SET state='RUNNING',execution_sequence=first_sequence,
@@ -153,10 +158,177 @@ class WorkEntryDatabaseTest {
         return UUID.fromString(result.receipt().path("workId").asString());
     }
 
+    private UUID observe(JsonNode args) {
+        var p=proposal(OTHER,sessions.create(OTHER),true,WorkTools.RECURRING);
+        return acceptScope(p,args);
+    }
+
+    private UUID acceptScope(Proposal p,JsonNode args) {
+        var result=execute(p,args);
+        assertEquals("SUCCEEDED",result.state(),result.reason());
+        app.getBean(TurnJournal.class).endTurn(p.turn().turnId(),"COMPLETED","STOP");
+        return UUID.fromString(result.receipt().path("workId").asString());
+    }
+
+    private JsonNode scoped(boolean follow) {
+        return JSON.valueToTree(Map.of("title","确认变化","goal","发现变化后汇报","days",List.of(1),
+                "time","11:00","zone","UTC","scope",Map.of("threads",List.of(),"reads",List.of(),"web",false,
+                        "changesOnly",true,"followUp",follow,"until","2098-03-01T00:00:00Z")));
+    }
+
+    private WorkView action(UUID id, WorkSchedule.Action action) {
+        var item=works.find(id).orElseThrow();
+        return service.changeSchedule(OTHER,id,new WorkSchedule.Change(UUID.randomUUID(),item.version(),action,null,null,null));
+    }
+
+    private Proposal worker(UUID id,String name) {
+        var item=works.find(id).orElseThrow();
+        var source=new Session(item.workerId(),"WORKER","合成检查",OffsetDateTime.now());
+        UUID turn=item.lastTurnId();
+        UUID message=db.queryForObject("SELECT message_id FROM delegated_work_input WHERE turn_id=?",UUID.class,turn);
+        return propose(OTHER,source,new Session.Receipt(message,turn),name);
+    }
+
+    private JsonNode finding(String condition,String coverage,List<?> basis) {
+        var args=JSON.createObjectNode().put("condition",condition).put("coverage",coverage).put("note","合成状态")
+                .put("finish",false).put("text","MATCH".equals(condition) ? "已发生变化" : null);
+        args.set("basis",JSON.valueToTree(basis));
+        return args;
+    }
+
+    private WorkView check(UUID id,String condition,String coverage) {
+        action(id,WorkSchedule.Action.RUN);
+        var p=worker(id,WorkTools.CHECK);
+        assertTrue(p.step().definitions().stream().noneMatch(d->Set.of(WorkTools.UPDATE,WorkTools.REPORT,
+                WorkTools.SCHEDULE).contains(d.name())));
+        var result=execute(p,finding(condition,coverage,List.of()));
+        assertEquals("SUCCEEDED",result.state(),result.reason());
+        return service.viewWork(OTHER,id);
+    }
+
+    @Test void independentChecksPreserveNotificationThroughIncompleteCoverageAndRearmOnClear() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var id=observe(scoped(false));
+            var policy=app.getBean(WorkTriggerMapper.class);
+            assertTrue(service.viewWork(OTHER,id).scope().changesOnly());
+            assertEquals(1,check(id,"MATCH","COMPLETE").deliveries().size());
+            assertTrue(policy.notified(id));
+            assertEquals(1,check(id,"MATCH","COMPLETE").deliveries().size());
+            for (String coverage : List.of("NO_ACCESS","PARTIAL","FAILED")) {
+                var view=check(id,"UNKNOWN",coverage);
+                assertTrue(view.runs().stream().anyMatch(r->coverage.equals(r.status())));
+                assertTrue(policy.notified(id));
+            }
+            assertEquals(1,check(id,"MATCH","COMPLETE").deliveries().size());
+            assertEquals(1,check(id,"CLEAR","COMPLETE").deliveries().size());
+            assertFalse(policy.notified(id));
+            assertEquals(2,check(id,"MATCH","COMPLETE").deliveries().size());
+            assertTrue(policy.notified(id));
+            assertTrue(policy.context(id).orElseThrow().contains("合成状态"));
+            action(id,WorkSchedule.Action.SKIP);
+            assertFalse(policy.notified(id));
+            assertFalse(policy.context(id).orElseThrow().contains("合成状态"));
+        });
+    }
+
+    @Test void expiryAndStopCannotResurrectChecksOrExceedFollowUpWindow() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var id=observe(scoped(true));
+            action(id,WorkSchedule.Action.RUN);
+            var policy=app.getBean(WorkTriggerMapper.class);
+            assertFalse(policy.followUp(id,OffsetDateTime.now().plusSeconds(10)));
+            assertFalse(policy.followUp(id,OffsetDateTime.parse("2098-03-01T00:00:00Z")));
+            var turn=works.find(id).orElseThrow().lastTurnId();
+            assertEquals("WAITING",action(id,WorkSchedule.Action.STOP).state());
+            assertEquals("CANCELLED",db.queryForObject("SELECT state FROM conversation_turn WHERE id=?",String.class,turn));
+            action(id,WorkSchedule.Action.RUN);
+            var p=worker(id,WorkTools.SCHEDULE);
+            var result=execute(p,JSON.valueToTree(Map.of("at",OffsetDateTime.now().plusMinutes(10).toString(),
+                    "reason","稍候复核")));
+            assertEquals("SUCCEEDED",result.state(),result.reason());
+            assertNotNull(service.viewWork(OTHER,id).wakeAt());
+            action(id,WorkSchedule.Action.PAUSE);
+            db.update("UPDATE work_trigger_policy SET expires_at=now() WHERE work_id=?",id);
+            assertFalse(policy.current(id));
+            service.expireTriggers(OTHER);
+            assertEquals("COMPLETED",works.find(id).orElseThrow().state());
+            assertNull(works.find(id).orElseThrow().wakeAt());
+        });
+    }
+
+    private record Incoming(String thread,String kind,String title,String id,String sender,String text,String quote,
+            OffsetDateTime occurredAt,ChannelMapper.Trigger trigger,boolean verifiedSender) implements ChannelInbox.Incoming {}
+
+    private void recordDiscovery(Proposal p,String name,JsonNode receipt) {
+        var operation=UUID.randomUUID();
+        mapper.insertTools(List.of(new ConversationMapper.ToolRow(p.turn().conversationId(),operation,
+                p.turn().turnId(),1,1,"discovery",name,1,p.step().accessVersion(),"discovered","PROPOSED",null,null)));
+        mapper.settleTool(operation,"SUCCEEDED",null,receipt.toString()).orElseThrow();
+    }
+
+    private UUID watch(UUID thread,boolean scheduled) {
+        var p=proposal(OTHER,sessions.create(OTHER),true,WorkTools.RECURRING);
+        recordDiscovery(p,"find_conversations",JSON.valueToTree(Map.of("conversations",List.of(
+                Map.of("target",thread,"watchVersion",1)))));
+        return acceptScope(p,JSON.valueToTree(Map.of("title","合成事件","goal","核对确认人","zone","UTC",
+                "triggers",scheduled ? List.of(JSON.createObjectNode().put("start","2098-01-01T11:00:00Z").putNull("rrule").set("except",JSON.createArrayNode())) : List.of(),
+                "scope",Map.of("threads",List.of(thread),"reads",List.of(),"followUp",false,"web",false,
+                        "changesOnly",true,"until","2099-01-01T00:00:00Z"))));
+    }
+
+    @Test void eventIdentityIsBoundPerWorkAndRevocationPreventsAnInFlightReport() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var channels=app.getBean(ChannelMapper.class);
+            var inbox=app.getBean(ChannelInbox.class);
+            var policy=app.getBean(WorkTriggerMapper.class);
+            var connection=new ChannelMapper.Connection(OTHER,"synthetic","local",true,1,0,
+                    "fixture","fixture","test","test",UUID.randomUUID());
+            assertEquals(1,channels.enable(connection));
+            var thread=UUID.randomUUID();
+            var peer=new ChannelMapper.Thread(OTHER,"dm",thread,"dm","direct","",null,true,null,0,connection.id());
+            channels.createConversation(peer);
+            channels.createThread(peer);
+            var events=watch(thread,false);
+            var combined=watch(thread,true);
+            assertTrue(policy.events(events));
+            assertTrue(policy.events(combined));
+            assertNull(works.find(events).orElseThrow().nextAt());
+            assertNotNull(works.find(combined).orElseThrow().nextAt());
+            var input=new Incoming("dm","direct","dm","msg-1","member-1","确认",null,
+                    OffsetDateTime.now(),ChannelMapper.Trigger.DIRECT,true);
+            inbox.receive(connection,0,1,input,null);
+            inbox.receive(connection,1,2,input,null);
+            var event=db.queryForObject("SELECT id FROM channel_event WHERE connection_id=?",UUID.class,connection.id());
+            assertEquals(2,db.queryForObject("SELECT count(*) FROM channel_delivery WHERE event_id=?",Integer.class,event));
+            assertEquals(2,db.queryForObject("SELECT count(*) FROM delegated_work_input WHERE source_id=?",Integer.class,event.toString()));
+            var basis=List.of(Map.of("eventId",event,"senderId","member-1"));
+            var finding=finding("MATCH","COMPLETE",basis);
+            var worker=worker(events,WorkTools.CHECK);
+            assertFalse(policy.validBasis(events,JSON.writeValueAsString(List.of(Map.of("eventId",event,"senderId","member-2")))));
+            assertTrue(policy.validBasis(events,JSON.writeValueAsString(basis)));
+            assertFalse(policy.validBasis(combined,JSON.writeValueAsString(basis)));
+            var done=execute(worker,finding);
+            assertEquals("SUCCEEDED",done.state(),done.reason());
+            assertEquals("WAITING",works.find(events).orElseThrow().state());
+            var other=worker(combined,WorkTools.CHECK);
+            assertTrue(policy.validBasis(combined,JSON.writeValueAsString(basis)));
+            assertTrue(works.currentTrigger(other.turn().turnId()));
+            channels.disable(connection);
+            assertFalse(policy.current(events));
+            assertFalse(works.currentTrigger(other.turn().turnId()));
+            assertFalse(policy.validBasis(combined,JSON.writeValueAsString(basis)));
+            assertEquals("SKIPPED",execute(other,finding).state());
+            assertTrue(service.viewWork(OTHER,combined).deliveries().isEmpty());
+        });
+    }
+
     @Test void claimOneCoalescedStaticSlotUnderConcurrentScansAndRedelivery() throws Exception {
-        var chat=sessions.create(OTHER);
+        var chat=sessions.create(OWNER);
         var alarm=tx.execute(status -> {
-            var p=proposal(OTHER,chat,true,WorkTools.RECURRING);
+            var p=proposal(OWNER,chat,true,WorkTools.RECURRING);
             var args=JSON.readTree("""
                 {"title":"定点提醒","goal":"确认资料","fixedText":"到点复核","zone":"Asia/Shanghai","triggers":[
                   {"start":"2098-04-02T11:00:00+08:00","rrule":null,"except":[]},
@@ -166,20 +338,20 @@ class WorkEntryDatabaseTest {
             assertEquals("SUCCEEDED",result.state(),result.reason());
             app.getBean(TurnJournal.class).endTurn(p.turn().turnId(),"COMPLETED","STOP");
             UUID id=UUID.fromString(result.receipt().path("workId").asString());
-            var view=service.viewWork(OTHER,id);
+            var view=service.viewWork(OWNER,id);
             assertEquals(1,view.schedule().upcoming().size());
             var rule=works.find(id).orElseThrow().schedule().orElseThrow().rule();
             var due=OffsetDateTime.now(java.time.ZoneOffset.UTC).minusSeconds(2).withNano(0);
             var once=new CalendarTrigger(due.toString(),null,List.of());
             works.changeSchedule(id,new WorkSchedule(null,null,rule.zone(),List.of(once,once),List.of()),due);
-            return works.due(OTHER).stream().filter(a -> a.workId().equals(id)).findFirst().orElseThrow();
+            return works.due(OWNER).stream().filter(a -> a.workId().equals(id)).findFirst().orElseThrow();
         });
         var inbox=app.getBean(WorkInbox.class);
         try (var pool=Executors.newFixedThreadPool(3)) {
-            var calls=pool.invokeAll(Collections.nCopies(3,(Callable<Void>)()->{ inbox.wake(OTHER,alarm); return null; }));
+            var calls=pool.invokeAll(Collections.nCopies(3,(Callable<Void>)()->{ inbox.wake(OWNER,alarm); return null; }));
             for (var call : calls) call.get();
-            inbox.wake(OTHER,alarm);
-            var view=service.viewWork(OTHER,alarm.workId());
+            inbox.wake(OWNER,alarm);
+            var view=service.viewWork(OWNER,alarm.workId());
             assertEquals("COMPLETED",view.state());
             assertNull(view.schedule().nextAt());
             assertEquals("RESULT",view.schedule().lastStatus());
@@ -188,7 +360,7 @@ class WorkEntryDatabaseTest {
             assertEquals("到点复核",view.deliveries().getFirst().text());
             assertEquals(0,db.queryForObject("SELECT count(*) FROM delegated_work_input WHERE work_id=?",Integer.class,view.id()));
         } finally {
-            sessions.changeHistory(OTHER,chat.id(),"delete");
+            sessions.changeHistory(OWNER,chat.id(),"delete");
         }
     }
 

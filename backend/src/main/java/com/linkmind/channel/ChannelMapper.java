@@ -261,7 +261,8 @@ public interface ChannelMapper {
             FROM channel_subscription WHERE conversation_id=#{conversation}
             """;
 
-    @Select(WATCHES + " ORDER BY work_id")
+    @Select("SELECT id,work_id,conversation_id,account_id,reply_scope FROM work_active_subscription "
+            + "WHERE conversation_id=#{conversation} AND work_sources_current(work_id) ORDER BY work_id")
     List<Watch> watches(UUID conversation);
 
     @Select(WATCHES + " AND work_id=#{work}")
@@ -274,6 +275,7 @@ public interface ChannelMapper {
             <script>
             SELECT s.work_id,s.id, c.application,c.label,h.observe_all,s.conversation_id AS thread_id, h.title, h.kind, s.reply_scope,
                    h.available AND c.enabled AND c.account_id=s.account_id
+                       AND (s.bound_version IS NULL OR s.bound_version=c.version)
                        AND h.thread_id IS DISTINCT FROM linked.thread_id AS available
             FROM channel_subscription s JOIN channel_thread h ON h.conversation_id=s.conversation_id
             JOIN channel_route c ON c.id=h.connection_id AND c.owner_id=h.owner_id
@@ -288,7 +290,7 @@ public interface ChannelMapper {
             INSERT INTO channel_subscription (id, work_id, conversation_id, account_id, reply_scope)
             SELECT #{id}, #{workId}, #{conversationId}, #{accountId}, #{replyScope}
             WHERE NOT EXISTS(SELECT FROM channel_history_work WHERE work_id=#{workId})
-            ON CONFLICT (work_id,conversation_id) DO UPDATE SET id=excluded.id, reply_scope=excluded.reply_scope
+            ON CONFLICT (work_id,conversation_id) DO UPDATE SET id=excluded.id, reply_scope=excluded.reply_scope, bound_version=NULL
             WHERE channel_subscription.work_id=excluded.work_id
               AND channel_subscription.account_id=excluded.account_id
             """)
@@ -980,9 +982,13 @@ public interface ChannelMapper {
             """)
     int bindWorkDestination(UUID work);
 
+    @Update("UPDATE channel_event SET sender_verified=true WHERE id=#{event}")
+    void verifySender(UUID event);
+
     @Select("""
-            SELECT NOT EXISTS(SELECT FROM channel_work_destination WHERE work_id=#{work})
-                OR EXISTS(SELECT FROM channel_current_work_destination WHERE work_id=#{work})
+            SELECT work_sources_current(#{work}) AND
+                (NOT EXISTS(SELECT FROM channel_work_destination WHERE work_id=#{work})
+                OR EXISTS(SELECT FROM channel_current_work_destination WHERE work_id=#{work}))
             """)
     boolean workDestinationCurrent(UUID work);
 
@@ -1045,6 +1051,7 @@ public interface ChannelMapper {
                       AND b.thread_id=n.thread_id AND b.grant_version=n.grant_version
                       AND b.origin_event IS NOT DISTINCT FROM n.origin_event
                       AND w.state NOT IN ('WITHDRAWN','PAUSED')
+                      AND work_sources_current(w.id) AND work_inputs_current(n.source_turn_id)
                       AND NOT EXISTS(SELECT FROM work_schedule_run r WHERE r.id=d.id
                           AND (d.version<>w.version OR r.scheduled_for<=now()-interval '2 minutes'))
                       AND (d.kind<>'QUESTION' OR (w.state='WAITING' AND w.version=d.version
@@ -1187,7 +1194,7 @@ public interface ChannelMapper {
     @Select("""
         SELECT EXISTS(SELECT FROM channel_resource r JOIN channel_route c ON c.id=r.connection_id
             WHERE r.owner_id=#{owner} AND r.connection_id=#{connection} AND r.thread_id=#{thread} AND r.available
-              AND ((r.observe_all AND EXISTS(SELECT FROM channel_subscription s WHERE s.conversation_id=r.conversation_id))
+              AND ((r.observe_all AND EXISTS(SELECT FROM work_active_subscription s WHERE s.conversation_id=r.conversation_id))
                     OR (r.observe_memory_since IS NOT NULL AND (r.kind='direct' OR c.record_memory))))
         """)
     boolean observing(String owner, UUID connection, String thread);
@@ -1217,7 +1224,7 @@ public interface ChannelMapper {
             ) s
             WHERE h.owner_id=#{owner} AND h.connection_id=#{connection} AND h.thread_id=#{thread} AND h.natural_replies AND h.available
               AND c.enabled AND c.receive_replies AND c.version=s.grant_version AND s.server_id IS NOT NULL
-              AND (h.observe_all OR NOT EXISTS (SELECT FROM channel_subscription w WHERE w.conversation_id=h.conversation_id))
+              AND (h.observe_all OR NOT EXISTS (SELECT FROM work_active_subscription w WHERE w.conversation_id=h.conversation_id))
               AND (CAST(#{reference} AS text) IS NOT NULL OR NOT EXISTS (
                   SELECT FROM channel_event e JOIN conversation_turn t ON t.id=e.turn_id
                   WHERE e.connection_id=h.connection_id AND e.thread_id=h.thread_id

@@ -177,7 +177,8 @@ public interface NoticeMapper {
                 WHERE n.id=#{id} AND n.owner_id=#{owner}
                   AND (p.generation_started_at IS NULL OR n.created_at>=p.generation_started_at)
                   AND NOT coalesce(p.paused OR p.deleted,false)
-                  AND (n.work_message_id IS NULL OR w.destination_kind<>'OWNER_WEB')
+                  AND (n.work_message_id IS NULL OR (w.destination_kind<>'OWNER_WEB'
+                      AND work_sources_current(w.id) AND work_inputs_current(n.source_turn_id)))
                   AND (EXISTS(SELECT FROM channel_active_turn a WHERE a.owner_id=n.owner_id AND a.id=n.source_turn_id)
                     OR EXISTS(SELECT FROM work_schedule_run r WHERE r.id=d.id AND r.work_id=w.id
                         AND (p.generation_started_at IS NULL OR r.scheduled_for>=p.generation_started_at))))
@@ -420,7 +421,8 @@ public interface NoticeMapper {
                 AND ((n.work_id IS NULL AND t.conversation_id=source.id AND proposal.access_version=n.main_version
                    """ + DIRECT_INPUT + """
                    ) OR (w.origin_conversation_id=source.id AND w.worker_id=t.conversation_id
-                    AND w.state IN ('ACTIVE','WAITING') AND s.work_id=w.id AND s.conversation_id=n.target
+                    AND w.state IN ('ACTIVE','WAITING') AND work_sources_current(w.id) AND work_inputs_current(n.source_turn)
+                    AND s.work_id=w.id AND s.conversation_id=n.target
                     AND s.account_id=n.account_id AND s.reply_scope IS NOT NULL))
                 AND NOT EXISTS (SELECT FROM conversation_message newer WHERE newer.conversation_id=m.conversation_id
                     AND newer.role='user' AND newer.sequence>m.sequence)

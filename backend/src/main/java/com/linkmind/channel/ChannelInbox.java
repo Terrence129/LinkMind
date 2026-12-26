@@ -265,9 +265,11 @@ public class ChannelInbox {
                 if (arrival!=null && audio.finish(arrival,"DONE",digest,message.spoken()?message.text():null,id)!=1)
                     throw new IllegalStateException("Media arrival was invalidated");
                 if (ownQuote && message.quote()!=null) content.put("quote",message.quote());
+                if (!watches.isEmpty() && message.verifiedSender()) mapper.verifySender(id);
                 boolean accepted = watches.isEmpty();
                 String event = watches.isEmpty() ? null : json.writeValueAsString(content.put("application",current.application())
-                        .put("conversation",selected.title()).put("conversationKind",selected.kind()).put("replyHandledInChannel",mayRespond));
+                        .put("conversation",selected.title()).put("conversationKind",selected.kind()).put("replyHandledInChannel",mayRespond)
+                        .put("eventId",id.toString()).put("verifiedSender",message.verifiedSender()));
                 for (var watch : watches) {
                     mapper.deliver(id,watch.workId(),watch.id());
                     boolean watching=watch.accountId().equals(current.accountId()) && channels.receiveWatchedChannel(

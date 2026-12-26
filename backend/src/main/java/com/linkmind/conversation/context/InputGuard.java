@@ -113,6 +113,7 @@ public record InputGuard(ConversationMapper mapper, ObjectMapper json, WorkAcces
             return "ASSISTANT_ACCESS_CHANGED";
         if ("WORKER".equals(live.entry()) && works.worker(work.conversationId())
                 .filter(item -> "ACTIVE".equals(item.state()) && !item.observation() && validGrant(item)
+                        && works.currentTrigger(work.turnId())
                         && !works.pendingOrigin(item.originConversationId()))
                 .isEmpty()) return "WORK_ACCESS_CHANGED";
         return null;

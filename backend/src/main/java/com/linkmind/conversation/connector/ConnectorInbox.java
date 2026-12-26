@@ -9,6 +9,7 @@ import com.linkmind.conversation.session.SessionService;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.conversation.work.WorkAccess;
 import com.linkmind.conversation.work.WorkInbox;
+import com.linkmind.conversation.work.WorkTriggerMapper;
 import com.linkmind.model.ModelCatalog.Choice;
 import org.springframework.stereotype.Component;
 import java.util.Optional;
@@ -16,24 +17,29 @@ import java.util.Optional;
 /** Called in a short transaction. External payloads stay out of owner messages and memory. */
 @Component
 public record ConnectorInbox(TurnJournal journal, InputGuard guard, WorkInbox inbox, SessionService sessions,
-                             WorkAccess works, ConversationMapper conversations, ConnectorMapper db) {
+                             WorkAccess works, ConversationMapper conversations, ConnectorMapper db, WorkTriggerMapper triggers) {
     public boolean ownerActive(Operation op) {
         return guard.accounts().active(op.owner());
     }
 
     public boolean current(Operation op) {
         var worker=works.worker(op.conversation());
-        worker.ifPresent(w->journal.lock(w.mainId()));
+        worker.ifPresent(w->{
+            journal.lock(w.mainId());
+            if (!w.originConversationId().equals(w.mainId())) journal.lock(w.originConversationId());
+        });
         journal.lock(op.conversation());
-        return db.current(op) && works.worker(op.conversation()).map(guard::validGrant).orElse(true);
+        return db.current(op) && works.worker(op.conversation()).map(w -> guard.validGrant(w)
+                && !works.pendingOrigin(w.originConversationId()) && works.currentTrigger(op.turn())).orElse(true);
     }
 
     public boolean watching(Operation op) {
         var item=works.worker(op.conversation()).orElseThrow();
         journal.lock(item.mainId());
+        if (!item.originConversationId().equals(item.mainId())) journal.lock(item.originConversationId());
         journal.lock(item.workerId());
         return works.worker(op.conversation()).filter(guard::validGrant)
-                .filter(w->!w.closed() && !"PAUSED".equals(w.state())).isPresent();
+                .filter(w->!w.closed() && !"PAUSED".equals(w.state()) && guard.channel().workDestinationCurrent(w.id())).isPresent();
     }
 
     public void changed(Operation op,long tick) {
