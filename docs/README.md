@@ -7,7 +7,7 @@
 | 想了解什么 | 从这里开始 |
 | --- | --- |
 | 产品要做什么，哪些已经定了 | [产品愿景与决策台账](product-decisions.md) · [真实微信群必验场景](product-decisions.md#demo-必选场景与验收) |
-| 怎么运行、检查和发布 | [仓库启动说明](../README.md) · [本地骨架验收记录](local/README.md) · [发布清单与权限](releases.md) |
+| 怎么运行、检查和发布 | [仓库启动说明](../README.md) · [本地骨架验收记录](local/README.md) · [事项、IM 和记忆联合验收](local/work-im-memory.md) · [发布清单与权限](releases.md) |
 | 怎样精简并衡量效果 | [大道至简与全流程审查](simplicity.md) |
 | 前后端怎么分工 | [后端架构](backend-architecture.md) · [前端交互与视觉基准](frontend/README.md) |
 | 想从源码走通一次对话 | [六章后端走读](backend-walkthrough/README.md) · [请求与事务](backend-walkthrough/02-conversation.md) · [模型与流式协议](backend-walkthrough/05-model.md) |
