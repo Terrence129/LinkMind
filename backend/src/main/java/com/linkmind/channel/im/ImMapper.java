@@ -94,19 +94,20 @@ interface ImMapper {
     ImService.RoomAccess access(String owner, String id, boolean writing);
 
     @Select("""
-        SELECT EXISTS(SELECT FROM im_agent_grant g JOIN im_member m USING(room_id,owner)
+        SELECT g.version FROM im_agent_grant g JOIN im_member m USING(room_id,owner)
           JOIN user_account u ON u.id=g.owner AND u.enabled
           WHERE g.room_id=#{room}::uuid AND g.owner=#{owner}::uuid AND g.mode='ACTIVE'
             AND (NOT #{media} OR g.media)
             AND NOT EXISTS (SELECT FROM im_contact c WHERE c.blocked AND
               ((c.owner=g.owner AND c.peer=#{sender}::uuid) OR (c.peer=g.owner AND c.owner=#{sender}::uuid)))
-          FOR SHARE OF g)
+          FOR SHARE OF g
         """)
-    boolean activeAgent(String room, String owner, String sender, boolean media);
+    Long activeGrant(String room, String owner, String sender, boolean media);
 
     record RoomRow(String id, String kind, String peer, String title, String announcement, String policy,
                    String role, int count, long latest, long read, long unread, boolean pinned,
-                   boolean muted, String draft, long version, Instant updated, long epoch, boolean canSend) {}
+                   boolean muted, String draft, long version, Instant updated, long epoch, boolean canSend,
+                   long membershipVersion, long settingsVersion) {}
     @Select("""
         SELECT r.id::text,r.kind,
           (SELECT p.card::text FROM im_member o JOIN im_person p ON p.owner=o.owner
@@ -119,7 +120,8 @@ interface ImMapper {
                 AND x.kind<>'SYSTEM' AND (x.owner<>m.owner OR x.sender_kind='AGENT')) END AS unread,
           m.pinned,m.muted,m.draft,m.draft_version,r.updated_at,r.membership_epoch,
         """ + ALLOWED + """
-          AS can_send FROM im_room r JOIN im_member m ON m.room_id=r.id
+          AS can_send, m.first_seq AS membership_version, r.settings_version
+          FROM im_room r JOIN im_member m ON m.room_id=r.id
           WHERE m.owner=#{owner}::uuid AND (#{id}::uuid IS NULL OR r.id=#{id}::uuid)
           ORDER BY m.pinned DESC,r.updated_at DESC,r.id
         """)
@@ -143,6 +145,8 @@ interface ImMapper {
         """)
     int friends(String owner, String ids);
 
+    // Leave/removal and invitation each append a system message under the room lock.
+    // Therefore first_seq strictly advances on rejoin and identifies this membership.
     @Insert("""
         INSERT INTO im_member(room_id,owner,role,first_seq,read_seq)
         SELECT r.id,p.owner,#{role},r.latest_seq+1,r.latest_seq FROM im_room r,
@@ -168,9 +172,11 @@ interface ImMapper {
 
     @Update("""
         UPDATE im_room SET title=coalesce(#{title},title),announcement=coalesce(#{announcement},announcement),
-          invite_policy=coalesce(#{policy},invite_policy),updated_at=clock_timestamp() WHERE id=#{id}::uuid
+          membership_epoch=membership_epoch+(coalesce(#{policy},invite_policy)<>invite_policy)::int,
+          invite_policy=coalesce(#{policy},invite_policy),settings_version=settings_version+1,
+          updated_at=clock_timestamp() WHERE id=#{id}::uuid AND settings_version=#{settingsVersion}
         """)
-    void edit(String id, String title, String announcement, String policy);
+    int edit(String id, String title, String announcement, String policy, long settingsVersion);
 
     @Update("UPDATE im_room SET membership_epoch=membership_epoch+1 WHERE id=#{id}::uuid")
     void bumpEpoch(String id);
@@ -180,6 +186,7 @@ interface ImMapper {
           read_seq=greatest(read_seq,least(coalesce(#{p.readSeq},read_seq),r.latest_seq)),
           draft=coalesce(#{p.draft},draft), draft_version=draft_version+(#{p.draft}::text IS NOT NULL)::int
         FROM im_room r WHERE m.room_id=r.id AND m.owner=#{owner}::uuid AND r.id=#{id}::uuid
+          AND m.first_seq=#{p.membershipVersion}
           AND (#{p.draft}::text IS NULL OR m.draft_version=#{p.draftVersion})
         RETURNING m.draft_version
         """, affectData=true)

@@ -5,6 +5,7 @@ import com.linkmind.conversation.ConversationSchema;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.function.Executable;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -83,11 +84,27 @@ class ImDatabaseTest {
 
     private static Send plain(String text) { return msg(UUID.randomUUID().toString(),text,null); }
     private static Send msg(String client,String text,String reply) {
-        return new Send(client,"TEXT",text,null,null,null,null,null,null,reply);
+        return textAt(client,text,reply,1L);
     }
 
-    private static Update change(String action,String peer,String role) {
-        return new Update(action,null,null,null,null,peer,role);
+    private static Send textAt(String client,String text,String reply,Long epoch) {
+        return new Send(client,"TEXT",text,null,null,null,null,null,null,reply,null,epoch,null);
+    }
+
+    private Room view(String owner,String room) {
+        return im.rooms(owner).stream().filter(r->r.id().equals(room)).findFirst().orElseThrow();
+    }
+
+    private static Update change(Room room,String action,String peer,String role) {
+        return new Update(action,null,null,null,null,peer,role,room.epoch(),null);
+    }
+
+    private static Update invite(Room room,String member) {
+        return new Update("INVITE",null,null,null,List.of(member),null,null,room.epoch(),null);
+    }
+
+    private static void rejects(int status, Executable operation) {
+        assertEquals(status,assertThrows(ResponseStatusException.class,operation).getStatusCode().value());
     }
 
     @Test void directoryCardsNotesAndBlockAreScoped() {
@@ -144,9 +161,9 @@ class ImDatabaseTest {
         assertEquals("second",im.history(b,room,null,1L,null,1).getFirst().text());
         assertEquals(3,im.state(b).rooms().getFirst().unread());
         assertEquals(0,im.state(a).rooms().getFirst().unread());
-        assertEquals(1,im.preferences(b,room,new Preferences(true,true,2L,"draft",0L)));
-        assertThrows(ResponseStatusException.class,()->im.preferences(b,room,new Preferences(null,null,null,"old",0L)));
-        im.preferences(b,room,new Preferences(null,null,1L,null,null));
+        assertEquals(1,im.preferences(b,room,new Preferences(true,true,2L,"draft",0L,1L)));
+        assertThrows(ResponseStatusException.class,()->im.preferences(b,room,new Preferences(null,null,null,"old",0L,1L)));
+        im.preferences(b,room,new Preferences(null,null,1L,null,null,1L));
         var view = im.state(b).rooms().getFirst();
         assertEquals(1,view.unread());
         assertEquals("draft",view.draft());
@@ -169,7 +186,7 @@ class ImDatabaseTest {
         assertEquals(1,im.search(b,true,null,"one",50).size());
         assertEquals(2,im.search(a,false,null,"NEEDLE",50).size());
         assertEquals(1,im.search(a,false,reply.id(),"needle",50).size());
-        var request = new Forward("copy",List.of(source.id(),reply.id()),true,null);
+        var request = new Forward("copy",List.of(source.id(),reply.id()),true,1L);
         var copy = im.forward(b,group,request).getFirst();
         assertEquals(2,copy.items().size());
         assertTrue(copy.forwarded());
@@ -185,7 +202,7 @@ class ImDatabaseTest {
         assertTrue(im.search(b,true,null,"",50).isEmpty());
         assertTrue(im.history(a,room,null,null,"needle-one",50).isEmpty());
         assertEquals("needle-one",im.message(a,copy.id()).items().getFirst().text());
-        assertThrows(ResponseStatusException.class,()->im.forward(b,group,new Forward("again",List.of(source.id()),false,null)));
+        assertThrows(ResponseStatusException.class,()->im.forward(b,group,new Forward("again",List.of(source.id()),false,1L)));
         assertThrows(ResponseStatusException.class,()->im.message(c,copy.id()));
     }
 
@@ -194,26 +211,26 @@ class ImDatabaseTest {
         friends(b,c);
         String room = im.group(a,new Group("team",List.of(b),"ADMINS")).id();
         Message old = im.send(a,room,plain("before"));
-        Update invite = new Update("INVITE",null,null,null,List.of(c),null,null);
+        Update invite = invite(view(b,room),c);
         assertThrows(ResponseStatusException.class,()->im.update(b,room,invite));
-        im.update(a,room,change("ROLE",b,"ADMIN"));
-        im.update(b,room,invite);
+        im.update(a,room,change(view(a,room),"ROLE",b,"ADMIN"));
+        im.update(b,room,invite(view(b,room),c));
         assertThrows(ResponseStatusException.class,()->im.message(c,old.id()));
-        assertThrows(ResponseStatusException.class,()->im.update(b,room,change("REMOVE",a,null)));
-        im.update(b,room,new Update("EDIT","renamed","notice",null,null,null,null));
+        assertThrows(ResponseStatusException.class,()->im.update(b,room,change(view(b,room),"REMOVE",a,null)));
+        im.update(b,room,new Update("EDIT","renamed","notice",null,null,null,null,view(b,room).epoch(),1L));
         assertEquals("notice",im.rooms(c).getFirst().announcement());
         assertEquals(3,im.members(c,room).size());
-        Message shared = im.send(b,room,plain("during"));
+        Message shared = im.send(b,room,textAt("shared","during",null,view(b,room).epoch()));
         assertEquals("during",im.message(c,shared.id()).text());
-        im.update(b,room,change("REMOVE",c,null));
+        im.update(b,room,change(view(b,room),"REMOVE",c,null));
         assertThrows(ResponseStatusException.class,()->im.message(c,shared.id()));
-        im.update(a,room,invite);
+        im.update(a,room,invite(view(a,room),c));
         assertThrows(ResponseStatusException.class,()->im.message(c,shared.id()));
-        assertThrows(ResponseStatusException.class,()->im.update(a,room,change("LEAVE",null,null)));
-        im.update(a,room,change("TRANSFER",b,null));
-        im.update(a,room,change("LEAVE",null,null));
-        assertThrows(ResponseStatusException.class,()->im.update(c,room,change("DISBAND",null,null)));
-        im.update(b,room,change("DISBAND",null,null));
+        assertThrows(ResponseStatusException.class,()->im.update(a,room,change(view(a,room),"LEAVE",null,null)));
+        im.update(a,room,change(view(a,room),"TRANSFER",b,null));
+        im.update(a,room,change(view(a,room),"LEAVE",null,null));
+        assertThrows(ResponseStatusException.class,()->im.update(c,room,change(view(c,room),"DISBAND",null,null)));
+        im.update(b,room,change(view(b,room),"DISBAND",null,null));
         assertTrue(im.rooms(c).isEmpty());
     }
 
@@ -222,15 +239,18 @@ class ImDatabaseTest {
         String ab = im.direct(a,b).id(), bc = im.direct(b,c).id();
         byte[] bytes = "Synthetic notes".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         var file = media.ingest(a,"notes.txt",bytes);
-        var input = new Send("file","FILE","",file.id(),null,null,null,null,null,null);
+        var input = new Send("file","FILE","",file.id(),null,null,null,null,null,null,null,1L,null);
         assertThrows(ResponseStatusException.class,()->im.send(b,ab,input));
-        assertThrows(ResponseStatusException.class,()->im.send(a,ab,new Send("bad","IMAGE","",file.id(),null,null,null,null,null,null)));
+        rejects(400,()->im.send(a,ab,new Send("bad","IMAGE","",file.id(),null,null,null,null,null,null,null,1L,null)));
         var message = im.send(a,ab,input);
         assertEquals(file,message.attachment());
+        assertEquals(message.id(),im.send(a,ab,input).id());
+        var reuse = new Send("rebind","FILE","",file.id(),null,null,null,null,null,null,null,1L,null);
+        rejects(404,()->im.send(a,ab,reuse));
         assertArrayEquals(bytes,media.read(b,UUID.fromString(message.id()),file.id()));
         assertThrows(ResponseStatusException.class,()->media.read(c,UUID.fromString(message.id()),file.id()));
         assertThrows(ResponseStatusException.class,()->im.send(b,bc,input));
-        var merged = im.forward(b,bc,new Forward("digest",List.of(message.id()),true,null)).getFirst();
+        var merged = im.forward(b,bc,new Forward("digest",List.of(message.id()),true,1L)).getFirst();
         assertArrayEquals(bytes,media.read(c,UUID.fromString(merged.id()),file.id()));
         im.recall(a,message.id());
         assertThrows(ResponseStatusException.class,()->media.read(b,UUID.fromString(message.id()),file.id()));
@@ -241,17 +261,17 @@ class ImDatabaseTest {
 
     @Test void typedPayloadsRejectUnsupportedAndInvalidContent() {
         String room = im.direct(a,b).id();
-        assertThrows(ResponseStatusException.class,()->im.send(a,room,new Send("1","SYSTEM","unsafe",null,null,null,null,null,null,null)));
-        assertThrows(ResponseStatusException.class,()->im.send(a,room,new Send("2","LINK","",null,"javascript:abc",null,null,null,null,null)));
-        assertThrows(ResponseStatusException.class,()->im.send(a,room,new Send("3","LOCATION","",null,null,100.,0.,null,null,null)));
-        assertThrows(ResponseStatusException.class,()->im.send(a,room,new Send("4","CARD","",null,null,null,null,c,"HUMAN",null)));
-        Send link = new Send("5","LINK","",null,"https://example.org/docs",null,null,null,null,null);
+        assertThrows(ResponseStatusException.class,()->im.send(a,room,new Send("1","SYSTEM","unsafe",null,null,null,null,null,null,null,null,1L,null)));
+        assertThrows(ResponseStatusException.class,()->im.send(a,room,new Send("2","LINK","",null,"javascript:abc",null,null,null,null,null,null,1L,null)));
+        assertThrows(ResponseStatusException.class,()->im.send(a,room,new Send("3","LOCATION","",null,null,100.,0.,null,null,null,null,1L,null)));
+        assertThrows(ResponseStatusException.class,()->im.send(a,room,new Send("4","CARD","",null,null,null,null,c,"HUMAN",null,null,1L,null)));
+        Send link = new Send("5","LINK","",null,"https://example.org/docs",null,null,null,null,null,null,1L,null);
         assertEquals(link.url(),im.send(a,room,link).url());
-        assertEquals(35.1,im.send(a,room,new Send("6","LOCATION","park",null,null,35.1,100.,null,null,null)).latitude());
-        assertEquals("AGENT",im.send(a,room,new Send("7","CARD","",null,null,null,null,a,"AGENT",null)).cardKind());
-        assertEquals("🙂",im.send(a,room,new Send("8","EMOJI","🙂",null,null,null,null,null,null,null)).text());
+        assertEquals(35.1,im.send(a,room,new Send("6","LOCATION","park",null,null,35.1,100.,null,null,null,null,1L,null)).latitude());
+        assertEquals("AGENT",im.send(a,room,new Send("7","CARD","",null,null,null,null,a,"AGENT",null,null,1L,null)).cardKind());
+        assertEquals("🙂",im.send(a,room,new Send("8","EMOJI","🙂",null,null,null,null,null,null,null,null,1L,null)).text());
         var originals = im.history(a,room,null,null,"",10).stream().map(Message::id).toList();
-        var request = new Forward("individual",originals,false,null);
+        var request = new Forward("individual",originals,false,1L);
         var result = im.forward(b,room,request);
         assertEquals(List.of("LINK","LOCATION","CARD","EMOJI"),result.stream().map(Message::kind).toList());
         assertEquals(result,im.forward(b,room,request));
@@ -260,18 +280,18 @@ class ImDatabaseTest {
     @Test void agentIsSeparateAndExplicitAddressIsNotForwarded() {
         String room = im.direct(a,b).id();
         String group = im.group(a,new Group("small",List.of(b),"ALL")).id();
-        var directed = new Send("ask","TEXT","please",null,null,null,null,null,null,null,b,null);
+        var directed = new Send("ask","TEXT","please",null,null,null,null,null,null,null,b,1L,1L);
         assertThrows(ResponseStatusException.class,()->im.send(a,room,directed));
         assertThrows(ResponseStatusException.class,()->tx.execute(status->im.sendAgent(b,room,1,plain("no"))));
         db.update("INSERT INTO im_agent_grant(room_id,owner,mode,media,from_seq,version) VALUES(?::uuid,?::uuid,'ACTIVE',false,1,1)",room,b);
         var file = media.ingest(a,"note.txt",new byte[]{1,2,3});
-        var deniedMedia = new Send("ask-file","FILE","",file.id(),null,null,null,null,null,null,b,null);
+        var deniedMedia = new Send("ask-file","FILE","",file.id(),null,null,null,null,null,null,b,1L,1L);
         assertThrows(ResponseStatusException.class,()->im.send(a,room,deniedMedia));
         var request = im.send(a,room,directed);
         assertEquals(1,db.queryForObject("SELECT count(*) FROM im_address WHERE message_id=?::uuid",Integer.class,request.id()));
         assertEquals(b,request.agentOwner());
         assertEquals("",im.message(b,request.id()).clientId());
-        var copies = im.forward(b,group,new Forward("forward",List.of(request.id()),false,null));
+        var copies = im.forward(b,group,new Forward("forward",List.of(request.id()),false,1L));
         assertNull(copies.getFirst().agentOwner());
         assertTrue(copies.getFirst().forwarded());
         Message response = tx.execute(status->im.sendAgent(b,room,1,plain("answer")));
@@ -293,12 +313,100 @@ class ImDatabaseTest {
         var second = im.send(a,group.id(),text);
         assertNotEquals(first.id(),second.id());
         assertNotEquals(first.id(),im.send(b,room,text).id());
-        var queued = new Send("later","TEXT","private",null,null,null,null,null,null,null,null,group.epoch());
-        im.update(a,group.id(),change("ROLE",b,"ADMIN"));
+        var queued = new Send("later","TEXT","private",null,null,null,null,null,null,null,null,group.epoch(),null);
+        im.update(a,group.id(),change(group,"ROLE",b,"ADMIN"));
         assertThrows(ResponseStatusException.class,()->im.send(a,group.id(),queued));
         assertThrows(ResponseStatusException.class,()->im.forward(a,group.id(),
                 new Forward("resume",List.of(first.id()),false,group.epoch())));
         assertTrue(im.sent(a,group.id(),"later").isEmpty());
+    }
+
+    @Test void audienceCannotBeOmittedAfterTheRecipientSetChanges() {
+        friends(a,c);
+        var group = im.group(a,new Group("Plan",List.of(b),null));
+        var room = group.id();
+        var original = im.send(a,room,plain("private source"));
+        var delayedRemoval = change(group,"REMOVE",b,null);
+        im.update(a,room,invite(group,c));
+        var current = view(a,room);
+        assertTrue(current.epoch()>group.epoch());
+        rejects(409,()->im.update(a,room,delayedRemoval));
+        rejects(400,()->im.update(a,room,new Update("REMOVE",null,null,null,null,b,null,null,null)));
+        rejects(409,()->im.send(b,room,textAt("old","private",null,group.epoch())));
+        rejects(400,()->im.send(b,room,textAt("old","private",null,null)));
+        for (boolean merged : List.of(true,false)) {
+            rejects(409,()->im.forward(b,room,new Forward("copy",List.of(original.id()),merged,group.epoch())));
+            rejects(400,()->im.forward(b,room,new Forward("copy",List.of(original.id()),merged,null)));
+        }
+        assertTrue(im.search(c,false,null,"private",50).isEmpty());
+        assertEquals(current.latestSeq(),view(c,room).latestSeq());
+        var confirmed = im.send(b,room,textAt("new","shared",null,current.epoch()));
+        assertEquals(confirmed.id(),view(c,room).last().id());
+    }
+
+    @Test void membershipVersionsSeparatePreviousDraftReadStateAndRoleActionsAcrossRejoins() {
+        var group = im.group(a,new Group("Join",List.of(b),null));
+        var room = group.id();
+        var initial = view(b,room);
+        var oldDraft = new Preferences(true,true,99L,"before leaving",initial.draftVersion(),initial.membershipVersion());
+        var oldRole = change(group,"ROLE",b,"ADMIN");
+        im.update(b,room,change(initial,"LEAVE",null,null));
+        im.update(a,room,invite(view(a,room),b));
+        var now = view(b,room);
+        assertEquals(initial.draftVersion(),now.draftVersion());
+        assertTrue(now.membershipVersion()>initial.membershipVersion());
+        rejects(409,()->im.preferences(b,room,oldDraft));
+        rejects(409,()->im.preferences(b,room,new Preferences(true,true,99L,null,null,initial.membershipVersion())));
+        rejects(400,()->im.preferences(b,room,new Preferences(null,null,null,"old",0L,null)));
+        rejects(409,()->im.update(a,room,oldRole));
+        assertEquals(now,view(b,room));
+        var draft = new Preferences(false,false,null,"fresh",now.draftVersion(),now.membershipVersion());
+        assertEquals(1,im.preferences(b,room,draft));
+        rejects(409,()->im.preferences(b,room,draft));
+        assertEquals("fresh",view(b,room).draft());
+        // Other people joining the room should not break this member's existing editor.
+        friends(a,c);
+        im.update(a,room,invite(view(a,room),c));
+        assertEquals(2,im.preferences(b,room,new Preferences(null,null,null,"new",1L,now.membershipVersion())));
+    }
+
+    @Test void staleGroupEditsCannotOverwriteNewerAnnouncementsOrReviveInvitations() {
+        friends(a,c);
+        var group = im.group(a,new Group("Notice",List.of(b),"ALL"));
+        var room = group.id();
+        var delayed = invite(group,c);
+        var change = new Update("EDIT",null,"current",null,null,null,null,group.epoch(),group.settingsVersion());
+        im.update(a,room,change);
+        var updated = view(a,room);
+        assertEquals(group.epoch(),updated.epoch());
+        assertTrue(updated.settingsVersion()>group.settingsVersion());
+        rejects(409,()->im.update(a,room,new Update("EDIT",null,"old",null,null,null,null,group.epoch(),group.settingsVersion())));
+        rejects(400,()->im.update(a,room,new Update("EDIT",null,"unversioned",null,null,null,null,group.epoch(),null)));
+        assertEquals("current",view(b,room).announcement());
+        for (String policy : List.of("ADMINS","ALL")) {
+            var snapshot = view(a,room);
+            im.update(a,room,new Update("EDIT",null,null,policy,null,null,null,snapshot.epoch(),snapshot.settingsVersion()));
+        }
+        rejects(409,()->im.update(a,room,delayed));
+        assertEquals(2,view(b,room).memberCount());
+    }
+
+    @Test void aDelayedMentionCannotTargetANewGrantWhileNormalRepliesStillWork() {
+        String room = im.direct(a,b).id();
+        db.update("INSERT INTO im_agent_grant(room_id,owner,mode,media,from_seq,version) VALUES(?::uuid,?::uuid,'ACTIVE',false,1,1)",room,b);
+        var previous = tx.execute(status->im.sendAgent(b,room,1,plain("answer")));
+        var old = new Send("old","TEXT","address",null,null,null,null,null,null,null,b,1L,1L);
+        db.update("UPDATE im_agent_grant SET mode='OFF',version=2 WHERE room_id=?::uuid",room);
+        rejects(403,()->im.send(a,room,old));
+        db.update("UPDATE im_agent_grant SET mode='ACTIVE',version=3,from_seq=2 WHERE room_id=?::uuid",room);
+        rejects(409,()->im.send(a,room,old));
+        rejects(400,()->im.send(a,room,new Send("old","TEXT","address",null,null,null,null,null,null,null,b,1L,null)));
+        assertTrue(im.sent(a,room,old.clientId()).isEmpty());
+        var reply = im.send(a,room,msg("comment","human reply",previous.id()));
+        assertEquals(previous.id(),reply.reply().id());
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM im_address WHERE agent_owner=?::uuid",Integer.class,b));
+        var current = im.send(a,room,new Send("new","TEXT","new request",null,null,null,null,null,null,null,b,1L,3L));
+        assertEquals(3,db.queryForObject("SELECT grant_version FROM im_address WHERE message_id=?::uuid",Long.class,current.id()));
     }
 
     @Test void queuedSenderRechecksAfterConcurrentUnfriendAndRejoinHidesOldRetries() throws Exception {
@@ -326,11 +434,11 @@ class ImDatabaseTest {
         var group = im.group(a,new Group("renew",List.of(b),null));
         Send earlier = plain("prior membership");
         im.send(b,group.id(),earlier);
-        im.update(b,group.id(),change("LEAVE",null,null));
-        im.update(a,group.id(),new Update("INVITE",null,null,null,List.of(b),null,null));
+        im.update(b,group.id(),change(group,"LEAVE",null,null));
+        im.update(a,group.id(),invite(view(a,group.id()),b));
         assertTrue(im.sent(b,group.id(),earlier.clientId()).isEmpty());
         long before = im.rooms(b).stream().filter(r->r.id().equals(group.id())).findFirst().orElseThrow().latestSeq();
         assertThrows(ResponseStatusException.class,()->im.send(b,group.id(),earlier));
-        assertEquals(before+1,im.send(b,group.id(),plain("fresh")).seq());
+        assertEquals(before+1,im.send(b,group.id(),textAt("fresh","fresh",null,view(b,group.id()).epoch())).seq());
     }
 }

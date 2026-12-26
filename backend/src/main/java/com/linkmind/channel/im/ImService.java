@@ -1,5 +1,6 @@
 package com.linkmind.channel.im;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.linkmind.channel.im.media.ImMedia;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -23,17 +24,18 @@ public class ImService {
     public record Room(String id, String kind, Person peer, String title, String announcement, String invitePolicy,
                        String role, int memberCount, long latestSeq, long readSeq, long unread, boolean pinned,
                        boolean muted, String draft, long draftVersion, Instant updatedAt, Message last,
-                       long epoch, boolean canSend) {}
+                       long epoch, boolean canSend, long membershipVersion, long settingsVersion) {}
     public record Message(String id, String roomId, long seq, String owner, String senderKind, Card sender,
                           String clientId, String kind, String text, ImMedia.Descriptor attachment, String url,
                           Double latitude, Double longitude, Person card, String cardKind, List<Message> items,
                           Message reply, boolean favorite, Instant createdAt, Instant recalledAt, String agentOwner,
                           boolean forwarded) {}
     public record Send(String clientId, String kind, String text, String attachmentId, String url, Double latitude,
-                       Double longitude, String cardOwner, String cardKind, String replyId, String agentOwner, Long epoch) {
+                       Double longitude, String cardOwner, String cardKind, String replyId, String agentOwner, Long epoch,
+                       @JsonInclude(JsonInclude.Include.NON_NULL) Long agentGrantVersion) {
         public Send(String clientId, String kind, String text, String attachmentId, String url, Double latitude,
                     Double longitude, String cardOwner, String cardKind, String replyId) {
-            this(clientId,kind,text,attachmentId,url,latitude,longitude,cardOwner,cardKind,replyId,null,null);
+            this(clientId,kind,text,attachmentId,url,latitude,longitude,cardOwner,cardKind,replyId,null,null,null);
         }
     }
     record Contact(Person peer, String status, String note, String greeting, boolean blocked) {}
@@ -42,8 +44,9 @@ public class ImService {
     record Relationship(String action, String note, String greeting) {}
     record Group(String title, List<String> members, String invitePolicy) {}
     record Update(String action, String title, String announcement, String invitePolicy,
-                  List<String> members, String peer, String role) {}
-    record Preferences(Boolean pinned, Boolean muted, Long readSeq, String draft, Long draftVersion) {}
+                  List<String> members, String peer, String role, Long epoch, Long settingsVersion) {}
+    record Preferences(Boolean pinned, Boolean muted, Long readSeq, String draft, Long draftVersion,
+                       Long membershipVersion) {}
     record Forward(String clientId, List<String> messageIds, boolean merged, Long epoch) {}
 
     private final ImMapper db;
@@ -163,6 +166,7 @@ public class ImService {
     void update(String owner, String room, Update input) {
         var actor = lockRoom(owner,room);
         if (!actor.kind.equals("GROUP")) throw denied();
+        checkAudience(actor,input.epoch);
         boolean creator = actor.role.equals("OWNER");
         boolean manager = creator || actor.role.equals("ADMIN");
         String action = required(input.action,16);
@@ -171,9 +175,11 @@ public class ImService {
             case "EDIT" -> {
                 if (!manager || (!creator && input.invitePolicy!=null)) throw denied();
                 if (input.title==null && input.announcement==null && input.invitePolicy==null) throw bad("请选择要更新的群信息");
-                db.edit(room,input.title==null ? null : required(input.title,60),
+                if (input.settingsVersion==null) throw bad("请提供群资料版本");
+                if (db.edit(room,input.title==null ? null : required(input.title,60),
                         input.announcement==null ? null : text(input.announcement,2000),
-                        input.invitePolicy==null ? null : policy(input.invitePolicy));
+                        input.invitePolicy==null ? null : policy(input.invitePolicy),input.settingsVersion)!=1)
+                    throw new ResponseStatusException(CONFLICT,"群资料已更新，请重新核对");
                 event = input.announcement==null ? "更新了群设置" : "更新了群公告";
             }
             case "INVITE" -> {
@@ -224,6 +230,7 @@ public class ImService {
     }
 
     long preferences(String owner, String room, Preferences input) {
+        if (input.membershipVersion==null) throw bad("请提供本次加入会话的版本");
         if (input.draft!=null) {
             text(input.draft,10000);
             if (input.draftVersion==null) throw bad("请提供草稿版本");
@@ -246,7 +253,8 @@ public class ImService {
             var peer = r.peer()==null ? null : person(r.peer());
             return new Room(r.id(),r.kind(),peer,peer==null ? r.title() : peer.human.name,
                     r.announcement(),r.policy(),r.role(),r.count(),r.latest(),r.read(),r.unread(),
-                    r.pinned(),r.muted(),r.draft(),r.version(),r.updated(),latest.get(r.id()),r.epoch(),r.canSend());
+                    r.pinned(),r.muted(),r.draft(),r.version(),r.updated(),latest.get(r.id()),r.epoch(),r.canSend(),
+                    r.membershipVersion(),r.settingsVersion());
         }).toList();
     }
 
@@ -284,7 +292,7 @@ public class ImService {
     /** Only the approved agent dispatch path may call this, under its grant and audience lock. */
     @Transactional(propagation=Propagation.MANDATORY)
     public Message sendAgent(String owner, String room, long epoch, Send input) {
-        if (lockRoom(owner,room).epoch!=epoch || !db.activeAgent(room,owner,owner,input.attachmentId()!=null)) throw stale();
+        if (lockRoom(owner,room).epoch!=epoch || db.activeGrant(room,owner,owner,input.attachmentId()!=null)==null) throw stale();
         return messages.send(owner,room,"AGENT",input);
     }
 
@@ -314,8 +322,9 @@ public class ImService {
     }
 
     private static void checkAudience(RoomAccess room, Long epoch) {
-        if (epoch!=null && epoch!=room.epoch)
-            throw new ResponseStatusException(CONFLICT,"会话成员或权限已变化，请核对后重新发送");
+        if (epoch==null) throw bad("请提供会话版本");
+        if (epoch!=room.epoch)
+            throw new ResponseStatusException(CONFLICT,"会话成员或权限已变化，请重新核对");
     }
 
     void favorite(String owner, String message, boolean favorite) {

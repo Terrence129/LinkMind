@@ -117,9 +117,13 @@ final class ImMessages {
         String kind = required(input.kind(),16);
         Body body = admit(owner,kind,input);
         if (input.agentOwner()!=null) {
-            if (!senderKind.equals("HUMAN") || !rooms.activeAgent(room,id(input.agentOwner()),owner,body.attachment()!=null)) throw denied();
+            if (!senderKind.equals("HUMAN")) throw denied();
+            if (input.agentGrantVersion()==null) throw bad("请提供所选助手的授权版本");
+            Long current = rooms.activeGrant(room,id(input.agentOwner()),owner,body.attachment()!=null);
+            if (current==null) throw denied();
+            if (!current.equals(input.agentGrantVersion())) throw stale();
             body = body.addressedTo(input.agentOwner());
-        }
+        } else if (input.agentGrantVersion()!=null) throw bad("请指定要提醒的助手");
         if (input.replyId()!=null) {
             var parent = one(owner,id(input.replyId()));
             if (!parent.roomId().equals(room) || parent.recalledAt()!=null) throw missing();
