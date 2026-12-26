@@ -214,14 +214,14 @@ class AgentRuntimeDatabaseTest {
             status.setRollbackOnly();
             setup();
             var start=Instant.now().plusSeconds(7200).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
-            var command=proposal("linkmind_im_review",Map.of("action","DELEGATE","room",room,"epoch",1,"version",1,
+            var command=proposal("linkmind_im_review",Map.of("action","DELEGATE","peerGrantVersion",1,"room",room,"epoch",1,"version",1,
                     "peer",b,"text","协商会面","scope","只分享重叠时间","expiresAt",start.minusSeconds(3600).toString()));
             execute(command);
             assertTrue(agents.snapshot(b,room).tasks().isEmpty());
             agents.review(a,room,command.operation(),true);
             var task=agents.snapshot(b,room).tasks().getFirst();
-            var accepted=agents.update(b,room,task.id(),new Change(task.version(),Action.ACCEPT,null,null,null,null,null));
-            var window=proposal("linkmind_im_review",Map.of("action","AVAILABILITY","room",room,"epoch",1,"version",1,
+            var accepted=agents.update(b,room,task.id(),new Change(task.version(),Action.ACCEPT,null,null,null,null,null,1,1,1));
+            var window=proposal("linkmind_im_review",Map.of("action","AVAILABILITY","peerGrantVersion",1,"room",room,"epoch",1,"version",1,
                     "task",task.id(),"taskVersion",accepted.version(),"startAt",start.toString(),
                     "endAt",start.plusSeconds(3600).toString(),"minutes",20));
             execute(window);
@@ -230,13 +230,37 @@ class AgentRuntimeDatabaseTest {
             var available=agents.snapshot(b,room).tasks().getFirst();
             assertNull(available.startAt());
             var result=agents.update(b,room,task.id(),new Change(available.version(),Action.AVAILABILITY,null,null,null,
-                    List.of(new Window(start.plusSeconds(900),start.plusSeconds(3000))),20));
+                    List.of(new Window(start.plusSeconds(900),start.plusSeconds(3000))),20,1,1,1));
             assertEquals(State.INPUT_REQUIRED,result.state());
             assertTrue(result.confirmedBy().isEmpty());
             assertEquals(start.plusSeconds(900),result.startAt());
             var statusRead=execute(proposal("read_linkmind_im",Map.of("action","AGENTS","room",room,"offset",0)));
             assertEquals("INPUT_REQUIRED",statusRead.receipt().at("/tasks/0/state").asString());
             assertFalse(statusRead.receipt().toString().contains(start.toString()));
+        });
+    }
+
+    @Test void reissuedPeerGrantInvalidatesPrivateReadAndPendingReview() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            setup();
+            var read=proposal("read_linkmind_im",Map.of("action","AGENTS","room",room,"offset",0));
+            execute(read);
+            var command=proposal("linkmind_im_review",Map.of("action","DELEGATE","peerGrantVersion",1,
+                    "room",room,"epoch",1,"version",1,"peer",b,"text","约时间","scope","只分享交集",
+                    "expiresAt",Instant.now().plusSeconds(3600).toString()));
+            execute(command);
+            var mapper=app.getBean(AgentMapper.class);
+            assertTrue(mapper.stale(read.operation().toString()).isEmpty());
+            assertEquals(1,agents.snapshot(a,room).pending().size());
+            assertTrue(mapper.attention(a).contains(room));
+            agents.authorize(b,room,new AgentRooms.Access(1,1,AgentMapper.Mode.OFF,false));
+            agents.authorize(b,room,new AgentRooms.Access(1,2,AgentMapper.Mode.ACTIVE,true));
+            assertEquals(Set.of(read.operation()),mapper.stale(read.operation().toString()));
+            assertTrue(agents.snapshot(a,room).pending().isEmpty());
+            assertFalse(mapper.attention(a).contains(room));
+            assertThrows(ResponseStatusException.class,()->agents.review(a,room,command.operation(),true));
+            assertTrue(agents.snapshot(b,room).tasks().isEmpty());
         });
     }
 
@@ -279,17 +303,21 @@ class AgentRuntimeDatabaseTest {
                     "time","11:00","zone","UTC","fixedText","复核到期"));
             var workId=UUID.fromString(execute(command).receipt().path("workId").asString());
             var task=agents.submit(a,room,new Create(UUID.randomUUID(),1,b,"含有私密文本","只发送状态",
-                    Instant.now().plusSeconds(3600),null,null));
+                    Instant.now().plusSeconds(3600),null,null,1,1));
             var mapper=app.getBean(AgentWorkMapper.class);
             assertTrue(mapper.choices(b).isEmpty());
             var choice=mapper.choices(a).getFirst();
             assertEquals(workId,choice.id());
+            assertEquals(0,mapper.selectionVersion(a,task.id()));
+            assertEquals(1,mapper.advance(a,task.id(),0));
+            assertEquals(0,mapper.advance(a,task.id(),0));
+            assertEquals(0,mapper.selectionVersion(b,task.id()));
             mapper.subscribe(a,task.id(),task.version(),1,1,workId,choice.version());
             assertEquals(workId,mapper.selected(a,task.id()));
             var bridge=app.getBean(AgentWork.class);
-            var accepted=agents.update(b,room,task.id(),new Change(task.version(),Action.ACCEPT,null,null,null,null,null));
+            var accepted=agents.update(b,room,task.id(),new Change(task.version(),Action.ACCEPT,null,null,null,null,null,1,1,1));
             assertFalse(bridge.next());
-            var offer=agents.update(b,room,task.id(),new Change(accepted.version(),Action.PROPOSE,"外部要求",null,null,null,null));
+            var offer=agents.update(b,room,task.id(),new Change(accepted.version(),Action.PROPOSE,"外部要求",null,null,null,null,1,1,1));
             assertTrue(bridge.next());
             assertFalse(bridge.next());
             String delivered=db.queryForObject("SELECT text FROM delegated_work_input WHERE source='a2a'",String.class);
@@ -297,7 +325,7 @@ class AgentRuntimeDatabaseTest {
             UUID turn=db.queryForObject("SELECT turn_id FROM delegated_work_input WHERE source='a2a'",UUID.class);
             assertTrue(mapper.current(turn,a.toString()));
             assertFalse(mapper.current(turn,b.toString()));
-            agents.update(a,room,task.id(),new Change(offer.version(),Action.CANCEL,null,null,null,null,null));
+            agents.update(a,room,task.id(),new Change(offer.version(),Action.CANCEL,null,null,null,null,null,1,1,1));
             assertFalse(mapper.current(turn,a.toString()));
         });
     }

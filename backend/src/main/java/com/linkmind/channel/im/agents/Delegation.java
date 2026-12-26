@@ -15,9 +15,9 @@ final class Delegation {
     }
     enum Action { ACCEPT, REJECT, PROGRESS, PROPOSE, AVAILABILITY, CONFIRM, CANCEL, FAIL }
     record Create(UUID id, long epoch, UUID peer, String goal, String scope, Instant expiresAt,
-                  Instant startAt, Instant endAt) {}
+                  Instant startAt, Instant endAt, long myGrantVersion, long peerGrantVersion) {}
     record Change(long version, Action action, String text, Instant startAt, Instant endAt,
-                  List<Window> windows, Integer minutes) {}
+                  List<Window> windows, Integer minutes, long epoch, long myGrantVersion, long peerGrantVersion) {}
     record Window(Instant startAt, Instant endAt) {
         void validate(Instant now) {
             require(startAt!=null && endAt!=null && startAt.isAfter(now) && endAt.isAfter(startAt)
@@ -50,7 +50,8 @@ final class Delegation {
     }
     record Task(UUID id, UUID episode, UUID roomId, UUID initiator, UUID peer, String goal, String scope,
                 State state, long version, String progress, String result, Instant startAt, Instant endAt,
-                List<UUID> confirmedBy, Instant expiresAt, Instant updatedAt) {
+                List<UUID> confirmedBy, Instant expiresAt, Instant updatedAt, String action,
+                boolean canRevise, long myGrantVersion, long peerGrantVersion) {
         boolean participant(UUID owner) { return initiator.equals(owner) || peer.equals(owner); }
         UUID other(UUID owner) { return initiator.equals(owner) ? peer : initiator; }
 
@@ -68,8 +69,8 @@ final class Delegation {
             if (state==State.SUBMITTED) {
                 if (!owner.equals(peer)) throw denied();
                 return switch (action) {
-                    case REJECT -> Transition.closed(State.REJECTED,"对方已拒绝协作");
-                    case ACCEPT -> startAt==null ? Transition.working("对方已接受协作，等待方案")
+                    case REJECT -> Transition.closed(State.REJECTED,"受邀方已拒绝协作");
+                    case ACCEPT -> startAt==null ? Transition.working("受邀方已接受协作，等待方案")
                             : Transition.proposal(goal,new Window(startAt,endAt),now);
                     default -> throw changed();
                 };
@@ -120,7 +121,7 @@ final class Delegation {
         if (!valid) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,reason);
     }
     static ResponseStatusException changed() {
-        return new ResponseStatusException(HttpStatus.CONFLICT,"方案已更新、过期或撤销，请刷新后重新核对");
+        return new ResponseStatusException(HttpStatus.CONFLICT,"授权、成员或方案已变更，或提议已过期，请重新核对");
     }
     static ResponseStatusException denied() {
         return new ResponseStatusException(HttpStatus.FORBIDDEN,"当前身份没有有效的协作权限");

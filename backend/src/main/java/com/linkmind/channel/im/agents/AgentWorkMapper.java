@@ -23,6 +23,15 @@ interface AgentWorkMapper {
         """)
     UUID selected(UUID owner,UUID task);
 
+    @Select("SELECT selection_version FROM im_task_access WHERE owner=#{owner} AND task_id=#{task}")
+    long selectionVersion(UUID owner,UUID task);
+
+    @Update("""
+        UPDATE im_delegation_member SET selection_version=selection_version+1
+        WHERE owner=#{owner} AND task_id=#{task} AND selection_version=#{version}
+        """)
+    int advance(UUID owner,UUID task,long version);
+
     @Update("""
         UPDATE im_work_subscription SET stopped_at=clock_timestamp()
         WHERE owner=#{owner} AND task_id=#{task} AND event_id IS NULL AND stopped_at IS NULL

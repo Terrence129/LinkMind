@@ -73,10 +73,16 @@ interface AgentMapper {
         """)
     void draft(UUID id,UUID room,UUID owner,long version,long epoch,UUID turn,String text,UUID attachment,String command);
 
-    @Select("""
-        SELECT id,text,attachment_id,expires_at FROM im_agent_draft WHERE owner=#{owner} AND room_id=#{room}
-        AND expires_at>clock_timestamp() ORDER BY expires_at LIMIT 30
-        """)
+    String PENDING="""
+        FROM im_agent_draft d JOIN im_room r ON r.id=d.room_id AND r.membership_epoch=d.epoch
+        JOIN im_agent_grant g ON g.room_id=d.room_id AND g.owner=d.owner AND g.mode='ACTIVE' AND g.version=d.grant_version
+        WHERE d.owner=#{owner} AND d.expires_at>statement_timestamp()
+        AND NOT EXISTS (SELECT FROM conversation_tool_call c JOIN im_agent_stale_read s USING(operation_id)
+                        WHERE c.turn_id=d.turn_id)
+        """;
+
+    @Select("SELECT d.id,d.text,d.attachment_id,d.expires_at " + PENDING
+            + " AND d.room_id=#{room} ORDER BY d.expires_at LIMIT 30")
     List<Draft> drafts(UUID owner,UUID room);
 
     @Select("""
@@ -106,10 +112,10 @@ interface AgentMapper {
     int cleanup();
 
     @Insert("""
-        INSERT INTO im_agent_read(operation_id,room_id,owner,grant_version,messages,tasks)
-        VALUES(#{operation},#{room},#{owner},#{version},string_to_array(#{messages},',')::uuid[],#{tasks}::jsonb)
+        INSERT INTO im_agent_read(operation_id,room_id,owner,grant_version,messages,tasks,grants)
+        VALUES(#{operation},#{room},#{owner},#{version},string_to_array(#{messages},',')::uuid[],#{tasks}::jsonb,#{grants}::jsonb)
         """)
-    void source(UUID operation,UUID owner,UUID room,long version,String messages,String tasks);
+    void source(UUID operation,UUID owner,UUID room,long version,String messages,String tasks,String grants);
 
     @Select("""
         SELECT operation_id FROM im_agent_stale_read WHERE operation_id=ANY(string_to_array(#{operations},',')::uuid[])
@@ -125,8 +131,9 @@ interface AgentMapper {
 
     @Select("""
         SELECT room_id FROM im_agent_grant WHERE owner=#{owner} AND mode='REQUESTED'
-        UNION SELECT room_id FROM im_agent_draft WHERE owner=#{owner} AND expires_at>statement_timestamp()
-        UNION SELECT d.room_id FROM im_delegation d JOIN im_member m ON m.room_id=d.room_id AND m.owner=#{owner}
+        UNION SELECT d.room_id
+        """ + PENDING + """
+        UNION SELECT d.room_id FROM im_delegation d JOIN im_task_access m ON m.task_id=d.id AND m.owner=#{owner}
             WHERE #{owner} IN (d.initiator,d.peer) AND d.state IN ('SUBMITTED','WORKING','INPUT_REQUIRED')
                 AND d.expires_at>statement_timestamp()
         """)

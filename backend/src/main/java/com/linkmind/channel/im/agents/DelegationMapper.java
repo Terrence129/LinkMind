@@ -11,36 +11,48 @@ import static com.linkmind.channel.im.agents.Delegation.*;
 interface DelegationMapper {
     record Stored(UUID id,UUID episode,UUID room,UUID initiator,UUID peer,String goal,String scope,
                   State state,long version,String progress,String result,Instant start,Instant end,
-                  boolean a,boolean b,Instant expires,Instant updated,String hash) {
+                  boolean a,boolean b,Instant expires,Instant updated,String hash,String action,
+                  long mine,long other) {
         Task view() {
             List<UUID> confirmed=new ArrayList<>();
             if (a) confirmed.add(initiator);
             if (b) confirmed.add(peer);
-            return new Task(id,episode,room,initiator,peer,goal,scope,state,version,progress,result,
-                    start,end,List.copyOf(confirmed),expires,updated);
+            // Historic event digests still refer to the original stored wording.
+            String description=switch(action) {
+                case "SUBMIT" -> "等待受邀方接受";
+                case "REJECT" -> "受邀方已拒绝协作";
+                case "ACCEPT" -> state==State.WORKING ? "受邀方已接受协作，等待方案" : progress;
+                default -> progress;
+            };
+            return new Task(id,episode,room,initiator,peer,goal,scope,state,version,description,result,
+                    start,end,List.copyOf(confirmed),expires,updated,action,other>0,mine,other);
         }
     }
 
     String SELECT="""
         SELECT id,episode,room_id,initiator,peer,goal,scope,state,version,progress,result,start_at,end_at,
-            initiator_confirmed,peer_confirmed,expires_at,updated_at,request_hash
-        FROM im_delegation WHERE room_id=#{room} AND #{owner} IN (initiator,peer)
+            initiator_confirmed,peer_confirmed,expires_at,updated_at,request_hash,action,
+            mine.grant_version,coalesce(other.grant_version,0)
+        FROM im_delegation d JOIN im_task_access mine ON mine.task_id=d.id AND mine.owner=#{owner}
+        LEFT JOIN im_task_access other ON other.task_id=d.id AND other.owner<>mine.owner
+        WHERE d.room_id=#{room} AND #{owner} IN (d.initiator,d.peer)
         """;
 
-    @Select(SELECT+" AND id=#{id} FOR UPDATE")
+    @Select(SELECT+" AND d.id=#{id} FOR UPDATE OF d")
     Stored lock(UUID owner,UUID room,UUID id);
 
     @Select(SELECT+" ORDER BY state IN ('SUBMITTED','WORKING','INPUT_REQUIRED') DESC, updated_at DESC LIMIT 100")
     List<Stored> tasks(UUID owner,UUID room);
 
     @Select(SELECT+"""
-        AND updated_at >= (SELECT granted_at FROM im_agent_grant WHERE room_id=#{room} AND owner=#{owner} AND mode='ACTIVE')
+        AND other.owner IS NOT NULL AND updated_at >= (SELECT granted_at FROM im_agent_grant WHERE room_id=#{room} AND owner=#{owner} AND mode='ACTIVE')
         ORDER BY updated_at DESC LIMIT 12
         """)
     List<Stored> forAgent(UUID owner,UUID room);
 
     @Select("""
         SELECT row_to_json(e)::text FROM im_delegation_event e JOIN im_delegation t ON t.id=e.task_id
+        JOIN im_task_access mine ON mine.task_id=t.id AND mine.owner=#{owner}
         WHERE e.task_id=#{id} AND t.room_id=#{room} AND #{owner} IN (t.initiator,t.peer) AND e.version>#{after}
         ORDER BY e.version LIMIT 100
         """)
@@ -49,7 +61,7 @@ interface DelegationMapper {
     @Insert("""
         INSERT INTO im_delegation(id,room_id,initiator,peer,request_hash,goal,scope,version,state,progress,
             start_at,end_at,expires_at,actor,action)
-        VALUES(#{c.id},#{room},#{owner},#{c.peer},#{hash},#{c.goal},#{c.scope},1,'SUBMITTED','等待对方接受',
+        VALUES(#{c.id},#{room},#{owner},#{c.peer},#{hash},#{c.goal},#{c.scope},1,'SUBMITTED','等待受邀方接受',
             #{c.startAt},#{c.endAt},#{c.expiresAt},#{owner},'SUBMIT') ON CONFLICT(id) DO NOTHING
         """)
     int submit(UUID owner,UUID room,Create c,String hash);

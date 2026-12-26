@@ -93,9 +93,9 @@ final class PrivateAssistantFixture implements AutoCloseable {
             peer.send("/im/contacts/"+owner.id,"POST",Map.of("action","ACCEPT"));
             room=owner.send("/im/direct","POST",Map.of("peer",peer.id)).path("id").asString();
             String path="/im/rooms/"+room;
-            peer.send(path+"/messages","POST",Map.of("kind","TEXT","clientId",UUID.randomUUID(),"text","加入前的材料"));
+            peer.send(path+"/messages","POST",Map.of("kind","TEXT","epoch",1,"clientId",UUID.randomUUID(),"text","加入前的材料"));
             owner.send(path+"/agents","PUT",Map.of("epoch",1,"version",0,"mode","ACTIVE","media",false));
-            peer.send(path+"/messages","POST",Map.of("kind","TEXT","clientId",UUID.randomUUID(),"text","可读的合成材料"));
+            peer.send(path+"/messages","POST",Map.of("kind","TEXT","epoch",1,"clientId",UUID.randomUUID(),"text","可读的合成材料"));
             assertTrue(requests.isEmpty());
             var main=owner.send("/conversations/main","POST",null).path("id").asString();
             var id=owner.send("/conversations/"+main+"/turns","POST",Map.of("clientMessageId",UUID.randomUUID(),

@@ -86,23 +86,31 @@ class AgentRooms {
         return grant;
     }
 
+    // Must run under the room lock. A second login may have withdrawn and reissued either
+    // grant without changing the room epoch or an already completed task's version.
+    void checkScope(UUID owner,UUID peer,UUID room,long currentEpoch,long epoch,long mine,long theirs,boolean cancel) {
+        if (epoch!=currentEpoch || mine<=0 || theirs<=0) throw changed();
+        if (!db.reservePair(owner,peer)) throw changed();
+        var a=cancel ? db.grant(owner,room) : active(owner,room);
+        var b=cancel ? db.grant(peer,room) : active(peer,room);
+        if (a==null || b==null || a.version()!=mine || b.version()!=theirs) throw changed();
+        if (!cancel && db.blocked(owner,peer)) throw denied();
+    }
+
     @Transactional
     public Task submit(UUID owner,UUID room,Create request) {
         var access=rooms.lockRoom(owner.toString(),room.toString());
         require(request.id()!=null && request.peer()!=null && !request.peer().equals(owner),"请选择对方的助手");
         text(request.goal(),500);
         text(request.scope(),1000);
+        checkScope(owner,request.peer(),room,access.epoch(),request.epoch(),
+                request.myGrantVersion(),request.peerGrantVersion(),false);
         var hash=Sha256.hex(json.writeValueAsString(request));
         var previous=tasks.lock(owner,room,request.id());
         if (previous!=null) {
             if (!previous.initiator().equals(owner) || !hash.equals(previous.hash())) throw changed();
             return previous.view();
         }
-        if (access.epoch()!=request.epoch()) throw changed();
-        active(owner,room);
-        active(request.peer(),room);
-        if (!db.reservePair(owner,request.peer())) throw changed();
-        if (db.blocked(owner,request.peer())) throw denied();
         var now=tasks.now();
         require(request.expiresAt()!=null && request.expiresAt().isAfter(now)
                 && !request.expiresAt().isAfter(now.plus(Duration.ofDays(90))),"请设置 90 天内的截止时间");
@@ -114,16 +122,14 @@ class AgentRooms {
 
     @Transactional
     public Task update(UUID owner,UUID room,UUID id,Change request) {
-        rooms.lockRoom(owner.toString(),room.toString());
+        var access=rooms.lockRoom(owner.toString(),room.toString());
         var stored=tasks.lock(owner,room,id);
         if (stored==null) throw denied();
         Task task=stored.view();
-        // An owner can always withdraw a completed local agreement. A new round needs both grants.
-        if (request.action()!=Action.CANCEL) {
-            active(owner,room);
-            active(task.other(owner),room);
-            if (db.blocked(owner,task.other(owner))) throw denied();
-        }
+        if (!task.canRevise()) throw changed();
+        // While both memberships continue, an owner can still withdraw after disabling an agent.
+        checkScope(owner,task.other(owner),room,access.epoch(),request.epoch(),
+                request.myGrantVersion(),request.peerGrantVersion(),request.action()==Action.CANCEL);
         var now=tasks.now();
         Free other=null;
         if (request.action()==Action.AVAILABILITY) {
@@ -166,7 +172,6 @@ class AgentRooms {
             switch (command.path("kind").asString("")) {
                 case "DELEGATE" -> {
                     var request=json.treeToValue(command.path("create"),Create.class);
-                    if (active(request.peer(),room).version()!=command.path("peerVersion").asLong(-1)) throw changed();
                     submit(owner,room,request);
                 }
                 case "PROPOSE", "AVAILABILITY", "CANCEL" -> update(owner,room,UUID.fromString(command.path("id").asString()),

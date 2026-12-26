@@ -77,16 +77,116 @@ class DelegationDatabaseTest {
         return call(()->agents.authorize(who,room,new AgentRooms.Access(1,version,mode,true)));
     }
     private Create create() {
-        return new Create(UUID.randomUUID(),1,b,"安排会面","仅共享候选时间",Instant.now().plusSeconds(3600),null,null);
+        var snapshot=call(()->agents.snapshot(a,room));
+        return new Create(UUID.randomUUID(),snapshot.epoch(),b,"安排会面","仅共享候选时间",
+                Instant.now().plusSeconds(3600),null,null,grant(snapshot,a),grant(snapshot,b));
+    }
+    private long grant(AgentRooms.Snapshot snapshot,UUID owner) {
+        return snapshot.grants().stream().filter(g->g.owner().equals(owner)).findFirst().orElseThrow().version();
     }
     private Task submit(Create req) { return call(()->agents.submit(a,room,req)); }
     private Task change(UUID who,Task task,Action action) {
-        return call(()->agents.update(who,room,task.id(),new Change(task.version(),action,"新方案",null,null,null,null)));
+        return call(()->agents.update(who,room,task.id(),new Change(task.version(),action,"新方案",null,null,null,null,1,1,1)));
     }
     private Task schedule(UUID who,Task task,Window window) {
-        return call(()->agents.update(who,room,task.id(),new Change(task.version(),Action.AVAILABILITY,null,null,null,List.of(window),30)));
+        return call(()->agents.update(who,room,task.id(),new Change(task.version(),Action.AVAILABILITY,null,null,null,List.of(window),30,1,1,1)));
     }
     private Task view(UUID who) { return call(()->agents.snapshot(who,room).tasks().getFirst()); }
+
+    private Task agreement() {
+        var working=change(b,submit(create()),Action.ACCEPT);
+        var offered=change(a,working,Action.PROPOSE);
+        return change(b,change(a,offered,Action.CONFIRM),Action.CONFIRM);
+    }
+
+    @Test void inFlightCreationBindsBothGrantsEvenWhenOnlyMediaScopeChanged() {
+        var sender=create();
+        authorize(a,Mode.OFF,1);
+        authorize(a,Mode.ACTIVE,2);
+        assertThrows(ResponseStatusException.class,()->submit(sender));
+        var recipient=create();
+        authorize(b,Mode.OFF,1);
+        authorize(b,Mode.ACTIVE,2);
+        assertThrows(ResponseStatusException.class,()->submit(recipient));
+        var media=create();
+        call(()->agents.authorize(b,room,new AgentRooms.Access(1,3,Mode.ACTIVE,false)));
+        assertThrows(ResponseStatusException.class,()->submit(media));
+        assertTrue(call(()->agents.snapshot(b,room)).tasks().isEmpty());
+        assertEquals(0,sql.queryForObject("""
+                SELECT count(*) FROM im_delegation_event e JOIN im_delegation d ON d.id=e.task_id
+                WHERE d.room_id=?""",Integer.class,room));
+        var fresh=create();
+        assertThrows(ResponseStatusException.class,()->submit(new Create(UUID.randomUUID(),1,b,fresh.goal(),
+                fresh.scope(),fresh.expiresAt(),null,null,0,4)));
+        var accepted=submit(fresh);
+        assertEquals(accepted,submit(fresh));
+        assertEquals(4,view(b).myGrantVersion());
+        assertEquals(3,view(b).peerGrantVersion());
+        var event=call(()->agents.events(b,room,accepted.id(),0)).getFirst();
+        assertEquals(1,event.path("membership_epoch").asLong());
+        assertEquals(3,event.path("initiator_grant_version").asLong());
+        assertEquals(4,event.path("peer_grant_version").asLong());
+    }
+
+    @Test void staleAmendmentCannotChangeCompletedTaskButFreshApprovalCan() {
+        var complete=agreement();
+        authorize(b,Mode.OFF,1);
+        authorize(b,Mode.ACTIVE,2);
+        assertThrows(ResponseStatusException.class,()->change(a,complete,Action.PROPOSE));
+        assertThrows(ResponseStatusException.class,()->change(b,complete,Action.CANCEL));
+        var visible=view(a);
+        assertEquals(State.COMPLETED,visible.state());
+        assertEquals(5,visible.version());
+        assertEquals(Set.of(a,b),Set.copyOf(visible.confirmedBy()));
+        assertEquals(5,call(()->agents.events(a,room,complete.id(),0)).size());
+        var fresh=new Change(visible.version(),Action.PROPOSE,"新批准",null,null,null,null,
+                1,visible.myGrantVersion(),visible.peerGrantVersion());
+        assertEquals(6,call(()->agents.update(a,room,complete.id(),fresh)).version());
+    }
+
+    @Test void repeatedMembershipCannotReadOrReopenOldHistoryFromEitherSide() {
+        var old=agreement();
+        var canceled=change(a,submit(create()),Action.CANCEL);
+        sql.update("DELETE FROM im_member WHERE room_id=? AND owner=?",room,b);
+        sql.update("UPDATE im_room SET membership_epoch=2,latest_seq=8 WHERE id=?",room);
+        sql.update("INSERT INTO im_member(room_id,owner,role,first_seq,read_seq) VALUES(?,?,'MEMBER',9,8)",room,b);
+        sql.update("UPDATE im_room SET membership_epoch=3,latest_seq=9 WHERE id=?",room);
+        assertTrue(call(()->agents.snapshot(b,room)).tasks().isEmpty());
+        assertTrue(call(()->agents.events(b,room,old.id(),0)).isEmpty());
+        assertTrue(call(()->agents.events(b,room,canceled.id(),0)).isEmpty());
+        for (var who:List.of(a,b))
+            call(()->agents.authorize(who,room,new AgentRooms.Access(3,2,Mode.ACTIVE,true)));
+        assertThrows(ResponseStatusException.class,()->change(b,old,Action.PROPOSE));
+        var replacement=new Change(5,Action.PROPOSE,"旧成员的修改",null,null,null,null,3,3,3);
+        for (var who:List.of(a,b))
+            assertThrows(ResponseStatusException.class,()->call(()->agents.update(who,room,old.id(),replacement)));
+        assertFalse(db.attention(b).contains(room));
+        assertTrue(call(()->agents.snapshot(b,room)).tasks().isEmpty());
+        assertTrue(call(()->agents.events(b,room,old.id(),0)).isEmpty());
+        assertTrue(context.getBean(DelegationMapper.class).forAgent(b,room).isEmpty());
+        var kept=call(()->agents.snapshot(a,room)).tasks().stream().filter(t->t.id().equals(old.id())).findFirst().orElseThrow();
+        assertFalse(kept.canRevise());
+        assertEquals(5,kept.version());
+        assertEquals(State.COMPLETED,kept.state());
+        assertEquals(Set.of(a,b),Set.copyOf(kept.confirmedBy()));
+        assertEquals(5,call(()->agents.events(a,room,old.id(),0)).size());
+        var current=submit(create());
+        assertTrue(current.canRevise());
+        assertEquals(List.of(current.id()),call(()->agents.snapshot(b,room)).tasks().stream().map(Task::id).toList());
+    }
+
+    @Test void progressAndEvidenceIdentifyTheInviteeForBothReaders() {
+        for (var action:List.of(Action.ACCEPT,Action.REJECT)) {
+            var result=change(b,submit(create()),action);
+            for (var who:List.of(a,b)) {
+                var item=call(()->agents.snapshot(who,room)).tasks().stream()
+                        .filter(t->t.id().equals(result.id())).findFirst().orElseThrow();
+                assertEquals(action.name(),item.action());
+                assertEquals(action==Action.ACCEPT ? "受邀方已接受协作，等待方案" : "受邀方已拒绝协作",item.progress());
+                assertEquals(b.toString(),call(()->agents.events(who,room,item.id(),1)).getFirst().path("actor").asString());
+            }
+        }
+    }
 
     @Test void privateSlotsMatchOnceAndOldAcceptanceCannotAuthorizeAnotherSlot() {
         var request=create();
@@ -110,7 +210,7 @@ class DelegationDatabaseTest {
         assertEquals(List.of(a),partial.confirmedBy());
         assertThrows(ResponseStatusException.class,()->change(a,partial,Action.CONFIRM));
         var revised=call(()->agents.update(b,room,partial.id(),new Change(partial.version(),Action.PROPOSE,"改期",
-                start.plusSeconds(7200),start.plusSeconds(9000),null,null)));
+                start.plusSeconds(7200),start.plusSeconds(9000),null,null,1,1,1)));
         assertTrue(revised.confirmedBy().isEmpty());
         assertThrows(ResponseStatusException.class,()->change(b,partial,Action.CONFIRM));
         var once=change(b,revised,Action.CONFIRM);

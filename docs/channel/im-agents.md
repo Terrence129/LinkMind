@@ -36,6 +36,16 @@ Java SDK 的 spec、client、JSON-RPC、server-common 适合跨进程协议互�
 - [定向回复](../../backend/src/main/java/com/linkmind/channel/im/ingress/DirectedReply.java) 走独立的 EXTERNAL 输入，只有当前授权消息及可见的直接引文，无私人会话、私人工具或记忆。媒体授权另验。真实发送由 ImService.sendAgent 写入同一消息表，保留 AGENT 身份和原消息引用。
 - 人与助手只共用归属关系。私人读取不等于记忆授权。消息原文、撤回与跨身份关联由 Memory 的选择和来源合同负责，协作侧不会创建另一套人物库或复制整段历史。
 
+## 离群、重新授权与旧操作
+
+从 V177 起，提交委托的事务同时保存每位当事人的入群起点 `first_seq`。成员离开再加入时，消息流已因退群或移除而推进，新的起点不会复用。协作卡、事件、助手读取、待办提示及事项收件按原参与资格检查。留在群内的一方可保留自己的历史凭证，卡片的 `canRevise=false` 表示不能继续修改。重新加入的一方仅能看到新参与的协作，即使再次允许助手也不能找回旧任务。必须另行发起新委托。
+
+旧版本缺少双边成员凭证。迁移仅为起点为 1 的初始成员，以及仍在进行中的委托保留可证明的资格。旧版本任何成员变化都会终止在办委托。无法确定是否属于当前成员期的历史继续保存在数据库中，不向该成员展示。既有事件的授权字段保持空值，不补造证据。
+
+发起动作时固定房间 `epoch`、本方 `myGrantVersion` 和对方 `peerGrantVersion`。创建使用同一份快照中双方各自的 `grants[].version`，修改使用卡片上与当前登录者对应的版本，并带上当时的任务 `version`。所有者、对方和房间锁定后再核对。权限从允许变更为关闭再允许、仅修改媒体选项、成员发生变化时，已提交到网络中的旧操作均不能沿用。需要重新查看当前权限和方案后主动提交。双方仍在同一成员期时，本人可在助手关闭后按新版本撤销既有确认。新版事件保存 `membership_epoch`、`initiator_grant_version` 和 `peer_grant_version`，便于分辨任务修订与实际授权。
+
+私人助手读取参与者时保留授权版本。拟稿携带对方版本及相关任务修订，审核时任何一项已失效则不能发出。版本变化会从待审列表与待处理提示中移除失效草稿。接受、拒绝由操作事件的 `actor` 记录当事人，卡片返回 `action`、受邀方 `peer` 及中立的进展文字。界面据此区分本人和对方，历史事件摘要保留原值。
+
 ## 接口与并发行为
 
 所有路径均在 `/api/im` 下，沿用当前登录会话、Origin 和账号校验。调用方不能指定执行人。请求的 `room`、`task`、`draft` 和 `peer` 均为 UUID，时间使用 ISO 8601。
@@ -46,19 +56,19 @@ Java SDK 的 spec、client、JSON-RPC、server-common 适合跨进程协议互�
 | GET /rooms/{room}/agents | 返回房间 epoch、本人授权和其他活跃助手、本人参与的最近 100 项协作、本人待审草稿 |
 | PUT /rooms/{room}/agents | epoch、本人授权 version（首次为 0）、mode（ACTIVE 或 OFF）、media。返回新快照 |
 | POST /rooms/{room}/agents/drafts/{draft} | approve 为 true 表示核对并执行，false 表示放弃。成功 204。重复审批不重复发出 |
-| POST /rooms/{room}/tasks | id、epoch、peer、goal、scope、expiresAt，可附 startAt 和 endAt。相同请求重试使用相同 id |
-| POST /rooms/{room}/tasks/{task} | 当前 version 与 action。ACCEPT、REJECT、CANCEL、CONFIRM 无需正文。PROGRESS、FAIL 填 text，PROPOSE 填 text 并可附新时间。AVAILABILITY 填 minutes 和本人的 windows 数组，每项包含 startAt 和 endAt |
+| POST /rooms/{room}/tasks | id、epoch、myGrantVersion、peerGrantVersion、peer、goal、scope、expiresAt，可附 startAt 和 endAt。相同请求重试使用相同 id |
+| POST /rooms/{room}/tasks/{task} | epoch、myGrantVersion、peerGrantVersion、当前 version 与 action。ACCEPT、REJECT、CANCEL、CONFIRM 无需正文。PROGRESS、FAIL 填 text，PROPOSE 填 text 并可附新时间。AVAILABILITY 填 minutes 和本人的 windows 数组，每项包含 startAt 和 endAt |
 | GET /rooms/{room}/tasks/{task}/events?after=0 | 仅双方可查，按版本补收定位与校验证据，不返回私下空闲区间或备选备注 |
 
 被拉黑的双方在共同群里也不能新建双边协作，解除后不重放旧操作。成功处置和冲突均以重新读取的当前版本为准。进展更新保留已有方案。改变方案的操作重新取得双方确认。
 
 ## 与 Automation 和 Work 对接
 
-`GET /api/im/rooms/{room}/tasks/{task}/work` 只返回当前账号可以选择的等待中私人事项。选择使用 PUT，提交 `{version,workId,workVersion}`，workId 为空取消关联。甲和乙各自独立授权，任何一方都看不到另一方的工作标识。仅允许有效、归属本人的 Web 事项，排除观察任务、正在询问本人的事项和有待处理本人输入的事项。
+`GET /api/im/rooms/{room}/tasks/{task}/work` 只返回当前账号可以选择的等待中私人事项。读取时也返回本人的 `selectionVersion`。选择使用 PUT，提交 `{epoch,myGrantVersion,peerGrantVersion,version,selectionVersion,workId,workVersion}`，workId 为空取消关联。每次成功选择或取消都会使本人的选择版本递增，防止另一台设备上尚未到达的旧选择覆盖新关联。甲和乙各自独立授权，任何一方都看不到另一方的工作标识。仅允许有效、归属本人的 Web 事项，排除观察任务、正在询问本人的事项和有待处理本人输入的事项。
 
 [AgentWork](../../backend/src/main/java/com/linkmind/channel/im/agents/AgentWork.java) 每五秒只领取等待处理的关联，单批上限 12。选择后第一次出现待确认或结束状态时，经 WorkInbox.lockOwnedWork 重验。WorkInbox.receive 使用来源 `a2a`、事件 UUID 和固定结构的任务标识、修订与状态。原委托正文、对方工具请求、原始时间区间、私人记忆和日历均不进入事项。事件与收件在同一事务落库，不生成虚构的本人指令。重复唤醒依靠 Work 的主键与已交付记录去重。重连只检查当前修订，旧方案不会覆盖新方案。
 
-协作模块使用 V171、V174 和 V175，未修改 conversation/work。与 Automation 分支合并时保留 InputGuard.Materials.workerCurrent 及 Automation 的 WorkAccess.currentTrigger 两道检查。前者按 im_work_current 在模型和操作派发前核对双边授权与事件版本，后者负责事项本身的触发来源。两者没有相互替代关系。Work 未开放的订阅类型及自动回写操作不会因此获得授权。
+协作模块使用 V171、V174、V175 和 V177，未修改 conversation/work。与 Automation 分支合并时保留 InputGuard.Materials.workerCurrent 及 Automation 的 WorkAccess.currentTrigger 两道检查。前者按 im_work_current 在模型和操作派发前核对双边授权与事件版本，后者负责事项本身的触发来源。两者没有相互替代关系。Work 未开放的订阅类型及自动回写操作不会因此获得授权。
 
 ## 本机复验
 
@@ -71,5 +81,4 @@ LINKMIND_IM_AGENT_TEST=1 ./mvnw -o -Dtest=DelegationDatabaseTest,AgentRuntimeDat
 
 [数据库用例](../../backend/src/test/java/com/linkmind/channel/im/agents/DelegationDatabaseTest.java) 验证实际事务、双边匹配、重复与乱序、改期、撤销、过期、第三人拒绝和成员变更。[运行时用例](../../backend/src/test/java/com/linkmind/channel/im/agents/AgentRuntimeDatabaseTest.java) 使用本机回环地址、隔离账号、合成模型工具调用和真实授权校验，覆盖来源撤回、记忆依据失效、审核发送、Work 单次唤醒和晚结果拒绝。没有实际日历写入、付费模型或跨部署 A2A 对端。
 
-
-本机 PostgreSQL 18.7、Java 27、Spring Boot 4.1.2 在 139 个迁移脚本（至 V176）上通过两组 12 个测试，未跳过。HTTP 测试走真实注册、主助手提交、模型工具调用、私人审核及另一账号收件。模型端是 [本机合成流](../../backend/src/test/java/com/linkmind/channel/im/agents/PrivateAssistantFixture.java)，三次请求分别返回读取、拟稿和停止。测试断言原始请求中没有授权前消息，收件人看不到待审草稿。生成附件用例在工具台账中注入合成生成回执和 PNG，验证真实附件重绑定、审批与接收字节，不证明外部生成模型质量。Work 收件用例针对当前基线的实际 WorkInbox，跨分支合并后仍需再跑。
+本次隔离复验通过 17 项测试，其中 DelegationDatabaseTest 8 项、AgentRuntimeDatabaseTest 9 项，无跳过。覆盖双方分别撤权再授权、仅变更媒体权限、旧版本修改与撤销、重入后历史隔离、待审动作失效及接受与拒绝的双边视角。HTTP 测试走真实注册、主助手提交、模型工具调用、私人审核及另一账号收件。模型端是 [本机合成流](../../backend/src/test/java/com/linkmind/channel/im/agents/PrivateAssistantFixture.java)，三次请求分别返回读取、拟稿和停止。测试断言原始请求中没有授权前消息，收件人看不到待审草稿。生成附件用例在工具台账中注入合成生成回执和 PNG，验证真实附件重绑定、审批与接收字节，不证明外部生成模型质量。Work 收件用例针对当前基线的实际 WorkInbox，跨分支合并后仍需再跑。
