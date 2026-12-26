@@ -134,7 +134,7 @@ final class ImEvents {
                     }
                     if (sync) {
                         emitter.send(SseEmitter.event().name("sync").data("1").reconnectTime(1500));
-                        Thread.sleep(50);
+                        Thread.sleep(12);
                     } else {
                         emitter.send(SseEmitter.event().comment("keep-alive"));
                     }
