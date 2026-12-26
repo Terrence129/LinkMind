@@ -30,7 +30,7 @@ interface DirectedMapper {
     boolean active(UUID id);
 
     @Select("""
-        SELECT EXISTS(SELECT FROM im_current_address WHERE turn_id=#{turn} AND agent_owner=#{owner}::uuid)
+        SELECT EXISTS(SELECT FROM im_current_address WHERE turn_id=#{turn} AND agent_owner::text=#{owner})
         FROM im_address WHERE turn_id=#{turn}
         """)
     Boolean current(UUID turn, String owner);
@@ -39,13 +39,13 @@ interface DirectedMapper {
         SELECT a.kind,a.body::text,a.media,q.body->>'text',a.message_id
         FROM im_current_address a LEFT JOIN im_message q ON q.id=a.reply_id AND q.room_id=a.room_id
           AND q.seq>=a.from_seq AND q.recalled_at IS NULL
-        WHERE a.turn_id=#{turn} AND a.agent_owner=#{owner}::uuid
+        WHERE a.turn_id=#{turn} AND a.agent_owner::text=#{owner}
         """)
     Content content(UUID turn, String owner);
 
     @Select("""
         SELECT message_id,agent_owner::text,room_id::text,membership_epoch
-        FROM im_current_address WHERE turn_id=#{turn} AND agent_owner=#{owner}::uuid
+        FROM im_current_address WHERE turn_id=#{turn} AND agent_owner::text=#{owner}
         """)
     Request target(UUID turn, String owner);
 
