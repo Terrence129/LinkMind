@@ -404,6 +404,7 @@ interface WorkMapper extends WorkAccess {
             LEFT JOIN conversation_tool_call op ON op.operation_id=d.id
             WHERE d.work_id=w.id AND v.allowed AND (op.turn_id IS NULL OR op.turn_id != ALL(v.denied))
               AND work_report_material_current(d.id,#{forModel})
+              AND (op.turn_id IS NOT NULL OR work_fixed_delivery_visible(d.id))
             ORDER BY d.version DESC LIMIT 30
             ) detail ORDER BY w.id, detail.version
             </script>

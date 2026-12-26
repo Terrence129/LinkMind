@@ -210,6 +210,38 @@ class AgentRuntimeDatabaseTest {
         });
     }
 
+    @Test void newPrivateClockAndGoalDoNotReopenFixedResultsFromAnOldRoomGrant() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            setup();
+            var read=proposal("read_linkmind_im",Map.of("action","AGENTS","room",room,"offset",0));
+            execute(read);
+            var command=proposal("accept_recurring_work",Map.of("title","旧来源","goal","旧提醒","days",List.of(4),
+                    "time","11:00","zone","UTC","fixedText","旧提醒"));
+            var id=UUID.fromString(execute(command).receipt().path("workId").asString());
+            db.update("UPDATE conversation_model_call SET tool_result_ids=jsonb_build_array(?::uuid) WHERE turn_id=?",
+                    read.operation(),command.turn().turnId());
+            var service=app.getBean(com.linkmind.conversation.work.WorkService.class);
+            java.util.function.Supplier<com.linkmind.conversation.work.WorkView> view=()->service.viewWork(a.toString(),id);
+            Runnable run=()->execute(proposal("manage_schedule",Map.of("workId",id,"version",view.get().version(),"action","RUN")));
+            run.run();
+            var old=view.get().deliveries().getFirst();
+            assertEquals("旧提醒",old.text());
+            block(true);
+            block(false);
+            assertFalse(db.queryForObject("SELECT work_sources_current(?)",Boolean.class,id));
+            execute(proposal("manage_work",Map.of("workId",id,"version",view.get().version(),"action","revise","text","新提醒")));
+            assertFalse(db.queryForObject("SELECT work_sources_current(?)",Boolean.class,id));
+            execute(proposal("manage_schedule",Map.of("workId",id,"version",view.get().version(),"action","EDIT",
+                    "days",List.of(2),"time","09:00","zone","UTC")));
+            assertTrue(db.queryForObject("SELECT work_sources_current(?)",Boolean.class,id));
+            assertFalse(db.queryForObject("SELECT work_report_current(?,false)",Boolean.class,old.id()));
+            run.run();
+            assertEquals(List.of("新提醒"),view.get().deliveries().stream().map(x->x.text()).toList());
+            assertEquals(2,db.queryForObject("SELECT count(*) FROM delegated_work_message WHERE work_id=? AND kind='RESULT'",Integer.class,id));
+        });
+    }
+
     @Test void generatedAttachmentRequiresRealOutputAndOwnerApproval() {
         tx.executeWithoutResult(status->{
             status.setRollbackOnly();
