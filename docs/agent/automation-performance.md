@@ -2,6 +2,40 @@
 
 [文档首页](../README.md) · [Web 验收](../frontend/README.md#自动化与持续任务) · [性能回放](../../scripts/replay-automation-perf.mjs)
 
+## 最新复核 · 2026-12-26
+
+候选 E（快照 11，`42839b6df90f52f88af34a72802d62d5667d60aa`）与旧版 B 按相同工作负载执行。每轮 56 项委托各交付一次。24 个固定提醒均未调用模型，32 个动态任务各调用一次。每轮 322 条会话消息、共 189 次模型调用记录，外部通知 0 条。下表为各轮 P50 / P95，单位毫秒。
+
+| 指标 | 旧版 B | 候选 E |
+| --- | ---: | ---: |
+| 仅聊天 · 点击至首条可见回复，20 次 | 528.3 / 616.8 | 333.5 / 531.7 |
+| 叠加后台任务 · 点击至首条可见回复，20 次 | 870.9 / 1443.1 | 556.7 / 623.0 |
+| 固定提醒 · 到期至记录，24 次 | 2268.7 / 3031.4 | 1006.3 / 2372.7 |
+| 固定提醒 · 到期至网页交付，24 次 | 2243.1 / 3027.9 | 1004.5 / 2368.7 |
+| 动态任务 · 到期至记录，32 次 | 2262.9 / 2891.3 | 1014.5 / 2424.4 |
+| 动态任务 · 到期至首次模型调用，32 次 | 2607.7 / 5263.0 | 1118.9 / 3718.6 |
+| 动态任务 · 到期至网页交付，32 次 | 5301.5 / 7842.6 | 3662.0 / 6239.3 |
+| 仅聊天 · 普通轮次创建至调用开始 | 333.8 / 388.9 | 225.5 / 288.2 |
+| 后台忙 · 普通轮次创建至调用开始 | 744.2 / 1184.2 | 293.4 / 397.6 |
+| 仅聊天 · 普通模型调用记录时长 | 93.3 / 121.7 | 40.7 / 51.5 |
+| 后台忙 · 普通模型调用记录时长 | 60.4 / 81.9 | 20.9 / 43.5 |
+
+候选 E 在 15:48–15:50 单独运行，忙时每波前景聊天建轮时观察到 7、5、5、7 个动态模型请求，旧版 B 四波均为 7 个。E 忙时主机 1 分钟平均负载从 4.1 降到 3.8，B 从 5.2 升到 5.7。E 的 93 条活跃语句样本中 13 条出现阻塞，B 的 134 条中有 16 条。候选 E 的延迟数字较低，主机负载和并发请求数量也较低。单轮结果不能区分这些因素分别贡献了多少。
+
+| 观测阶段 | Java CPU，单核百分比 | RSS，MiB P50 / P95 | 测试 schema 表扫描每秒 | 测试库事务每秒 |
+| --- | ---: | ---: | ---: | ---: |
+| E · 空闲 10 秒 | 0.8% | 743.5 / 743.6 | 93.1 | 7.3 |
+| E · 仅聊天 2.5 秒 | 40.4% | 747.0 / 747.7 | 29931.6 | 474.2 |
+| E · 有到期任务 28.5 秒 | 9.0% | 678.0 / 748.3 | 7162.3 | 109.8 |
+
+### 内存复核
+
+候选 E 忙时 RSS 中位数比 B 高 207.3 MiB。建单后、到期前已高 206.8 MiB。为核对内存构成，E 额外记录了 65 个 HotSpot 样本，使用量按两块 Survivor、Eden 和老年代求和。
+
+- 建单中，JVM 报告的堆容量从 234 增至 702 MiB。在进程启动后第 38–40 秒，年轻代回收计数从 20 增至 21，堆使用从 444.8 降至 68.8 MiB，同时 RSS 从 670.5 升至 714.8 MiB。
+- 从建单结束到关页后 30 秒，堆容量保持 702 MiB，老年代使用保持约 36.9 MiB，年轻代、完整、并发回收计数分别保持 21、0、6。堆使用从 132.8 升至 334.8 MiB，增长的 202 MiB 都记录在 Eden 区，RSS 从 743.3 降至 629.2 MiB。
+- 短样本显示建单时出现堆扩容，后续分配尚未经历下一次回收。没有 B 的堆采样，无法确定两版内存差值的完整来源，也无法判断长期保留量或内存泄漏。未强制触发回收。
+
 ## 测量方法
 
 正式对照使用同一台机器和同一受控 OpenAI Responses 协议。用真实浏览器、后端、PostgreSQL 和本机模型回放服务，所有账号和输入均为合成数据。后端用不同 JAR，每次使用全新专属 schema 和独立测试账号命名空间。
@@ -15,13 +49,15 @@
 
 ## 环境和版本
 
-- macOS 26.7.3，8 核，OpenJDK 27.0.1，PostgreSQL 18.7，Node 26.13.0。使用同一 Chrome、Playwright 和 Vite 开发服务器。前三轮前端 Git tree `3550bdd48c86a9a659b8fb70492269e6ca67a75d`。
+- macOS 26.7.3，8 核，PostgreSQL 18.7，Node 26.13.0。使用同一 Chrome、Playwright 和 Vite 开发服务器。前三轮前端 Git tree `3550bdd48c86a9a659b8fb70492269e6ca67a75d`。
+- 性能回放显式指定了 `JAVA_HOME`。逐份核实预跑和 A–E 共 8 份后端启动日志，均为 `using Java 27.0.1.0.3`。常规回放未设置 `JAVA_HOME` 时脚本默认选择 Java 21，两者应分别核对。
 - 旧版后端源码 `4098c3094425caa84c19b90070a151efa4bbe6cb`，本次 JAR 的 SHA-256 为 `574324f6318db4bd2a5a939e2c244b04a2130deb9bb6f33cac4e0b9f65c90090`。
 - 候选 A 使用第 6 份集成快照，加入授权查询规划优化，JAR 的 SHA-256 为 `5a7e64583b72f58024d7cb5abe6795481cc689b4fbb34a32a56b9143f4373f4b`。
 - 候选 C 使用第 7 份快照 `2d546375a01ebe5aa76b406b3fa6ef52e9b24249`，包含后续 `work_inputs_current` 查询调整。JAR 的 SHA-256 为 `66f29e7d573233b47a33354ff588e338819b89d3670d2c6d315dc44101262112`。
 - 候选 D 使用第 8 份快照，`backend/src/main` 对应 `6bab01751323beee8e018068826e1df1e86503ee`，调整渠道授权和历史的查询方式。JAR 的 SHA-256 为 `d4f050e8d633f5c34cf465e9cb799c001958bbe5803e760f270ca6237ae65e89`。这一轮前端 Git tree `84616559e7d402f188a74249ec0f6668cbb0c920`，相对前三轮调整了运行状态标签。
+- 候选 E 使用与 D 相同的前端 Git tree，后端 JAR 的 SHA-256 为 `3c9d63e5053ee32fc11cfb732de0ddb2f9d15a331b50b7f8daa4d4038cc2ba9c`。
 
-## 2026-12-26 同机对照
+## 早期同机对照与修订经过
 
 按候选 A、旧版 B、候选 C、候选 D 串行执行。每列为一轮实测，耗时单位为毫秒，按 P50 / P95 列出。
 
@@ -82,9 +118,10 @@
 
 ```sh
 set -eu
-export JAVA_HOME="$(/usr/libexec/java_home)"
+export JAVA_HOME="$(/usr/libexec/java_home -v 27)"
 export LINKMIND_DB_PORT=58438 LINKMIND_DB_USER=lm_automation LINKMIND_DB_PASSWORD=''
 export LINKMIND_REPLAY_PART=automation-perf LINKMIND_REPLAY_ONLY_MODEL=OpenAI
+export LINKMIND_PERF_HEAP=0
 export LINKMIND_REPLAY_WEB_PORT=56144 LINKMIND_REPLAY_HTTP_PORT=58144 LINKMIND_REPLAY_FIXTURE_PORT=59144
 export LINKMIND_CHROMIUM='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 run_linkmind_perf() {
@@ -104,8 +141,10 @@ run_linkmind_perf "$SNAPSHOT_6_JAR"
 run_linkmind_perf "$BASELINE_JAR"
 run_linkmind_perf "$SNAPSHOT_7_JAR"
 run_linkmind_perf "$SNAPSHOT_8_JAR"
+export LINKMIND_PERF_HEAP=1
+run_linkmind_perf "$SNAPSHOT_11_JAR"
 ```
 
-执行前将 `SNAPSHOT_6_JAR`、`BASELINE_JAR`、`SNAPSHOT_7_JAR` 和 `SNAPSHOT_8_JAR` 设为打包文件的绝对路径。每次执行创建全新 schema，保留测试数据便于核对。各轮使用相同端口，需顺序执行。回放结束后查看输出的 JSON，保留逐笔时间、波次并发度、实际消息和调用数。同目录的 `automation-waits.json` 保留本次等待采样。请勿切换到真实模型回放模式。
+执行前将各 `*_JAR` 环境变量设为打包文件的绝对路径。只复核 B 和 E 时，保留 `BASELINE_JAR`、`SNAPSHOT_11_JAR` 对应的两次调用和两处采样开关。每次执行创建全新 schema，保留测试数据便于核对。各轮使用相同端口，需顺序执行。回放结束后查看输出的 JSON，保留逐笔时间、波次并发度、实际消息和调用数。同目录的 `automation-waits.json` 保留本次等待采样。请勿切换到真实模型回放模式。
 
 若需追踪后端内存，单独设置 `export LINKMIND_PERF_HEAP=1` 后执行一轮。可选采样器仅对这次回放启动的 Java 进程调用 `jstat -gc -t`，每 2 秒记录堆容量、堆使用量、GC 次数和相邻的 RSS 采样。关闭页面后再观察 30 秒，输出 `automation-heap.json`。不会主动触发 GC，也不采集堆内容。
