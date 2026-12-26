@@ -325,6 +325,68 @@ class WorkEntryDatabaseTest {
         });
     }
 
+    @Test void failedAutomaticChecksYieldToTheNextSlotAndNeverReplayAnUncertainDispatch() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var id=observe(scoped(false));
+            var inbox=app.getBean(WorkInbox.class);
+            var journal=app.getBean(TurnJournal.class);
+            for (int i=0;i<2;i++) {
+                action(id,WorkSchedule.Action.RUN);
+                var item=works.find(id).orElseThrow();
+                journal.endTurn(item.lastTurnId(),"FAILED","UPSTREAM_UNAVAILABLE");
+                assertTrue(works.endedChecks(OTHER).contains(id));
+                assertTrue(works.runnableOwners(Set.of(OTHER)).contains(OTHER));
+                inbox.settleEndedCheck(OTHER,id);
+                assertEquals("WAITING",works.find(id).orElseThrow().state());
+                assertEquals(i==0 ? Optional.empty() : Optional.of("BACKOFF"),
+                        works.slotLimit(id,item.scheduleRevision(),OffsetDateTime.now(),false));
+            }
+            action(id,WorkSchedule.Action.RUN);
+            var p=worker(id,WorkTools.CHECK);
+            mapper.dispatchTool(p.operation()).orElseThrow();
+            mapper.settleTool(p.operation(),"UNKNOWN","TOOL_RECEIPT_MISSING",null).orElseThrow();
+            journal.endTurn(p.turn().turnId(),"INTERRUPTED","WORKER_INTERRUPTED");
+            inbox.settleEndedCheck(OTHER,id);
+            inbox.settleEndedCheck(OTHER,id);
+            var item=works.find(id).orElseThrow();
+            assertEquals("PAUSED",item.state());
+            assertEquals("WAITING",item.pausedFrom());
+            assertTrue(works.pendingEffect(p.turn().turnId()));
+            assertTrue(works.liveTurns(item.workerId()).isEmpty());
+            assertEquals(3,works.runs(List.of(item)).size());
+        });
+    }
+
+    @Test void quietFixedReminderAndRollingLimitsDoNotQueueOrPublishAnything() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var id=accept(proposal(OTHER,sessions.create(OTHER),true,WorkTools.RECURRING));
+            db.update("""
+                    UPDATE work_trigger_policy SET quiet_start=to_char(now() AT TIME ZONE 'UTC'-interval '1 hour','HH24:MI'),
+                         quiet_end=to_char(now() AT TIME ZONE 'UTC'+interval '1 hour','HH24:MI') WHERE work_id=?
+                    """,id);
+            db.update("UPDATE work_schedule SET next_at=now()-interval '1 second' WHERE work_id=?",id);
+            var due=works.due(OTHER).stream().filter(a -> a.workId().equals(id)).findFirst().orElseThrow();
+            app.getBean(WorkInbox.class).wake(OTHER,due);
+            var muted=service.viewWork(OTHER,id);
+            assertTrue(muted.deliveries().isEmpty());
+            assertEquals("MUTED",muted.schedule().lastStatus());
+            var at=OffsetDateTime.now().withNano(0);
+            works.recordRun(UUID.randomUUID(),id,1,at,"TRIGGERED");
+            assertEquals(Optional.of("TOO_CLOSE"),works.slotLimit(id,1,at.plusSeconds(9),true));
+            assertTrue(works.slotLimit(id,1,at.plusSeconds(10),true).isEmpty());
+            assertEquals(Optional.of("TOO_CLOSE"),works.slotLimit(id,1,at.plusSeconds(59),false));
+            db.update("""
+                INSERT INTO work_schedule_run(id,work_id,revision,scheduled_for,outcome)
+                SELECT gen_random_uuid(),?,1,now()-make_interval(mins=>n),'TRIGGERED'
+                FROM generate_series(1,1439) n
+                """,id);
+            assertEquals(Optional.of("BUDGET"),works.slotLimit(id,1,at.plusMinutes(1),false));
+            assertEquals(10,service.viewWork(OTHER,id).runs().size());
+        });
+    }
+
     @Test void claimOneCoalescedStaticSlotUnderConcurrentScansAndRedelivery() throws Exception {
         var chat=sessions.create(OWNER);
         var alarm=tx.execute(status -> {
