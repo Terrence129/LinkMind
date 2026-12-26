@@ -12,7 +12,7 @@ import org.springframework.stereotype.Component;
 
 /** The database is the queue. Each wake-up is consumed in the transaction that records its input. */
 @Component
-record WorkWakeups(ConversationSchema schema, AccountAccess access, WorkMapper work, WorkInbox inbox,
+record WorkWakeups(ConversationSchema schema, AccountAccess access, WorkMapper work, WorkInbox inbox, WorkService service,
                    NoticeMapper notices, ChannelMapper channel, NoticeService instructions, WorkObservations observations) {
     private static final Logger log = LoggerFactory.getLogger(WorkWakeups.class);
 
@@ -36,6 +36,8 @@ record WorkWakeups(ConversationSchema schema, AccountAccess access, WorkMapper w
         var runnable = work.runnableOwners(owners);
         for (String owner : owners) {
             if (!runnable.contains(owner)) continue;
+            attempt(() -> service.expireTriggers(owner));
+            for (var id : work.endedChecks(owner)) attempt(() -> inbox.settleEndedCheck(owner,id));
             attempt(() -> observations.poll(owner));
             for (var alarm : work.due(owner)) attempt(() -> inbox.wake(owner,alarm));
             notices.recover(owner);

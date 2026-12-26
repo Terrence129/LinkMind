@@ -13,6 +13,7 @@ public interface WorkAccess {
     List<UUID> liveTurns(UUID id);
 
     boolean authorized(UUID id, long version);
+    boolean currentTrigger(UUID turn);
     boolean pendingOrigin(UUID origin);
     void suspend(String owner);
     void renew(String owner, long generation);
@@ -24,11 +25,13 @@ public interface WorkAccess {
                 String turnState, String reason, UUID activeTurnId, String reasoningEffort, OffsetDateTime wakeAt,
                 Long scheduleRevision, Integer dayMask, String localTime, String zone, OffsetDateTime nextAt,
                 UUID originConversationId, long originGrantVersion, String originRevision, long assistantGeneration,
-                String destinationKind, UUID scopeGrantId, Long scopeGrantRevision, UUID originMessageId, boolean observation) {
+                String destinationKind, UUID scopeGrantId, Long scopeGrantRevision, UUID originMessageId, boolean observation,
+                String calendar, boolean triggerPaused) {
         public boolean ownerWeb() { return "OWNER_WEB".equals(destinationKind); }
         boolean recurring() { return scheduleRevision != null; }
         Optional<WorkSchedule.Saved> schedule() {
-            return recurring() ? Optional.of(new WorkSchedule.Saved(scheduleRevision, dayMask, localTime, zone, nextAt))
+            return recurring() ? Optional.of(new WorkSchedule.Saved(scheduleRevision,
+                    WorkSchedule.stored(dayMask,localTime,zone,calendar),nextAt,triggerPaused))
                     : Optional.empty();
         }
         public boolean closed() { return state.equals("WITHDRAWN") || state.equals("COMPLETED"); }

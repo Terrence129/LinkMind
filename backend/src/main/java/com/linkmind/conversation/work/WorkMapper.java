@@ -6,14 +6,12 @@ import com.linkmind.conversation.assistant.Origin;
 import com.linkmind.conversation.session.Session;
 import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Insert;
-import org.apache.ibatis.annotations.MapKey;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 import java.time.OffsetDateTime;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -30,7 +28,8 @@ interface WorkMapper extends WorkAccess {
                    s.revision AS schedule_revision,s.day_mask,s.local_time,s.zone,s.next_at,
                    w.origin_conversation_id,w.origin_grant_version,w.origin_revision,w.assistant_generation,
                    w.destination_kind,w.scope_grant_id,w.scope_grant_rev,w.origin_message_id,
-                   EXISTS(SELECT FROM finance_followup f WHERE f.owner_id=w.owner_id AND f.work_id=w.id) AS observation
+                   EXISTS(SELECT FROM finance_followup f WHERE f.owner_id=w.owner_id AND f.work_id=w.id) AS observation,
+                   s.calendar::text AS calendar,coalesce(s.paused,false) AS trigger_paused
             FROM delegated_work w JOIN conversation_turn t ON t.id = w.last_turn_id
             LEFT JOIN work_schedule s ON s.work_id=w.id
             LEFT JOIN LATERAL (
@@ -57,6 +56,27 @@ interface WorkMapper extends WorkAccess {
 
     @Select("SELECT EXISTS(SELECT FROM work_authorized w WHERE w.id=#{id} AND w.version=#{version})")
     boolean authorized(UUID id, long version);
+
+    // A queued automatic check may survive a restart. Before the first accepted model call its
+    // time window must still be live. Once admitted, normal turn and authorization limits apply.
+    @Select("""
+            SELECT EXISTS(
+              SELECT FROM conversation_turn t JOIN delegated_work w ON w.worker_id=t.conversation_id
+              WHERE t.id=#{turn} AND work_sources_current(w.id) AND work_inputs_current(t.id)
+              AND (w.destination_kind='OWNER_WEB' OR EXISTS(
+                SELECT FROM channel_current_work_destination d WHERE d.work_id=w.id))
+              AND NOT EXISTS(
+                SELECT FROM delegated_work_input i
+                LEFT JOIN work_schedule_run r ON i.source='schedule' AND r.work_id=i.work_id AND i.source_id=r.id::text
+                LEFT JOIN work_alarm a ON i.source='alarm' AND a.work_id=i.work_id AND i.source_id=a.id::text
+                LEFT JOIN work_schedule s ON s.work_id=i.work_id
+                WHERE i.turn_id=t.id AND i.work_id=w.id AND i.source IN ('schedule','alarm')
+                  AND ((i.source='schedule' AND (r.id IS NULL OR r.revision IS DISTINCT FROM s.revision))
+                    OR (i.source='alarm' AND a.id IS NULL)
+                    OR (coalesce(r.scheduled_for,a.due_at)<=clock_timestamp()-interval '2 minutes'
+                      AND NOT EXISTS(SELECT FROM conversation_model_call mc WHERE mc.turn_id=t.id AND mc.accepted_at IS NOT NULL)))))
+            """)
+    boolean currentTrigger(UUID turn);
 
     @Select("""
             SELECT EXISTS(SELECT FROM assistant_preferences
@@ -263,12 +283,9 @@ interface WorkMapper extends WorkAccess {
     @Select("""
             SELECT input.source, input.source_id, input.text, input.turn_id FROM delegated_work_input input
             WHERE input.work_id = #{id} AND input.turn_id IS NULL AND input.discarded_at IS NULL
-              AND (input.source <> 'channel' OR EXISTS (
-                  SELECT 1 FROM channel_event i JOIN channel_route c ON c.id=i.connection_id
-                  JOIN channel_delivery d ON d.event_id=i.id AND d.work_id=input.work_id
-                  JOIN channel_subscription watch ON watch.id=d.subscription_id AND watch.work_id=d.work_id
-                  WHERE i.id=CASE WHEN input.source='channel' THEN input.source_id::uuid END
-                    AND c.enabled AND c.version=i.grant_version AND c.account_id=watch.account_id
+              AND (input.source <> 'channel' OR NOT EXISTS (
+                  SELECT FROM work_stale_channel_input bad
+                  WHERE bad.work_id=input.work_id AND bad.source_id=input.source_id
               ))
             ORDER BY input.created_at, input.source_id
             """)
@@ -299,10 +316,30 @@ interface WorkMapper extends WorkAccess {
 
     @Select(DETAILS + """
             SELECT id, version, kind, text, created_at FROM delegated_work_message WHERE work_id=w.id
+            ORDER BY version DESC LIMIT 30
             ) detail ORDER BY w.id, detail.version
             </script>
             """)
     List<WorkView.Delivery> deliveries(List<Item> items);
+
+    @Select("""
+            <script>
+            SELECT detail.conversation_id,detail.operation_id,detail.turn_id,detail.step,detail.batch_index,detail.call_id,
+                   detail.tool,detail.definition_version,detail.access_version,detail.argument_hash,detail.state,detail.reason,
+                   detail.receipt FROM (VALUES
+              <foreach item="w" collection="list" separator=",">(#{w.workerId})</foreach>
+            ) w(worker) CROSS JOIN LATERAL (
+            SELECT t.conversation_id, tc.operation_id, tc.turn_id, tc.step, tc.batch_index, tc.call_id, tc.tool,
+                tc.definition_version, tc.access_version, tc.argument_hash, tc.state, tc.reason, tc.receipt,
+                t.first_sequence
+            FROM (SELECT id,conversation_id,first_sequence FROM conversation_turn
+                  WHERE conversation_id=w.worker ORDER BY first_sequence DESC LIMIT 12) t
+            JOIN conversation_tool_call tc ON tc.turn_id=t.id
+            ORDER BY t.first_sequence DESC,tc.step DESC,tc.batch_index DESC LIMIT 48
+            ) detail ORDER BY w.worker, detail.first_sequence, detail.step, detail.batch_index
+            </script>
+            """)
+    List<com.linkmind.conversation.ConversationMapper.ToolRow> recentTools(List<Item> items);
 
     @Select("""
             SELECT m.id FROM conversation_message m JOIN conversation_turn t ON t.id = m.turn_id
@@ -371,14 +408,63 @@ interface WorkMapper extends WorkAccess {
     String DUE_ALARM = """
             FROM work_alarm a JOIN work_authorized w ON a.work_id=w.id
             JOIN conversation m ON m.id=w.main_id
-            WHERE NOT a.consumed AND now()>=a.due_at AND w.state!='PAUSED'
+            WHERE NOT a.consumed AND now()>=a.due_at AND w.state IN ('WAITING','ACTIVE')
             """;
     String DUE_SCHEDULE = """
             FROM work_schedule s
             JOIN work_authorized w ON w.id=s.work_id
             JOIN conversation_available m ON m.id=w.main_id AND m.fixture_tools_version=w.grant_version
-            WHERE w.state IN ('WAITING','ACTIVE') AND now()>=s.next_at
+            WHERE w.state IN ('WAITING','ACTIVE') AND NOT s.paused AND now()>=s.next_at
             """;
+    String ENDED_CHECK = """
+            FROM delegated_work w JOIN work_schedule s ON s.work_id=w.id
+            JOIN conversation_turn t ON t.id=w.last_turn_id
+            WHERE w.state='ACTIVE' AND t.state IN ('FAILED','INTERRUPTED','CANCELLED')
+              AND NOT EXISTS(SELECT FROM conversation_turn live WHERE live.conversation_id=w.worker_id
+                  AND live.state IN ('RUNNING','QUEUED'))
+              AND EXISTS(SELECT FROM work_authorized valid WHERE valid.id=w.id)
+            """;
+
+    @Select("SELECT w.id " + ENDED_CHECK + " AND w.owner_id=#{owner} ORDER BY w.updated_at LIMIT 20")
+    List<UUID> endedChecks(String owner);
+
+    @Select("""
+            SELECT EXISTS(SELECT FROM conversation_tool_call WHERE turn_id=#{turn} AND state IN ('DISPATCHED','UNKNOWN'))
+                OR EXISTS(SELECT FROM conversation_notice WHERE source_turn=#{turn} AND state IN ('DISPATCHED','UNKNOWN'))
+                OR EXISTS(SELECT FROM connector_operation WHERE source_turn=#{turn} AND state IN ('DISPATCHED','UNKNOWN'))
+            """)
+    boolean pendingEffect(UUID turn);
+
+    // Each admission is serialized by the original conversations and worker. Compute limits from
+    // actual slots, not wake-up times, so a slow timer does not suppress the next regular occurrence.
+    @Select("""
+            WITH recent AS (
+                SELECT r.recorded_at,t.state,t.reason
+                FROM work_schedule_run r JOIN delegated_work_input i
+                  ON i.work_id=r.work_id AND i.source='schedule' AND i.source_id=r.id::text
+                JOIN conversation_turn t ON t.id=i.turn_id
+                WHERE r.work_id=#{work} AND r.revision=#{revision} AND r.outcome IN ('MANUAL','TRIGGERED')
+                  AND r.recorded_at>now()-interval '1 hour' AND NOT #{fixed}
+                ORDER BY r.recorded_at DESC LIMIT 4
+            ), failures AS (
+                SELECT recorded_at FROM recent r
+                WHERE (r.state IN ('FAILED','INTERRUPTED') OR r.reason='WORK_CHECK_FAILED')
+                  AND NOT EXISTS (SELECT FROM recent later WHERE later.recorded_at>r.recorded_at
+                      AND coalesce(later.reason,later.state)<>coalesce(r.reason,r.state))
+            )
+            SELECT CASE
+                WHEN EXISTS(SELECT FROM work_schedule_run WHERE work_id=#{work} AND outcome='TRIGGERED'
+                     AND scheduled_for>#{slot}::timestamptz-CASE WHEN #{fixed} THEN interval '10 seconds' ELSE interval '1 minute' END)
+                  THEN 'TOO_CLOSE'
+                WHEN NOT #{fixed} AND EXISTS(SELECT FROM work_schedule_run WHERE work_id=#{work} AND outcome IN ('TRIGGERED','MANUAL')
+                     AND recorded_at>clock_timestamp()-interval '24 hours' OFFSET 1439)
+                  THEN 'BUDGET'
+                WHEN (SELECT count(*)>=2
+                        AND max(recorded_at)>now()-CASE count(*) WHEN 2 THEN interval '5 minutes'
+                          WHEN 3 THEN interval '30 minutes' ELSE interval '1 hour' END FROM failures)
+                  THEN 'BACKOFF' END
+            """)
+    Optional<String> slotLimit(UUID work,long revision,OffsetDateTime slot,boolean fixed);
 
     // Include RUNNING even without a current channel route: NoticeMapper.recover can still settle it.
     @Select("""
@@ -386,6 +472,10 @@ interface WorkMapper extends WorkAccess {
             SELECT DISTINCT owner_id FROM (
             SELECT m.owner_id
             """ + DUE_ALARM + " UNION ALL SELECT m.owner_id " + DUE_SCHEDULE + """
+            UNION ALL SELECT w.owner_id
+            """ + ENDED_CHECK + """
+            UNION ALL SELECT w.owner_id FROM work_trigger_policy p JOIN delegated_work w ON w.id=p.work_id
+              WHERE p.expires_at&lt;=now() AND w.state IN ('WAITING','ACTIVE','PAUSED')
             UNION ALL SELECT f.owner_id FROM finance_followup f JOIN work_visible w ON w.id=f.work_id
               LEFT JOIN assistant_preferences p ON p.owner_id=f.owner_id
               WHERE f.ended_at IS NULL AND NOT coalesce(p.paused OR p.deleted,false)
@@ -405,36 +495,72 @@ interface WorkMapper extends WorkAccess {
             + " AND m.owner_id=#{owner} ORDER BY due_at,work_id LIMIT 20")
     List<Alarm> due(String owner);
 
-    @Update("UPDATE work_alarm SET consumed=true WHERE id=#{id} AND NOT consumed AND due_at<=now()")
-    int consume(UUID id);
+    @Update("UPDATE work_alarm SET consumed=true,outcome=#{outcome} WHERE id=#{id} AND NOT consumed AND due_at<=now()")
+    int consume(UUID id,String outcome);
+
+    @Update("UPDATE work_alarm SET consumed=true,outcome='CANCELLED' WHERE work_id=#{work} AND NOT consumed AND recheck_revision IS NOT NULL")
+    void clearRecheck(UUID work);
 
     @Update("UPDATE work_alarm SET consumed=true WHERE work_id=#{work} AND NOT consumed")
     void clearAlarm(UUID work);
 
     @Insert("""
-            INSERT INTO work_schedule(work_id,day_mask,local_time,zone,next_at,fixed_text)
-            VALUES(#{work},#{rule.dayMask},#{rule.time},#{rule.zone},#{next},#{fixedText})
+            INSERT INTO work_schedule(work_id,day_mask,local_time,zone,next_at,fixed_text,calendar)
+            VALUES(#{work},#{rule.dayMask},#{rule.time},#{rule.zone},#{next},#{fixedText},#{rule.calendar}::jsonb)
             """)
     void addSchedule(UUID work, WorkSchedule rule, OffsetDateTime next, String fixedText);
 
     @Select("SELECT fixed_text FROM work_schedule WHERE work_id=#{work}")
     Optional<String> fixedText(UUID work);
 
-    @MapKey("workId")
     @Select(DETAILS + """
-            SELECT r.scheduled_for, r.recorded_at,
-                CASE WHEN t.state='COMPLETED' THEN coalesce((
-                    SELECT CASE WHEN d.kind='QUESTION' THEN 'ASKED' ELSE d.kind END
-                    FROM conversation_tool_call c JOIN delegated_work_message d ON d.id=c.operation_id
-                    WHERE c.turn_id=t.id AND d.work_id=r.work_id ORDER BY d.version DESC LIMIT 1
-                ),'QUIET') ELSE coalesce(t.state,r.outcome) END AS status
-            FROM (SELECT * FROM work_schedule_run WHERE work_id=w.id ORDER BY recorded_at DESC LIMIT 1) r
-            LEFT JOIN delegated_work_input i ON i.work_id=r.work_id AND i.source='schedule' AND i.source_id=r.id::text
-            LEFT JOIN conversation_turn t ON t.id=i.turn_id
-            ) detail
+            SELECT x.run_id,x.scheduled_for,x.recorded_at,
+                CASE WHEN d.kind='QUESTION' THEN 'ASKED'
+                     WHEN d.kind IS NOT NULL AND job.destination_kind='CHANNEL' THEN
+                        CASE n.state WHEN 'QUEUED' THEN 'GENERATED' WHEN 'FAILED' THEN 'DELIVERY_FAILED'
+                             ELSE coalesce(n.state,'NO_ACCESS') END
+                     WHEN d.kind IS NOT NULL THEN d.kind
+                     WHEN t.reason IN ('WORK_NO_ACCESS','WORK_ACCESS_CHANGED','ASSISTANT_ACCESS_CHANGED') THEN 'NO_ACCESS'
+                     WHEN t.reason='WORK_PARTIAL' THEN 'PARTIAL'
+                     WHEN t.reason='WORK_CHECK_FAILED' THEN 'FAILED'
+                     WHEN t.reason='WORK_MUTED' THEN 'MUTED'
+                     WHEN t.state='COMPLETED' THEN 'QUIET'
+                     ELSE coalesce(t.state,x.outcome) END AS status,x.source
+            FROM (
+                (SELECT r.id::text AS run_id,r.scheduled_for,r.recorded_at,r.outcome,
+                        CASE WHEN r.outcome='MANUAL' THEN 'manual' ELSE 'schedule' END AS source,
+                        i.turn_id,r.id AS fixed_delivery
+                 FROM work_schedule_run r
+                 LEFT JOIN delegated_work_input i ON i.work_id=r.work_id AND i.source='schedule' AND i.source_id=r.id::text
+                 WHERE r.work_id=w.id ORDER BY r.recorded_at DESC LIMIT 10)
+                UNION ALL
+                (SELECT i.source || '-' || coalesce(i.message_id::text,i.source_id),
+                        coalesce(a.due_at,i.created_at),i.created_at,
+                        CASE WHEN i.discarded_at IS NULL THEN 'QUEUED' ELSE 'CANCELLED' END,
+                        i.source,i.turn_id,NULL::uuid
+                 FROM delegated_work_input i LEFT JOIN work_alarm a ON i.source='alarm'
+                    AND a.id=CASE WHEN i.source='alarm' THEN i.source_id::uuid END
+                 WHERE i.work_id=w.id AND i.source NOT IN ('human','schedule','reading')
+                 ORDER BY i.created_at DESC LIMIT 10)
+                UNION ALL
+                (SELECT a.id::text,a.due_at,a.due_at,a.outcome,'alarm',NULL::uuid,NULL::uuid
+                 FROM work_alarm a WHERE a.work_id=w.id AND a.outcome IS NOT NULL
+                 ORDER BY a.due_at DESC LIMIT 10)
+                ORDER BY recorded_at DESC LIMIT 10
+            ) x
+            JOIN delegated_work job ON job.id=w.id
+            LEFT JOIN conversation_turn t ON t.id=x.turn_id
+            LEFT JOIN LATERAL (
+                SELECT msg.id,msg.kind FROM conversation_tool_call c
+                JOIN delegated_work_message msg ON msg.id=c.operation_id AND msg.work_id=w.id
+                WHERE c.turn_id=t.id ORDER BY msg.version DESC LIMIT 1
+            ) report ON true
+            LEFT JOIN delegated_work_message d ON d.id=coalesce(report.id,x.fixed_delivery) AND d.work_id=w.id
+            LEFT JOIN channel_work_notice n ON n.id=d.id
+            ) detail ORDER BY w.id,detail.recorded_at DESC
             </script>
             """)
-    Map<UUID, WorkSchedule.Last> lastRuns(List<Item> items);
+    List<WorkView.Run> runs(List<Item> items);
 
     @Select("SELECT to_regclass('finance_followup') IS NOT NULL")
     boolean observationTableInstalled();
@@ -448,18 +574,24 @@ interface WorkMapper extends WorkAccess {
     @Select("""
             SELECT EXISTS(SELECT FROM work_schedule s JOIN delegated_work w ON w.id=s.work_id
                 JOIN conversation_available m ON m.id=w.main_id AND m.fixture_tools_version=w.grant_version
-                WHERE m.owner_id=#{owner} AND w.state IN ('WAITING','ACTIVE'))
+                WHERE m.owner_id=#{owner} AND w.state IN ('WAITING','ACTIVE','PAUSED'))
+                OR EXISTS(SELECT FROM work_alarm a JOIN delegated_work w ON w.id=a.work_id
+                    JOIN conversation m ON m.id=w.main_id WHERE NOT a.consumed AND m.owner_id=#{owner}
+                    AND w.state IN ('WAITING','ACTIVE'))
             """)
     boolean hasScheduledWork(String owner);
 
     @Update("""
             UPDATE work_schedule SET day_mask=#{rule.dayMask},local_time=#{rule.time},zone=#{rule.zone},
-                next_at=#{next},revision=revision+1 WHERE work_id=#{work}
+                calendar=#{rule.calendar}::jsonb,next_at=#{next},revision=revision+1 WHERE work_id=#{work}
             """)
     void changeSchedule(UUID work, WorkSchedule rule, OffsetDateTime next);
 
     @Update("UPDATE work_schedule SET next_at=#{next} WHERE work_id=#{work}")
     void advanceSchedule(UUID work, OffsetDateTime next);
+
+    @Update("UPDATE work_schedule SET paused=#{paused} WHERE work_id=#{work}")
+    void pauseSchedule(UUID work,boolean paused);
 
     @Insert("""
             INSERT INTO work_schedule_run(id,work_id,revision,scheduled_for,outcome)

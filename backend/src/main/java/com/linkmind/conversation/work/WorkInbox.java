@@ -38,9 +38,14 @@ public class WorkInbox {
     private final ConversationHistory history;
     private final HistoryWork scans;
     private final WorkResults results;
+    private final WorkTriggerMapper triggers;
+    private final WorkDelivery delivery;
 
     WorkInbox(ConversationMapper mapper, ObjectMapper json, WorkMapper works, WorkTools workTools, ChannelMapper channel, NoticeMapper notices, TurnJournal journal, SessionService sessions,
-              InputGuard guard, ConversationHistory history, HistoryWork scans, WorkResults results) {
+              InputGuard guard, ConversationHistory history, HistoryWork scans, WorkResults results,
+              WorkTriggerMapper triggers, WorkDelivery delivery) {
+        this.triggers = triggers;
+        this.delivery = delivery;
         this.results = results;
         this.scans=scans;
         this.mapper = mapper;
@@ -78,26 +83,54 @@ public class WorkInbox {
     }
 
     @Transactional
+    public void settleEndedCheck(String owner, UUID id) {
+        var item=lockOwnedWork(owner,id).orElse(null);
+        if (item==null || !item.recurring() || !"ACTIVE".equals(item.state())
+                || !Set.of("FAILED","INTERRUPTED","CANCELLED").contains(item.turnState())
+                || !works.liveTurns(item.workerId()).isEmpty()) return;
+        // Never recover the old operation. A later slot may open a new turn only when there
+        // is no uncertain external effect, review or lost grant that needs an owner's decision.
+        var pause=works.pendingEffect(item.lastTurnId()) || works.awaitingReview(item.workerId())
+                || !channel.workDestinationCurrent(id);
+        var ended=!pause && item.nextAt()==null && item.wakeAt()==null && item.eventKey()==null
+                && !triggers.events(id) && works.pending(id).isEmpty();
+        works.transition(id,ended ? "COMPLETED" : "WAITING",item.question(),item.eventKey(),item.lastTurnId());
+        if (pause) works.pause(id,item.lastTurnId());
+    }
+
+    @Transactional
     public void wake(String owner, WorkMapper.Alarm alarm) {
         var item = lockOwnedWork(owner,alarm.workId());
-        if (item.isEmpty() || item.get().observation() || item.get().state().equals("PAUSED")) return;
-        if (works.pendingOrigin(item.get().originConversationId())) return;
+        if (item.isEmpty()) return;
+        var w=item.get();
+        if (w.closed() || w.observation() || "PAUSED".equals(w.state()) || works.pendingOrigin(w.originConversationId())) return;
         if (alarm.revision() != null) {
-            item.filter(w -> !w.closed()).ifPresent(w -> wakeSchedule(owner, w, alarm));
+            wakeSchedule(owner,w,alarm);
             return;
         }
-        if (works.consume(alarm.id()) != 1) return;
-        item.filter(w -> !w.closed()).ifPresent(w -> receive(w,owner,"alarm",alarm.id().toString(),
+        String outcome = !delivery.currentAlarm(alarm.id()) || !channel.workDestinationCurrent(w.id())
+                ? "NO_ACCESS" : !alarm.dueAt().plusMinutes(2).isAfter(OffsetDateTime.now())
+                || works.missedWhilePaused(owner,alarm.dueAt()) ? "MISSED" : null;
+        if (works.consume(alarm.id(),outcome) != 1) return;
+        if (outcome!=null) {
+            if (outcome.equals("NO_ACCESS")) works.pause(w.id(),w.lastTurnId());
+            else works.touch(w.id());
+            return;
+        }
+        receive(w,owner,"alarm",alarm.id().toString(),
                 json.writeValueAsString(Map.of("scheduledFor",alarm.dueAt().toString(),"reason",alarm.reason())),
-                w.question()==null));
+                w.question()==null);
     }
 
     private void wakeSchedule(String owner, WorkAccess.Item item, WorkMapper.Alarm due) {
         var schedule = item.schedule().orElseThrow();
         var now = OffsetDateTime.now();
-        if (schedule.revision() != due.revision() || !schedule.nextAt().isEqual(due.dueAt())
+        if (schedule.paused() || schedule.nextAt()==null || schedule.revision() != due.revision() || !schedule.nextAt().isEqual(due.dueAt())
                 || schedule.nextAt().isAfter(now)) return;
         if (!channel.workDestinationCurrent(item.id())) {
+            if (works.recordRun(UUID.randomUUID(),item.id(),schedule.revision(),schedule.nextAt(),"NO_ACCESS")!=1)
+                return;
+            works.advanceSchedule(item.id(),schedule.rule().afterSlot(schedule.nextAt(),now));
             works.pause(item.id(),item.lastTurnId());
             return;
         }
@@ -108,16 +141,21 @@ public class WorkInbox {
     // Caller holds both conversation locks. The slot, next time and worker input commit together.
     void recordRun(String owner, WorkAccess.Item item, WorkSchedule.Saved schedule, String outcome, OffsetDateTime now) {
         boolean manual = outcome.equals("MANUAL");
-        if (manual && !channel.workDestinationCurrent(item.id())) throw WorkView.workConflict("原定回送会话已失效");
+        if (manual && !channel.workDestinationCurrent(item.id())) throw WorkView.workConflict("来源或回送授权已失效");
         var slot = manual ? now : schedule.nextAt();
+        var next = manual ? schedule.nextAt() : schedule.rule().afterSlot(slot,now);
+        var fixed = manual || outcome.equals("TRIGGERED") ? works.fixedText(item.id()) : Optional.<String>empty();
+        if (outcome.equals("TRIGGERED")) {
+            if (fixed.isPresent() && delivery.quiet(item.id())) outcome="MUTED";
+            else outcome=works.slotLimit(item.id(),schedule.revision(),slot,fixed.isPresent()).orElse(outcome);
+        }
         UUID run = UUID.randomUUID();
         if (works.recordRun(run, item.id(), schedule.revision(), slot, outcome) != 1) throw WorkView.workConflict();
-        if (!manual) works.advanceSchedule(item.id(), schedule.rule().afterSlot(slot, now));
+        if (!manual) works.advanceSchedule(item.id(), next);
         if (manual || outcome.equals("TRIGGERED")) {
             // The persisted slot is the delivery key. Claim, advance and enqueue in this transaction.
-            var fixed = works.fixedText(item.id());
             if (fixed.isPresent()) {
-                works.touch(item.id());
+                finishSlot(item,next);
                 works.publish(run,item.id(),item.version()+1,"RESULT",fixed.get());
                 if (!item.ownerWeb()) channel.queueWorkNotice(run,item.lastTurnId());
                 return;
@@ -125,7 +163,53 @@ public class WorkInbox {
             var data = Map.of("scheduledFor",slot.toString(), "zone",schedule.zone(),
                     "trigger",manual ? "owner_requested_check" : "recurring_schedule");
             receive(item, owner, "schedule", run.toString(), json.writeValueAsString(data), true);
-        } else works.touch(item.id());
+        } else finishSlot(item,next);
+    }
+
+    private void finishSlot(WorkAccess.Item item, OffsetDateTime next) {
+        if (next==null && item.question()==null && item.wakeAt()==null && item.eventKey()==null
+                && !"ACTIVE".equals(item.state()) && !triggers.events(item.id()) && works.pending(item.id()).isEmpty())
+            works.transition(item.id(),"COMPLETED",null,null,item.lastTurnId());
+        else works.touch(item.id());
+    }
+
+    void changeSchedule(String owner, WorkAccess.Item item, WorkSchedule.Change change) {
+        UUID id=item.id();
+        var schedule=item.schedule().orElseThrow();
+        var now=OffsetDateTime.now();
+        switch (change.action()) {
+            case RUN -> {
+                if (!"WAITING".equals(item.state()) || item.question()!=null
+                        || schedule.nextAt()!=null && !schedule.paused() && !schedule.nextAt().isAfter(now))
+                    throw WorkView.workConflict("请等待当前检查或请示结束");
+                recordRun(owner,item,schedule,"MANUAL",now);
+            }
+            case PAUSE_TRIGGER, RESUME_TRIGGER -> {
+                boolean pause=change.action()==WorkSchedule.Action.PAUSE_TRIGGER;
+                if (schedule.paused()==pause || schedule.nextAt()==null) throw WorkView.workConflict("没有可切换的定时安排");
+                works.pauseSchedule(id,pause);
+                if (pause) works.clearRecheck(id);
+                if (!pause && !schedule.nextAt().isAfter(now)) recordRun(owner,item,schedule,"MISSED",now);
+                else works.touch(id);
+            }
+            case EDIT, MOVE, SKIP -> {
+                if ("ACTIVE".equals(item.state())) throw WorkView.workConflict("请先停止当前执行或等待它结束");
+                boolean edit=change.action()==WorkSchedule.Action.EDIT;
+                var selected=edit ? null : schedule.selected(change,now);
+                var rule=edit ? change.rule() : schedule.rule().moveSlot(selected,change,now);
+                var next=rule.next(now);
+                if (edit && next==null && (!rule.triggers().isEmpty() || !triggers.events(id)))
+                    throw WorkView.workError("修改后的安排没有可执行的时间或事件");
+                if (edit) rule.checkCadence(works.fixedText(id).isPresent());
+                if (change.action()==WorkSchedule.Action.SKIP
+                        && works.recordRun(UUID.randomUUID(),id,schedule.revision(),selected,"SKIPPED")!=1)
+                    throw WorkView.workConflict();
+                works.changeSchedule(id,rule,next);
+                works.clearRecheck(id);
+                finishSlot(item,next);
+            }
+            default -> throw WorkView.workError("不支持的日程操作");
+        }
     }
 
     @Transactional
@@ -208,8 +292,9 @@ public class WorkInbox {
         if (items.isEmpty()) return List.of();
         var workers = items.stream().map(WorkAccess.Item::workerId).toList();
         var scansByWork = scans.progressByWork(workers);
-        var tools = mapper.listTools(workers);
-        var reasoning = byWork(mapper.listReasoning(workers, null), Turn.ReasoningPart::conversationId);
+        var tools = works.recentTools(items);
+        var reasoning = byWork(forModel ? List.<Turn.ReasoningPart>of() : mapper.listReasoning(workers, null),
+                Turn.ReasoningPart::conversationId);
         var queues = byWork(mapper.listQueue(workers), ConversationMapper.QueueItem::conversationId);
         var delivered = works.deliveries(items);
         var deliveries = byWork(forModel ? delivered : results.attach(delivered), WorkView.Delivery::workId);
@@ -219,8 +304,8 @@ public class WorkInbox {
         var questions = items.stream().filter(item -> item.question() != null)
                 .collect(Collectors.toMap(WorkAccess.Item::id, WorkAccess.Item::lastTurnId));
         var events = byWork(questions.isEmpty() ? List.of() : channel.watchEvents(questions), ChannelMapper.WatchEvent::workId);
-        var recurring = items.stream().filter(WorkAccess.Item::recurring).toList();
-        Map<UUID, WorkSchedule.Last> runs = recurring.isEmpty() ? Map.of() : works.lastRuns(recurring);
+        var runs = byWork(works.runs(items),WorkView.Run::workId);
+        var scopes = triggers.scopes(items);
 
         var readers = scansByWork.isEmpty() ? null : json.writeValueAsString(items.stream()
                 .filter(item -> scansByWork.containsKey(item.id())).map(WorkAccess.Item::workerId).toList());
@@ -239,8 +324,9 @@ public class WorkInbox {
                     stale ? List.of() : activity.apply(id), inputs.apply(id), item.closed() ? List.of() : queues.apply(worker),
                     item.provider(), item.model(), item.reasoningEffort(), stale ? List.of() : reasoning.apply(worker),
                     sources.apply(id), events.apply(id), item.wakeAt(), reading,
-                    item.schedule().map(s -> s.view(item, runs.get(id))).orElse(null),
-                    item.originConversationId(),item.originMessageId(),item.observation());
+                    item.schedule().map(s -> s.view(item, runs.apply(id).stream().findFirst().orElse(null))).orElse(null),
+                    item.originConversationId(),item.originMessageId(),item.observation(),item.destinationKind(),
+                    stale ? null : item.goal(), scopes.get(id), runs.apply(id));
         }).toList();
     }
 

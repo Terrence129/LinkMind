@@ -36,7 +36,17 @@ record WorkSchedule(Integer dayMask, String time, String zone, List<CalendarTrig
         }
     }
     record Move(OffsetDateTime from, OffsetDateTime to) {}
-    record Last(UUID workId, OffsetDateTime scheduledFor, OffsetDateTime at, String status) {}
+    private record Calendar(List<CalendarTrigger> triggers, List<Move> moves) {}
+    private static final ObjectMapper JSON = new ObjectMapper();
+
+    public String calendar() {
+        return JSON.writeValueAsString(new Calendar(triggers,moves));
+    }
+
+    static WorkSchedule stored(Integer mask, String time, String zone, String data) {
+        var calendar = JSON.readValue(data,Calendar.class);
+        return new WorkSchedule(mask,time,zone,calendar.triggers,calendar.moves);
+    }
     record Saved(long revision, WorkSchedule rule, OffsetDateTime nextAt, boolean paused) {
         Saved(long revision, int dayMask, String time, String zone, OffsetDateTime nextAt) {
             this(revision,new WorkSchedule(dayMask,time,zone),nextAt,false);
@@ -55,7 +65,7 @@ record WorkSchedule(Integer dayMask, String time, String zone, List<CalendarTrig
             throw WorkView.workConflict("原计划中没有这个时刻");
         }
 
-        WorkView.Schedule view(WorkAccess.Item work, Last last) {
+        WorkView.Schedule view(WorkAccess.Item work, WorkView.Run last) {
             var next = paused || work.closed() || "PAUSED".equals(work.state()) ? null : nextAt;
             var upcoming = new ArrayList<OffsetDateTime>();
             for (var candidate=next; candidate!=null && upcoming.size()<5; candidate=rule.afterSlot(candidate,candidate))
