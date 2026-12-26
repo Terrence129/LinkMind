@@ -1,0 +1,147 @@
+"""The Java replay sees only arrivals, authorized actions and probes, never the key."""
+import argparse
+from datetime import date, timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+import time
+from uuid import uuid5, NAMESPACE_OID
+
+if __name__ == "__main__":
+    raise SystemExit("Use scripts/memory-lab/run")
+
+from offline import HERE, ROOT, build, clean, database, prepare_models, require
+from score import judge
+from entry import smoke
+
+
+def source(seed, key):
+    return str(uuid5(NAMESPACE_OID, f"lab-v1/{seed}/{key}"))
+
+
+def inputs(splits, seed):
+    events, queries = [], []
+    for split in splits:
+        fixture = json.loads((HERE / "v1" / (split + ".json")).read_text())
+        owners = {e[2] for e in fixture["events"]}
+        require(owners.isdisjoint(e[2] for e in events) and all(q[2] in owners for q in fixture["queries"]),
+                "Split owners must be disjoint")
+        events.extend(fixture["events"])
+        queries.extend(fixture["queries"])
+    events.sort(key=lambda row: row[0])
+    queries.sort(key=lambda row: row[0])
+    steps = []
+    for at, key, owner, text, *action in events:
+        row = dict(at=at, owner=owner, text=text, source=source(seed, key), **(action or [{}])[0])
+        for ref in ("revoke", "revise"):
+            if ref in row:
+                row[ref] = source(seed, row[ref])
+        steps.append(row)
+    for at, _, owner, question, *historical in queries:
+        target = (historical or [at])[0]
+        until = (date.fromisoformat(target) + timedelta(days=1)).isoformat()
+        steps.append(dict(at=at, owner=owner, query=question, date=target, until=until))
+    steps.sort(key=lambda row: row["at"])
+    return events, queries, steps
+
+
+def usage(home, model, expected, requests):
+    counts = dict(fixtureHttp=requests, paidRequests=0, paidTokens=0, paidUSD=0, generativeModelCalls=0)
+    for name in ("embed", "rank"):
+        counts[name] = dict(requests=0, batches=0, samples=0, tokens=0)
+    if model:
+        for line in (home / "models/calls").read_text().splitlines():
+            name, samples, tokens = line.split()
+            if name.endswith("Request"):
+                counts[name.removesuffix("Request")]["requests"] += 1
+            else:
+                counts[name]["batches"] += 1
+                counts[name]["samples"] += int(samples)
+                counts[name]["tokens"] += int(tokens)
+        require(counts["embed"]["requests"] == expected == counts["embed"]["samples"]
+                and counts["rank"]["requests"] > 0, "Missing inference measurements")
+    return counts
+
+
+def manifest(home, seed, splits, model):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True, env=clean(home)).strip()
+
+    suite = hashlib.sha256()
+    tests = ROOT / "backend/src/test/java/com/linkmind/memory"
+    files = [HERE / "run", *HERE.glob("*.py"), tests / "MemoryEvaluationLab.java", tests / "LabIdentity.java",
+             ROOT / "scripts/memory-inference.py"]
+    for split in splits:
+        files += [HERE / "v1" / (split + suffix) for suffix in (".json", ".truth.json")]
+    for file in sorted(files):
+        suite.update(file.name.encode() + b"\0" + file.read_bytes())
+    config = dict(corpus="v1", splits=splits, seed=seed, clock="Asia/Singapore", k=[1, 3],
+                  suite=suite.hexdigest(), models=model, fixture="replay/lab")
+    return dict(commit=git("rev-parse", "HEAD"), dirty=bool(git("status", "--porcelain")),
+                os=platform.system() + " " + platform.mac_ver()[0] + " " + platform.machine(),
+                python=platform.python_version(), config=config)
+
+
+def compare(path, report):
+    require(path.suffix == ".json", "Expected a previous result.json")
+    previous = json.loads(path.read_text())
+    require(previous["config"] == report["config"], "Suite, corpus, seed or models differ")
+    for group, stats in report["scores"].items():
+        if group.endswith("/all"):
+            print(group, "before", previous["scores"][group], "after", stats)
+    for kind in ("latency", "scale", "hardFailures", "errors"):
+        print(kind, "before", previous[kind], "after", report[kind])
+
+
+def main():
+    require(sys.flags.isolated and sys.flags.no_site and
+            not set(os.environ) - {"LC_ALL", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"}, "Unclean process")
+    if sys.argv[1:2] == ["plan"]:
+        from budget import main as quote
+        return quote(sys.argv[2:])
+    os.nice(10)
+    parser = argparse.ArgumentParser(prog="scripts/memory-lab/run", allow_abbrev=False)
+    parser.add_argument("--models", help="already installed local E5 and reranker directory")
+    parser.add_argument("--seed", type=int, default=1218)
+    parser.add_argument("--dev", action="store_true", help="development only, skip blind split and scale")
+    parser.add_argument("--compare", type=Path, help="earlier JSON result for this exact configuration")
+    args = parser.parse_args()
+    splits = ["dev"] if args.dev else ["dev", "holdout"]
+    start = time.monotonic()
+    events, queries, steps = inputs(splits, args.seed)
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="linkmind-lab-") as temp:
+        home = Path(temp).resolve()
+        model = prepare_models(home, args.models)
+        report = manifest(home, args.seed, splits, model)
+        (home / "input.json").write_text(json.dumps(dict(seed=args.seed, steps=steps, scale=not args.dev)))
+        print("Offline replay", splits, len(events), "events", len(queries), "probes", flush=True)
+        with database(home) as (db, sql):
+            report["postgres"] = sql("show server_version")
+            build(home, db)
+            observed = json.loads((home / "observed.json").read_text())
+            print("Checking normal chat API and process restart", flush=True)
+            http_checks, requests = smoke(home, db)
+        observed["checks"].update(http_checks)
+        report.update({key: observed[key] for key in ("jdk", "schema", "pgvector", "wallDate")})
+        report["usage"] = usage(home, model, len(observed["writes"]) + len(queries), requests)
+        ids = {source(args.seed, e[1]): e[1] for e in events}
+        report.update(judge(splits, events, queries, ids, observed))
+        report["seconds"] = round(time.monotonic() - start, 2)
+    dest = ROOT / "target/memory-lab"
+    dest.mkdir(parents=True, exist_ok=True)
+    output = dest / f"{report['commit'][:10]}-{time.time_ns()}.json"
+    output.write_text(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+    print("Result", output.relative_to(ROOT), report["seconds"], "seconds")
+    print("Checks", report["checks"], "hard", report["hardFailures"], "errors", report["errors"][:8])
+    print("Revision", report["scores"]["revisions/all"], "\nHistory", report["scores"]["history/all"])
+    print("Latency", report["latency"], "scale", report["scale"])
+    print("Usage", report["usage"])
+    if args.compare:
+        compare(args.compare, report)
+    if report["hardFailures"] or report["errors"]:
+        raise SystemExit(1)
