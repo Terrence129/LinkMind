@@ -31,6 +31,7 @@ public class ConversationScheduler {
     // One admission loop per instance. At most one extra drain may wait behind it.
     private final ExecutorService admission = Executors.newSingleThreadExecutor(Thread.ofVirtual().name("turn-admission").factory());
     private final AtomicBoolean pending = new AtomicBoolean();
+    private final AtomicBoolean renewing = new AtomicBoolean();
     private final Map<UUID, Turn> active = new ConcurrentHashMap<>();
     private final UUID worker = UUID.randomUUID();
     private final boolean cleanup;
@@ -119,13 +120,19 @@ public class ConversationScheduler {
         }
     }
 
-    @Scheduled(fixedDelay = 350)
+    // Fixed-delay tasks share Spring's scheduling thread when virtual threads are enabled.
+    // A slow outbox sweep must not starve renewals. Never start a second pass while one is pending.
+    @Scheduled(fixedRate = 350)
     void maintainWorkers() {
-        if (!schema.isReady() || active.isEmpty()) return;
-        Set<String> owners = access.owners();
-        for (Turn turn : active.values()) {
-            var through = owners.contains(turn.owner()) ? queue.renew(turn, worker) : Optional.<Long>empty();
-            through.ifPresentOrElse(cursor -> model.steer(turn.turnId(), cursor), () -> model.cancel(turn.turnId()));
+        if (!schema.isReady() || active.isEmpty() || !renewing.compareAndSet(false, true)) return;
+        try {
+            Set<String> owners = access.owners();
+            for (Turn turn : active.values()) {
+                var through = owners.contains(turn.owner()) ? queue.renew(turn, worker) : Optional.<Long>empty();
+                through.ifPresentOrElse(cursor -> model.steer(turn.turnId(), cursor), () -> model.cancel(turn.turnId()));
+            }
+        } finally {
+            renewing.set(false);
         }
     }
 
