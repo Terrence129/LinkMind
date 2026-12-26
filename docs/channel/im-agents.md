@@ -68,7 +68,7 @@ V177 之前的事件没有成员凭证。旧版可能在退出再加入后把原
 
 [AgentWork](../../backend/src/main/java/com/linkmind/channel/im/agents/AgentWork.java) 每五秒只领取等待处理的关联，单批上限 12。选择后第一次出现待确认或结束状态时，经 WorkInbox.lockOwnedWork 重验。WorkInbox.receive 使用来源 `a2a`、事件 UUID 和固定结构的任务标识、修订与状态。原委托正文、对方工具请求、原始时间区间、私人记忆和日历均不进入事项。事件与收件在同一事务落库，不生成虚构的本人指令。重复唤醒依靠 Work 的主键与已交付记录去重。重连只检查当前修订，旧方案不会覆盖新方案。
 
-协作模块使用 V171、V174、V175 和 V177，未修改 conversation/work。与 Automation 分支合并时保留 InputGuard.Materials.workerCurrent 及 Automation 的 WorkAccess.currentTrigger 两道检查。前者按 im_work_current 在模型和操作派发前核对双边授权与事件版本，后者负责事项本身的触发来源。两者没有相互替代关系。Work 未开放的订阅类型及自动回写操作不会因此获得授权。
+协作模块使用 V171、V174、V175、V177 和 V179，未修改 conversation/work。与 Automation 分支合并时保留 InputGuard.Materials.workerCurrent 及 Automation 的 WorkAccess.currentTrigger 两道检查。前者按 im_work_current 在模型和操作派发前核对双边授权与事件版本，后者负责事项本身的触发来源。两者没有相互替代关系。Work 未开放的订阅类型及自动回写操作不会因此获得授权。
 
 ## 本机复验
 
@@ -76,9 +76,9 @@ V177 之前的事件没有成员凭证。旧版可能在退出再加入后把原
 
 ```sh
 cd backend
-LINKMIND_IM_AGENT_TEST=1 ./mvnw -o -Dtest=DelegationDatabaseTest,AgentRuntimeDatabaseTest test
+LINKMIND_IM_AGENT_TEST=1 ./mvnw -o -Dtest=DelegationDatabaseTest,AgentRuntimeDatabaseTest,LegacyMembershipDatabaseTest test
 ```
 
 [数据库用例](../../backend/src/test/java/com/linkmind/channel/im/agents/DelegationDatabaseTest.java) 验证实际事务、双边匹配、重复与乱序、改期、撤销、过期、第三人拒绝和成员变更。[运行时用例](../../backend/src/test/java/com/linkmind/channel/im/agents/AgentRuntimeDatabaseTest.java) 使用本机回环地址、隔离账号、合成模型工具调用和真实授权校验，覆盖来源撤回、记忆依据失效、审核发送、Work 单次唤醒和晚结果拒绝。没有实际日历写入、付费模型或跨部署 A2A 对端。
 
-本次隔离复验通过 17 项测试，其中 DelegationDatabaseTest 8 项、AgentRuntimeDatabaseTest 9 项，无跳过。覆盖双方分别撤权再授权、仅变更媒体权限、旧版本修改与撤销、重入后历史隔离、待审动作失效及接受与拒绝的双边视角。HTTP 测试走真实注册、主助手提交、模型工具调用、私人审核及另一账号收件。模型端是 [本机合成流](../../backend/src/test/java/com/linkmind/channel/im/agents/PrivateAssistantFixture.java)，三次请求分别返回读取、拟稿和停止。测试断言原始请求中没有授权前消息，收件人看不到待审草稿。生成附件用例在工具台账中注入合成生成回执和 PNG，验证真实附件重绑定、审批与接收字节，不证明外部生成模型质量。Work 收件用例针对当前基线的实际 WorkInbox，跨分支合并后仍需再跑。
+本次隔离复验通过 18 项测试，其中 DelegationDatabaseTest 8 项、AgentRuntimeDatabaseTest 9 项、LegacyMembershipDatabaseTest 1 项，无跳过。覆盖双方分别撤权再授权、仅变更媒体权限、旧版本修改与撤销、重入后历史隔离、待审动作失效及接受与拒绝的双边视角。HTTP 测试走真实注册、主助手提交、模型工具调用、私人审核及另一账号收件。模型端是 [本机合成流](../../backend/src/test/java/com/linkmind/channel/im/agents/PrivateAssistantFixture.java)，三次请求分别返回读取、拟稿和停止。测试断言原始请求中没有授权前消息，收件人看不到待审草稿。生成附件用例在工具台账中注入合成生成回执和 PNG，验证真实附件重绑定、审批与接收字节，不证明外部生成模型质量。Work 收件用例针对当前基线的实际 WorkInbox，跨分支合并后仍需再跑。
