@@ -113,10 +113,12 @@ record CalendarTrigger(String start, String rrule, List<LocalDate> except) {
                     && !parts.containsKey("BYDAY") && !parts.containsKey("BYMONTHDAY") && !parts.containsKey("BYMONTH"))
                 throw workError("请缩小单个日历周期的日期范围");
             var seed = first.toLocalDateTime();
-            var startAt = count==null ? after.atZoneSameInstant(zone).toLocalDateTime() : seed;
+            var startAt = count==null && !after.isBefore(first) ? after.atZoneSameInstant(zone).toLocalDateTime() : seed;
             // Drop gaps before COUNT, and EXDATE after COUNT. An overlap is one occurrence, at its first offset.
             return rule.getDatesAsStream(seed, startAt, END, -1)
                     .map(date -> {
+                        // An explicit DTSTART may choose the second offset in a fold.
+                        if (date.equals(seed)) return first;
                         var offsets = zone.getRules().getValidOffsets(date);
                         return offsets.isEmpty() ? null : date.atOffset(offsets.getFirst());
                     })

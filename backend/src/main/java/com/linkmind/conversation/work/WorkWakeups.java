@@ -20,12 +20,14 @@ record WorkWakeups(ConversationSchema schema, AccountAccess access, WorkMapper w
     @Scheduled(fixedDelay = 30000)
     public void initialize() {
         if (schema.isReady()) return;
-        // Preserve lazy migration for a new installation and for databases belonging to another owner.
-        attempt(() -> {
-            if (work.scheduleTableInstalled() && access.owners().stream().anyMatch(work::hasScheduledWork)
-                    || work.observationTableInstalled() && access.owners().stream().anyMatch(work::hasObservations))
+        // Spring starts this job after context refresh, once all migration hooks are registered.
+        // Check the V1 owner boundary only. Pending queues may require a migration to even exist.
+        try {
+            if (work.workspaceInstalled() && access.owners().stream().anyMatch(work::hasWorkspace))
                 schema.ensureReady();
-        });
+        } catch (RuntimeException failure) {
+            log.warn("Workspace recovery unavailable, retrying in 30s ({})",failure.getClass().getSimpleName());
+        }
     }
 
     @Scheduled(fixedDelay = 2000)

@@ -52,6 +52,19 @@ class CalendarTriggerTest {
         assertEquals(at("2026-11-01T01:30-05:00"),hourly.next(first));
     }
 
+    @Test void generatedOverlapsChooseFirstButAnExplicitAnchorRetainsItsInstant() {
+        var before=at("2026-11-01T01:50-04:00");
+        var second=at("2026-11-01T01:30-05:00");
+        for (String start:List.of(second.toString(),"2026-11-01T06:30Z")) {
+            var rule=plan("America/New_York",start,"FREQ=DAILY");
+            assertEquals(second,rule.next(before.minusHours(1)));
+            assertEquals(second,rule.next(before));
+            assertEquals(second.plusDays(1),rule.next(second));
+        }
+        assertEquals(at("2026-11-01T01:30-04:00"),plan("America/New_York","2026-11-01T01:30",null)
+                .next(before.minusHours(1)));
+    }
+
     @Test void inclusiveLocalAndAbsoluteLimits() {
         var local = at("2028-01-31T07:25+08:00");
         for (String limit:List.of("20280201","20280131T232500Z")) {
