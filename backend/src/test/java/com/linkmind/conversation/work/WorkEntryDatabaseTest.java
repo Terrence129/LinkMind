@@ -563,6 +563,41 @@ class WorkEntryDatabaseTest {
         });
     }
 
+    @Test void missedReadOnlyChecksCoalesceAndLoseAuthorityWithoutTheBoundScope() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            var inbox=app.getBean(WorkInbox.class);
+            for (boolean alarmFirst:List.of(true,false)) {
+                var id=observe(scoped(true));
+                db.update("UPDATE work_schedule SET next_at=now()-interval '2 days' WHERE work_id=?",id);
+                db.update("""
+                    INSERT INTO work_alarm(id,work_id,due_at,reason)
+                    VALUES(gen_random_uuid(),?,now()-make_interval(days=>?),'expired instruction')
+                    """,id,alarmFirst ? 3 : 1);
+                var expired=due(OTHER).stream().filter(a->a.workId().equals(id)).toList();
+                assertEquals(2,expired.size());
+                for (var alarm:expired) inbox.wake(OTHER,alarm);
+                var turn=works.find(id).orElseThrow().lastTurnId();
+                assertTrue(works.currentTrigger(turn));
+                assertFalse(works.missedTrigger(turn));
+                assertEquals(1,db.queryForObject("SELECT count(*) FROM delegated_work_input WHERE work_id=?",Integer.class,id));
+                var text=db.queryForObject("SELECT text FROM delegated_work_input WHERE work_id=?",String.class,id);
+                assertEquals("read_only_recheck",JSON.readTree(text).path("trigger").asString());
+                assertFalse(text.contains("expired instruction"));
+                var view=service.viewWork(OTHER,id);
+                assertEquals(1,view.runs().stream().filter(r->r.source().equals("recheck")).count());
+                assertTrue(view.schedule().nextAt().isAfter(OffsetDateTime.now()));
+                db.update("DELETE FROM work_trigger_policy WHERE work_id=?",id);
+                assertFalse(works.currentTrigger(turn));
+            }
+            var fixed=accept(proposal(OTHER,sessions.create(OTHER),true,WorkTools.RECURRING));
+            db.update("UPDATE work_schedule SET next_at=now()-interval '3 hours' WHERE work_id=?",fixed);
+            inbox.wake(OTHER,due(OTHER).stream().filter(a->a.workId().equals(fixed)).findFirst().orElseThrow());
+            assertEquals("MISSED",service.viewWork(OTHER,fixed).schedule().lastStatus());
+            assertTrue(service.viewWork(OTHER,fixed).deliveries().isEmpty());
+        });
+    }
+
     @Test void queuedAutomaticInputExpiresAndScopeChangesWithItsRevision() {
         tx.executeWithoutResult(status -> {
             status.setRollbackOnly();
@@ -581,6 +616,17 @@ class WorkEntryDatabaseTest {
             assertTrue(works.currentTrigger(turn));
             db.update("UPDATE work_schedule SET revision=revision+1 WHERE work_id=?",id);
             assertFalse(works.currentTrigger(turn));
+            db.update("UPDATE work_schedule SET revision=revision-1 WHERE work_id=?",id);
+            db.update("UPDATE work_schedule_run SET scheduled_for=now()-interval '3 minutes' WHERE work_id=?",id);
+            db.update("""
+                    UPDATE conversation_turn SET state='RUNNING',execution_sequence=first_sequence,
+                        worker_until=now()+interval '5 minutes' WHERE id=?
+                    """,turn);
+            var running=new Turn(turn,works.find(id).orElseThrow().workerId(),OTHER,CHOICE,
+                    app.getBean(ModelCatalog.class).settings(CHOICE),null);
+            var context=app.getBean(com.linkmind.conversation.context.StepContext.class);
+            assertTrue(context.prepare(running,Map.of()).isEmpty());
+            assertEquals("WORK_TRIGGER_MISSED",db.queryForObject("SELECT reason FROM conversation_turn WHERE id=?",String.class,turn));
         });
     }
 
