@@ -33,6 +33,115 @@ export async function automation(page, model, tag, {
             JSON.stringify({model:m.model, tools:view.tools.map(t=>[t.tool,t.state,t.reason]), reply:view.replies?.at(-1)?.text}));
         return view;
     }
+    if (process.env.LINKMIND_REPLAY_PART==='automation-memory') {
+        assert(!live);
+        async function store(statement) {
+            const saved=await request(model,statement,'memory_save',{statement,quote:statement,fields:[]});
+            return saved.tools.find(t=>t.tool==='memory_save').receipt.itemId;
+        }
+        const unaffected='偏好的纸张是米白色 '+tag;
+        const kept=await store(unaffected);
+        const old='旧的提醒内容 '+tag;
+        const source=await store(old);
+        const origin=await createChat(page,model);
+        await plan(model,tool(model,'memory_get',{itemId:source}));
+        const original=new Date(Date.now()+14000).toISOString().split('.')[0]+'Z';
+        const receipt=await request(model,'用刚才保存的提醒内容，'+original+' 提醒我一次。',
+            'accept_recurring_work',{title:old,goal:old,zone:'UTC',
+                triggers:[{start:original,rrule:null,except:[]}],fixedText:old,scope:null});
+        assert(receipt.tools.some(t=>t.tool==='memory_get' && t.state==='SUCCEEDED'));
+        const first=(await works(page,origin)).find(w=>w.title===old), id=first.id;
+        const read=async()=>(await works(page,origin)).find(w=>w.id===id);
+        assert.equal(Date.parse(first.schedule.nextAt),Date.parse(original));
+        assert.equal(sql(`SELECT count(*) FROM delegated_work w
+            JOIN conversation_tool_call op ON op.operation_id=w.accepted_operation
+            JOIN conversation_model_call mc ON mc.turn_id=op.turn_id AND mc.sequence=op.step
+            JOIN conversation_memory_material d ON d.message_id=mc.assistant_message_id
+            JOIN conversation_tool_call r ON r.operation_id=d.operation_id AND r.tool='memory_get'
+            WHERE w.id='${id}'`),'1','accepted instruction needs its actual read receipt');
+        const current=()=>sql(`SELECT work_sources_current('${id}')`);
+        assert.equal(current(),'t');
+        const post=(tab,data)=>tab.request.post(web+'/api/work/'+id+'/schedule',{headers:{origin:web},data});
+        const stale={operationId:randomUUID(),version:first.version,action:'RUN'};
+        const edit=async(at)=>request(model,'这项安排改到 '+at,'manage_schedule',
+            {workId:id,version:(await read()).version,action:'EDIT',zone:'UTC',
+                triggers:[{start:at,rrule:null,except:[]}],targetAt:null,moveTo:null});
+        await edit(new Date(Date.now()+86400000).toISOString().split('.')[0]+'Z');
+        await createChat(page,model);
+        await request(model,'忘掉旧的提醒内容。','memory_forget',{itemId:source});
+        assert.equal(current(),'f','a timing change must not reauthorize revoked material');
+        assert(!JSON.stringify(await read()).includes(old),'do not expose the old title or goal');
+        const denied={...stale,operationId:randomUUID(),version:(await read()).version};
+        assert.equal((await post(page,denied)).status(),409);
+        await page.goto(web+'/?chat='+origin);
+        await page.locator('#chat-title').waitFor();
+        await choose(page,model);
+        const replacement='新内容独立确认 '+tag;
+        await request(model,'改为只提醒这句话：'+replacement,'manage_work',
+            {workId:id,version:(await read()).version,action:'revise',text:replacement});
+        assert.equal(current(),'f','a new goal must not restore the earlier clock');
+        const at=new Date(Math.max(Date.now()+13500,Date.parse(original)+4000)).toISOString().split('.')[0]+'Z';
+        await edit(at);
+        assert.equal(current(),'t','replacement needs fresh evidence for both goal and clock');
+        assert(!JSON.stringify(await read()).includes(old),'old title must stay hidden after the replacement');
+        await page.context().close();
+        await restart();
+        const resumed=await freshPage();
+        try {
+            const attempts=await Promise.all([post(resumed,stale),post(resumed,stale),post(resumed,denied)]);
+            assert.deepEqual(attempts.map(r=>r.status()),[409,409,409]);
+            await sleep(Math.max(0,Date.parse(at)-Date.now()));
+            const deliveries=()=>sql(`SELECT text FROM delegated_work_message WHERE work_id='${id}' AND kind='RESULT'`);
+            await waitFor(()=>deliveries()===replacement,'expected just one new reminder');
+            await sleep(2000);
+            assert.equal(deliveries(),replacement);
+            assert.equal(sql(`SELECT count(*) FROM work_schedule_run WHERE work_id='${id}' AND scheduled_for<>'${at}'`),'0');
+            page=resumed;
+            await createChat(page,model);
+            const other=await request(model,'我偏好什么纸张？','memory_get',{itemId:kept});
+            // The owner's UI intentionally masks a memory read receipt. Inspect just the synthetic step.
+            assert.equal(sql(`SELECT receipt#>>'{revisions,0,statement}' FROM conversation_tool_call
+                WHERE turn_id='${other.turn.id}' AND tool='memory_get' AND state='SUCCEEDED'`),unaffected);
+            report.push({check:'revoked memory, retime, replace, restart, late duplicates, unrelated fact',
+                model:model.model,id});
+        } finally {
+            await resumed.context().close();
+        }
+        return;
+    }
+    if (!live) {
+        // On a fresh schema there must be no schedule capable of covering up the legacy alarm-only
+        // startup bug. A second provider exercises the control with existing calendar work.
+        const alarm='独立闹钟-'+tag;
+        const at=new Date(Date.now()+12600).toISOString();
+        const receiptMarker=model.provider==='OpenAI' ? 'function_call_output' : '"role": "tool"';
+        const fixture=(include,actions,exclude=[])=>control({action:'match',model:model.model,include,actions,exclude});
+        await fixture([alarm],tool(model,'accept_work',{title:alarm,goal:alarm,observation:null}),
+            ['You are the worker',receiptMarker]);
+        await fixture([alarm,receiptMarker],text(model,'已接单'),['You are the worker']);
+        await fixture(['You are the worker',alarm],tool(model,'schedule_work',{at,reason:alarm}),['scheduledFor']);
+        await fixture(['You are the worker',alarm,'scheduledFor'],tool(model,'report_work',{text:'复核完成'}));
+        await sendComplete(page,'请到约定时间复核'+alarm);
+        const item=await waitFor(async()=> (await works(page,chat)).find(w=>w.title===alarm && w.state==='WAITING'),
+            'worker did not suspend at a durable alarm');
+        assert.equal(item.activeTurnId,null);
+        assert.equal(Date.parse(item.wakeAt),Date.parse(at));
+        const future=sql('SELECT count(*) FROM work_schedule');
+        if (report.length===0) assert.equal(future,'0','use a fresh isolated schema');
+        await page.context().close();
+        await restart();
+        await sleep(Math.max(0,Date.parse(at)-Date.now()));
+        const delivered=()=>sql(`SELECT count(*) FROM delegated_work_message WHERE work_id='${item.id}' AND kind='RESULT'`);
+        await waitFor(()=>delivered()==='1','alarm did not wake its Worker before login');
+        assert.equal(sql(`SELECT state FROM delegated_work WHERE id='${item.id}'`),'COMPLETED');
+        report.push({model:model.model,check:'cold alarm, no workspace access',id:item.id,schedules:Number(future),
+            observedAfterMs:Date.now()-Date.parse(at)});
+        page=await freshPage();
+        await page.goto(web+'/?chat='+chat);
+        await page.locator('#chat-title').waitFor();
+        await choose(page,model);
+        assert.equal(delivered(),'1');
+    }
     const before = new Set((await works(page,chat)).map(w=>w.id));
     const receipt = await request(model,prompt,'accept_recurring_work',{title,goal:prompt,zone,
         triggers:[{start,rrule:'FREQ=DAILY;COUNT=3',except:[]}],fixedText,scope:null});
@@ -55,8 +164,15 @@ export async function automation(page, model, tag, {
     assert.equal(w.schedule.upcoming.length,3);
     await action(second,'刚才这件事现在先暂停一下，保留安排。','PAUSE');
     assert.equal((await read()).state,'PAUSED');
-    await action(second,'继续执行刚才暂停的清单提醒。','RESUME');
+    // A provider once sent string placeholders. Reject them, let the model correct them in
+    // the same turn, and prove that only the corrected proposal changed the assignment.
+    const pausedVersion=(await read()).version;
+    if (!live) await plan(second,tool(second,'manage_schedule',{workId:id,version:pausedVersion,
+        action:'RESUME',zone:'null',triggers:[],targetAt:'',moveTo:'null'}));
+    const resumed=await action(second,'继续执行刚才暂停的清单提醒。','RESUME');
+    if (!live) assert(resumed.tools.some(t=>t.tool==='manage_schedule' && t.state==='SKIPPED' && t.reason==='TOOL_ARGUMENTS'));
     w=await read();
+    assert.equal(w.version,pausedVersion+1);
     assert.equal(w.state,'WAITING');
     const run = {operationId:randomUUID(),version:w.version,action:'RUN'};
     const post = (object,tab=page) => tab.request.post(web+'/api/work/'+id+'/schedule',{headers:{origin:web},data:object});
@@ -78,6 +194,34 @@ export async function automation(page, model, tag, {
         model:model.model,turn:receipt.turn.id,id});
     if (live) return;
     await choose(page,model);
+    const watchTitle='变化观察 '+tag;
+    const scope={threads:[],reads:[],web:false,followUp:false,until:null,changesOnly:true,quietStart:null,quietEnd:null};
+    await request(model,'从指定日期开始每天复核这份清单，仅在首次符合或重新符合时提醒我。','accept_recurring_work',
+        {title:watchTitle,goal:watchTitle,zone,triggers:[{start,rrule:'FREQ=DAILY',except:[]}],fixedText:null,scope});
+    const watch=async()=>(await works(page,chat)).find(w=>w.title===watchTitle);
+    const key=(await watch()).id;
+    const check=async(condition,coverage,expected,finish=false)=>{
+        const before=await watch();
+        await plan(model,tool(model,'complete_work_check',{condition,coverage,note:'当前检查 '+tag,basis:[],
+            text:condition==='MATCH'?'**有变化** '+tag:null,finish}));
+        const running=await page.request.post(web+'/api/work/'+key+'/schedule',{headers:{origin:web},
+            data:{operationId:randomUUID(),version:before.version,action:'RUN'}});
+        assert.equal(running.status(),200,await running.text());
+        const state=await waitFor(async()=>{
+            const item=await watch();
+            return item.version>before.version && item.state!=='ACTIVE' && item;
+        },'condition did not settle');
+        assert.equal(state.deliveries.length,expected,JSON.stringify(state.runs.slice(0,2)));
+        assert.equal(state.state,finish?'COMPLETED':'WAITING');
+    };
+    await check('MATCH','COMPLETE',1);
+    await check('MATCH','COMPLETE',1);
+    await check('UNKNOWN','PARTIAL',1);
+    await check('MATCH','COMPLETE',1);
+    await check('CLEAR','COMPLETE',1);
+    await check('MATCH','COMPLETE',2,true);
+    assert.equal(sql(`SELECT count(*) FROM work_check_note WHERE work_id='${key}'`),'6');
+    report.push({check:'confirmed transition, partial coverage, silence, reset and completion',model:model.model,id:key});
     const once=new Date(Date.now()+13500).toISOString().split('.')[0]+'Z';
     const onceText='整理原始凭证 '+tag;
     await request(model,'到 '+once+' 提醒我一次：'+onceText,'accept_recurring_work',

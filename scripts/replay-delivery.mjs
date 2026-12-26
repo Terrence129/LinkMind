@@ -26,8 +26,8 @@ const report = [];
 let restarted;
 const liveTraces = live ? [process.env.LINKMIND_MODEL_TRACE] : [];
 
-async function waitFor(check, reason) {
-    const end = Date.now() + timeout;
+async function waitFor(check, reason, limit=timeout) {
+    const end = Date.now() + limit;
     while (Date.now() < end) {
         const result = await check();
         if (result) return result;
@@ -207,7 +207,7 @@ async function restart() {
     await waitFor(async () => {
         try { return (await fetch(web + '/api/health', {signal: AbortSignal.timeout(600)})).ok; }
         catch { return false; }
-    }, 'New process did not start');
+    }, 'New process did not start', Math.max(45000, timeout));
 }
 
 async function delegate(page, model, {title, goal, response, args}) {
@@ -1055,7 +1055,7 @@ try {
         console.log(`Running delivery replay for ${model.provider} ${model.model}`);
         const tag = randomUUID().slice(0, 8);
         let page = await freshPage();
-        if (process.env.LINKMIND_REPLAY_PART === 'automation') {
+        if (['automation','automation-memory'].includes(process.env.LINKMIND_REPLAY_PART)) {
             const {automation} = await import('./replay-automation.mjs');
             await automation(page, model, tag, {live, models, web, owner, main, choose, createChat, freshPage,
                 control, tool, text, sendComplete, works, waitFor, sql, restart, report});

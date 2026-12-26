@@ -13,7 +13,7 @@ case "$mode" in
     --text|--tools|--live|--web-live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live|--memory|--memory-live|--memory-quality-live) ;;
     *) printf 'Usage: %s [--text|--tools|--live|--web-live|--catalog|--runtime|--compact-live|--delivery|--delivery-live|--inflight|--inflight-live|--memory|--memory-live|--memory-quality-live|--finance-matrix [--all|CASE...]]\n' "$0" >&2; exit 2 ;;
 esac
-if [ "${LINKMIND_REPLAY_PART:-}" = automation ]; then
+if [ "${LINKMIND_REPLAY_PART:-}" = automation ] || [ "${LINKMIND_REPLAY_PART:-}" = automation-memory ]; then
     case "${LINKMIND_DB_PORT:-}" in ''|5432|*[!0-9]*) echo 'Use an isolated, non-default PostgreSQL port for automation replay.' >&2; exit 2;; esac
     export LINKMIND_REPLAY_NAMESPACE=$(node -e 'console.log(crypto.randomUUID())')
 fi
