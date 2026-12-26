@@ -117,7 +117,7 @@ final class ImMessages {
         String kind = required(input.kind(),16);
         Body body = admit(owner,kind,input);
         if (input.agentOwner()!=null) {
-            if (!senderKind.equals("HUMAN") || !rooms.activeAgent(room,id(input.agentOwner()),owner,false)) throw denied();
+            if (!senderKind.equals("HUMAN") || !rooms.activeAgent(room,id(input.agentOwner()),owner,body.attachment()!=null)) throw denied();
             body = body.addressedTo(input.agentOwner());
         }
         if (input.replyId()!=null) {
