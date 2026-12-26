@@ -4,6 +4,10 @@ import com.linkmind.conversation.ConversationSchema;
 import com.linkmind.conversation.session.Session;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.io.IOException;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -60,6 +64,33 @@ class WorkMigrationDatabaseTest {
         } finally {
             db.execute("DROP SCHEMA "+schema+" CASCADE");
         }
+    }
+
+    @Test void standaloneImPreviewAddsOnlyMissingCalendarMigrations(@TempDir Path preview) throws IOException {
+        // Recreate the actual IM distribution, without manufacturing Flyway history rows.
+        try (var files=Files.list(Path.of("src/main/resources/db/migration"))) {
+            for (var file:files.toList()) {
+                String name=file.getFileName().toString();
+                if (!name.matches("V[0-9]+(_[0-9]+)*__.*[.]sql")) continue;
+                int version=Integer.parseInt(name.substring(1,name.indexOf("_")));
+                if (version<=135 || version>=170 && version<=182) Files.copy(file,preview.resolve(name));
+            }
+        }
+        withLegacyWork(seed->{
+            var db=seed.db();
+            Flyway.configure().dataSource(seed.data()).locations("filesystem:"+preview).load().migrate();
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM flyway_schema_history WHERE version='136'",Integer.class));
+            var room=UUID.randomUUID();
+            db.update("INSERT INTO im_room(id,kind,title) VALUES(?,'GROUP','升级保留')",room);
+            new ConversationSchema(seed.data()).ensureReady();
+            new ConversationSchema(seed.data()).ensureReady();
+            assertEquals(6,db.queryForObject("""
+                SELECT count(*) FROM flyway_schema_history WHERE version IN ('136','137','138','139','140','141') AND success
+                """,Integer.class));
+            assertEquals(1,db.queryForObject("SELECT count(*) FROM im_room WHERE id=?",Integer.class,room));
+            assertEquals(1,db.queryForObject("SELECT count(*) FROM work_authorized WHERE id=?",Integer.class,seed.work()));
+            Flyway.configure().dataSource(seed.data()).load().validate();
+        });
     }
 
     @Test void upgradePreservesLegacyWorkWithoutGrantingNewWebAuthority() {
