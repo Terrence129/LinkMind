@@ -1,6 +1,7 @@
 // Two backend builds, one browser and fixture protocol. See docs/agent/automation-performance.md.
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
+import {execFileSync, spawn} from 'node:child_process';
+import {once} from 'node:events';
 import {mkdir, writeFile} from 'node:fs/promises';
 import {availableParallelism, loadavg} from 'node:os';
 import {setTimeout as sleep} from 'node:timers/promises';
@@ -12,7 +13,8 @@ assert.match(schema ?? '', /^perf[a-z0-9_]{8,42}$/);
 assert.equal(env.LINKMIND_DB_PORT, '58438');
 assert.equal(env.LINKMIND_DB_USER, 'lm_automation');
 assert.equal(env.PGOPTIONS, '-c search_path=' + schema);
-assert.equal(env.SPRING_DATASOURCE_URL, 'jdbc:postgresql://127.0.0.1:58438/linkmind_demo?currentSchema=' + schema);
+assert.equal(env.SPRING_DATASOURCE_URL, 'jdbc:postgresql://127.0.0.1:58438/linkmind_demo?currentSchema=' + schema +
+    '&ApplicationName=' + schema);
 assert.equal(env.LINKMIND_REPLAY_WEB, 'http://127.0.0.1:56144');
 assert.equal(env.LINKMIND_REPLAY_BACKEND_PORT, '58144');
 assert.equal(env.LINKMIND_REPLAY_FIXTURE, 'http://127.0.0.1:59144');
@@ -38,23 +40,54 @@ function javaSample() {
     return {cpuSeconds, rssMiB: Number(kib)/1024, time: performance.now(), load: loadavg()[0]};
 }
 
-// Scoped table counters exclude other agents sharing this test database. These are scans, not statements.
-function scans(sql) {
-    return Number(sql('SELECT COALESCE(sum(seq_scan + idx_scan),0) FROM pg_stat_user_tables WHERE schemaname=current_schema()'));
+// Scoped table counters exclude other agents. Database transaction totals can include other clients.
+function counters(sql) {
+    return JSON.parse(sql("SELECT json_build_object('scans',(SELECT COALESCE(sum(seq_scan + idx_scan),0) " +
+        "FROM pg_stat_user_tables WHERE schemaname=current_schema()), 'transactions',xact_commit+xact_rollback) " +
+        "FROM pg_stat_database WHERE datname=current_database()"));
+}
+
+// Sample this backend only. Leave statement text, parameters, other clients and blocker identities in PostgreSQL.
+async function traceContention(fn) {
+    const labels = ['work_inputs_current', 'work_sources_current', 'work_authorized', 'work_visible',
+        'work_schedule', 'work_alarm', 'delegated_work', 'conversation_model_call', 'conversation_message',
+        'conversation_turn', 'conversation', 'channel_current_work_destination', 'work_channel_current'];
+    const query = `SELECT json_build_object('at', clock_timestamp(), 'ageMs',
+            round(1000 * EXTRACT(epoch FROM clock_timestamp() - query_start)),
+            'wait', wait_event_type, 'event', wait_event, 'blockers', cardinality(pg_blocking_pids(pid)),
+            'labels', ARRAY(SELECT name FROM unnest(ARRAY[${labels.map(value => "'" + value + "'").join(',')}])
+                AS name WHERE position(name IN lower(query)) > 0))
+        FROM pg_stat_activity WHERE datname=current_database() AND application_name='${schema}' AND state='active'`;
+    const child = spawn('psql', ['-X', '-w', '-qAt', '-h', '127.0.0.1', '-p', '58438', '-U', 'lm_automation',
+        '-d', 'linkmind_demo', '-v', 'ON_ERROR_STOP=1'],
+        {stdio:['pipe','pipe','inherit'], env:{...env, PGPASSWORD:env.LINKMIND_DB_PASSWORD ?? '', PSQL_WATCH_PAGER:''}});
+    child.stdin.end(query + '\n\\watch 0.2\n');
+    const closed = once(child, 'close');
+    let output = '';
+    child.stdout.setEncoding('utf8').on('data', part => { output += part; });
+    try { return await fn(); }
+    finally {
+        child.kill('SIGTERM');
+        await closed;
+        const records = output.split('\n').filter(line => line.startsWith('{') && line.endsWith('}')).map(line => JSON.parse(line));
+        await writeFile(env.LINKMIND_REPLAY_ARTIFACTS + '/automation-waits.json', JSON.stringify(records));
+        console.log('Active backend samples', records.length, 'blocked', records.filter(row => row.blockers > 0).length);
+    }
 }
 
 async function measured(sql, fn) {
-    const previousScans = scans(sql), start = javaSample();
+    const before = counters(sql), start = javaSample();
     const rss = [start.rssMiB];
     const timer = setInterval(() => rss.push(javaSample().rssMiB), 500);
     try {
         const data = await fn();
-        const finish = javaSample();
+        const finish = javaSample(), after = counters(sql);
         rss.push(finish.rssMiB);
         const elapsed = (finish.time - start.time) / 1000;
         return {seconds: round(elapsed), hostLoad1m:[round(start.load), round(finish.load)],
             cpuPercentOfOneCore: round(100*(finish.cpuSeconds - start.cpuSeconds)/elapsed),
-            rssMiB: metric(rss), tableScansPerSecond: round((scans(sql) - previousScans)/elapsed), data};
+            rssMiB: metric(rss), tableScansPerSecond: round((after.scans - before.scans)/elapsed),
+            databaseTransactionsPerSecond: round((after.transactions - before.transactions)/elapsed), data};
     } finally { clearInterval(timer); }
 }
 
@@ -142,7 +175,8 @@ export async function benchmark(page, model, tag, {
     const active = () => Number(sql("SELECT count(*) FROM conversation_model_call c JOIN conversation_turn t ON t.id=c.turn_id WHERE t.entry='WORKER' AND c.finished_at IS NULL"));
     const delivered = () => Number(sql("SELECT count(*) FROM delegated_work_message WHERE kind='RESULT'"));
     const atSubmit = [];
-    const underLoad = await measured(sql, async () => {
+    await mkdir(env.LINKMIND_REPLAY_ARTIFACTS, {recursive:true});
+    const underLoad = await traceContention(() => measured(sql, async () => {
         const samples = [];
         for (const jobs of batches) {
             const group = atSubmit.length + 1;
@@ -166,7 +200,7 @@ export async function benchmark(page, model, tag, {
             console.log('Wave', group, 'active', atSubmit.at(-1), 'visible ms', samples.slice(-tabs).map(round));
         }
         return samples;
-    });
+    }));
     const rows = JSON.parse(sql("SELECT json_agg(a) FROM (" +
         "SELECT (s.fixed_text IS NOT NULL) AS fixed, r.outcome, " +
         "EXTRACT(epoch FROM r.recorded_at-r.scheduled_for)*1000 AS recorded, " +
@@ -204,7 +238,6 @@ export async function benchmark(page, model, tag, {
         dueToFirstModelCall:metric(due(false).map(row=>row.started)),
         dueToWebFixed:metric(due(true).map(row=>row.delivered)),
         dueToWebDynamic:metric(due(false).map(row=>row.delivered))};
-    await mkdir(env.LINKMIND_REPLAY_ARTIFACTS, {recursive:true});
     await writeFile(env.LINKMIND_REPLAY_ARTIFACTS + '/automation-perf.json', JSON.stringify({
         summary, rows, foregroundOnly: foregroundOnly.data, underLoad: underLoad.data,
     }, null, 2));
