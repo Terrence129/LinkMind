@@ -329,7 +329,16 @@ class WorkEntryDatabaseTest {
             }
         }
 
-        UUID assignment() {
+        UUID assignment() { return assignment(false); }
+
+        Proposal deadline(UUID id) {
+            db.update("UPDATE work_schedule SET next_at=clock_timestamp() WHERE work_id=?",id);
+            var item=works.find(id).orElseThrow();
+            app.getBean(WorkInbox.class).recordRun(OTHER,item,item.schedule().orElseThrow(),"TRIGGERED",OffsetDateTime.now());
+            return worker(id,WorkTools.CHECK);
+        }
+
+        UUID assignment(boolean draft) {
             var p=proposal(OTHER,sessions.create(OTHER),true,WorkTools.RECURRING);
             recordDiscovery(p,"find_conversations",JSON.valueToTree(Map.of("conversations",List.of(
                     Map.of("target",room,"watchVersion",1),Map.of("target",second,"watchVersion",1)))));
@@ -337,7 +346,7 @@ class WorkEntryDatabaseTest {
                     "triggers",List.of(JSON.createObjectNode().put("start","2098-02-02T11:00:00Z")
                             .putNull("rrule").set("except",JSON.createArrayNode())),
                     "scope",Map.of("threads",List.of(room,second),"reads",List.of(),"followUp",false,"web",false,
-                            "changesOnly",false,"until","2099-01-01T00:00:00Z","confirmations",List.of(
+                            "changesOnly",false,"until","2099-01-01T00:00:00Z","remindIfMissing",draft,"confirmations",List.of(
                                     Map.of("thread",room,"senderId","a"),Map.of("thread",second,"senderId","b"))))));
         }
 
@@ -379,6 +388,10 @@ class WorkEntryDatabaseTest {
             assertEquals(2,JSON.valueToTree(service.viewWork(OTHER,id)).path("scope").path("confirmations").size());
             var a=g.message(g.room,"a","first");
             g.submit(id,current,List.of(a),true,false);
+            db.update("UPDATE channel_event SET sender_verified=false WHERE id=?",a.get("eventId"));
+            var other=g.message(g.second,"b","other");
+            g.submit(id,current,List.of(a,other),true,false);
+            db.update("UPDATE channel_event SET sender_verified=true WHERE id=?",a.get("eventId"));
             var wrong=g.message(g.room,"b","wrong-room");
             g.submit(id,current,List.of(a,wrong),false,false);
             var b=g.message(g.second,"b","second");
@@ -417,7 +430,16 @@ class WorkEntryDatabaseTest {
             var revised=g.context(id);
             assertNotEquals(old.path("revision"),revised.path("revision"));
             assertNotEquals(old.path("instance"),revised.path("instance"));
+            var delayed=new Incoming(g.room.toString(),"group",g.room.toString(),"delayed","a","合成消息",null,
+                    OffsetDateTime.now().minusMinutes(1),ChannelMapper.Trigger.MENTION,true);
+            app.getBean(ChannelInbox.class).receive(g.connection,g.cursor,++g.cursor,delayed,null);
+            var late=db.queryForObject("SELECT id FROM channel_event WHERE connection_id=? AND message_id='delayed'",
+                    UUID.class,g.connection.id());
+            var b1=worker(id,WorkTools.WAIT);
+            assertEquals("SUCCEEDED",execute(b1,JSON.createObjectNode().putNull("question").putNull("eventKey")).state());
             var b=g.message(g.second,"b","after-edit");
+            g.submit(id,revised,List.of(Map.of("eventId",late,"senderId","a"),b),true,false);
+            action(id,WorkSchedule.Action.RUN);
             g.submit(id,revised,List.of(a,b),true,false);
             action(id,WorkSchedule.Action.RUN);
             var wait=worker(id,WorkTools.WAIT);
@@ -429,6 +451,64 @@ class WorkEntryDatabaseTest {
             g.submit(id,revised,List.of(latest,b),true,true);
             assertEquals(1,service.viewWork(OTHER,id).deliveries().size());
             assertEquals("COMPLETED",works.find(id).orElseThrow().state());
+        });
+    }
+
+    @Test void onlyAnAuthorizedDueSlotCanReportUncollectedRecordsAndItCannotCompleteTheTask() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var g=new ConfirmationGroup();
+            db.update("UPDATE channel_resource SET observe_all=true WHERE conversation_id IN (?,?)",g.room,g.second);
+            var id=g.assignment(true);
+            var policy=app.getBean(WorkTriggerMapper.class);
+            var grant=g.context(id);
+            var draft=finding("MISSING","COMPLETE",List.of()).put("revision",grant.path("revision").asLong())
+                    .put("instance",grant.path("instance").asString()).put("text","合成草稿");
+            action(id,WorkSchedule.Action.RUN);
+            var early=worker(id,WorkTools.CHECK);
+            assertFalse(policy.missingAtDeadline(id,early.turn().turnId()));
+            assertEquals("CHECK_CURRENT_EVIDENCE",execute(early,draft).reason());
+            action(id,WorkSchedule.Action.STOP);
+            var due=g.deadline(id);
+            var context=JSON.readTree(policy.workerContext(id,due.turn().turnId()).orElseThrow());
+            assertEquals("UTC",context.path("currentSchedule").path("zone").asString());
+            assertEquals("TRIGGERED",context.path("currentTriggers").path(0).path("outcome").asString());
+            assertTrue(context.path("currentTriggers").path(0).hasNonNull("triggeredAt"));
+            assertTrue(policy.missingAtDeadline(id,due.turn().turnId()));
+            db.update("UPDATE channel_resource SET observe_all=false WHERE conversation_id=?",g.room);
+            assertFalse(policy.missingAtDeadline(id,due.turn().turnId()));
+            db.update("UPDATE channel_resource SET observe_all=true WHERE conversation_id=?",g.room);
+            assertEquals("SUCCEEDED",execute(due,draft).state());
+            var view=service.viewWork(OTHER,id);
+            assertEquals("WAITING",view.state());
+            assertEquals(1,view.deliveries().size());
+            assertTrue(view.deliveries().getFirst().text().startsWith("这项委托尚未收齐"));
+            assertEquals(grant.path("instance"),g.context(id).path("instance"));
+            assertTrue(db.queryForObject("SELECT work_confirmation_sources_current(?)",Boolean.class,id));
+            db.update("UPDATE channel_resource SET observe_all=false WHERE conversation_id=?",g.room);
+            assertFalse(db.queryForObject("SELECT work_confirmation_sources_current(?)",Boolean.class,id));
+            db.update("UPDATE channel_resource SET observe_all=true WHERE conversation_id=?",g.room);
+            db.update("UPDATE channel_subscription SET history_id=gen_random_uuid() WHERE work_id=? AND conversation_id=?",id,g.room);
+            assertFalse(policy.current(id));
+            assertFalse(db.queryForObject("SELECT work_confirmation_sources_current(?)",Boolean.class,id));
+            assertTrue(JSON.valueToTree(service.viewWork(OTHER,id)).path("scope").path("confirmations").isEmpty());
+        });
+    }
+
+    @Test void omittingRealRepliesCannotManufactureAnUncollectedDeadline() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var g=new ConfirmationGroup();
+            db.update("UPDATE channel_resource SET observe_all=true WHERE conversation_id IN (?,?)",g.room,g.second);
+            var id=g.assignment(true);
+            for (var fact : List.of(g.room,g.second)) {
+                g.message(fact,fact.equals(g.room)?"a":"b","seen-"+fact);
+                var p=worker(id,WorkTools.WAIT);
+                assertEquals("SUCCEEDED",execute(p,JSON.createObjectNode().putNull("question").putNull("eventKey")).state());
+            }
+            var due=g.deadline(id);
+            assertFalse(app.getBean(WorkTriggerMapper.class).missingAtDeadline(id,due.turn().turnId()));
+            assertTrue(service.viewWork(OTHER,id).deliveries().isEmpty());
         });
     }
 

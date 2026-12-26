@@ -60,6 +60,43 @@ class WorkTriggerTest {
         }
     }
 
+    @Test void requiredMembersMustBeUniqueStableIdentitiesOnTheSelectedThreads() {
+        var grant=selection();
+        var thread=UUID.randomUUID().toString();
+        var members=grant.putArray("confirmations");
+        var first=members.addObject().put("thread",thread).put("senderId","account-1");
+        assertFalse(WorkTriggers.valid(grant));
+        grant.putArray("threads").add(thread);
+        assertTrue(WorkTriggers.valid(grant));
+        assertFalse(WorkTriggers.fixed(grant));
+        members.add(first.deepCopy());
+        assertFalse(WorkTriggers.valid(grant));
+        members.remove(1);
+        members.addObject().put("thread",thread).put("senderId","account-2");
+        assertTrue(WorkTriggers.valid(grant));
+        first.put("instance",UUID.randomUUID().toString());
+        assertFalse(WorkTriggers.valid(grant));
+        first.remove("instance");
+        first.put("senderId"," ");
+        assertFalse(WorkTriggers.valid(grant));
+        assertFalse(WorkTriggers.valid(selection().putNull("confirmations")));
+    }
+
+    @Test void modelCannotInventMalformedConfirmationVersionsOrSubstituteDisplayLabels() {
+        var args=JSON.createObjectNode().put("note","合成").put("condition","UNKNOWN").put("coverage","PARTIAL")
+                .put("finish",false).putNull("text").putNull("revision").putNull("instance");
+        args.putArray("basis");
+        assertTrue(WorkCheck.valid(args));
+        args.put("instance",UUID.randomUUID().toString());
+        assertFalse(WorkCheck.valid(args));
+        args.put("revision",1L);
+        assertTrue(WorkCheck.valid(args));
+        assertFalse(WorkCheck.valid(args.deepCopy().put("revision",0)));
+        assertFalse(WorkCheck.valid(args.deepCopy().put("revision",1.1)));
+        assertFalse(WorkCheck.valid(args.deepCopy().put("instance","null")));
+        assertFalse(WorkCheck.valid(args.deepCopy().put("displayName","a")));
+    }
+
     @Test void aPollIsExactlyOneStrictJsonObjectPerRequest() {
         for (String request:List.of("[]","1","{}{}","null","{\"key\":\"x\",\"key\":\"y\"}")) {
             var scope=selection();
