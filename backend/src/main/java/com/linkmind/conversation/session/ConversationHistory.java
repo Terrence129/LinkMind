@@ -16,6 +16,7 @@ import com.linkmind.conversation.turn.Turn.Event;
 import com.linkmind.conversation.turn.Turn.Snapshot;
 import com.linkmind.conversation.turn.Turn.ToolProgress;
 import com.linkmind.conversation.web.WebTools;
+import com.linkmind.conversation.work.WorkTools;
 import com.linkmind.conversation.turn.Turn.TurnView;
 import com.linkmind.conversation.turn.TurnJournal;
 import com.linkmind.memory.MemoryService;
@@ -215,7 +216,8 @@ public class ConversationHistory {
     }
 
     private boolean hasMemoryMaterial(String tool,JsonNode receipt) {
-        return receipt!=null && !receipt.isNull() && (ConnectorTools.handles(tool) || ArchiveTools.NAME.equals(tool) || MemoryTools.READS.contains(tool) || receipt.has("eligiblePassages"));
+        return receipt!=null && !receipt.isNull() && (ConnectorTools.handles(tool) || ArchiveTools.NAME.equals(tool)
+                || WorkTools.READ.equals(tool) || MemoryTools.READS.contains(tool) || receipt.has("eligiblePassages"));
     }
 
     private Set<UUID> unavailableMaterial(List<UUID> operations) {

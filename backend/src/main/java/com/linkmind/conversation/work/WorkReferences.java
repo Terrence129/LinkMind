@@ -48,10 +48,16 @@ interface WorkReferenceMapper {
             """)
     int bind(String owner, UUID conversation, UUID message, WorkReferences.Reference ref);
 
+    @Select("SELECT work_instruction_current(#{work})")
+    boolean readable(UUID work);
+
     record Selection(UUID workId, long version, String title, boolean current) {}
 
     @Select("""
-            SELECT r.work_id,r.version,w.title,w.id IS NOT NULL AND
+            SELECT r.work_id,r.version,
+                CASE WHEN w.id IS NOT NULL AND work_instruction_current(w.id)
+                     THEN work_safe_title(w.accepted_operation,w.title) END AS title,
+                w.id IS NOT NULL AND
                 i.revision=encode(sha256(convert_to(m.text,'UTF8')),'hex') AS current
             FROM conversation_message m JOIN conversation_web_input i ON i.message_id=m.id
             JOIN work_reference r ON r.message_id=m.id

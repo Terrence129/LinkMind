@@ -194,6 +194,8 @@ public class WorkService {
                                 + "For all other actions use \"zone\":null,\"triggers\":null,\"targetAt\":null,\"moveTo\":null. Use unquoted JSON null.")));
             reason = "TOOL_ARGUMENTS";
         }
+        if (reason==null && WorkTools.READ.equals(name) && "SUCCEEDED".equals(row.state())
+                && !guard.currentOperations(work,List.of(row.operationId()))) reason="MATERIAL_UNAVAILABLE";
         if (!"PROPOSED".equals(row.state())) return reason == null ? journal.progress(row) : redacted(row, reason);
         if (reason != null) return journal.settle(row, new Outcome("SKIPPED", reason, null));
         return switch (name) {
@@ -204,7 +206,7 @@ public class WorkService {
             case WorkTools.MANAGE, WorkTools.CHANGE_SCHEDULE ->
                     manageWork(work, row, args, authority(work,row).map(Origin::messageId).orElse(null));
             case WorkTools.READ -> works.find(WorkTools.id(args))
-                    .filter(item -> visible(work,item))
+                    .filter(item -> visible(work,item) && references.db().readable(item.id()))
                     .map(item -> journal.settle(row, new Outcome("SUCCEEDED", null, json.valueToTree(inbox.workView(item, true)))))
                     .orElseGet(() -> journal.settle(row, new Outcome("SKIPPED", "WORK_NOT_VISIBLE", null)));
             case WorkTools.CHECKPOINT, WorkTools.CHECK, WorkTools.SCHEDULE, WorkTools.WAIT, ChannelTools.ASK_OWNER, WorkTools.REPORT, WorkTools.UPDATE, WorkTools.HAND_BACK ->

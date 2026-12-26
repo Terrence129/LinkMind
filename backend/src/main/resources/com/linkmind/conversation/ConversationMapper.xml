@@ -428,6 +428,7 @@
                 JOIN conversation_tool_call tc ON tc.operation_id=used.id::uuid
                 WHERE EXISTS (SELECT FROM channel_stale_read r WHERE r.operation_id=tc.operation_id)
                    OR EXISTS (SELECT FROM connector_stale_read r WHERE r.operation_id=tc.operation_id)
+                   OR (tc.tool='read_work' AND tc.state='SUCCEEDED' AND NOT work_read_current(tc.operation_id))
                    OR tc.memory_version IS NULL
                   AND tc.tool NOT IN ('get_agent_profile', 'search_activity', 'get_release_notes', 'get_engineering_notes')
                   <!-- External turns use the channel grant for their own live exchanges.

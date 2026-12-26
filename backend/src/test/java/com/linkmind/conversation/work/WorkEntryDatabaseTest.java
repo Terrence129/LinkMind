@@ -709,6 +709,75 @@ class WorkEntryDatabaseTest {
         });
     }
 
+    @Test void withdrawnMemoryHidesAssignmentAndReadReceiptsEvenAfterAFullReminderReplacement() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var source=sessions.create(OTHER);
+            var command=proposal(OTHER,source,true,WorkTools.RECURRING);
+            var id=accept(command);
+            var item=works.find(id).orElseThrow();
+            var data=new HashMap<>(input("查看选中的任务"));
+            data.put("workReference",new WorkReferences.Reference(id,item.version()));
+            var receipt=sessions.submit(OTHER,source.id(),JSON.convertValue(data,Session.Submission.class));
+            var read=propose(OTHER,source,receipt,WorkTools.READ);
+            var args=JSON.valueToTree(Map.of("workId",id));
+            var result=execute(read,args);
+            assertEquals("SUCCEEDED",result.state(),result.reason());
+            assertEquals(item.goal(),result.receipt().path("goal").asString());
+            var references=app.getBean(WorkReferences.class);
+            var scope=read.step().audience().scope();
+            assertTrue(references.context(scope).contains(item.title()));
+            var history=app.getBean(com.linkmind.conversation.session.ConversationHistory.class);
+            var guard=app.getBean(com.linkmind.conversation.context.InputGuard.class);
+            assertTrue(guard.currentOperations(read.turn(),List.of(read.operation())));
+            assertNotNull(history.checkedTools(List.of(result)).getFirst().receipt());
+
+            var answer=mapper.newReply(read.turn());
+            mapper.insertModelCall(new ConversationMapper.ModelCall(read.turn().turnId(),"FOLLOW_UP",answer.sequence()-1,
+                    JSON.writeValueAsString(List.of(read.message())),answer.id(),"[]",
+                    JSON.writeValueAsString(List.of(read.operation())),"[]",null,100,2,null,null));
+            mapper.acceptInput(read.turn().turnId(),2,2);
+            db.update("UPDATE conversation_message SET text='来自旧授权的回复' WHERE id=?",answer.id());
+            assertTrue(mapper.listModelContext(source.id(),read.turn().turnId(),answer.sequence()).stream()
+                    .anyMatch(m -> answer.id().equals(m.id())));
+
+            // The instruction's original memory revision disappeared after a successful read.
+            db.update("INSERT INTO conversation_background(message_id,item_id,revision) VALUES(?,?,1)",
+                    command.step().assistant().id(),UUID.randomUUID());
+            assertFalse(references.db().readable(id));
+            assertTrue(references.matches(read.turn(),id));
+            assertTrue(references.context(scope).contains(id.toString()));
+            assertFalse(references.context(scope).contains(item.title()));
+            assertFalse(guard.currentOperations(read.turn(),List.of(read.operation())));
+            assertNull(history.projectTools(List.of(result),false).getFirst().receipt());
+            assertNull(execute(read,args).receipt());
+            assertTrue(works.discover(source.id(),item.originGrantVersion(),false,item.goal(),10,0).isEmpty());
+            assertTrue(mapper.listModelContext(source.id(),read.turn().turnId(),answer.sequence()).stream()
+                    .noneMatch(m -> answer.id().equals(m.id())));
+            app.getBean(TurnJournal.class).endTurn(read.turn().turnId(),"COMPLETED","STOP");
+            var denied=proposal(OTHER,source,true,WorkTools.READ);
+            assertEquals("WORK_NOT_VISIBLE",execute(denied,args).reason());
+            app.getBean(TurnJournal.class).endTurn(denied.turn().turnId(),"COMPLETED","STOP");
+
+            var replace=proposal(OTHER,source,true,WorkTools.MANAGE);
+            var change=JSON.valueToTree(Map.of("workId",id,"version",item.version(),"action","revise","text","新的独立提醒"));
+            assertEquals("SUCCEEDED",execute(replace,change).state());
+            app.getBean(TurnJournal.class).endTurn(replace.turn().turnId(),"COMPLETED","STOP");
+            assertFalse(references.db().readable(id));
+            var edited=service.changeSchedule(OTHER,id,new WorkSchedule.Change(UUID.randomUUID(),
+                    works.find(id).orElseThrow().version(),WorkSchedule.Action.EDIT,List.of(3),"09:00","UTC"));
+            assertTrue(references.db().readable(id));
+            assertNotEquals(item.title(),edited.title());
+            assertEquals("新的独立提醒",edited.goal());
+            assertFalse(guard.currentOperations(read.turn(),List.of(read.operation())));
+            assertNull(history.checkedTools(List.of(result)).getFirst().receipt());
+            var fresh=execute(proposal(OTHER,source,true,WorkTools.READ),args);
+            assertEquals("SUCCEEDED",fresh.state(),fresh.reason());
+            assertFalse(fresh.receipt().toString().contains(item.title()));
+            assertFalse(fresh.receipt().toString().contains(item.goal()));
+        });
+    }
+
     @Test void ownerReferenceSurvivesRetryButCannotSelectAnotherAssignmentOrStaleRevision() {
         tx.executeWithoutResult(status -> {
             status.setRollbackOnly();
