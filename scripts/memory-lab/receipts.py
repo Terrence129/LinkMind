@@ -2,11 +2,17 @@
 from datetime import date, datetime, timedelta
 from hashlib import md5
 import json
-from uuid import UUID
+from uuid import NAMESPACE_OID, UUID, uuid5
 
 from offline import require
 
 BEGIN, FOREVER = "2025-01-01", "9999-12-31"
+
+
+# A controlled organizer assigns a distinct topic per promoted source. The read
+# side must never decide which owner's topic UUID to expect from a returned row.
+def topic_id(owner, uid):
+    return str(uuid5(NAMESPACE_OID, f"lab-v1/topic/{owner}/{uid}"))
 
 
 def exact(actual, expected):
@@ -27,7 +33,9 @@ class Timeline:
         self.sources, self.writes, self.withdrawn = sources, writes, withdrawn
         self.uid = {k: uid for uid, k in ids.items()}
         self.pending = list(reversed(sources))
-        self.versions, self.head, self.ranges, self.topics = {}, {}, {}, {}
+        self.versions, self.head, self.ranges = {}, {}, {}
+        self.topics = {k: topic_id(owner, self.uid[k])
+                       for k, (_, owner, _, opts) in sources.items() if opts.get("brief")}
         self.by_item = {}
         self.revoked = {}
 
@@ -122,10 +130,7 @@ class Timeline:
             expected.update(self.version(*span), state="PUBLISHED", fields={},
                             baseRevision=rev-1, expectedRevision=self.head[item])
             if opts.get("brief"):
-                topic = row.get("topicId")
-                if not identifier(topic):
-                    return False
-                expected.update(topic="日常", topicId=self.topics.setdefault(k, topic))
+                expected.update(topic="日常", topicId=self.topics[k])
         return exact(row, expected)
 
 

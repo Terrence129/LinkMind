@@ -17,6 +17,7 @@ if __name__ == "__main__":
     raise SystemExit("Use scripts/memory-lab/run")
 
 from offline import HERE, ROOT, build, clean, database, prepare_models, require
+from receipts import topic_id
 from score import judge
 from entry import smoke
 
@@ -40,6 +41,8 @@ def inputs(splits, seed):
     last = {owner: at for at, _, owner, *_ in events}
     for at, key, owner, text, *action in events:
         row = dict(at=at, owner=owner, text=text, source=source(seed, key), **(action or [{}])[0])
+        if row.get("brief"):
+            row["topicId"] = topic_id(owner, row["source"])
         for ref in ("revoke", "revise"):
             if ref in row:
                 row[ref] = source(seed, row[ref])

@@ -70,7 +70,8 @@ class MemoryEvaluationLab {
             var briefs=new LinkedHashMap<String,Object>();
             for (var owner:owners.keySet()) {
                 var brief=memory.background(owner);
-                briefs.put(owner,Map.of("facts",brief.facts(),"prompt",brief.prompt(json)));
+                briefs.put(owner,Map.of("facts",brief.facts(),"prompt",brief.prompt(json),
+                        "references",brief.references(json)));
             }
             LabIdentity.replay(jdbc,memory,tx,this::check,context);
             if (config.path("scale").asBoolean()) benchmark(config.path("seed").asInt());
@@ -150,11 +151,19 @@ class MemoryEvaluationLab {
             check("recovery/exactly-once-"+id,result.equals(apply(write)) &&
                     jdbc.queryForObject("select count(*) from memory_evidence where source_id=?",Integer.class,id)==1);
         }
-        // Controlled organizer output. Prominence is an input. Visibility is decided by production SQL.
+        // Verify the service's assigned ID against the source in storage before using it for later reads.
+        assertEquals(1,jdbc.queryForObject("""
+            select count(*) from memory_evidence e join memory_item i on i.id=e.item_id
+            join memory_revision r using(item_id,revision)
+            where e.source_id=? and e.item_id=? and e.revision=? and i.owner_id=? and e.quote=?
+              and e.source_version=md5(?) and e.subject_scope is distinct from 'other'
+              and r.state='PUBLISHED' and r.statement=?
+            """,Integer.class,id,item,revision,owner,text,text,text));
+        // Controlled organizer output. Prominence and the topic key are inputs. Visibility is decided by production SQL.
         if (event.path("brief").asBoolean()) jdbc.update("""
-            insert into memory_topic_member(owner_id,item_id,revision,topic,cues,prominence)
-            values(?,?,?,'日常','',2)
-            """,owner,item,revision);
+            insert into memory_topic_member(owner_id,item_id,revision,topic,cues,prominence,topic_id)
+            values(?,?,?,'日常','',2,?)
+            """,owner,item,revision,UUID.fromString(event.get("topicId").asString()));
         if (models) jdbc.update("insert into memory_embedding values(?,?,?,?::public.vector)",
                 owner,item,revision,Objects.requireNonNull(memory.embedStatement(text),"Missing embedding"));
     }
