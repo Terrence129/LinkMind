@@ -174,6 +174,42 @@ class AgentRuntimeDatabaseTest {
         });
     }
 
+    @Test void withdrawnRoomReadInvalidatesOnlyItsDerivedWorkAndDraft() {
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            setup();
+            db.update("""
+                INSERT INTO im_message(room_id,seq,owner,sender_kind,client_id,request_hash,kind,body,search_text)
+                VALUES(?,3,?,'HUMAN','evidence','x','TEXT','{"text":"议程"}','')
+                """,room,b);
+            db.update("UPDATE im_room SET latest_seq=3 WHERE id=?",room);
+            var read=proposal("read_linkmind_im",Map.of("action","MESSAGES","room",room,"offset",0));
+            assertEquals(1,execute(read).receipt().path("items").size());
+            var independent=proposal("accept_recurring_work",Map.of("title","独立事项","goal","不依赖群聊",
+                    "days",List.of(2),"time","11:00","zone","UTC"));
+            execute(independent);
+            var derived=proposal("accept_recurring_work",Map.of("title","原议程","goal","核对议程",
+                    "days",List.of(4),"time","11:00","zone","UTC"));
+            execute(derived);
+            var draft=proposal("linkmind_im_review",Map.of("action","MESSAGE","room",room,
+                    "epoch",1,"version",1,"text","拟议内容"));
+            execute(draft);
+            for (var op:List.of(derived,draft)) assertEquals(1,db.update("""
+                UPDATE conversation_model_call SET tool_result_ids=jsonb_build_array(?::uuid) WHERE turn_id=?
+                """,read.operation(),op.turn().turnId()));
+            var work=app.getBean(AgentWorkMapper.class);
+            assertEquals(2,work.choices(a).size());
+            assertEquals(1,agents.snapshot(a,room).pending().size());
+            String before=conversations.workDisclosure(read.turn().conversationId());
+            db.update("UPDATE im_message SET recalled_at=now(),body='{}' WHERE room_id=? AND seq=3",room);
+            assertNotEquals(before,conversations.workDisclosure(read.turn().conversationId()));
+            assertEquals(List.of("独立事项"),work.choices(a).stream().map(AgentWorkMapper.Choice::title).toList());
+            assertTrue(agents.snapshot(a,room).pending().isEmpty());
+            assertThrows(ResponseStatusException.class,()->agents.review(a,room,draft.operation(),true));
+            assertEquals(0,db.queryForObject("SELECT count(*) FROM im_message WHERE sender_kind='AGENT' AND room_id=?",Integer.class,room));
+        });
+    }
+
     @Test void generatedAttachmentRequiresRealOutputAndOwnerApproval() {
         tx.executeWithoutResult(status->{
             status.setRollbackOnly();
@@ -447,6 +483,7 @@ class AgentRuntimeDatabaseTest {
                     SELECT id,? FROM conversation_message WHERE turn_id=? AND role='assistant'
                     """, UUID.randomUUID(),draft.turn().turnId()));
             assertFalse(db.queryForObject("SELECT channel_reply_memory_current(?)",Boolean.class,draft.turn().turnId()));
+            assertTrue(agents.snapshot(a,room).pending().isEmpty());
             assertThrows(ResponseStatusException.class,()->agents.review(a,room,draft.operation(),true));
             assertEquals(0,db.queryForObject("SELECT count(*) FROM im_message WHERE room_id=?",Integer.class,room));
         });

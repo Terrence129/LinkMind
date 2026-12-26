@@ -90,14 +90,18 @@ interface AgentMapper {
         """)
     void draft(UUID id,UUID room,UUID owner,long version,long epoch,UUID turn,String text,UUID attachment,String command);
 
-    String PENDING="""
-        FROM im_agent_draft d JOIN im_room r ON r.id=d.room_id AND r.membership_epoch=d.epoch
-        JOIN im_agent_grant g ON g.room_id=d.room_id AND g.owner=d.owner AND g.mode='ACTIVE' AND g.version=d.grant_version
-        WHERE d.owner=#{owner} AND d.expires_at>statement_timestamp()
+    String DRAFT_CURRENT="""
+        AND channel_reply_memory_current(d.turn_id) AND NOT work_turn_restricted(d.turn_id)
         AND EXISTS (SELECT FROM im_agent_read r WHERE r.operation_id=d.id AND r.owner=d.owner AND r.room_id=d.room_id)
         AND NOT EXISTS (SELECT FROM conversation_tool_call c JOIN im_agent_stale_read s USING(operation_id)
                         WHERE c.turn_id=d.turn_id)
         """;
+
+    String PENDING="""
+        FROM im_agent_draft d JOIN im_room r ON r.id=d.room_id AND r.membership_epoch=d.epoch
+        JOIN im_agent_grant g ON g.room_id=d.room_id AND g.owner=d.owner AND g.mode='ACTIVE' AND g.version=d.grant_version
+        WHERE d.owner=#{owner} AND d.expires_at>statement_timestamp()
+        """ + DRAFT_CURRENT;
 
     @Select("SELECT d.id,d.text,d.attachment_id,d.expires_at " + PENDING
             + " AND d.room_id=#{room} ORDER BY d.expires_at LIMIT 30")
@@ -151,13 +155,10 @@ interface AgentMapper {
             SELECT FROM conversation_turn t JOIN conversation_tool_call op ON t.id=op.turn_id
             JOIN conversation_model_call mc ON mc.turn_id=t.id AND mc.sequence=op.step
             WHERE t.id=d.turn_id AND op.operation_id=d.id AND op.state='SUCCEEDED' AND t.state='COMPLETED'
-            AND channel_reply_memory_current(t.id)
-            AND EXISTS (SELECT FROM im_agent_read r WHERE r.operation_id=d.id AND r.owner=d.owner AND r.room_id=d.room_id)
             AND NOT EXISTS(SELECT FROM conversation_message m JOIN conversation_web_input u ON u.message_id=m.id
                 WHERE m.conversation_id=t.conversation_id AND m.sequence>mc.input_cutoff))
-          AND NOT EXISTS (
-            SELECT FROM conversation_tool_call c JOIN im_agent_stale_read s USING(operation_id)
-            WHERE c.turn_id=d.turn_id)))
+        """ + DRAFT_CURRENT + """
+        ))
         RETURNING id,epoch,grant_version,text,attachment_id,command::text,turn_id,
             (SELECT conversation_id FROM conversation_turn WHERE id=d.turn_id)
         """, affectData=true)
