@@ -58,7 +58,7 @@ try {
                 window.copied = text;
             }}});
         });
-        let history, work = [], media = [], hits = [], searches = 0, historyReads = 0;
+        let history, disclosure, work = [], media = [], hits = [], searches = 0, historyReads = 0;
         await page.route('**/*', async route => {
             const {pathname} = new URL(route.request().url());
             if (pathname === '/' || pathname.startsWith('/assets/')) {
@@ -80,7 +80,9 @@ try {
                     work:conversation === main, notices:conversation === main},
                 [`/api/voice/web/${conversation.id}`]: {messages: [], choice: {enabled: false, mode: 'TEXT'}},
                 [`/api/conversations/${conversation.id}/messages`]: history};
-            return route.fulfill({json: json[pathname] ?? []});
+            const headers = disclosure && (pathname.endsWith('/work') || pathname.endsWith('/messages'))
+                ? {'X-LinkMind-Work-Disclosure': disclosure} : {};
+            return route.fulfill({json: json[pathname] ?? [], headers});
         });
         const load = async (...args) => {
             history = snapshot(conversation, ...args);
@@ -418,6 +420,57 @@ try {
                 assert(await page.getByRole('button', {name: '发送', exact: true}).isDisabled());
                 console.log('PASS source revocation', tool, resume ?? 'visible');
             }
+
+            // A tracked receipt can fall outside the task list. Invalidate on the header alone, even
+            // if both the list and the message count stay unchanged. Two losses race an old live turn.
+            const offPage = {id: 'other-page', sources: [a, b], scope};
+            const eventPath = '**/api/turns/sample/events*';
+            const oldStream = Promise.withResolvers(), oldRead = Promise.withResolvers();
+            work = [];
+            disclosure = 'clear';
+            history = sourceHistory('manage_work', offPage, member);
+            history.turns.at(-1).state = 'RUNNING';
+            media = [{id: 'generated', messageId: 'message-1', turnId: 'sample', kind: 'txt',
+                name: '旧附件' + member, generated: true}];
+            await page.route(eventPath, async route => {
+                await oldStream.promise;
+                const event = {sequence: 1, kind: 'delta', payload: {messageId: 'late', sequence: 5, text: '晚到' + member}};
+                await route.fulfill({contentType: 'text/event-stream', body: 'data: ' + JSON.stringify(event) + '\n\n'});
+            }, {times: 1});
+            try {
+                const stream = page.waitForRequest(eventPath);
+                await page.goto('https://linkmind.test/?chat=' + main.id);
+                await stream;
+                await page.getByText('旧附件' + member).waitFor();
+                await editor.fill('不要刷新我的草稿');
+                const stale = history;
+                await page.route(messages, async route => {
+                    await oldRead.promise;
+                    await route.fulfill({json: stale, headers: {'X-LinkMind-Work-Disclosure': 'first'}});
+                }, {times: 1});
+                const started = page.waitForRequest(messages);
+                disclosure = 'first';
+                await started;
+                await page.waitForFunction(secret => !document.querySelector('.workspace-chat').textContent.includes(secret), member);
+                media = [];
+                history = sourceHistory('manage_work', offPage, member, true);
+                history.messages.push({...stale.messages.at(-1), text: '仍有独立权限的内容', revision: '2'});
+                disclosure = 'second';
+                await reply.getByText('仍有独立权限的内容').waitFor();
+            } finally {
+                oldRead.resolve();
+                oldStream.resolve();
+            }
+            const stable = historyReads;
+            await workPoll();
+            await workPoll();
+            assert.equal(historyReads, stable, 'unchanged disclosure must not download history');
+            assert(!(await page.locator('.workspace-chat').textContent()).includes(member));
+            await reply.getByText('甲组独立摘要').waitFor();
+            assert.equal(await editor.inputValue(), '不要刷新我的草稿');
+            assert(await editor.evaluate(e => e === document.activeElement));
+            disclosure = undefined;
+            console.log('PASS disclosure header only, consecutive losses, late SSE and held history, attachment, focus, stable polls');
         }
         work = [];
         // Deliver actual SSE framing after the empty start marker. Ignore a replayed operation.
