@@ -9,6 +9,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.text.BreakIterator;
 import java.util.*;
+import java.util.function.BooleanSupplier;
 
 import static com.linkmind.voice.SpeechCloud.invalid;
 import static com.linkmind.voice.VoiceCatalog.BUILTIN;
@@ -123,9 +124,17 @@ public class VoiceService {
     }
 
     public String hear(String owner,byte[] data) {
+        return hear(owner,data,()->true);
+    }
+
+    public String hear(String owner,byte[] data,BooleanSupplier current) {
         requireEnabled(owner);
-        var text=cloud.transcribe(Wave.read(data));
+        var recording=Wave.read(data);
+        // Check the source after conversion, immediately before handing audio to the provider.
+        if (!current.getAsBoolean()) throw new ResponseStatusException(HttpStatus.CONFLICT,"语音来源授权已变化");
+        var text=cloud.transcribe(recording);
         requireEnabled(owner);
+        if (!current.getAsBoolean()) throw new ResponseStatusException(HttpStatus.CONFLICT,"语音来源授权已变化");
         return text;
     }
 

@@ -11,6 +11,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -57,6 +58,32 @@ class VoiceServiceTest {
                     case "save","start","rejected" -> { writes.add(method.getName()); yield null; }
                     default -> throw new AssertionError(method);
                 });
+    }
+
+    @Test void transcriptionRequiresCurrentSourceBothAtSubmissionAndOnReturn() {
+        var requests=new java.util.ArrayList<Wave>();
+        var current=new AtomicBoolean(false);
+        var revokeDuringCall=new AtomicBoolean(false);
+        var cloud=new SpeechCloud(new ObjectMapper(),"workspace","fixture") {
+            @Override String transcribe(Wave recording) {
+                requests.add(recording);
+                if (revokeDuringCall.get()) current.set(false);
+                return "合成转写";
+            }
+        };
+        var service=new VoiceService(preferences(new java.util.ArrayList<>()),cloud,null);
+        var audio=new Wave(16000,new byte[]{1,2,3,4}).bytes();
+        assertThrows(ResponseStatusException.class,()->service.hear("fixture",audio,current::get));
+        assertTrue(requests.isEmpty());
+        current.set(true);
+        revokeDuringCall.set(true);
+        assertThrows(ResponseStatusException.class,()->service.hear("fixture",audio,current::get));
+        assertEquals(1,requests.size());
+        current.set(true);
+        revokeDuringCall.set(false);
+        assertEquals("合成转写",service.hear("fixture",audio,current::get));
+        assertEquals(2,requests.size());
+        assertArrayEquals(audio,requests.getLast().bytes());
     }
 
     @Test void singaporeCatalogBindsModelAndVoiceAcrossPreferencesAndSynthesis() {
