@@ -26,6 +26,8 @@ const button = (page, name) => page.getByRole('button', {name, exact: true});
 const take = (page, name) => process.env.LINKMIND_REPLAY_ARTIFACTS &&
     page.screenshot({path: process.env.LINKMIND_REPLAY_ARTIFACTS + '/automation-' + name + '.png'});
 const fits = async area => assert(await area.evaluate(node => node.scrollWidth <= node.clientWidth + 1), '内容不能横向溢出');
+const focused = async entry => assert(await entry.evaluate(node => node === document.activeElement),
+    '焦点应在 ' + await entry.evaluate(node => node.getAttribute('aria-label') ?? node.textContent));
 
 async function replay(width) {
     const mobile = width <= 760;
@@ -39,7 +41,10 @@ async function replay(width) {
     const run = {id: crypto.randomUUID(), scheduledFor, at: scheduledFor, status: 'QUIET', source: 'SCHEDULE'};
     const item = {...model, id: crypto.randomUUID(), title: '跟进客户项目的里程碑', state: 'WAITING', version: 3,
         originConversationId: chat.id, originMessageId: crypto.randomUUID(), destinationKind: 'OWNER_WEB',
-        goal: '仅在材料更新时通知我。', receipts: [], sources: [], turnState: null, runs: [run],
+        goal: '每天早上八点通知我。', receipts: [], sources: [], turnState: null, runs: [run,
+            {...run, id: 'manual', source: 'manual', status: 'FAILED', at: '2030-03-29T01:00:00.001834Z'},
+            {...run, id: 'same', status: 'PARTIAL', at: '2030-03-29T01:00:00.015Z'},
+            {...run, id: 'late', status: 'MISSED', at: '2030-03-29T02:00:10Z'}],
         scope: {web: true, followUp: true, until: null, reads: ['已授权来源'], current: true,
             quietStart: '21:00', quietEnd: '07:00', changesOnly: true, fixed: false, events: true},
         deliveries: [{id: crypto.randomUUID(), version: 2, kind: 'RESULT', createdAt: scheduledFor,
@@ -151,8 +156,17 @@ async function replay(width) {
     await button(card, '在活动中查看').click();
     const activity = page.locator('.activity-view');
     await activity.getByText(item.title, {exact: true}).first().waitFor();
+    const positions = await activity.locator('.work-nav button').evaluateAll(nodes => nodes.map(node => node.offsetTop));
+    assert.equal(new Set(positions).size, 1, '详情导航在同一行');
+    const original = activity.getByText(item.goal, {exact: true});
+    assert(await original.isHidden());
+    await activity.getByText('原始委托').click();
+    await original.waitFor();
+    await activity.getByText('原始委托').click();
     await activity.locator('summary').filter({hasText: '最近运行'}).click();
-    await activity.getByText('已检查，未提醒', {exact: true}).waitFor();
+    const runs = activity.locator('.work-runs');
+    await runs.getByText('定时 · 已检查，未提醒', {exact: true}).waitFor();
+    assert.deepEqual(await runs.locator('li small').allTextContents(), ['原定 2030-03-29 09:00 GMT+8']);
     assert.match(await activity.innerText(), /跳过 2030-05-31/);
     assert.match(await activity.innerText(), /仅一次 · 2030-06-01 08:00/);
     assert.match(await activity.innerText(), /21:00 至 07:00 Asia\/Singapore/);
@@ -181,6 +195,8 @@ async function replay(width) {
     await act('在对话中修改');
     const reference = page.getByRole('group', {name: '引用任务'});
     await reference.getByText(item.title).waitFor();
+    await card.waitFor();
+    assert.equal(await button(card, '在活动中查看').count(), 0);
     assert.equal(await editor.inputValue(), '保留原草稿');
     assert(await editor.evaluate(node => document.activeElement === node));
     await take(page, 'reference-' + width);
@@ -235,25 +251,34 @@ async function replay(width) {
     await date.fill('2030-06-02T19:30:22');
     await button(activity, '确认改期').click();
     await menu.waitFor();
+    await focused(menu);
     assert.equal(requests[0][1].action, 'MOVE');
     assert.equal(requests[0][1].targetAt, '2030-06-01T00:00:00Z');
     assert.equal(requests[0][1].moveTo, '2030-06-02T19:30:22');
     await act('立即运行');
     await button(activity, '核对原操作').waitFor();
+    await focused(button(activity, '核对原操作'));
     await page.reload();
     await button(activity, '核对原操作').click();
     await menu.waitFor();
+    await focused(menu);
     assert.deepEqual(requests[1], requests[2]);
     assert.equal(operations.size, 2, '重试只核对原操作');
     stale = true;
     await act('跳过一次');
     await button(activity, '确认跳过').click();
     await activity.getByText('安排已更新').waitFor();
+    await focused(button(activity, '返回'));
     await button(activity, '返回').click();
+    await focused(menu);
+    await act('立即运行');
+    await activity.getByText('安排已更新').waitFor();
+    await focused(menu);
     stale = false;
     for (const action of ['仅暂停定时', '恢复定时', '暂停任务', '恢复任务']) {
         await act(action);
         await menu.waitFor();
+        await focused(menu);
     }
     assert.deepEqual(requests.slice(-4).map(([, r]) => r.action), ['PAUSE_TRIGGER', 'RESUME_TRIGGER', 'PAUSE', 'RESUME']);
     if (width === 1440) {
@@ -285,6 +310,7 @@ async function replay(width) {
         await occurrence.selectOption({index: 1});
         await button(activity, '确认跳过').click();
         await menu.waitFor();
+        await focused(menu);
         assert.equal(requests.at(-1)[1].targetAt, repeated[1]);
         item.schedule = {...before, triggers: [], nextAt: null, upcoming: []};
         // An app subscription can exist even with no channel threads attached.

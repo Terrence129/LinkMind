@@ -177,10 +177,10 @@ function WatchDetail({id, models, open, onSettings, onChanged, onChat, amend}: {
     }
 
     return <>
-        <div className="activity-links activity-detail-nav">
+        <div className="activity-links activity-detail-nav work-nav">
             <button type="button" onClick={() => open({tab: 'watching'})}>返回关注列表</button>
             {item && <OriginLink item={item} onChat={onChat}/>}
-            {item && <button type="button" onClick={() => open({tab: 'log', work: id})}>查看事项记录<Icon name="chevron"/></button>}
+            {item && <button type="button" aria-label="查看事项记录" onClick={() => open({tab: 'log', work: id})}>事项记录<Icon name="chevron"/></button>}
         </div>
         <Wait data={item} error={error} retry={refresh}/>
         {item && <>

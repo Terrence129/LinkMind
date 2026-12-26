@@ -313,6 +313,6 @@ export function WorkItems({owner, conversationId, models, openActivity, focusDel
             focusDelivery={focusDelivery}
             results={item.originConversationId === conversationId ? results : undefined}
             model={models.find(model => model.provider === item.provider && model.model === item.model)}
-            update={update} openActivity={openActivity}/>)}
+            update={update} openActivity={item.id === reference?.workId ? undefined : openActivity}/>)}
     </section>;
 }

@@ -39,11 +39,13 @@
 .schedule-details dt { color: var(--muted); }
 .schedule-details dd { margin: 0; }
 .schedule-details dd div + div { margin-top: 4px; }
-.work-runs { border-top: var(--line); margin-top: 16px; }
-.work-runs summary { cursor: pointer; width: fit-content; padding-block: 10px; font-weight: 500; }
+.work-origin, .work-runs { border-top: var(--line); margin-top: 16px; }
+.work-origin + .work-runs { margin-top: 0; }
+.work-origin summary, .work-runs summary { cursor: pointer; width: fit-content; padding-block: 10px; font-weight: 500; }
+.work-origin p { margin: 0 0 14px; }
 .work-runs ol { margin: 4px 0; padding: 0; list-style: none; }
 .work-runs li { display: flex; flex-wrap: wrap; gap: 2px 10px; justify-content: space-between; padding: 6px 0; }
-.work-runs time { font-variant-numeric: tabular-nums; }
+.work-runs time { font-size: .91em; font-variant-numeric: tabular-nums; }
 .work-runs small { flex-basis: 100%; }
 .work-runs li + li, .automated-work .work-delivery { border-top: var(--line); }
 .automated-work .work-delivery { padding-top: 10px; margin-bottom: 0; }
@@ -56,7 +58,7 @@
 @media (pointer: coarse), (max-width: 760px) {
     .schedule-controls .icon-button, .quote-preview > .work-activity-link, .work-item .work-activity-link,
     .work-item .work-activity > summary,
-    .schedule-controls :is(form button, .action-menu button, input, select), .work-runs summary {
+    .schedule-controls :is(form button, .action-menu button, input, select), .work-runs summary, .work-origin summary {
         min-height: 44px; min-width: 44px;
     }
     .schedule-controls .icon-button { margin-block: -8px; }
@@ -65,4 +67,10 @@
     .schedule-details dl { gap: 8px; }
     .quote-preview:has(.work-activity-link) { padding-right: 56px; }
     .schedule-head { gap: 4px; }
+    .activity-content .work-nav button:not(.icon-button) { min-height: 44px; }
+}
+@media (max-width: 389px) {
+    .work-nav.activity-links { gap: 4px; }
+    .work-nav button { padding-inline: 4px; }
+    .work-nav svg { display: none; }
 }

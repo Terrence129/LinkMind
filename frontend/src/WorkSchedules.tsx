@@ -132,12 +132,16 @@ export function RunHistory({item}: {item: WorkItem}) {
     return <details className="work-runs">
         <summary>最近运行 · {rows.length} 次</summary>
         <small className="muted">按 {zone} 显示</small>
-        <ol>{rows.map(row => <li key={row.id}>
-            <span>{sources[row.source.toLowerCase()] ?? '跟进'} · <time dateTime={row.at}>{occurrence(row.at, zone)}</time></span>
-            <span>{outcome(row.status)}</span>
-            {row.scheduledFor && Date.parse(row.at) !== Date.parse(row.scheduledFor) &&
-                <small className="muted">原定 {occurrence(row.scheduledFor, zone)}</small>}
-        </li>)}</ol>
+        <ol>{rows.map(row => {
+            const source = row.source.toLowerCase();
+            const at = occurrence(row.at, zone);
+            const planned = source !== 'manual' && row.scheduledFor && occurrence(row.scheduledFor, zone);
+            return <li key={row.id}>
+                <span>{sources[source] ?? '跟进'} · {outcome(row.status)}</span>
+                <time className="muted" dateTime={row.at}>{at}</time>
+                {planned && planned !== at && <small className="muted">原定 {planned}</small>}
+            </li>;
+        })}</ol>
     </details>;
 }
 
@@ -147,7 +151,6 @@ function ScheduleDetails({item}: {item: WorkItem}) {
     const zone = schedule.zone;
     const lines = plan(item, zone);
     return <div className="schedule-details">
-        {goal && <p className="message-text">{goal}</p>}
         <dl>
             {lines.length > 0 && <><dt>时间</dt><dd>{zone}{schedule.paused && ' · 定时已暂停'}
                 {lines.map((line, i) => <div key={i}>{line}</div>)}</dd></>}
@@ -165,6 +168,10 @@ function ScheduleDetails({item}: {item: WorkItem}) {
             {scope?.changesOnly && <><dt>通知条件</dt><dd>仅从不满足变为满足时提醒</dd></>}
             {item.wakeAt && <><dt>主动跟进</dt><dd>{localTime(item.wakeAt, zone)} {zone}</dd></>}
         </dl>
+        {goal && <details className="work-origin">
+            <summary>原始委托</summary>
+            <p className="message-text">{goal}</p>
+        </details>}
         <RunHistory item={item}/>
     </div>;
 }
@@ -196,22 +203,26 @@ export function ScheduleControls({item, update, amend, open, disabled, status, d
     const previous = item.runs?.[0]?.status ?? schedule.lastStatus;
     const upcoming = schedule.upcoming?.length ? schedule.upcoming : schedule.nextAt ? [schedule.nextAt] : [];
 
-    function focusActions() {
-        requestAnimationFrame(() => {
-            const area = root.current;
-            if (!area?.isConnected || area.closest('[hidden]')) return;
-            (area.querySelector<HTMLElement>('[aria-haspopup="menu"]') ?? area).focus();
-        });
-    }
+    // A menu is unmounted during submission. Restore only after the replacement control commits.
+    const restore = useRef(false);
+    useLayoutEffect(() => {
+        if (!restore.current || blocked) return;
+        const area = root.current;
+        if (!area || area.closest('[hidden]')) return;
+        restore.current = false;
+        if (document.activeElement !== document.body && !area.contains(document.activeElement)) return;
+        const selector = pending ? '.work-actions button' : editor ? 'form button[type="button"]' : '[aria-haspopup="menu"]';
+        (area.querySelector<HTMLElement>(selector) ?? area.querySelector<HTMLElement>('.schedule-summary'))?.focus();
+    });
 
     useLayoutEffect(() => {
         if (editor) root.current?.querySelector<HTMLElement>('form :is(input,select,button[type="button"]):enabled')?.focus();
     }, [editor?.action]);
 
     function close() {
+        restore.current = true;
         edit(undefined);
         setError('');
-        focusActions();
     }
 
     function begin(action: Action) {
@@ -260,6 +271,7 @@ export function ScheduleControls({item, update, amend, open, disabled, status, d
             }
         } finally {
             sending.current = false;
+            restore.current = true;
             setBusy(false);
         }
     }
@@ -287,7 +299,7 @@ export function ScheduleControls({item, update, amend, open, disabled, status, d
     const summary = <><strong>{item.title}</strong>
         <span data-work-state={item.state}>{stopped && !closed ? '助手不可用' : status}</span>
         <small>{next && <span>{next}</span>}<span>{previous ? '最近 · ' + outcome(previous) : '尚未运行'}</span></small></>;
-    return <div className="schedule-controls" ref={root} tabIndex={-1}>
+    return <div className="schedule-controls" ref={root}>
         <div className="schedule-head" onClickCapture={event => {
             if (!(event.target instanceof Element)) return;
             if (event.target.closest('[aria-haspopup="menu"]')) menuVersion.current = item.version;
@@ -295,11 +307,11 @@ export function ScheduleControls({item, update, amend, open, disabled, status, d
                 event.stopPropagation();
                 root.current?.querySelector<HTMLElement>(':popover-open')?.hidePopover();
                 setError('任务有更新，请重新选择操作。');
-                focusActions();
+                root.current?.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')?.focus();
             }
         }}>
             {list && open ? <button type="button" className="schedule-summary" onClick={open}>{summary}</button>
-                : <div className="schedule-summary">{summary}</div>}
+                : <div className="schedule-summary" tabIndex={closed ? -1 : undefined}>{summary}</div>}
             {actions.length > 0 && !editor && !pending && !blocked &&
                 <ActionMenu label={'管理任务 ' + item.title} actions={actions}/>}
         </div>
