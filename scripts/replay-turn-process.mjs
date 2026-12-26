@@ -41,7 +41,7 @@ try {
                 window.copied = text;
             }}});
         });
-        let history, work = [], media = [];
+        let history, work = [], media = [], hits = [], searches = 0;
         await page.route('**/*', async route => {
             const {pathname} = new URL(route.request().url());
             if (pathname === '/' || pathname.startsWith('/assets/')) {
@@ -49,6 +49,10 @@ try {
                 return route.fulfill({path: fileURLToPath(new URL('../frontend/dist' + file, import.meta.url))});
             }
             if (!pathname.startsWith('/api/')) return route.abort();
+            if (pathname === '/api/conversations/search') {
+                searches++;
+                return route.fulfill({json: {hits, next: null}});
+            }
             const json = {'/api/session': {owner: 'preview'}, '/api/health': {status: 'up'}, '/api/models': [model],
                 '/api/assistant/profile': {displayName:'小林', paused:false, deleted:false, introduced:true, generation:1},
                 '/api/conversations/main': main, '/api/conversations': [chat, main], '/api/activity/attention': {pending: 0},
@@ -266,6 +270,60 @@ try {
             await page.getByText(history.messages[0].text, {exact: true}).waitFor();
             await summary.click();
             await log.getByText('查看事项 · 详情目前不可查看').waitFor();
+
+            const openSearch = async snippet => {
+                hits = [{conversationId: main.id, title: '查看任务', messageId: 'message-1', snippet, archived: false}];
+                await page.getByRole('button', {name: '搜索', exact: true}).click();
+                await page.getByRole('combobox', {name: '搜索聊天'}).fill('引用摘要');
+                await page.getByRole('option').filter({hasText: snippet}).waitFor();
+            };
+            const palette = page.locator('#palette-results');
+            const freshSearch = () => page.waitForResponse(r => r.url().includes('/conversations/search?'));
+            const member = '合成成员甲', secret = '引用摘要' + member;
+            work[0].scope = {current: true, reads: [], confirmations: [{thread: 'group', senderId: member}]};
+            work[0].deliveries = [];
+            await load([call('read_work')], [{...thought, text: '推演' + member}], secret);
+            await reply.getByText(secret).waitFor();
+            await page.locator('.work-item').waitFor();
+            assert((await log.textContent()).includes(member));
+            await openSearch(secret);
+            // Hold a row across revocation. There was never any event or delivery to remove.
+            await palette.getByRole('option').dispatchEvent('pointerdown', {button: 0});
+            const changed = freshSearch();
+            hits = [];
+            history.messages = history.messages.slice(0, 1);
+            history.tools[0].reason = hidden;
+            history.reasoning = [];
+            work[0].scope = {current: false, reads: [], confirmations: []};
+            await changed;
+            await page.getByText('没有匹配的对话或操作').waitFor();
+            await page.waitForFunction(s => !document.querySelector('.workspace-chat').textContent.includes(s), member);
+            assert.equal(await palette.getByRole('option').count(), 0);
+            assert.equal(searches, 2);
+            await page.keyboard.press('Escape');
+            assert(!(await palette.textContent()).includes(member));
+
+            // Removing only the later report must keep the earlier authorized answer and reasoning.
+            const earlier = '引用摘要独立版本';
+            work[0].scope = {current: true, reads: []};
+            work[0].deliveries = [safe, {...safe, id: 'later', text: '后续单独报告'}];
+            await load([call('read_work')], [{...thought, text: '推演独立版本'}], earlier);
+            await page.getByText('后续单独报告').waitFor();
+            await openSearch(earlier);
+            const retained = freshSearch();
+            work[0].deliveries = [safe];
+            await retained;
+            await palette.getByText(earlier).waitFor();
+            await reply.getByText(earlier).waitFor();
+            assert((await log.textContent()).includes('推演独立版本'));
+            await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+            assert(!(await palette.textContent()).includes(earlier));
+            await page.evaluate(() => window.dispatchEvent(new Event('online')));
+            await palette.getByText(earlier).waitFor();
+            await page.keyboard.press('Escape');
+            await page.locator('#history-search').waitFor({state: 'hidden'});
+            assert(!(await palette.textContent()).includes(earlier));
+            console.log('PASS open search, pressed row, no-event revocation, independent reasoning, offline and closed search');
         }
         work = [];
         // Deliver actual SSE framing after the empty start marker. Ignore a replayed operation.

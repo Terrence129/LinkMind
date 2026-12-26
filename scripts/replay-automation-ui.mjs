@@ -115,6 +115,11 @@ async function replay(width) {
             chatPolls++;
             return route.fulfill({json: [item]});
         }
+        if (pathname === '/api/conversations/search') {
+            const hits = item.scope.current ? [{conversationId: chat.id, title: item.title,
+                messageId: item.originMessageId, snippet: '引用摘要成员甲', archived: false}] : [];
+            return route.fulfill({json: {hits, next: null}});
+        }
         if (pathname === '/api/activity/work') {
             const entries = searchParams.get('openOnly') === 'false' ? rows :
                 rows.filter(row => !['WITHDRAWN', 'COMPLETED'].includes(row.state));
@@ -463,7 +468,17 @@ async function replay(width) {
         await act('立即运行');
         await delayed.received.promise;
         const posted = item.version;
+        if (mobile) await button(page, '会话列表').click();
+        await button(page, '搜索').click();
+        await page.getByRole('combobox', {name: '搜索聊天'}).fill('引用摘要');
+        await page.getByRole('option').filter({hasText: '引用摘要成员甲'}).waitFor();
         revoke();
+        await page.getByText('没有匹配的对话或操作').waitFor();
+        await page.keyboard.press('Escape');
+        await page.locator('#history-search').waitFor({state: 'hidden'});
+        if (mobile && await page.locator('.sidebar-overlay').count()) await page.keyboard.press('Escape');
+        await page.locator('.sidebar-overlay').waitFor({state: 'detached'});
+        assert(!(await page.locator('#palette-results').textContent()).includes('成员甲'));
         await activity.getByText('最新进展').waitFor({state: 'detached'});
         await page.evaluate(() => {
             window.exposed = false;
