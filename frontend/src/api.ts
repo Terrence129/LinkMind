@@ -26,6 +26,11 @@ export async function accountFetch(path: string, init: RequestInit) {
 }
 
 export async function api<T>(path: string, init: RequestInit = {}, timeoutMs?: number): Promise<T> {
+    return (await apiSnapshot<T>(path, init, timeoutMs)).data;
+}
+
+// Preserve the authorization marker from the same HTTP response, including empty lists.
+export async function apiSnapshot<T>(path: string, init: RequestInit = {}, timeoutMs?: number) {
     const timeout = AbortSignal.timeout(timeoutMs ?? (init.body instanceof FormData ? 45000 : path.startsWith('/session') ? 30000 : 8000));
     const response = await accountFetch(path, {
         ...init,
@@ -35,10 +40,9 @@ export async function api<T>(path: string, init: RequestInit = {}, timeoutMs?: n
         const body = await response.json().catch(() => ({}));
         throw new ApiError(response.status, typeof body.message === 'string' ? body.message : '请求失败，请重试');
     }
-    if (response.status === 204 || response.headers.get('content-length') === '0') {
-        return undefined as T;
-    }
-    return response.json() as Promise<T>;
+    const data = response.status === 204 || response.headers.get('content-length') === '0'
+        ? undefined : await response.json();
+    return {data: data as T, disclosure: response.headers.get('X-LinkMind-Work-Disclosure') ?? undefined};
 }
 
 export function post<T>(path: string, body?: unknown, signal?: AbortSignal) {
@@ -115,7 +119,7 @@ export type Quote = {messageId: string; revision: string; start: number; end: nu
 
 export type WorkAction = 'STEER' | 'QUEUE' | 'INTERRUPT_AND_SEND' | 'PAUSE' | 'RESUME';
 export type WorkCommand = {operationId: string; version: number; action: WorkAction; text?: string; targetTurnId?: string};
-export type WorkSource = {application: string; label: string; observeAll: boolean; threadId: string; title: string; kind: 'direct' | 'group';
+export type WorkSource = {id?: string; application: string; label: string; observeAll: boolean; threadId: string; title: string; kind: 'direct' | 'group';
     available: boolean; replyScope: string | null};
 export type WorkItem = {
     originConversationId?: string; originMessageId?: string | null; observation?: boolean;

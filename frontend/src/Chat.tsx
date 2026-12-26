@@ -10,7 +10,7 @@ import type {Transcript} from './Voice';
 import {reasons} from './turnReasons';
 import {lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import type {FormEvent, KeyboardEvent, ReactNode} from 'react';
-import {api, ApiError, errorMessage, post} from './api';
+import {api, apiSnapshot, ApiError, errorMessage, post} from './api';
 import {effortLabel} from './Reasoning';
 import {PendingQueue, type QueueRequest} from './PendingQueue';
 import {WorkItems} from './WorkItems';
@@ -104,36 +104,54 @@ function mergeEvent(history: History, turnId: string, event: StreamEvent): Histo
     };
 }
 
+// Only a change to the restricted set needs another history request.
+// Attaching the first, still readable receipt to an active stream is not a revocation.
+function restricted(revision?: string) {
+    return revision === 'clear' || revision === 'none' ? undefined : revision;
+}
+
 function useHistory(owner: string, conversationId: string) {
-    const [history, setHistory] = useState<History | null>(null);
+    const [history, setHistory] = useState<(History & {disclosure?: string}) | null>(null);
     const [error, setError] = useState('');
     const [reconnecting, setReconnecting] = useState(false);
     const [revision, setRevision] = useState(0);
     const generation = useRef(0);
     const channel = useRef<BroadcastChannel | null>(null);
     const turns = useMemo(() => new Map(history?.turns.map(turn => [turn.id, turn])), [history?.turns]);
-    const workRead = history?.tools?.some(tool => tool.tool === 'read_work' && tool.state === 'SUCCEEDED') ?? false;
-    const {active: visible} = usePrivateVisible(workRead);
+    const observed = useRef<string | undefined>(undefined);
+    const loaded = !!history;
+    const disclosure = history?.disclosure;
+    // An SSE tool may settle after the snapshot, before the next full response.
+    const tracked = (!!disclosure && disclosure !== 'none') || !!history?.tools?.some(t =>
+        t.state === 'SUCCEEDED' && ['read_work', 'accept_recurring_work', 'manage_work', 'manage_schedule'].includes(t.tool));
+    const {active: visible} = usePrivateVisible(true);
+    const suspended = tracked && !visible;
     const [checking, setChecking] = useState(false);
     const settlingTurns = [...new Set((history?.tools ?? []).filter(tool => {
         const turn = turns.get(tool.turnId);
         return tool.state === 'DISPATCHED' && turn && turn.state !== 'RUNNING' && turn.state !== 'QUEUED';
     }).map(tool => tool.turnId))].join(',');
 
-    function reload() {
-        generation.current++;
-        setRevision(generation.current);
-    }
+    const reload = useCallback(() => {
+        setRevision(++generation.current);
+    }, []);
 
-    const recheckHistory = useCallback(() => {
-        if (!workRead || checking) return;
-        generation.current++;
+    const recheckHistory = useCallback((next: string | undefined, lost: boolean) => {
+        const prior = observed.current;
+        observed.current = next;
+        if (!loaded || suspended) return;
+        const changed = next !== undefined && restricted(next) !== restricted(checking ? prior : disclosure);
+        if (!changed && !(lost && tracked)) return;
+        // A second withdrawal while a read is pending must invalidate that read too.
         setChecking(true);
-    }, [workRead, checking]);
+        reload();
+    }, [loaded, disclosure, tracked, checking, suspended, reload]);
+
     useLayoutEffect(() => {
-        if (workRead && !visible) recheckHistory();
-        if (checking && visible) reload();
-    }, [workRead, checking, visible, recheckHistory]);
+        if (!suspended) return;
+        setChecking(true);
+        reload();
+    }, [suspended, reload]);
 
     useEffect(() => {
         if (typeof BroadcastChannel !== 'function') return;
@@ -152,6 +170,8 @@ function useHistory(owner: string, conversationId: string) {
     }
 
     useEffect(() => {
+        if (suspended) return;
+        const initial = observed.current;
         const controller = new AbortController();
         const stale = () => controller.signal.aborted || revision !== generation.current;
         let source: EventSource | undefined;
@@ -161,10 +181,17 @@ function useHistory(owner: string, conversationId: string) {
 
         async function open() {
             try {
-                const snapshot = await api<History>(`/conversations/${conversationId}/messages`, {signal: controller.signal});
+                const {data: snapshot, disclosure} = await apiSnapshot<History>(
+                    `/conversations/${conversationId}/messages`, {signal: controller.signal});
                 if (stale() || snapshot.conversation.id !== conversationId) return;
-                setHistory(snapshot);
-                setChecking(false);
+                // The first work poll may have overtaken an older initial history request.
+                if (disclosure && observed.current && initial !== observed.current &&
+                    restricted(observed.current) !== restricted(disclosure)) {
+                    reload();
+                    return;
+                }
+                setHistory(previous => stale() ? previous : {...snapshot, disclosure});
+                setChecking(previous => stale() ? previous : false);
                 const active = snapshot.turns.find(turn => turn.state === 'RUNNING');
                 if (!active) {
                     // An earlier submission may have moved behind another queue item.
@@ -194,7 +221,7 @@ function useHistory(owner: string, conversationId: string) {
                         return;
                     }
                     received = event.sequence;
-                    setHistory(previous => previous && mergeEvent(previous, active.id, event));
+                    setHistory(previous => previous && !stale() ? mergeEvent(previous, active.id, event) : previous);
                     if (event.kind === 'terminal') {
                         source?.close();
                         reload();
@@ -211,19 +238,20 @@ function useHistory(owner: string, conversationId: string) {
             source?.close();
             window.clearTimeout(retry);
         };
-    }, [conversationId, revision]);
+    }, [conversationId, revision, suspended, reload]);
 
     const pollingVisible = usePollingVisible();
     useEffect(() => {
-        if (!pollingVisible || !settlingTurns) return;
+        if (!pollingVisible || !settlingTurns || checking || suspended || revision !== generation.current) return;
         const controller = new AbortController();
+        const stale = () => controller.signal.aborted || revision !== generation.current;
         let interval: number | undefined;
         async function readReceipts() {
             const results = await Promise.allSettled(settlingTurns.split(',').map(id =>
                 api<{tools: ToolProgress[]}>(`/turns/${id}`, {signal: controller.signal})));
-            if (controller.signal.aborted) return;
+            if (stale()) return;
             const receipts = results.flatMap(result => result.status === 'fulfilled' ? result.value.tools : []);
-            setHistory(previous => previous ? {
+            setHistory(previous => previous && !stale() ? {
                 ...previous, tools: mergeTools(previous.tools ?? [], receipts),
             } : previous);
             interval = window.setTimeout(readReceipts, 900);
@@ -233,23 +261,24 @@ function useHistory(owner: string, conversationId: string) {
             controller.abort();
             window.clearTimeout(interval);
         };
-    }, [conversationId, settlingTurns, pollingVisible]);
+    }, [conversationId, settlingTurns, pollingVisible, checking, suspended, revision]);
 
     const turnReads = useRef(new Map<string, number>());
     async function replaceTurn(id: string) {
-        const expected = generation.current;
+        if (checking || suspended) return;
+        const expected = revision;
         const n = (turnReads.current.get(id) ?? 0) + 1;
         turnReads.current.set(id, n);
         const view = await api<TurnView>('/turns/' + id);
-        if (expected !== generation.current || n !== turnReads.current.get(id)
-            || view.turn.id !== id || view.turn.conversationId !== conversationId) return;
-        setHistory(previous => !previous || previous.turns.some(t => t.id === id && t.cursor > view.turn.cursor) ? previous : ({
+        const stale = () => expected !== generation.current || n !== turnReads.current.get(id);
+        if (stale() || view.turn.id !== id || view.turn.conversationId !== conversationId) return;
+        setHistory(previous => !previous || stale() || previous.turns.some(t => t.id === id && t.cursor > view.turn.cursor) ? previous : ({
             ...previous,
             messages: [...previous.messages.filter(message => message.turnId !== view.turn.id || message.role !== 'assistant'),
                 ...view.replies],
             results: [...(previous.results ?? []).filter(link => link.turnId !== id),
                 ...(view.results ?? []).filter(link => link.turnId === id)],
-            tools: mergeTools(previous.tools ?? [], view.tools),
+            tools: [...(previous.tools ?? []).filter(t => t.turnId !== id), ...view.tools],
             reasoning: [...(previous.reasoning ?? []).filter(part => part.turnId !== view.turn.id), ...(view.reasoning ?? [])],
             turns: previous.turns.map(turn => turn.id === view.turn.id ? view.turn : turn),
         }));
@@ -257,11 +286,12 @@ function useHistory(owner: string, conversationId: string) {
 
     // Only the server can determine which later replies depend on a withdrawn work read.
     // While rechecking, retain the user's messages and draft without reusing derived text or files.
-    const display = useMemo(() => history && workRead && (checking || !visible) ? {
+    const masked = checking || suspended;
+    const display = useMemo(() => history && masked ? {
         ...history, messages: history.messages.filter(message => message.role === 'user'),
         tools: [], reasoning: [], results: [],
-    } : history, [history, workRead, visible, checking]);
-    return {history: display, turns, error, reconnecting, reload, replaceTurn, changed, recheckHistory};
+    } : history, [history, masked]);
+    return {history: display, masked, turns, error, reconnecting, reload, replaceTurn, changed, recheckHistory};
 }
 
 function readPending(key: string): Submission | null {
@@ -303,7 +333,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     organize: (action: 'archive' | 'unarchive' | 'delete') => void; organizationVersion: number;
 }) {
     const storageKey = `linkmind.pending.${owner}.${conversationId}`;
-    const {history, turns, error, reconnecting, reload, replaceTurn, changed, recheckHistory} = useHistory(owner, conversationId);
+    const {history, masked, turns, error, reconnecting, reload, replaceTurn, changed, recheckHistory} = useHistory(owner, conversationId);
     const results = useResultSession(owner, conversationId, !!history?.results?.length, reload);
     const [pending, setPending] = useState(() => readPending(storageKey));
     const web = useWebSearch(owner, conversationId);
@@ -399,7 +429,7 @@ export function Chat({composerPreferences, access, assistant, releaseIntro, rele
     const mainEntry = history?.conversation.entry === 'MAIN';
     const chatEntry = history?.conversation.entry === 'CHAT';
     const allowed: ChatAccess = access ?? history?.capabilities ?? {send: true, fork: chatEntry, organize: chatEntry, work: mainEntry, notices: mainEntry};
-    const media = useMedia(conversationId, messages.length+':'+(history?.tools?.length??0),
+    const media = useMedia(conversationId, masked ? null : messages.length+':'+(history?.tools?.length??0),
         !allowed.send || !!pending || recording, setFeedback, results.revoked, focusComposer);
     const chosen = results.selection;
     const selection = chosen && history?.results?.some(link => validLink(link) && link.resultId === chosen.resultId

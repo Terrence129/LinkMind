@@ -1,7 +1,7 @@
 import {createContext, useContext, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore} from 'react';
 import type {SetStateAction} from 'react';
 import {flushSync} from 'react-dom';
-import {api, ApiError, errorMessage} from './api';
+import {apiSnapshot, ApiError, errorMessage} from './api';
 
 // A hidden workspace keeps drafts and SSE alive, but does not poll for inactive panels.
 export const PollingEnabled = createContext(true);
@@ -19,7 +19,7 @@ export function usePollingVisible(once = false) {
 export function usePolling<T>(path: string, enabled = true, interval = 0, query = '', retainOnError = true) {
     const active = useContext(PollingEnabled) && enabled;
     const visible = useSyncExternalStore(subscribeVisibility, () => interval === 0 || !document.hidden);
-    const [snapshot, setSnapshot] = useState<{path: string; data?: T; error?: string; status?: number}>();
+    const [snapshot, setSnapshot] = useState<{path: string; data?: T; error?: string; status?: number; disclosure?: string}>();
     const [revision, setRevision] = useState(0);
     const changes = useRef(0);
     const once = interval === 0;
@@ -41,16 +41,16 @@ export function usePolling<T>(path: string, enabled = true, interval = 0, query 
         async function read() {
             const version = changes.current;
             try {
-                const data = await api<T>(path + query, {signal: controller.signal});
+                const {data, disclosure} = await apiSnapshot<T>(path + query, {signal: controller.signal});
                 if (!controller.signal.aborted && version === changes.current) {
                     delay = visible ? interval : 0;
                     // Idle lists and typing indicators repeat often. Still publish recovery after an error.
                     setSnapshot(previous => {
-                        if (previous?.path === path && previous.error === undefined) {
+                        if (previous?.path === path && previous.error === undefined && previous.disclosure === disclosure) {
                             if (previous.data === data) return previous;
                             if (Array.isArray(data) && !data.length && Array.isArray(previous.data) && !previous.data.length) return previous;
                         }
-                        return {path, data};
+                        return {path, data, disclosure};
                     });
                 }
             } catch (failure) {
@@ -79,11 +79,11 @@ export function usePolling<T>(path: string, enabled = true, interval = 0, query 
     // Only update the snapshot the user acted on, then read fresh authorization from the server.
     function accept(update: (value: T) => T) {
         setSnapshot(previous => previous !== current || previous?.data === undefined || previous.error ? previous
-            : {path, data: update(previous.data)});
+            : {...previous, data: update(previous.data)});
         refresh();
     }
 
-    return {data: current?.data, error: current?.error, status: current?.status, refresh, setData, accept};
+    return {data: current?.data, disclosure: current?.disclosure, error: current?.error, status: current?.status, refresh, setData, accept};
 }
 
 export function usePrivateVisible(enabled: boolean) {
@@ -118,7 +118,7 @@ export function usePrivatePolling<T>(path: string, enabled: boolean, interval: n
     useLayoutEffect(() => {
         if (!active) poll.setData(undefined);
     }, [active]);
-    return {data: active && !poll.error ? poll.data : undefined,
+    return {data: active && !poll.error ? poll.data : undefined, disclosure: active ? poll.disclosure : undefined, suspended,
         error: enabled && suspended ? '连接中断，请联网后重试' : active ? poll.error : undefined,
         refresh: poll.refresh, accept: poll.accept};
 }

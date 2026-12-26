@@ -271,26 +271,36 @@ export function WorkCard({item, model, update, openActivity, openChat, results, 
     </article>;
 }
 
-// Permissions can change without advancing the task version. Keep only identifiers between reads.
-export function useWorkDisclosure(data: WorkItem[] | WorkItem | undefined, error?: string, recheckHistory?: () => void) {
+// Authorization can change independently of the work version. Remember identifiers only.
+// Activity and older servers also expose visible source, delivery and result identities.
+type ObserveDisclosure = (revision: string | undefined, lost: boolean) => void;
+export function useWorkDisclosure(data: WorkItem[] | WorkItem | undefined, error?: string,
+                                  observe?: ObserveDisclosure, revision?: string) {
     const refreshSearch = useContext(RefreshSearch);
-    const visibleIds = useRef(new Set<string>());
+    const previous = useRef<{ids: Set<string>; revision?: string} | undefined>(undefined);
     useLayoutEffect(() => {
-        if ((!data && !error) || (!refreshSearch && !recheckHistory)) return;
-        const current = new Set<string>();
+        const before = previous.current;
+        if (!data && !error) {
+            previous.current = undefined;
+            return;
+        }
+        const ids = new Set<string>();
         for (const item of !data ? [] : Array.isArray(data) ? data : [data]) {
-            if (item.scope?.current !== false && item.reading?.current !== false) current.add(item.id);
+            if (item.scope?.current !== false && item.reading?.current !== false) ids.add(item.id);
+            for (const source of item.sources ?? []) {
+                if (source.available) ids.add([item.id, source.id, source.threadId, source.observeAll].join('/'));
+            }
             for (const row of item.deliveries) {
-                current.add(row.id);
-                if (row.result) current.add(row.result.resultId);
+                ids.add(row.id);
+                if (row.result) ids.add(row.result.resultId);
             }
         }
-        if (Array.from(visibleIds.current).some(id => !current.has(id))) {
-            recheckHistory?.();
-            refreshSearch?.();
-        }
-        visibleIds.current = current;
-    }, [data, error, recheckHistory, refreshSearch]);
+        previous.current = {ids, revision};
+        const lost = !!before && Array.from(before.ids).some(id => !ids.has(id));
+        const changed = !!before && before.revision !== revision;
+        if (lost || changed) refreshSearch?.();
+        if (lost || changed || !before) observe?.(revision, lost);
+    }, [data, error, revision, observe, refreshSearch]);
 }
 
 export function WorkItems({owner, conversationId, models, openActivity, focusDelivery, focusRevision, onLocate, amend,
@@ -298,9 +308,9 @@ export function WorkItems({owner, conversationId, models, openActivity, focusDel
     owner: string; conversationId: string; models: AvailableModel[]; openActivity: (workId: string) => void;
     amend: (target: WorkTarget) => void;
     focusDelivery: string | null; focusRevision: number; onLocate: () => void;
-    reference?: WorkTarget & {stale?: boolean}; invalidate: () => void; title: (value: string) => void; recheckHistory: () => void;
+    reference?: WorkTarget & {stale?: boolean}; invalidate: () => void; title: (value: string) => void; recheckHistory: ObserveDisclosure;
 }) {
-    const {data, accept, error, refresh} = usePrivatePolling<WorkItem[]>(
+    const {data, accept, error, refresh, disclosure, suspended} = usePrivatePolling<WorkItem[]>(
         `/conversations/${conversationId}/work`, true, 1000);
     const items = data?.filter(item => !item.originConversationId || item.originConversationId === conversationId) ?? [];
     // Only user-entered drafts survive card unmounts while switching panels, never report text.
@@ -329,7 +339,8 @@ export function WorkItems({owner, conversationId, models, openActivity, focusDel
         title(reference.renew ? '重新委托原任务' : selected.title);
     }, [reference, selected, invalidate, data, conversationId, title, outside, detail.error]);
 
-    useWorkDisclosure(data, error, recheckHistory);
+    // Offline/pagehide already suspend the chat. Do not start a request while the tab is closing.
+    useWorkDisclosure(data, suspended ? undefined : error, recheckHistory, disclosure);
     const [all, showAll] = useState(false);
     const linked = !error && items.some(item => item.originConversationId === conversationId &&
         item.deliveries.some(d => d.result && validLink(d.result)));
