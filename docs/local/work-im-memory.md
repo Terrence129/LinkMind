@@ -6,7 +6,7 @@
 
 ## 在空白环境重跑
 
-使用单独的干净 Git 工作树。在本机 Apple Silicon macOS 上，准备 JDK 21、Homebrew Python 3、Node 与 npm、PostgreSQL 18 和 pgvector、Chrome，以及已有的 Maven 和 npm 离线缓存。脚本使用 macOS 的 sandbox-exec 和本机回环地址。不要复制个人配置、数据库或任何 .env 文件。前端已有依赖时会复用，缺少依赖时使用锁文件离线安装。
+使用单独的干净 Git 工作树。在本机 Apple Silicon macOS 上，准备 JDK 21、Homebrew Python 3、Node 与 npm、PostgreSQL 18 和 pgvector、Chrome，以及已有的 Maven 和 npm 离线缓存。脚本使用 macOS 的 sandbox-exec 和本机回环地址。保留仓库根目录的 `.env.example` 模板。不要复制个人配置或数据库，脚本会拒绝根目录、前端和后端目录里的其他 `.env*` 文件。前端已有依赖时会复用，缺少依赖时使用锁文件离线安装。
 
 ```sh
 scripts/verify-joint backend frontend
@@ -19,7 +19,9 @@ scripts/verify-joint automation automation-memory
 
 首次构建会清理此工作树的 backend/target。随后各项复用 JAR 和前端产物。每次命令创建独立 PostgreSQL 集群、随机端口和临时 HOME，退出时关闭服务。两条 IM 浏览器命令各自独立运行，Chrome 使用自身沙箱，浏览器测试拦截站外页面请求。终端打印截图目录或检查结果。重启场景主动中断自建的 Java 进程，日志中可能出现 `Killed: 9`。应核对后续断言和整条命令退出码。
 
-手动查看时，在构建后执行 `scripts/verify-joint serve`。打开 `Local preview` 后的第一个网址，在空库注册临时账号。最后一个数字是独立后端端口。此入口没有真实模型密钥，翻译使用本机替身，关闭时按 Ctrl+C。它不会登录已有服务中的账号。本轮没有读取主仓的 .env，也没有使用指定的真实测试账号。IDE 配置保持原样，主仓没有 .run 目录，受版本管理的 .idea/runConfigurations/run_dev.xml 和前端 dev 命令未改。未在 IDE 内手动启动。
+手动查看时，在构建后执行 `scripts/verify-joint serve`。打开 `Local preview` 后的第一个网址，在空库注册临时账号。最后一个数字是独立后端端口。此入口没有真实模型密钥，翻译使用本机替身，关闭时按 Ctrl+C。它不会登录已有服务中的账号。
+
+原候选分支验收时没有读取主仓的 .env，也没有使用指定的真实测试账号。当时前端 dev 命令和 IDE 配置未改，未在 IDE 内手动启动。合并后共享启动配置位于 [run dev](../../.run/run_dev.run.xml)，`.idea/` 仅保留在本机。
 
 ### 离线记忆评测
 

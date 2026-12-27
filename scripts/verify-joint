@@ -46,7 +46,9 @@ parser.add_argument('steps', nargs='+', choices=['backend','frontend','ui','im',
                                                 'automation','automation-memory','revise','serve'])
 args=parser.parse_args()
 for folder in (ROOT, ROOT/'frontend', ROOT/'backend'):
-    require(not any(folder.glob('.env*')), 'Use a clean worktree without local environment files')
+    for path in folder.glob('.env*'):
+        require(path == ROOT/'.env.example' and not path.is_symlink() and path.is_file(),
+                'Use a clean worktree without local environment files')
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 cache=Path(pwd.getpwuid(os.getuid()).pw_dir)
 java=subprocess.check_output(['/usr/libexec/java_home','-v','21'],text=True).strip()

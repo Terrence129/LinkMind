@@ -47,7 +47,7 @@ DASHSCOPE_WORKSPACE_ID=填写新加坡工作空间ID
 DASHSCOPE_API_KEY=填写同一工作空间的APIKey
 ```
 
-按[本机启动说明](../../README.md#本机启动)重启后端，刷新网页。已有 IntelliJ 启动项可直接重启 `LinkMindApplication`，工作目录为仓库根目录。开关可用只说明后端读到了配置，接下来分别用试听、口述和克隆验证各项服务。
+按[本机启动说明](../../README.zh-CN.md#本机启动)重启后端，刷新网页。已有 IntelliJ 启动项可直接重启 `LinkMindApplication`，工作目录为仓库根目录。开关可用只说明后端读到了配置，接下来分别用试听、口述和克隆验证各项服务。
 
 ### 音色库与合成费用
 

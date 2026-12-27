@@ -195,7 +195,7 @@
 
 ### 先走一个完整任务
 
-按[仓库启动说明](../../README.md#本机启动)分别运行前后端。选择支持工具调用的模型（`openai-responses` 或 `deepseek-chat`）。`compatible-text` 只发文本。首次登录访问会话时，后端按顺序应用 Flyway 迁移，包括 [V60.1 授权](../../backend/src/main/resources/db/migration/V60_1__connector_oauth.sql)和 [V60.2 连接与操作](../../backend/src/main/resources/db/migration/V60_2__app_connectors.sql)。
+按[仓库启动说明](../../README.zh-CN.md#本机启动)分别运行前后端。选择支持工具调用的模型（`openai-responses` 或 `deepseek-chat`）。`compatible-text` 只发文本。首次登录访问会话时，后端按顺序应用 Flyway 迁移，包括 [V60.1 授权](../../backend/src/main/resources/db/migration/V60_1__connector_oauth.sql)和 [V60.2 连接与操作](../../backend/src/main/resources/db/migration/V60_2__app_connectors.sql)。
 
 [本人在获准群的真实点名](../channel/README.md#我在群里交代私事时会怎样)与本人私聊使用同一套应用发现、调用和核验能力。已获自动读取授权或当轮本人明确委托且符合低风险条件时直接查询，结果按本人的问题回复原群，邮件正文无需第二次发布审核。群友不能继承调用权、工具回执或个人上下文。新建连接、登录和调整权限仍在 Web 办理。已授权操作按[风险与确认](#风险与确认)处理，后续答复沿用来源群。
 
