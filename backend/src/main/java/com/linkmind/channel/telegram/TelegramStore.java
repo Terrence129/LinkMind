@@ -7,24 +7,8 @@ import java.util.UUID;
 
 @Mapper
 interface TelegramStore {
-    @Update("UPDATE conversation_notice SET state='CANCELLED',version=version+1 WHERE connection_id=#{id} AND state IN ('REVIEW','QUESTION','RUNNING','READY')")
-    void cancelNotices(UUID id);
-    @Insert("""
-        INSERT INTO channel_connection(id,owner_id,account_id,own_username,application,label,
-            enabled,selected,version,cursor,provider,model,can_initiate,receive_replies,record_memory,reply_search)
-        VALUES (#{id},#{owner},#{bot},#{username},'telegram','Telegram',false,true,1,0,'','',false,false,false,false)
-        ON CONFLICT DO NOTHING
-        """)
-    int bind(UUID id,String owner,String bot,String username);
-
     @Insert("INSERT INTO telegram_bot(connection_id,ciphertext) VALUES (#{id},#{cipher})")
     void save(UUID id,String cipher);
-
-    @Update("""
-        UPDATE channel_connection SET enabled=false,selected=false,version=version+1,unbound_at=now()
-        WHERE id=#{id} AND owner_id=#{owner} AND application='telegram' AND selected AND NOT enabled AND version=#{version}
-        """)
-    int unbind(UUID id,String owner,long version);
 
     @Update("UPDATE telegram_bot SET ciphertext='',lease=NULL WHERE connection_id=#{id}")
     void forget(UUID id);
@@ -34,9 +18,6 @@ interface TelegramStore {
 
     @Select("SELECT status FROM telegram_bot WHERE connection_id=#{id}")
     String status(UUID id);
-
-    @Select("SELECT owner_id FROM channel_route WHERE application='telegram' AND enabled")
-    List<String> active();
 
     record Cursor(long position,OffsetDateTime grantsFrom) {}
 

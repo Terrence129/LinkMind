@@ -1,7 +1,6 @@
 package com.linkmind.channel.telegram;
 
 import com.linkmind.account.AccountAccess;
-import com.linkmind.channel.ChannelMapper;
 import com.linkmind.connector.oauth.ConnectorVault;
 import com.linkmind.conversation.ConversationSchema;
 import jakarta.servlet.http.HttpServletRequest;
@@ -14,7 +13,7 @@ import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/channel/telegram")
-record TelegramSession(AccountAccess access, ConversationSchema schema, ChannelMapper channels, TelegramStore store,
+record TelegramSession(AccountAccess access, ConversationSchema schema, TelegramChannel channel, TelegramStore store,
                        TelegramApi api, ConnectorVault vault, TransactionTemplate tx, org.springframework.core.env.Environment env) {
     private String local(String owner) {
         if (!owner.equals(env.getProperty("LINKMIND_TELEGRAM_OWNER"))) return "";
@@ -41,11 +40,8 @@ record TelegramSession(AccountAccess access, ConversationSchema schema, ChannelM
             String id=bot.path("id").asString();
             String username=bot.path("username").asString();
             return tx.execute(t->{
-                UUID connection=UUID.randomUUID();
-                if (store.bind(connection,owner,id,username)!=1)
-                    throw new ResponseStatusException(HttpStatus.CONFLICT,"此账号已有绑定，请先核对连接");
-                var c=channels.connection(owner,connection).orElseThrow();
-                store.save(connection,vault.seal(TelegramApi.context(c),token));
+                var c=channel.bind(owner,id,username);
+                store.save(c.id(),vault.seal(TelegramApi.context(c),token));
                 return new Binding(c.id(),c.version());
             });
         } catch (TelegramApi.Failure failure) {
@@ -62,21 +58,9 @@ record TelegramSession(AccountAccess access, ConversationSchema schema, ChannelM
         String owner=access.requireOwner(request);
         schema.ensureReady();
         tx.executeWithoutResult(t->{
-            var c=channels.lockConnection(owner,input.connection()).filter(row->"telegram".equals(row.application())
-                    && row.version()==input.version() && !row.enabled()).orElseThrow(TelegramSession::changed);
-            channels.lockOwnerConversations(owner);
-            channels.link(c.id(),null,null);
-            channels.clearOwnerRequests(c.id());
-            channels.cancelPending(c.id(),null);
-            channels.cancelWorkNotices(c.id());
-            store.cancelNotices(c.id());
-            if (store.unbind(c.id(),owner,c.version())!=1) throw changed();
-            store.forget(c.id());
+            channel.unbind(owner,input.connection(),input.version());
+            store.forget(input.connection());
         });
         return true;
-    }
-
-    static ResponseStatusException changed() {
-        return new ResponseStatusException(HttpStatus.CONFLICT,"请先停用并核对最新 Telegram 连接");
     }
 }

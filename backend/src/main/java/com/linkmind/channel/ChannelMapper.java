@@ -90,7 +90,28 @@ public interface ChannelMapper {
             FROM channel_event WHERE connection_id IN (SELECT id FROM channel_route)
             """;
 
-    String ROUTES = "SELECT owner_id,account_id,own_username,enabled,version,cursor,provider,model,application,label,id FROM channel_route WHERE owner_id=#{owner}";
+    String CONNECTIONS = "SELECT owner_id,account_id,own_username,enabled,version,cursor,provider,model,application,label,id FROM channel_route";
+    String ROUTES = CONNECTIONS + " WHERE owner_id=#{owner}";
+
+    @Select("<script>"+CONNECTIONS+" WHERE enabled AND application IN "+
+            "<foreach collection='apps' item='app' open='(' separator=',' close=')'>#{app}</foreach></script>")
+    List<Connection> activeBots(@Param("apps") java.util.Set<String> apps);
+
+    @Update("UPDATE conversation_notice SET state='CANCELLED',version=version+1 WHERE connection_id=#{id} AND state IN ('REVIEW','QUESTION','RUNNING','READY')")
+    void cancelBotNotices(UUID id);
+    @Insert("""
+        INSERT INTO channel_connection(id,owner_id,account_id,own_username,application,label,
+            enabled,selected,version,cursor,provider,model,can_initiate,receive_replies,record_memory,reply_search)
+        VALUES (#{id},#{owner},#{bot},#{username},#{app},#{label},false,true,1,0,'','',false,false,false,false)
+        ON CONFLICT DO NOTHING
+        """)
+    int bindBot(UUID id,String owner,String bot,String username,String app,String label);
+
+    @Update("""
+        UPDATE channel_connection SET enabled=false,selected=false,version=version+1,unbound_at=now()
+        WHERE id=#{id} AND owner_id=#{ownerId} AND application=#{application} AND selected AND NOT enabled AND version=#{version}
+        """)
+    int unbindBot(Connection c);
 
     @Select(ROUTES + " ORDER BY id")
     List<Connection> connections(String owner);
