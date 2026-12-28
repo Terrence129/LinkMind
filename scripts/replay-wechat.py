@@ -3171,9 +3171,14 @@ def run(backend, fixture, web, restart):
     event("friend", "dm-off", "switch off")
     wait(lambda: any("switch off" in json.dumps(r["request"]) for r in req("/control/records", side=True)),
          "disable case not started")
+    pending_id = wait(lambda: item("friend", "switch off"), "missing pending reply")["id"]
     disable()
     req("/control", dict(action="release", gate="power-off"), side=True)
-    wait(lambda: item("friend", "switch off", sendState="CANCELLED"), "disable failed to cancel queued reply")
+    # Revocation masks the original text. Follow the same event through cancellation.
+    cancelled = wait(lambda: next((row for row in activities("friend")
+                                  if row["id"] == pending_id and row["sendState"] == "CANCELLED"), None),
+                     "disable failed to cancel queued reply")
+    assert cancelled["text"] == "来源已失效" and not cancelled.get("decisionText")
     assert len(sends) == 6 and sum(s["text"] == "uncertain" for s in sends) == 1
     assert {x["entry"] for x in req("/api/conversations")} <= {"MAIN", "CHAT"}
     print("Passed private owner clarification, revoke, unknown/no retry, receipt reconciliation and hidden external threads", flush=True)
