@@ -113,6 +113,7 @@ function ExternalChannel({owner, selection, open, models, sidebarButton}:Channel
         thread ? (app ? '&' : '?') + 'thread=' + encodeURIComponent(thread) : '');
     const application = data?.application ?? app;
     const wechat = !application || application === 'wechat';
+    const clawbot = application === 'clawbot';
     const douyin = application === 'douyin';
     const label = data?.apps.find(item => item.id === application)?.label ?? '';
     const configurable = data?.apps.find(item => item.id === application)?.id;
@@ -211,7 +212,7 @@ function ExternalChannel({owner, selection, open, models, sidebarButton}:Channel
             </div></div>
             : !data ? <p className="channel-hint" role="status">正在读取会话…</p>
             : unconfigured ? <div className="activity-empty">
-                {wechat && !settings ? <WechatDevice refresh={refresh}/> : <p>尚未连接{label}。</p>}
+                {wechat && !settings ? <WechatDevice refresh={refresh}/> : clawbot ? <p>扫码连接微信 ClawBot，和私人助手一对一聊天。</p> : <p>尚未连接{label}。</p>}
                 {configurable && <button type="button" onClick={configure}>打开{label}设置</button>}
             </div> : <>
                 {directory === 'LOADING' && <p className="channel-hint" role="status">正在同步会话…</p>}
@@ -222,18 +223,20 @@ function ExternalChannel({owner, selection, open, models, sidebarButton}:Channel
                     <div className="channel-hint" role="status">{data.status === 'LISTENING' ? '会话目录同步失败，正在自动重试。' : '同步暂不可用，请检查应用登录状态。'}
                         <button type="button" className="channel-action" onClick={refresh}>刷新</button>
                     </div>}
+                {clawbot && !data.threads.some(t=>t.ownerLinked) && <p className="channel-hint" role="status">
+                    请在微信 ClawBot 设置中开启收发并完成本人配对。</p>}
                 <div className="channel-split">
                     <section className="channel-index" aria-label="渠道会话" hidden={!!compact && !!thread}>
-                        <div className="channel-filters" role="group" aria-label="会话类型">
+                        {!clawbot && <div className="channel-filters" role="group" aria-label="会话类型">
                             {filters.map(option => <button type="button" className="channel-filter" key={option.label} aria-pressed={kind === option.kind}
                                 onClick={() => open({app, kind: option.kind,
                                     thread: !option.kind || option.kind === selected?.kind ? thread : undefined})}>{option.label}</button>)}
-                        </div>
+                        </div>}
                         {!empty && data.previewsAvailable && data.unreadStatus !== 'READY' &&
                             <p className="channel-hint" role="status">{data.unreadStatus === 'PARTIAL'
                                 ? 'Agent 未读数仅统计已同步的来信。' : 'Agent 未读数暂不可用。'}</p>}
-                        <input className="wx-search" type="search" placeholder="查找会话" aria-label="查找会话"
-                            value={search} onChange={e=>setSearch(e.target.value)}/>
+                        {!clawbot && <input className="wx-search" type="search" placeholder="查找会话" aria-label="查找会话"
+                            value={search} onChange={e=>setSearch(e.target.value)}/>}
                         <div className="channel-rows" ref={list}>
                             {threads.filter(t=>t.title.toLowerCase().includes(search.trim().toLowerCase())).map(item => <ThreadRow key={item.id} thread={item} selected={item.id === thread}
                                 choose={() => open({app, kind, thread: item.id})}/>)}

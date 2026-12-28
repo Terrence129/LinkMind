@@ -13,7 +13,7 @@ import {emojiText} from './channelEmoji';
 
 type Page = {mediaVersion?:number|null; source?: 'platform' | 'fallback' | 'cache'; manual?:string[]; messages: Message[]; sent: string[]; nextCursor: string | null; partial: boolean;
     originalId: string | null; anchor: Message | null};
-type Thread = Pick<ChannelThread, 'title' | 'id' | 'kind'> & {faces?: Face[]; agentUnreadIds?: string[]};
+type Thread = Pick<ChannelThread, 'title' | 'id' | 'kind' | 'ownerLinked'> & {faces?: Face[]; agentUnreadIds?: string[]};
 
 function MessageRow({message, mediaVersion, thread, manual, sent, original, account, toolbar, quoted, unread}: {
     mediaVersion:number|null; message: Message; thread: Thread; manual:boolean; sent: boolean; original: boolean; account: Face;
@@ -90,7 +90,7 @@ export function ChannelMessages({application, wechat, remoteHistory, thread, ent
     const typing = active && !activity.error && activity.data === true;
     const wasTyping = useRef(false);
     // Older servers lack both manual receipts and the handoff endpoint.
-    const supportsHandoff = Array.isArray(data?.manual);
+    const supportsHandoff = Array.isArray(data?.manual) && (application !== 'clawbot' || thread.ownerLinked);
     const handoff=useHandoff(thread.id,active && supportsHandoff,application);
     const {toolbar, panel, composing} = useChannelActions(thread, account.name, destinations, () => { refresh(); refreshInbox(); },handoff);
     const [find,setFind]=useState('');

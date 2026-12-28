@@ -3,6 +3,7 @@ import {api, errorMessage, post, type AvailableModel} from './api';
 import {effortLabel} from './Reasoning';
 import {usePolling} from './usePolling';
 import {ChannelAvatar, type Face} from './ChannelAvatar';
+import {ClawBotLogin} from './ClawBot';
 import {WechatBatch, type DirectoryThread} from './WechatBatch';
 
 import {DirectoryStatus, type Grants, type ResourceAccess, type ChannelThread, type ChannelStatus, type ChannelReplies} from './Channel';
@@ -33,6 +34,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
 }) {
     const wechat = application === 'wechat';
     const telegram = application === 'telegram';
+    const clawbot = application === 'clawbot';
     const [working, setWorking] = useState(false);
     const [error, setError] = useState('');
     const [batchError, setBatchError] = useState('');
@@ -63,6 +65,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
         setBatchError('');
         try {
             setData(await post<ChannelStatus>('/channel/' + path + '?app=' + application, body));
+            refreshInbox?.();
             return true;
         } catch (failure) {
             if (path === 'threads/batch') setBatchError(errorMessage(failure));
@@ -88,6 +91,11 @@ export function ChannelSettings({models, threadId, account, directory, applicati
     if (status?.application && status.application !== application) {
         return <p className="settings-note">当前绑定的是另一个应用。切换页面不会更改已绑定的账号。</p>;
     }
+    function refreshAll() { refresh(); refreshInbox?.(); }
+    function pairing(item: ChannelThread) {
+        return <ChannelOwnerLink key={item.id + status?.enabled + item.ownerLinked} privateOnly thread={item}
+            label={label} enabled={!!status?.enabled} onChanged={refreshAll}/>;
+    }
     if (threadId) {
         if (loadError) return <div className="settings-actions">
             <p className="settings-error" role="alert">{loadError}</p>
@@ -95,6 +103,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
         </div>;
         if (!status) return <p className="settings-note" role="status">正在读取会话配置…</p>;
         if (!thread) return <p className="settings-note" role="status">此会话暂不可用。</p>;
+        if (clawbot) return pairing(thread);
         return <>
             <h3>会话配置</h3>
             {error && <p className="settings-error" role="alert">{error}</p>}
@@ -138,8 +147,8 @@ export function ChannelSettings({models, threadId, account, directory, applicati
     }
 
     return <>
-        {telegram && <TelegramBinding status={status} refresh={()=>{refresh(); refreshInbox?.();}}/>}
-        {(!telegram || grants) && <>
+        {(telegram || clawbot) && status && <BotBinding key={application} status={status} refresh={refreshAll}/>}
+        {((!telegram && !clawbot) || grants) && <>
         <h3>账号连接</h3>
         <div className="settings-card">
             <div className="settings-row">
@@ -157,6 +166,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
                         aria-checked={status.enabled} disabled={working || (!status.enabled && !choice)} onClick={() => void change(status.enabled ? 'disable' : 'enable', status.enabled ? {connection: grants?.connection, version: grants?.version} : binding)}/>}
             </div>
         </div>
+        {clawbot && status?.threads[0] && pairing(status.threads[0])}
         </>}
         {error && <p className="settings-error" role="alert">{error}</p>}
         {replies && <section className="settings-block" aria-labelledby="reply-heading">
@@ -189,7 +199,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
                 </label>}
                 <label className="settings-row">
                     <span className="settings-label"><strong>联网搜索</strong>
-                        <small>{choice?.webSearch ? '本人私聊或在已授权群聊中 @ 助手时，可按需搜索公开网页。' :
+                        <small>{choice?.webSearch ? (clawbot ? '在本人私聊中按需搜索公开网页。' : '本人私聊或在已授权群聊中 @ 助手时，可按需搜索公开网页。') :
                             '搜索服务暂不可用。配置 DeepSeek 搜索后生效。'}</small>
                     </span>
                     <select aria-label="联网搜索" disabled={working} value={replies.search ? 'auto' : 'off'}
@@ -197,7 +207,7 @@ export function ChannelSettings({models, threadId, account, directory, applicati
                         <option value="auto">自动</option><option value="off">关闭</option>
                     </select>
                 </label>
-                {replies.search && <Permission name="允许其他人联网搜索" checked={replies.participantSearch} disabled={working}
+                {!clawbot && replies.search && <Permission name="允许其他人联网搜索" checked={replies.participantSearch} disabled={working}
                     hint="接待群成员和好友时，可搜索公开网页，使用你的搜索额度。"
                     onChange={() => void updateReply({participantSearch: !replies.participantSearch})}/>}
             </div>
@@ -224,11 +234,13 @@ export function ChannelSettings({models, threadId, account, directory, applicati
             {telegram && grant('mediaRead', '读取附件和语音', receivedImages + '文档按历史授权读取。开启云端语音后，可转写符合接待或观察权限的短语音。')}
             {application==='douyin' && grant('mediaRead', '读取消息图片', receivedImages + '仅限本机缓存中仍可用的图片。')}
             {wechat && grant('mediaRead', '读取媒体和文章', receivedImages + '其他附件和文章按历史授权读取。启用云端语音后，接待、事项观察和获准回查的语音可送往百炼转写。你主动查询的头像和朋友圈按账号可见范围读取。')}
-            {grant('receiveReplies', wechat ? '接待新消息' : '自动回复新消息', wechat ? '接待好友私聊、群内 @ 和引用助手的消息。自然接话按群开启。本人配对和事项另按各自范围生效。' : '接待好友私信、群内原生 @ 和引用助手的消息。自然接话按群开启。本人配对与事项另按各自权限处理。')}
-            {grant('canInitiate', '主动联系好友和群', '允许助手提出对外操作，默认每次由你核对。')}
-            {grants.canInitiate && grant('directSend', '按本人指示直接执行', '你在私聊或已授权群里明确要求发文字时，助手直接发送，无需再次确认。要求先看稿时会等你审核。' +
+            {clawbot && grant('mediaRead', '读取图片和语音转写', '允许助手查看你发来的图片和微信随消息提供的语音文字。追问时可回看本会话已接收的图片。')}
+            {!clawbot && grant('receiveReplies', wechat ? '接待新消息' : '自动回复新消息', wechat ? '接待好友私聊、群内 @ 和引用助手的消息。自然接话按群开启。本人配对和事项另按各自范围生效。' : '接待好友私信、群内原生 @ 和引用助手的消息。自然接话按群开启。本人配对与事项另按各自权限处理。')}
+            {clawbot ? grant('canInitiate', '主动联系我', '允许助手在这段私聊里发送请示和通知。微信会话过期时，请先给 ClawBot 发一条消息。')
+                : grant('canInitiate', '主动联系好友和群', '允许助手提出对外操作，默认每次由你核对。')}
+            {grants.canInitiate && grant('directSend', '按本人指示直接执行', clawbot ? '你明确要求给本人微信 ClawBot 发文字时，助手可直接发送。' : '你在私聊或已授权群里明确要求发文字时，助手直接发送，无需再次确认。要求先看稿时会等你审核。' +
                 (wechat ? '私下交代时还可直接转发和收藏。全体提醒、撤回和新发附件仍需确认。' : ''))}
-            {grant('recordMemory', '允许从群聊提炼记忆', '可记住群内接待。日常交流需在对应群开启学习。关闭后停用这些来源。')}
+            {!clawbot && grant('recordMemory', '允许从群聊提炼记忆', '可记住群内接待。日常交流需在对应群开启学习。关闭后停用这些来源。')}
         </div>}
         {wechat && status?.enabled && grants?.canInitiate && <Upload key={grants.connection} connection={grants.connection}/>}
         {loadError && <div className="settings-actions">
@@ -244,37 +256,39 @@ export function ChannelSettings({models, threadId, account, directory, applicati
     </>;
 }
 
-function TelegramBinding({status, refresh}: {status?: ChannelStatus; refresh: () => void}) {
-    const local=usePolling<boolean>('/channel/telegram/local');
+function BotBinding({status, refresh}: {status: ChannelStatus; refresh: () => void}) {
+    const clawbot=status.application==='clawbot';
+    const local=usePolling<boolean>('/channel/telegram/local', !clawbot);
     const [pending,setPending]=useState(false);
     const [error,setError]=useState('');
     const [confirm,setConfirm]=useState(false);
-    const binding=status?.permissions;
+    const binding=status.permissions;
     async function update(payload:object) {
         setPending(true);
         setError('');
         try {
-            await api('/channel/telegram/'+(binding?'unbind':'bind'),{
+            await api('/channel/'+(clawbot?'clawbot':'telegram')+'/'+(binding?'unbind':'bind'),{
                 method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)
             },50000);
             setConfirm(false);
         } catch (e) { setError(errorMessage(e)); }
         finally { setPending(false); refresh(); }
     }
-    if (!status) return <p role="status">正在读取 Telegram 连接…</p>;
     return <section className="settings-block">
-        <h3>Telegram Bot</h3>
+        <h3>{clawbot ? status.label : 'Telegram Bot'}</h3>
         <div className="settings-card">
             {binding ? <div className="settings-row">
-                <span className="settings-label"><strong>@{status.account}</strong>
-                    <small>开启收发后，先给 Bot 发一条私聊，再回到会话配置完成本人配对。</small>
+                <span className="settings-label"><strong>{clawbot ? '已绑定微信 ClawBot' : '@'+status.account}</strong>
+                    <small>{clawbot ? status.status==='LOGIN_REQUIRED' ? '登录已失效，请关闭收发，解除绑定后重新扫码。'
+                        : '开启收发后，在下方完成本人配对。解绑前请先关闭收发。'
+                        : '开启收发后，先给 Bot 发一条私聊，再回到会话配置完成本人配对。'}</small>
                     {confirm && <small>解绑会移除已保存的凭据和配对。重新连接需要重新授权。</small>}
                 </span>
                 {!status.enabled && <button type="button" className="settings-button" disabled={pending}
                     onClick={()=>confirm ? void update({connection:binding.connection,version:binding.version}) : setConfirm(true)}>
                     {confirm?'确认解除绑定':'解除绑定'}</button>}
                 {confirm && <button type="button" className="settings-button" onClick={()=>setConfirm(false)}>取消</button>}
-            </div> : <>
+            </div> : clawbot ? <ClawBotLogin refresh={refresh}/> : <>
                 {local.data && <div className="settings-row">
                     <span className="settings-label"><strong>使用本机 Bot</strong><small>已为当前账号配置 Token，无需再次填写。</small></span>
                     <button type="button" className="settings-button" disabled={pending} onClick={()=>void update({local:true})}>连接本机 Bot</button>
@@ -293,7 +307,7 @@ function TelegramBinding({status, refresh}: {status?: ChannelStatus; refresh: ()
                 </form>
             </>}
         </div>
-        <p className="settings-note">仅将 Bot 加入已获相关用户同意的会话。开启收发后，本机会留存 Bot 收到的消息供你查看。自动回复和历史读取需另行授权。离线超过 24 小时可能缺失消息。</p>
+        {!clawbot && <p className="settings-note">仅将 Bot 加入已获相关用户同意的会话。开启收发后，本机会留存 Bot 收到的消息供你查看。自动回复和历史读取需另行授权。离线超过 24 小时可能缺失消息。</p>}
         {pending && <p role="status">正在更新连接…</p>}
         {error && <p className="settings-error" role="alert">{error}</p>}
     </section>;
@@ -401,7 +415,7 @@ function ChannelThreadSettings({thread, enabled, onChanged, label}: {label: stri
     </>;
 }
 
-function ChannelOwnerLink({thread, enabled, onChanged, label}: {label: string; thread: ChannelThread; enabled: boolean; onChanged: () => void}) {
+function ChannelOwnerLink({thread, enabled, onChanged, label, privateOnly}: {label: string; privateOnly?: boolean; thread: ChannelThread; enabled: boolean; onChanged: () => void}) {
     const [challenge, setChallenge] = useState<{code: string; expiresAt: string}>();
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState('');
@@ -429,13 +443,13 @@ function ChannelOwnerLink({thread, enabled, onChanged, label}: {label: string; t
         }
     }
 
-    return <details className="settings-disclosure">
+    return <details className="settings-disclosure" open={privateOnly}>
         <summary>本人配对{thread.ownerLinked && <span className="settings-note">已关联</span>}</summary>
         <div className="settings-row">
             <div className="settings-label">
                 <strong>关联我的{label}</strong>
                 <small>{thread.ownerLinked ? '已连接你的私人助手。对话、记忆和委托事项与网页同步。'
-                    : '关联后，助手能在群聊里识别你。这个私聊用于私人对话、请示和结果回送。'}</small>
+                    : privateOnly ? '配对后，你发来的私聊将接入网页的私人助手。' : '关联后，助手能在群聊里识别你。这个私聊用于私人对话、请示和结果回送。'}</small>
             </div>
             {(enabled || thread.ownerLinked) && <button type="button" className={`settings-button${thread.ownerLinked ? ' danger' : ''}`}
                 disabled={saving} onClick={() => void changeLink()}>
@@ -443,9 +457,10 @@ function ChannelOwnerLink({thread, enabled, onChanged, label}: {label: string; t
             </button>}
             {!enabled && !thread.ownerLinked && <small>开启连接即可配对。</small>}
         </div>
-        {challenge && !thread.ownerLinked && <label className="settings-row">
+        {challenge && enabled && !thread.ownerLinked && <label className="settings-row">
             <span className="settings-label"><strong>配对码</strong>
-                <small>5 分钟内，用你自己的{label}号把配对码发给 Agent。</small>
+                <small>{privateOnly ? '5 分钟内，把配对码单独发到手机微信的「微信 ClawBot」会话。'
+                    : '5 分钟内，用你自己的'+label+'号把配对码发给 Agent。'}</small>
             </span>
             <input type="text" readOnly value={challenge.code} onFocus={event => event.currentTarget.select()}/>
         </label>}

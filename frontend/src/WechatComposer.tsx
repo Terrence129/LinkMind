@@ -178,7 +178,7 @@ export function WechatComposer({account,thread,handoff,refresh}:{
         {panel.data?.sendBlock && <small role="status">{panel.data.sendBlock}</small>}
         {held && Date.parse(held)-clock<120000 && <small role="status">即将自动交还，仍在协调时可继续接管。</small>}
         {status?.uncertain.map(item=><small key={item.id} role="alert">助手{item.state==='UNKNOWN'?'结果待核对':'已提交'} · {item.text || '请查看活动记录'} · {item.id.slice(0,8)}</small>)}
-        <textarea id={draftKey} rows={2} maxLength={wechat?16384:handoff.application==="telegram"?4096:16000} aria-label={wechat?"微信消息":handoff.application==="telegram"?"Telegram 消息":"抖音消息"} disabled={working || !!pending || !!file}
+        <textarea id={draftKey} rows={2} maxLength={wechat?16384:handoff.application==="telegram"?4096:handoff.application==="clawbot"?4000:16000} aria-label={wechat?"微信消息":handoff.application==="telegram"?"Telegram 消息":handoff.application==="clawbot"?"微信 ClawBot 消息":"抖音消息"} disabled={working || !!pending || !!file}
             value={text} onChange={e=>{setText(e.target.value); edited();}} placeholder={'以'+(account||'助手账号')+'发送到「'+thread.title+'」'}/>
         <div className="wx-buttons">
             {wechat && thread.kind==='group' && !file && <>

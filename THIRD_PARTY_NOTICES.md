@@ -13,6 +13,7 @@ The [MIT license](LICENSE) at the root covers LinkMind's original contributions.
 | Service icons | [Icon credits](CONNECTOR_NOTICES.md#application-icons) cover LobeHub via FreeHand (MIT) and Simple Icons 13.21.0 (CC0). The names and logos identify third-party services. Check their separate trademark and brand rules before reuse. |
 | WeChat emoji mapping and native client patch | [Agent WeChat](https://github.com/thisnick/agent-wechat/tree/95a1232ed4e0a531cbe1a45596921816dfe2ba66), [MIT](frontend/LICENSE.agent-wechat). See [emoji mapping](frontend/src/channelEmoji.ts) and [native build inputs](channels/wechat/README.md). |
 | Charts | [Plot, D3 and helper notices](frontend/src/results/NOTICE.txt) (ISC and MIT). |
+| Local ClawBot QR rendering | [qrcode.react 4.2.0](https://github.com/zpao/qrcode.react/tree/v4.2.0) ([ISC](frontend/LICENSE.qrcode.react)), including QR Code generator by Project Nayuki (MIT). |
 | Maven Wrapper scripts and properties | [Apache Maven Wrapper 3.3.4](https://github.com/apache/maven-wrapper/tree/maven-wrapper-3.3.4), [Apache License 2.0](licenses/Maven-Wrapper-LICENSE.txt) and [NOTICE](licenses/Maven-Wrapper-NOTICE.txt). |
 
 ## Before distributing a build

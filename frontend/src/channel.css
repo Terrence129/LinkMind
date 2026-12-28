@@ -346,3 +346,9 @@
 @container (max-width: 520px) {
     .channel-bar .activity-tabs { gap: 9px; }
 }
+
+.clawbot-scan { display: grid; justify-items: center; gap: 12px; padding: 12px 16px 20px; text-align: center; }
+.clawbot-scan svg { max-width: 100%; height: auto; border-radius: 10px; }
+.clawbot-scan p { color: var(--muted); font-size: 14px; margin: 0; }
+.clawbot-scan form { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.clawbot-scan input { width: 9em; padding: 8px; border: var(--line); border-radius: 8px; color: var(--ink); background: transparent; }
