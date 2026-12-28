@@ -5,7 +5,7 @@ import type {Destination} from './ChannelActions';
 
 type Control = {revision:number; action:string; expiresAt?:string; effectiveAt?:string};
 export type Status = {control:Control; uncertain:{id:string;state:string;text?:string}[]; history:Control[]};
-type Panel = {status:Status; unresolved:string[];sendBlock?:string};
+type Panel = {status:Status; unresolved:string[];label?:string;textLimit?:number;fileLimit?:number;sendBlock?:string};
 type Member = {id:string; name:string};
 type Receipt = {state:string};
 const time=(date:string)=>new Date(date).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
@@ -68,7 +68,7 @@ export function useHandoff(id:string,active:boolean,application='wechat') {
         if (Date.parse(current.expiresAt)-Date.now()<10000) void change('EXTEND',current.revision);
         else timer.current=window.setTimeout(()=>void change('EXTEND',current.revision),400);
     }
-    return {state,change,edit,path,panel,busy,problem,wechat,application};
+    return {state,change,edit,path,panel,busy,problem,wechat};
 }
 
 export function WechatComposer({account,thread,handoff,refresh}:{
@@ -87,6 +87,7 @@ export function WechatComposer({account,thread,handoff,refresh}:{
     const input=useRef<HTMLInputElement>(null);
     const locked=useRef(false);
     const held=state?.expiresAt;
+    const fileLimit=panel.data?.fileLimit ?? 0;
     const blocked=!state || busy || working || !!panel.error;
     const draftKey='linkmind.wx.'+thread.id;
     const draft=useRef<{revision:number; stale:boolean} | null>(null);
@@ -178,7 +179,7 @@ export function WechatComposer({account,thread,handoff,refresh}:{
         {panel.data?.sendBlock && <small role="status">{panel.data.sendBlock}</small>}
         {held && Date.parse(held)-clock<120000 && <small role="status">即将自动交还，仍在协调时可继续接管。</small>}
         {status?.uncertain.map(item=><small key={item.id} role="alert">助手{item.state==='UNKNOWN'?'结果待核对':'已提交'} · {item.text || '请查看活动记录'} · {item.id.slice(0,8)}</small>)}
-        <textarea id={draftKey} rows={2} maxLength={wechat?16384:handoff.application==="telegram"?4096:handoff.application==="clawbot"?4000:16000} aria-label={wechat?"微信消息":handoff.application==="telegram"?"Telegram 消息":handoff.application==="clawbot"?"微信 ClawBot 消息":"抖音消息"} disabled={working || !!pending || !!file}
+        <textarea id={draftKey} rows={2} maxLength={panel.data?.textLimit} aria-label={(panel.data?.label ?? account)+'消息'} disabled={working || !!pending || !!file}
             value={text} onChange={e=>{setText(e.target.value); edited();}} placeholder={'以'+(account||'助手账号')+'发送到「'+thread.title+'」'}/>
         <div className="wx-buttons">
             {wechat && thread.kind==='group' && !file && <>
@@ -190,12 +191,23 @@ export function WechatComposer({account,thread,handoff,refresh}:{
                     {members.map(m=><option key={m.id} value={m.id}>{m.name} · {m.id}</option>)}
                 </select>}
             </>}
-            {wechat && <><input hidden ref={input} type="file" aria-label="上传微信附件" disabled={working || !!pending}
-                onChange={e=>{setFile(e.target.files?.[0]);edited();}}/>
+            {(fileLimit>0 || file) && <><input hidden ref={input} type="file" aria-label={wechat?'上传微信附件':'上传附件'} disabled={working || !!pending}
+                onChange={e=>{
+                    const selected=e.target.files?.[0];
+                    if (!selected) return;
+                    if (!selected.size || selected.size>fileLimit) {
+                        e.target.value='';
+                        setHint(!selected.size?'附件不能为空。':'附件不能超过 '+Math.floor(fileLimit/1024/1024*10)/10+' MB。');
+                        return;
+                    }
+                    setHint('');
+                    setFile(selected);
+                    edited();
+                }}/>
             <button type="button" disabled={!!text || !!mention || working || !!pending} onClick={()=>{
                 if (file && input.current) {setFile(undefined);input.current.value='';} else input.current?.click();
             }}>{file?'移除 '+file.name:'图片或文件'}</button></>}
-            <button type="button" className="channel-confirm" disabled={blocked || !pending && (!!panel.data?.sendBlock || (!text.trim() && !file))}
+            <button type="button" className="channel-confirm" disabled={blocked || !pending && (!!panel.data?.sendBlock || (file ? file.size>fileLimit : !text.trim()))}
                 onClick={()=>void send(pending)}>{working?'处理中…':pending?'核对状态':held?'发送':'接管并发送'}</button>
         </div>
         {panel.data?.unresolved.filter(id=>id!==pending).map(id=><button type="button" key={id} disabled={blocked}

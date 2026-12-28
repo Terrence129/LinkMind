@@ -47,10 +47,10 @@
 ### 实现边界
 
 - [适配器](../../backend/src/main/java/com/linkmind/channel/telegram/)使用官方 HTTPS 接口，无需额外进程。[V123](../../backend/src/main/resources/db/migration/V123__telegram.sql)将平台 offset 和内部单调游标分开，轮询租约防止同一数据库的多个后端竞争。按授权变更时间保守过滤旧输入，平台只有秒级时间，刚切换权限的同一秒来信可能被跳过。普通群与可定位的论坛话题分开，私聊话题、频道身份、匿名和转发内容暂不接待。
-- [历史](../../backend/src/main/java/com/linkmind/channel/telegram/TelegramArchive.java)仅覆盖启用后实际落库的消息。只保留最近 1000 条来信的未读统计范围。本人可按会话授权检索。头像、图片和支持的文档走受控读取，后台个人资料探索未开放。语音自动接待限时长不足 30 秒、无说明的 Ogg 语音，需要本机媒体镜像、媒体授权和云端语音开关。更长语音仅按授权分段读取。
+- [历史](../../backend/src/main/java/com/linkmind/channel/telegram/TelegramArchive.java)仅覆盖启用后实际落库的消息。只保留最近 1000 条来信的未读统计范围。本人可按会话授权检索。头像、图片、文档、语音、音乐、视频和视频留言走[受控读取](../agent/multimodal.md#当前实现)，后台个人资料探索未开放。语音自动接待限时长不足 30 秒、无说明的 Ogg 语音，需要本机媒体镜像、媒体授权和云端语音开关。更长语音仅按授权分段读取。
 - [语音回复](../../backend/src/main/java/com/linkmind/channel/ChannelVoice.java)与微信共用音色、回复方式、方言、合成、授权复核与逐条回执。Telegram 在本机媒体镜像中将整段录音编码为 Ogg/Opus，调用 [sendVoice](https://core.telegram.org/bots/api#sendvoice) 发送到原私聊、群或话题。保留原生引用与点名。仅语音时不附说稿，双发时先核对语音回执，再单独发文字。明确指定的语音合成失败不改发文字。回执须匹配 Bot、会话、话题及原生语音字段。结果未知不重发。
 - [发送](../../backend/src/main/java/com/linkmind/channel/telegram/TelegramDelivery.java)支持原会话文字和语音、原生引用和点名、直接文字通知及手动接管。文字上限按 4096 个 UTF-16 单元保守核对。原轮次生成的图片或文档使用单条带说明的消息，说明最多 1024 个单元。主动通知不提供任意附件、引用或点名。不能凭普通 Bot API 回查超时操作或对端已读。
-- [手动文字发送](../../backend/src/main/java/com/linkmind/channel/ChannelTextActions.java)由 Telegram 和抖音共同使用。两者分别实现可用性检查、输入限制与实际提交。微信沿用自己的客户端和多种手动操作。
+- [手动发送](../../backend/src/main/java/com/linkmind/channel/ChannelManualActions.java)与抖音、微信 ClawBot 共用接管流程。支持文字或单个附件，Telegram 附件上限为 20 MB。微信沿用自己的客户端和多种手动操作。
 
 ### 复测入口
 

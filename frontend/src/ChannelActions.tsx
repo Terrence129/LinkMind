@@ -3,6 +3,7 @@ import {reviewPending, staleDraft, type Status, type useHandoff} from './WechatC
 import {usePolling} from './usePolling';
 import {api, ApiError, post} from './api';
 import type {ChannelThread} from './Channel';
+import type {Attachment} from './MessageAttachment';
 import {emojiText} from './channelEmoji';
 import {ActionMenu, Icon, type MenuAction} from './WorkspaceControls';
 
@@ -10,7 +11,7 @@ export type Message = {
     id: string; serverId: string; direction: string; sender: string; avatar: string | null; createdAt: string; text: string;
     share?: {id: string; title: string; author: string};
     quote?: {sender: string; serverId: string; direction: string; text: string}; sticker?: boolean;
-    actions?: string[]; revision?: string;
+    actions?: string[]; revision?: string; media?: Attachment[];
 };
 export type Destination = Pick<ChannelThread, 'title' | 'id' | 'kind'>;
 type Mode = 'REPLY' | 'FORWARD' | 'FAVORITE' | 'SELECT';

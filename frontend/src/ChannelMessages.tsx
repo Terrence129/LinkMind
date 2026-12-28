@@ -1,5 +1,6 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {PreviewImage} from './PreviewImage';
+import {MessageAttachment} from './MessageAttachment';
 import {api, errorMessage} from './api';
 import {useHandoff, WechatComposer} from './WechatComposer';
 import {ChannelTime, type ChannelThread} from './Channel';
@@ -21,9 +22,6 @@ function MessageRow({message, mediaVersion, thread, manual, sent, original, acco
     quoted?: Message;
     unread: boolean;
 }) {
-    const attachment = message.actions?.includes('attachment') && message.revision
-        ? '/api/wechat/threads/'+thread.id+'/actions/attachment?'+new URLSearchParams({message:message.id,revision:message.revision}) : null;
-    const photo = message.actions?.includes('preview') && attachment;
     const voice = message.actions?.includes('voice') && message.revision;
     const outgoing = message.direction === 'outgoing';
     const direct = message.direction === 'incoming' && thread.kind === 'direct';
@@ -48,18 +46,21 @@ function MessageRow({message, mediaVersion, thread, manual, sent, original, acco
                 {unread && <small>Agent 未读</small>}
                 {toolbar(message, author)}
             </header>
-            {photo ? <PreviewImage key={photo} className="channel-thumbnail" alt="聊天图片"
-                label="查看大图" src={photo+'&preview=true'} download={photo}/> : voice ? <ChannelVoice key={voice+':'+mediaVersion} thread={thread.id} message={message.id}
+            {message.media?.map((file,index)=>{
+                if (!message.revision) return null;
+                const query=new URLSearchParams({message:message.id,revision:message.revision,index:String(index)});
+                const download='/api/channel/threads/'+thread.id+'/attachment?'+query;
+                return <MessageAttachment key={download} channel file={{...file,download,preview:download+'&preview=true'}}/>;
+            })}
+            {voice ? <ChannelVoice key={voice+':'+mediaVersion} thread={thread.id} message={message.id}
                 revision={voice} allowed={mediaVersion!==null}/> : message.share ? <div className="channel-share" aria-label="作品卡片">
                 <small>抖音作品</small>
                 <strong dir="auto">{message.share.title || '未提供标题'}</strong>
                 <span>{message.share.author ? '作者 ID · ' + message.share.author : '未提供作者'}</span>
                 <small>作品 ID · {message.share.id}</small>
             </div> : message.sticker ? <PreviewImage className="channel-sticker" alt="微信表情包"
-                src={'/api/channel/threads/'+thread.id+'/sticker?message='+encodeURIComponent(message.id)}/> : <p dir="auto">{emojiText(message.text)}</p>}
-            {attachment && !photo && <a className="channel-action"
-                href={attachment}
-                download="wechat-attachment.bin">下载已缓存附件（最多 25 MB）</a>}
+                src={'/api/channel/threads/'+thread.id+'/sticker?message='+encodeURIComponent(message.id)}/> : message.text && !message.actions?.includes('preview') &&
+                <p dir="auto">{emojiText(message.text)}</p>}
             {quote && <blockquote className="channel-quote" dir="auto">
                 {quoted ? <button type="button" title="定位原消息" className="channel-jump" onClick={event => {
                     const target = event.currentTarget.closest('.channel-lines')?.querySelector<HTMLElement>(
@@ -190,7 +191,7 @@ export function ChannelMessages({application, wechat, remoteHistory, thread, ent
     const rows = pages.flatMap(page => page.messages.filter(message => !seen.has(message.id) && seen.add(message.id))).reverse();
     const latest = rows.at(-1);
     const author = latest?.direction === 'outgoing' ? account.name : latest?.sender;
-    const summary = latest && (author ? author + ' · ' : '') + latest.text.slice(0, 160);
+    const summary = latest && (author ? author + ' · ' : '') + (latest.text || latest.media?.map(file=>file.name).join("、") || "").slice(0,160);
     const time = latest?.createdAt;
     const loaded = remoteHistory && !!data && !error;
     useLayoutEffect(() => {
@@ -211,7 +212,7 @@ export function ChannelMessages({application, wechat, remoteHistory, thread, ent
             quoted={quoted !== message ? quoted : undefined} original={message.id === data?.originalId} sent={sent.has(message.serverId)}/>;
     }
 
-    const matches=find.trim()?rows.filter(m=>m.text.toLowerCase().includes(find.trim().toLowerCase())).reverse():[];
+    const matches=find.trim()?rows.filter(m=>[m.text,...m.media?.map(file=>file.name) ?? []].some(value=>value.toLowerCase().includes(find.trim().toLowerCase()))).reverse():[];
     return <div className="channel-history">
         {remoteHistory && <div className="channel-hint" role="status">
             {data.source === 'platform' ? (thread.kind==='direct'?'已读取私信历史，仅显示可解析的消息。':'已读取群聊历史，仅显示可解析的消息。')

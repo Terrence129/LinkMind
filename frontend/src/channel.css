@@ -345,7 +345,17 @@
 
 .channel-thumbnail { display:block; margin-top:5px; max-width:100%; padding:0; overflow:hidden; border:0; border-radius:12px; background:var(--fill); cursor:zoom-in; }
 .outbound .channel-thumbnail { margin-left:auto; }
-.channel-thumbnail img { display:block; width:auto; max-width:min(100%,260px); max-height:300px; object-fit:contain; }
+.channel-thumbnail img { display:block; min-width:32px; min-height:32px; width:auto; max-width:min(100%,260px); max-height:300px; object-fit:contain; }
+.channel-message :is(video,audio) { display:block; min-width:0; width:min(300px,100%); margin-top:6px; max-width:100%; }
+.channel-message video { width:min(380px,100%); max-height:320px; border-radius:12px; background:#111; }
+.channel-message .im-file { display:flex; flex-wrap:wrap; align-items:center; gap:6px; width:min(300px,100%); padding:8px 10px;
+    margin-top:6px; font-size:14px; border-radius:12px; background:var(--fill); }
+.channel-message .im-file .im-summary { flex:1 1 5em; }
+.channel-message .im-file :is(button,a) { color:var(--soft); font-size:13px; cursor:pointer; }
+.channel-message .im-file :is(button,a):hover { color:var(--ink); }
+.channel-message .im-file svg { width:18px; height:18px; }
+.channel-message.outbound :is(.im-file,video,audio) { margin-left:auto; }
+.channel-message .im-body pre { white-space:pre-wrap; overflow-wrap:anywhere; }
 .channel-photo .image-trigger { position:absolute; inset:0; width:100%; height:100%; }
 .wechat-login-qr { width:200px; height:200px; }
 

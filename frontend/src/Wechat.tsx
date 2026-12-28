@@ -8,7 +8,7 @@ import {WechatBatch, type DirectoryThread} from './WechatBatch';
 
 import {DirectoryStatus, type Grants, type ResourceAccess, type ChannelThread, type ChannelStatus, type ChannelReplies} from './Channel';
 
-const receivedImages = '接待时直接看图，追问时可回看本会话已接待的图片，无需授权读取历史。';
+const receivedMedia = '可读当前消息的图片、文档、音频和视频片段。追问时可回看本会话已接待的图片，回查其他附件需要历史授权。启用云端语音后，可将音频送往百炼转写。';
 
 const statuses: Record<string, string> = {
     CONFLICT: 'Bot 正被其他程序使用，请停掉其他轮询或改用专属 Bot', ONLINE: '账号在线', UNAVAILABLE: '服务暂不可用', RECONNECTING: '正在重连', LOGIN_REQUIRED: '请重新登录',
@@ -103,15 +103,25 @@ export function ChannelSettings({models, threadId, account, directory, applicati
         </div>;
         if (!status) return <p className="settings-note" role="status">正在读取会话配置…</p>;
         if (!thread) return <p className="settings-note" role="status">此会话暂不可用。</p>;
-        if (clawbot) return pairing(thread);
+        const localHistory=grants && access && <Permission name="授权此会话读取历史" checked={access.history} disabled={working}
+            hint={clawbot ? '仅限本机保留的这段 ClawBot 对话。可按需查找旧消息，读取原件还需开启「读取附件和语音」。'
+                : thread.ownerLinked ? '允许私人助手按需检索这段会话。历史附件还需要媒体读取权限。其他已授权的群内查询可能会在群里答复。'
+                : wechat ? '允许私人助手及本会话回看记录。接待群消息时会带上最近的讨论。你在其他已授权群点名查询时，助手可在那里答复。关闭后仍保留账号级授权。'
+                : telegram ? '仅能检索 Bot 已保留的消息。查看原件还需媒体权限。请先确认相关用户已同意。'
+                : thread.kind==='direct' ? '允许助手按此会话回看私信。本人查询时可读取抖音历史。'
+                : '本群接待只读本机缓存。你主动查询时，私人助手可向抖音只读查询本群历史，并在你发起查询的已授权群回复。'}
+            onChange={()=>updateAccess({history:!access.history})}/>;
+        if (clawbot) return <>
+            {pairing(thread)}
+            {error && <p className="settings-error" role="alert">{error}</p>}
+            {(thread.ownerLinked || access?.history) && <div className="settings-card">{localHistory}</div>}
+        </>;
         return <>
             <h3>会话配置</h3>
             {error && <p className="settings-error" role="alert">{error}</p>}
+            {thread.ownerLinked && <div className="settings-card">{localHistory}</div>}
             {grants && access && !thread.ownerLinked && <div className="settings-card">
-                <Permission name="授权此会话读取历史" checked={access.history} disabled={working}
-                    hint={wechat ? '允许私人助手及本会话回看记录。接待群消息时会带上最近的讨论。你在其他已授权群点名查询时，助手可在那里答复。关闭后仍保留账号级授权。'
-                        : telegram ? '仅能读取 Bot 已接收并保留的文字记录。请先确认相关用户已同意。' : thread.kind === 'direct' ? '允许助手按此会话回看私信。本人查询时可读取抖音历史。' : '本群接待只读本机缓存。你主动查询时，私人助手可向抖音只读查询本群历史，并在你发起查询的已授权群回复。'}
-                    onChange={() => updateAccess({history: !access.history})}/>
+                {localHistory}
                 {!telegram && thread.kind === 'direct' && <Permission name="允许查看个人资料"
                     checked={!!access.explore} disabled={working}
                     hint={wechat ? "控制个人资料和后台探索。你主动要求查看可见头像或朋友圈时无需开启。后台保存仍需开启私聊学习和自动探索。" : "控制个人资料和后台探索。你主动要求查看头像时无需开启。"}
@@ -231,10 +241,10 @@ export function ChannelSettings({models, threadId, account, directory, applicati
         {grants && <h3 className="channel-permissions">账号权限</h3>}
         {grants && <div className="settings-card">
             {wechat && grant('archiveRead', '读取账号全部聊天记录', '私人助手可按需查找此账号已保存的记录，包括接入前的消息。关闭后仍可逐个授权会话。')}
-            {telegram && grant('mediaRead', '读取附件和语音', receivedImages + '文档按历史授权读取。开启云端语音后，可转写符合接待或观察权限的短语音。')}
-            {application==='douyin' && grant('mediaRead', '读取消息图片', receivedImages + '仅限本机缓存中仍可用的图片。')}
-            {wechat && grant('mediaRead', '读取媒体和文章', receivedImages + '其他附件和文章按历史授权读取。启用云端语音后，接待、事项观察和获准回查的语音可送往百炼转写。你主动查询的头像和朋友圈按账号可见范围读取。')}
-            {clawbot && grant('mediaRead', '读取图片和语音转写', '允许助手查看你发来的图片和微信随消息提供的语音文字。追问时可回看本会话已接收的图片。')}
+            {grant('mediaRead', wechat ? '读取媒体和文章' : '读取附件和语音', receivedMedia +
+                (wechat ? '回查文章需要历史授权。头像和朋友圈按账号可见范围读取。'
+                    : clawbot ? '优先使用微信提供的语音文字。'
+                    : application==='douyin' ? '仅限本机缓存中仍有可用原件的消息。' : ''))}
             {!clawbot && grant('receiveReplies', wechat ? '接待新消息' : '自动回复新消息', wechat ? '接待好友私聊、群内 @ 和引用助手的消息。自然接话按群开启。本人配对和事项另按各自范围生效。' : '接待好友私信、群内原生 @ 和引用助手的消息。自然接话按群开启。本人配对与事项另按各自权限处理。')}
             {clawbot ? grant('canInitiate', '主动联系我', '允许助手在这段私聊里发送请示和通知。微信会话过期时，请先给 ClawBot 发一条消息。')
                 : grant('canInitiate', '主动联系好友和群', '允许助手提出对外操作，默认每次由你核对。')}

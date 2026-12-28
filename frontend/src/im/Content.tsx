@@ -1,51 +1,19 @@
-import {useEffect, useState} from 'react';
-import {accountFetch, api, errorMessage} from '../api';
+import {useState} from 'react';
+import {api, errorMessage} from '../api';
 import {formatDateTime} from '../dateTime';
-import {PreviewImage} from '../PreviewImage';
+import {MessageAttachment} from '../MessageAttachment';
 import {Player} from '../Voice';
 import {Avatar, Failure, Glyph, Modal} from './Controls';
 import {Profile} from './People';
 import {mediaUrl, summary, type Media, type Message, type Session} from './data';
 
-function TextPreview({file,close}:{file:Media;close:()=>void}) {
-    const [text,show]=useState<string>();
-    const [error,warn]=useState('');
-    useEffect(()=>{
-        const controller=new AbortController();
-        void accountFetch('/im/media/'+file.id,{signal:controller.signal,headers:{Range:'bytes=0-'+(Math.min(file.bytes,131072)-1)}})
-            .then(response=>{if (!response.ok) throw new Error();return response.text();})
-            .then(show).catch(()=>{if(!controller.signal.aborted) warn('无法预览该文件');});
-        return ()=>controller.abort();
-    },[file.id,file.bytes]);
-    return <Modal wide title={file.name} close={close}>
-        <Failure error={error}/>
-        {!error && <pre>{text ?? '正在读取…'}</pre>}
-        {file.bytes>131072 && <small>仅预览前 128 KB</small>}
-        <a href={mediaUrl(file.id)+'?download=true'} download={file.name}>下载文件</a>
-    </Modal>;
-}
-
 function Attachment({file,kind}:{file:Media;kind:Message['kind']}) {
-    const [show,open]=useState(false);
-    const [failed,fail]=useState(false);
     const src=mediaUrl(file.id);
-    const download=src+'?download=true';
-    if(kind==='IMAGE') return <PreviewImage src={file.thumbnail?src+'/thumbnail':src} original={src}
-        alt={file.name} download={download} name={file.name} label={'查看原图 '+file.name}/>;
-    if(kind==='VOICE' && file.mime==='audio/wav') return <Player label="语音消息" src={src}/>;
-    const size=file.bytes>=1048576 ? (file.bytes/1048576).toFixed(1)+' MB' : Math.ceil(file.bytes/1024)+' KB';
-    return <>
-        {kind==='VIDEO' && <video controls playsInline preload="none" aria-label={file.name} src={src} onError={()=>fail(true)}/>}
-        {file.mime.startsWith('audio/') && <audio controls preload="none" aria-label={file.name} src={src} onError={()=>fail(true)}/>}
-        {failed && <small role="status">无法在此浏览器播放，请下载查看</small>}
-        <div className="im-file">
-            <Glyph name="file"/><span className="im-summary"><strong title={file.name}>{file.name}</strong><small>{size}</small></span>
-            {file.mime==='text/plain' && <button onClick={()=>open(true)}>预览</button>}
-            {file.mime==='application/pdf' && <a href={src} target="_blank" rel="noopener noreferrer">查看 PDF</a>}
-            <a href={download} download={file.name} aria-label={'下载 '+file.name}><Glyph name="download"/></a>
-        </div>
-        {show && <TextPreview file={file} close={()=>open(false)}/>}
-    </>;
+    if (kind==='VOICE' && file.mime==='audio/wav') return <Player label="语音消息" src={src}/>;
+    const type=file.mime.startsWith('image/')?'image':file.mime.startsWith('video/')?'video':file.mime.startsWith('audio/')?'audio'
+        :file.mime==='text/plain'?'text':file.mime==='application/pdf'?'pdf':'file';
+    return <MessageAttachment key={file.id} file={{type,name:file.name,bytes:file.bytes,preview:src,
+        thumbnail:file.thumbnail?src+'/thumbnail':undefined,download:src+'?download=true'}}/>;
 }
 
 export function Body({session,message:m}:{session:Session;message:Message}) {
