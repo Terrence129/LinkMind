@@ -2,6 +2,14 @@
 
 从 1.1.0 开始归档。侧栏 **What's New** 提供产品更新。创建者还可查看技术档案，搜索模块、类和方法，或选择「让助手讲解这章」把问题填入对话输入框。用户确认发送，原草稿保留。重要升级在 Web 对话空闲时显示一条维护者编写的介绍，不自动调用模型或向外部渠道群发。
 
+## 1.6.3 · 2026-12-28
+
+[出门了，在微信里接着聊](../backend/src/main/resources/releases/1.6.3/whats-new.md) · [微信 ClawBot](channel/clawbot.md) · [自动化安排](agent/automation.md) · [站内消息](channel/im.md) · [事项、IM 和记忆联合验收](local/work-im-memory.md)
+
+从 1.6.0（c06c252）到 c26cf41，开启升级介绍。新增独立的微信 ClawBot，保留原微信入口。本次也收录了渠道来图、自动化安排、站内聊天、双方协作和来源撤销。共享开发库已核对至 V186。V187 在临时 schema 验证，未对现有账号库执行升级。
+
+发布副本使用 Java 21 离线运行 Maven verify，701 项中 380 项通过、321 项按条件跳过，零失败。另行启用数据库和 Chrome 回放，ClawBot 与 Telegram 相关的 5 项测试通过，含桌面和 390 像素布局。前端 npm ci、lint 和生产构建通过，保留大分块告警。两条发布回放均加 `--isolated` 通过，覆盖升级介绍、已读、创作者章节、普通用户隔离、本人私聊及模拟群内点名。关闭微信连接后按原事件编号核对取消与正文隐藏。已核对 JAR 资源并抽查公开文案和前端产物。真实 ClawBot 扫码、手机收件和普通微信群尚待实机验收。
+
 ## 1.6.0 · 2026-12-26
 
 [利润涨了，现金跟上了吗？](../backend/src/main/resources/releases/1.6.0/whats-new.md) · [同花顺查询](connector/README.md#连接同花顺金融数据) · [操作确认](connector/README.md#风险与确认) · [财报复算与估值](connector/financial-analysis.md) · [研究验收记录](finance/verification.md) · [Telegram 语音与引用](channel/telegram.md#实现边界)
