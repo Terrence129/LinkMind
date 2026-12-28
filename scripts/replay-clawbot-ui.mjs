@@ -32,7 +32,19 @@ try {
         return route.continue()
     })
     await connect.click()
-    await page.getByRole('img',{name:'微信 ClawBot 绑定二维码'}).waitFor()
+    const qr=page.getByRole('img',{name:'微信 ClawBot 绑定二维码'})
+    await qr.waitFor()
+    for(const colorScheme of ['dark','light']) {
+        await page.emulateMedia({colorScheme})
+        await page.evaluate(theme=>document.documentElement.dataset.theme=theme,colorScheme)
+        const black=await qr.evaluate(canvas=>{
+            const {data}=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height)
+            let count=0
+            for(let i=0;i<data.length;i+=4) if(data[i]===0 && data[i+3]===255) count++
+            return count/(canvas.width*canvas.height)
+        })
+        assert.ok(black>0.1 && black<0.6)
+    }
     async function layouts() {
         for(const width of [1280,390]) {
             await page.setViewportSize({width,height:820})

@@ -1,5 +1,5 @@
 import {useEffect, useEffectEvent, useState} from 'react';
-import {QRCodeSVG} from 'qrcode.react';
+import {QRCodeCanvas} from 'qrcode.react';
 import {api, errorMessage, post} from './api';
 import {usePollingVisible} from './usePolling';
 
@@ -80,7 +80,7 @@ export function ClawBotLogin({refresh}: {refresh: () => void}) {
                 {scan ? '取消扫码' : busy ? '正在获取二维码…' : '扫码连接'}</button>
         </div>
         {scan && <div className="clawbot-scan">
-            {!verifying && <QRCodeSVG value={scan.content} size={204} marginSize={4} role="img" aria-label="微信 ClawBot 绑定二维码"/>}
+            {!verifying && <QRCodeCanvas value={scan.content} size={204} marginSize={4} role="img" aria-label="微信 ClawBot 绑定二维码"/>}
             <p role="status">{instructions[state]}</p>
             {verifying && <form onSubmit={event=>{
                 event.preventDefault();
