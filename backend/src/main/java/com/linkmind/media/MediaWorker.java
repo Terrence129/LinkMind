@@ -12,6 +12,7 @@ import com.linkmind.voice.Wave;
 /** One disposable sandbox per operation. Only stdin/stdout cross the boundary. */
 @Component
 public final class MediaWorker {
+    public static final String IMAGE="linkmind-media:2";
     private final ObjectMapper json;
     private final Semaphore slots=new Semaphore(3);
     private volatile boolean ready;
@@ -26,7 +27,7 @@ public final class MediaWorker {
     // Throttle probes and rebuild asynchronously when local worker sources are available.
     public synchronized boolean available() {
         if (!building && System.currentTimeMillis()>=checkAfter) {
-            ready=docker(3,"image","inspect","linkmind-media:1");
+            ready=docker(3,"image","inspect",IMAGE);
             checkAfter=System.currentTimeMillis()+30_000;
             var dir=java.nio.file.Path.of("backend/media");
             if (!java.nio.file.Files.isRegularFile(dir.resolve("process.py"))) dir=java.nio.file.Path.of("media");
@@ -34,7 +35,7 @@ public final class MediaWorker {
                 building=true;
                 String context=dir.toString();
                 Thread.startVirtualThread(()->{
-                    boolean built=docker(300,"build","-t","linkmind-media:1",context);
+                    boolean built=docker(300,"build","-t",IMAGE,context);
                     synchronized (this) {
                         ready=built;
                         building=false;
@@ -61,12 +62,20 @@ public final class MediaWorker {
     }
 
     JsonNode run(Map<String,?> request) {
-        return json.readTree(process(out->json.writeValue(out,request),List.of("linkmind-media:1")));
+        return json.readTree(process(out->json.writeValue(out,request),List.of(IMAGE)));
+    }
+
+    /** Decode only for playback. Original bytes remain available for download, and no ASR service is contacted. */
+    public byte[] playable(byte[] data) {
+        if (!MediaFormat.silk(data)) return data;
+        if (data.length>2*1024*1024) throw new IllegalArgumentException();
+        String wav=run(Map.of("silkPreview",Base64.getEncoder().encodeToString(data))).path("wav").asString();
+        return Wave.read(Base64.getDecoder().decode(wav)).bytes();
     }
 
     // The existing media image ships FFmpeg. Stream one lossless recording without a host temp file.
     public byte[] opus(Wave wave) {
-        byte[] data=process(out->out.write(wave.bytes()),List.of("--entrypoint=python","linkmind-media:1","-IBc",
+        byte[] data=process(out->out.write(wave.bytes()),List.of("--entrypoint=python",IMAGE,"-IBc",
                 "import os,imageio_ffmpeg as f,sys; os.execl(f.get_ffmpeg_exe(),'ffmpeg',*sys.argv[1:])",
                 "-nostdin","-loglevel","error","-protocol_whitelist","pipe","-f","wav","-i","pipe:0",
                 "-c:a","libopus","-b:a","32k","-application","voip","-f","ogg","pipe:1"));

@@ -176,8 +176,8 @@ record AgentRuntime(AgentMapper db, DelegationMapper delegations, AgentRooms age
             return active;
         });
         byte[] bytes=files.read(turn.owner(),message,attachment.toString());
-        String name=files.describe(attachment.toString()).name();
-        String kind=name.substring(name.lastIndexOf('.')+1).toLowerCase(Locale.ROOT);
+        var file=files.describe(attachment.toString());
+        String kind=com.linkmind.media.MediaFormat.kind(file.name(),file.mime());
         if (!current(call,operation) || !db.stale(operation.toString()).isEmpty()) throw denied();
         var result=reader.read(turn.owner(),kind,bytes,offset(input),turn.choice().vision(turn.settings()),true,
                 ()->current(call,operation) && db.stale(operation.toString()).isEmpty());

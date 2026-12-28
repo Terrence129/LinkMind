@@ -5,7 +5,8 @@ import os
 import subprocess
 import wave
 import tempfile
-from process import create, read, Image
+from process import create, read, Image, silk_voice
+import pysilk as silk
 import imageio_ffmpeg
 
 assert os.getuid() == 65534
@@ -31,6 +32,10 @@ with wave.open(audio,'wb') as w:
     w.setparams((1,2,16000,0,'NONE',''))
     w.writeframes(bytes(32000))
 assert read(audio.getvalue(),'wav',0)['wav']
+encoded=io.BytesIO()
+silk.encode(io.BytesIO(bytes(32000)),encoded,16000,24000)
+assert base64.b64decode(silk_voice(encoded.getvalue(),0,True)['wav']).startswith(b'RIFF')
+assert read(encoded.getvalue(),'silk',0)['wav']
 ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
 voice=subprocess.check_output([ffmpeg,'-loglevel','error','-f','wav','-i','pipe:0','-c:a','libopus','-f','ogg','pipe:1'],
                               input=audio.getvalue())

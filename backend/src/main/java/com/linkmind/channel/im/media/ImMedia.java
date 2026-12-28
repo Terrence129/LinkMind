@@ -1,6 +1,7 @@
 package com.linkmind.channel.im.media;
 
 import com.linkmind.channel.im.ImMapper;
+import com.linkmind.media.MediaFormat;
 import com.linkmind.conversation.ConversationSchema;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;

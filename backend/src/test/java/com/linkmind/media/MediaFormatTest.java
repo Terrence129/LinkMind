@@ -1,4 +1,4 @@
-package com.linkmind.channel.im.media;
+package com.linkmind.media;
 
 import org.junit.jupiter.api.Test;
 import javax.imageio.ImageIO;
@@ -26,6 +26,18 @@ class MediaFormatTest {
         var image = ImageIO.read(new ByteArrayInputStream(MediaFormat.thumbnail(buffer.toByteArray())));
         assertEquals(480, image.getWidth());
         assertEquals(320, image.getHeight());
+    }
+
+    @Test void boundedLocalVisionPreviewRejectsSpoofsAndOversizedInputs() throws Exception {
+        var buffer = new ByteArrayOutputStream();
+        ImageIO.write(new BufferedImage(1920, 1080, BufferedImage.TYPE_INT_RGB), "png", buffer);
+        byte[] data=buffer.toByteArray();
+        assertNull(MediaFormat.jpeg(data,1440,1920*1080-1));
+        var frame=ImageIO.read(new ByteArrayInputStream(MediaFormat.jpeg(data,1440,18_000_000)));
+        assertEquals(1440,frame.getWidth());
+        assertEquals(810,frame.getHeight());
+        assertNull(MediaFormat.jpeg("not an image".getBytes(StandardCharsets.UTF_8),1440,18_000_000));
+        assertEquals("silk",MediaFormat.kind("\002#!SILK_V3".getBytes(StandardCharsets.US_ASCII),"voice","audio/"));
     }
 
     private String detect(String payload, String name, String mime) {

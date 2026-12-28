@@ -74,6 +74,28 @@ def text_page(lines, offset, coverage):
     return dict(text='\n'.join(lines[offset:offset+80])[:8000], first=offset+1, total=len(lines), coverage=coverage)
 
 
+def wav(pcm):
+    import wave
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as w:
+        w.setparams((1, 2, 16000, 0, 'NONE', ''))
+        w.writeframes(pcm)
+    return encode(buf.getvalue())
+
+
+def silk_voice(data, offset, preview=False):
+    import pysilk as silk
+    if len(data) > 2 << 20 or not data.startswith((b'#!SILK_V3', b'\x02#!SILK_V3')):
+        raise ValueError()
+    pcm = io.BytesIO()
+    silk.decode(io.BytesIO(data), pcm, 16000)
+    if not 0 <= offset * 32000 < pcm.tell() <= 120 * 32000:
+        raise ValueError()
+    pcm.seek(offset * 32000)
+    return dict(wav=wav(pcm.read(-1 if preview else 30 * 32000)), startSeconds=offset,
+                coverage='Voice recording' if preview else 'Up to 30 seconds of audio')
+
+
 def recording(data, kind, offset):
     import imageio_ffmpeg
     # A seekable private copy handles phone videos with the index at the end.
@@ -106,12 +128,7 @@ def sample(ffmpeg, path, kind, offset):
         cmd[-3] = str(offset)
     pcm = run(['-vn','-t','30','-ar','16000','-ac','1','-f','s16le'])
     if pcm:
-        import wave
-        buf = io.BytesIO()
-        with wave.open(buf, 'wb') as w:
-            w.setparams((1, 2, 16000, 0, 'NONE', ''))
-            w.writeframes(pcm)
-        result['wav'] = encode(buf.getvalue())
+        result['wav'] = wav(pcm)
     if not pcm and not result.get('images'):
         raise ValueError()
     return result
@@ -130,8 +147,8 @@ def read(data, kind, offset):
                     images=[preview(page.render(scale=scale).to_pil())])
     if kind in ('xlsx','docx','pptx'):
         return office(data, kind, offset)
-    if kind in ('txt','csv','md'):
-        return text_page(data.decode('utf-8-sig').splitlines(), offset, 'UTF-8 text')
+    if kind == 'silk':
+        return silk_voice(data, offset)
     return recording(data, kind, offset)
 
 
@@ -203,6 +220,8 @@ if __name__ == '__main__':
             buf = io.BytesIO()
             env['image'].save(buf,format='PNG')
             output['png'] = encode(buf.getvalue())
+    elif 'silkPreview' in request:
+        output = silk_voice(base64.b64decode(request['silkPreview']), 0, True)
     elif 'rows' in request:
         output = create(request['kind'], request['rows'], base64.b64decode(request.get('cover','')))
     else:

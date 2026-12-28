@@ -28,7 +28,7 @@ record MediaController(MediaMapper media, AccountAccess access, TurnJournal jour
         if (file.isEmpty() || file.getSize()>25*1024*1024 || name.length()>180 || name.contains("/") || name.contains("\\")
                 || name.chars().anyMatch(Character::isISOControl) || !MediaReader.TYPES.contains(kind))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"不支持的文件或超过 25 MB");
-        if (!reader.worker().available()) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"媒体处理环境未就绪");
+        if (!reader.available(kind)) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"媒体处理环境未就绪");
         byte[] bytes=file.getBytes();
         String preview=null;
         try {
