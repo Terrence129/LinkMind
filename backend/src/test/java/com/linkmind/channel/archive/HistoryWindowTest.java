@@ -27,6 +27,27 @@ class HistoryWindowTest {
     }
 
     @Test
+    void botSearchUsesLocalPositionsEvenWhenMessageIdsAreUnordered() {
+        var c=new com.linkmind.channel.ChannelMapper.Connection("owner","bot","me",true,1,123,"","","clawbot","Bot",null);
+        var files=List.of(com.linkmind.channel.ChannelEndpoint.Attachment.of("pdf","合同.pdf"));
+        var query=new ChannelArchive.Query(ChannelArchive.Kind.MESSAGES,"room","合同",null,null,0,"sender",
+                Instant.EPOCH,Instant.EPOCH.plusSeconds(60),true);
+        var result=BotHistory.read(json,c,query,id->{throw new AssertionError("No detail lookup");},cursor->{
+            int before=cursor==null ? 101 : Integer.parseInt(cursor);
+            return java.util.stream.IntStream.rangeClosed(1,Math.min(51,before-1)).map(i->before-i)
+                    .mapToObj(i->new BotHistory(Integer.toString(i),"native-"+(100-i),"sender","User","[文件]",
+                            Instant.EPOCH.plusSeconds(i).atOffset(java.time.ZoneOffset.UTC),false,null,
+                            i==50 || i==60 ? files : List.of())).toList();
+        });
+        assertEquals(100,result.path("scanned").asInt());
+        assertEquals(1,result.path("returned").asInt());
+        assertEquals("native-50",result.at("/items/0/id").asString());
+        assertEquals("合同.pdf",result.at("/items/0/attachments/0/name").asString());
+        assertFalse(result.path("more").asBoolean());
+        assertTrue(result.path("partial").asBoolean());
+    }
+
+    @Test
     void emptyPagesAreNotTheEndAndIdsAreScopedToEachResource() {
         var result=HistoryWindow.read(json,query(null),(cursor,limit)->switch (cursor) {
             case null -> page("one");

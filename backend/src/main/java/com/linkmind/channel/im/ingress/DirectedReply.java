@@ -32,7 +32,7 @@ record DirectedReply(DirectedMapper db, ImService rooms, ImMedia files, MediaRea
             若附件无法读取，如实说明。回复使用对话的语言。""";
     }
 
-    public Input attach(Turn.Step step, Input request) {
+    public Input attach(Turn.Step step, Input request, MediaReader.Current current) {
         var scope = step.audience().scope();
         if (!"EXTERNAL".equals(scope.entry())) return request;
         var source = db.content(scope.turn().turnId(), scope.owner());
@@ -49,16 +49,18 @@ record DirectedReply(DirectedMapper db, ImService rooms, ImMedia files, MediaRea
             content.put("attachment", "未获媒体读取授权");
             if (source.media()) {
                 String name = attachment.path("name").asString("");
-                String kind = name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
+                String kind = com.linkmind.media.MediaFormat.kind(name, attachment.path("mime").asString(""));
                 var turn = scope.turn();
                 boolean vision = turn.choice().vision(turn.settings());
                 try {
-                    if (!MediaReader.TYPES.contains(kind) || !reader.worker().available())
+                    if (!MediaReader.TYPES.contains(kind) || !reader.available(kind))
                         throw new IllegalArgumentException();
                     if (MediaReader.IMAGES.contains(kind) && !vision) throw new IllegalArgumentException();
-                    byte[] data = files.read(scope.owner(), source.message(), attachment.path("id").asString(""));
-                    var result = reader.read(scope.owner(), kind, data, 0, vision, true,
-                            () -> Boolean.TRUE.equals(db.current(turn.turnId(), turn.owner())));
+                    var result = current.read(source, () -> {
+                        byte[] data = files.read(scope.owner(), source.message(), attachment.path("id").asString(""));
+                        return reader.read(scope.owner(), kind, data, 0, vision, true,
+                                () -> Boolean.TRUE.equals(db.current(turn.turnId(), turn.owner())));
+                    });
                     content.set("attachment", result.evidence());
                     images.addAll(result.images());
                 } catch (RuntimeException unavailable) {

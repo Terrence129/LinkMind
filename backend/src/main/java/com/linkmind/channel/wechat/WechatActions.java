@@ -3,6 +3,9 @@ package com.linkmind.channel.wechat;
 import com.linkmind.channel.DeliveryReceipt;
 import com.linkmind.channel.ChannelInbox;
 import com.linkmind.channel.ChannelControl;
+import com.linkmind.channel.ChannelControl.Handoff;
+import com.linkmind.channel.ChannelControl.Panel;
+import com.linkmind.channel.ChannelEndpoint.Attachment;
 import com.linkmind.conversation.session.Session;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
@@ -35,14 +38,15 @@ record WechatActions(AccountAccess access, ConversationSchema schema, ChannelMap
     record Command(UUID id, Kind kind, UUID target, List<Reference> messages, String text, boolean confirmed,Long revision, List<String> mentions,List<UUID> reviewed) {}
     record Result(String state, boolean partial) {}
 
-    record Handoff(String action,long revision) {}
-    record Panel(ChannelControl.Status status,List<UUID> unresolved) {}
+    private static final int TEXT_LIMIT=16384;
+    private static final int FILE_LIMIT=25*1024*1024;
 
     @GetMapping("/control")
     Panel panel(HttpServletRequest request,@PathVariable UUID source) {
         var c=account(request);
         thread(c.ownerId(),source);
-        return new Panel(controls.change(c.ownerId(),source,null,null),actions.unresolved(c.ownerId(),source));
+        return new Panel(controls.change(c.ownerId(),source,null,null),actions.unresolved(c.ownerId(),source),
+                c.label(),TEXT_LIMIT,FILE_LIMIT,null);
     }
 
     @PostMapping("/control")
@@ -97,32 +101,18 @@ record WechatActions(AccountAccess access, ConversationSchema schema, ChannelMap
         var target=thread(c.ownerId(),source);
         if (!c.id().equals(target.connectionId())) throw ChannelInbox.missing();
         try {
-            archive.verify(c);
-            String id=c.accountId();
-            var row=archive.original(id,target.threadId(),message);
-            if (!WechatArchive.actions(row).contains("attachment") || !WechatArchive.fingerprint(row).equals(revision))
-                throw ChannelInbox.missing();
-            String kind=row.path("type").asInt(0)==3?"image":"file";
-            for (var asset:client.read(id,"/messages/"+segment(message)+"/media").path("items")) {
-                if (!id.equals(field(asset,"accountId")) || !message.equals(field(asset,"messageId"))
-                        || !kind.equals(field(asset,"kind")) || !"available".equals(field(asset,"state"))
-                        || !WechatMessage.valid(field(asset,"id"),8192)) continue;
-                String mime=field(asset,"contentType");
-                if (preview && (!"image".equals(kind) || !java.util.Set.of("image/png","image/jpeg","image/gif","image/webp").contains(mime)))
-                    continue;
-                byte[] bytes=client.attachment(id,asset);
-                archive.verify(c);
-                if (!revision.equals(WechatArchive.fingerprint(archive.original(id,target.threadId(),message)))
-                        || !target.connectionId().equals(thread(c.ownerId(),source).connectionId())) break;
-                // Never serve a sender-controlled name or active content on the application origin.
-                var response=org.springframework.http.ResponseEntity.ok().header("Cache-Control","private, no-store")
-                        .header("X-Content-Type-Options","nosniff");
-                if (preview) return response.header("Content-Type",mime).header("Content-Security-Policy","default-src 'none'; sandbox").body(bytes);
-                return response.header("Content-Type","application/octet-stream")
-                        .header("Content-Disposition","attachment; filename=wechat-attachment.bin").body(bytes);
+            var content=archive.attachment(c,target,message,revision,0,preview);
+            if (!target.connectionId().equals(thread(c.ownerId(),source).connectionId())) throw ChannelInbox.missing();
+            var response=org.springframework.http.ResponseEntity.ok().header("Cache-Control","private, no-store")
+                    .header("X-Content-Type-Options","nosniff");
+            if (preview) {
+                String mime=com.linkmind.media.MediaFormat.detect(content.bytes(),"","");
+                if (!"image".equals(content.file().type()) || !mime.startsWith("image/")) throw ChannelInbox.missing();
+                return response.header("Content-Type",mime).header("Content-Security-Policy","default-src 'none'; sandbox").body(content.bytes());
             }
+            return response.header("Content-Type","application/octet-stream")
+                    .header("Content-Disposition","attachment; filename=wechat-attachment.bin").body(content.bytes());
         } catch (IllegalArgumentException | WechatClient.Unavailable invalid) { throw ChannelInbox.missing(); }
-        throw ChannelInbox.missing();
     }
 
     @PostMapping("/file")
@@ -131,9 +121,7 @@ record WechatActions(AccountAccess access, ConversationSchema schema, ChannelMap
         var account=account(request);
         var target=thread(account.ownerId(),source);
         String name=file.getOriginalFilename();
-        if (!confirmed || name==null || name.isBlank() || name.length()>240 || name.equals(".") || name.equals("..")
-                || name.chars().anyMatch(ch->Character.isISOControl(ch) || ch=='/' || ch=='\\' || ch=='"')
-                || file.isEmpty() || file.getSize()>25*1024*1024) throw invalid();
+        if (!confirmed || !Attachment.validName(name) || file.isEmpty() || file.getSize()>FILE_LIMIT) throw invalid();
         if (actions.find(account.ownerId(),source,id).isPresent()
                 || controls.change(account.ownerId(),source,null,null).control().revision()!=revision) throw conflict();
         archive.verify(account);
@@ -155,7 +143,7 @@ record WechatActions(AccountAccess access, ConversationSchema schema, ChannelMap
         var from = thread(account.ownerId(), source);
         if (command.kind()==Kind.TEXT) {
             if (!command.confirmed() || command.id()==null || !source.equals(command.target())
-                    || !WechatMessage.valid(command.text(),16384) || command.text().isBlank()) throw invalid();
+                    || !WechatMessage.valid(command.text(),TEXT_LIMIT) || command.text().isBlank()) throw invalid();
             var options=json.createObjectNode().put("kind","TEXT");
             if (command.mentions()!=null && !command.mentions().isEmpty()) {
                 if (command.mentions().size()>20 || command.mentions().stream().anyMatch(id->
@@ -168,7 +156,7 @@ record WechatActions(AccountAccess access, ConversationSchema schema, ChannelMap
         if (!command.confirmed() || command.id() == null || command.kind() == null || command.target() == null
                 || command.messages() == null || command.messages().isEmpty() || command.messages().size() > 100
                 || command.kind() != Kind.FORWARD && (!source.equals(command.target()) || command.messages().size() != 1)
-                || (command.kind() == Kind.REPLY ? !WechatMessage.valid(command.text(), 16384)
+                || (command.kind() == Kind.REPLY ? !WechatMessage.valid(command.text(), TEXT_LIMIT)
                     || ChannelInbox.linkCode(command.text().strip()) : command.text() != null)) throw invalid();
         var to = thread(account.ownerId(), command.target());
         return send(account,source,to,command.id(),command.revision(),command.text(),options(from,command),command.reviewed());

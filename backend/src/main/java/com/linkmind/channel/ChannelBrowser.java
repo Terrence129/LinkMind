@@ -6,6 +6,9 @@ import com.linkmind.channel.ChannelEndpoint.Message;
 import com.linkmind.channel.ChannelEndpoint.Preview;
 import com.linkmind.channel.ChannelMapper.Connection;
 import com.linkmind.account.AccountAccess;
+import com.linkmind.media.MediaFormat;
+import com.linkmind.media.MediaReader;
+import org.springframework.core.io.ByteArrayResource;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
@@ -156,7 +159,43 @@ class ChannelBrowser {
 
     private Message display(Connection connection, UUID thread, Message m) {
         return m == null ? null : new Message(m.id(), m.serverId(), m.sender(), picture(connection, thread, m.avatar()),
-                m.direction(), m.createdAt(), m.text(), m.quote(), m.sticker(), m.actions(), m.revision(), m.share());
+                m.direction(), m.createdAt(), m.text(), m.quote(), m.sticker(), m.actions(), m.revision(), m.share(), m.media());
+    }
+
+    // Like messages(), this is the signed-in account holder's view. Never turn this into an agent URL.
+    @GetMapping("/threads/{id}/attachment")
+    ResponseEntity<ByteArrayResource> attachment(HttpServletRequest request,@PathVariable UUID id,
+            @RequestParam String message,@RequestParam String revision,@RequestParam(defaultValue="0") int index,
+            @RequestParam(defaultValue="false") boolean preview) {
+        String owner=access.requireWorkspace(request);
+        var c=mapper.forThread(owner,id).orElseThrow(ChannelInbox::missing);
+        var endpoint=endpoint(c.application());
+        var selected=thread(owner,id);
+        if (!endpoint.configuredFor(owner) || !c.id().equals(selected.connectionId()) || index<0 || index>=6
+                || message.isBlank() || message.length()>1024 || revision.isBlank() || revision.length()>128)
+            throw ChannelInbox.missing();
+        ChannelEndpoint.Content content;
+        try {
+            content=endpoint.reader().attachment(c,selected,message,revision,index,preview);
+        } catch (RuntimeException unavailable) { throw ChannelInbox.missing(); }
+        checkBinding(c);
+        var latest=thread(owner,id);
+        if (!selected.connectionId().equals(latest.connectionId()) || !selected.threadId().equals(latest.threadId())
+                || content.bytes().length==0 || content.bytes().length>25*1024*1024) throw ChannelInbox.missing();
+        var file=content.file();
+        String mime=MediaFormat.detect(content.bytes(),file.name(),file.type()+"/");
+        var response=ResponseEntity.ok().header("Cache-Control","private, no-store")
+                .header("X-Content-Type-Options","nosniff").header("Content-Security-Policy","default-src 'none'; sandbox");
+        if (preview) {
+            if ("application/octet-stream".equals(mime)) throw ChannelInbox.missing();
+            response.header("Content-Type",mime);
+        } else {
+            String kind=MediaFormat.silk(content.bytes())?"silk":MediaFormat.kind(file.name(),mime);
+            String suffix=MediaReader.TYPES.contains(kind)?kind:"bin";
+            response.contentType(MediaType.APPLICATION_OCTET_STREAM)
+                    .header("Content-Disposition","attachment; filename=attachment."+suffix);
+        }
+        return response.body(new ByteArrayResource(content.bytes()));
     }
 
     @GetMapping("/threads/{id}/typing")

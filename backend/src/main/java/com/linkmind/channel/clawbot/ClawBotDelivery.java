@@ -16,12 +16,17 @@ import java.util.function.BooleanSupplier;
 @Component
 record ClawBotDelivery(ChannelMapper channels,ChannelInbox inbox,ClawBotStore store,ClawBotApi api,
                        ConnectorVault vault,ObjectMapper json,OwnerContact contact,NoticeMapper notices,
-                       NoticeService instructions,MediaMapper artifacts,ClawBotMedia media) implements ChannelEndpoint.ManualText {
+                       NoticeService instructions,MediaMapper artifacts,ClawBotMedia media,ClawBotArchive archive) implements ChannelEndpoint.ManualDelivery {
     private static final DeliveryReceipt CANCELLED=new DeliveryReceipt("CANCELLED",null,null,null);
     private static final DeliveryReceipt FAILED=new DeliveryReceipt("FAILED",null,null,null);
 
     public String block() { return null; }
     public int limit() { return 4000; }
+    public int fileLimit(Connection c) { return ClawBotMedia.MAX; }
+    public DeliveryReceipt sendFile(Connection c,UUID operation,String thread,MediaMapper.Artifact file,BooleanSupplier current) {
+        var a=store.account(c.id());
+        return a==null ? CANCELLED : send(c,operation,thread,null,file,store.recent(c.id(),a.since()),current);
+    }
     boolean paired(Connection c,String peer) {
         return channels.ownerLink(c.ownerId(),c.id()).filter(link->link.identifies(peer) && peer.equals(link.threadId())).isPresent();
     }
@@ -53,8 +58,7 @@ record ClawBotDelivery(ChannelMapper channels,ChannelInbox inbox,ClawBotStore st
             var file=artifacts.reply(e.id()).orElse(null);
             String text=ChannelText.PLAIN_TEXT.render(e.decisionText(),16000);
             if (!inbox.claimSend(c,e.id())) continue;
-            var receipt=send(c,e.id(),e.threadId(),text,file,original,()->inbox.currentReply(c,e.id(),false)
-                    && original.equals(store.message(c.id(),e.messageId())));
+            var receipt=send(c,e.id(),e.threadId(),text,file,original,()->inbox.currentReply(c,e.id(),false));
             inbox.receipt(e.id(),receipt,receipt.evidence());
         }
         for (var n:notices.outbox(c.ownerId(),c.id())) {
@@ -104,21 +108,24 @@ record ClawBotDelivery(ChannelMapper channels,ChannelInbox inbox,ClawBotStore st
     private DeliveryReceipt send(Connection c,UUID operation,String target,String text,MediaMapper.Artifact file,
                                  ClawBotStore.Row source,BooleanSupplier current) {
         var account=store.account(c.id());
-        BooleanSupplier valid=()->available(c,target) && current.getAsBoolean();
-        if (account==null || !valid.getAsBoolean()) return CANCELLED;
-        if (source==null || source.context()==null || text.isBlank()) return FAILED;
+        if (account==null || !available(c,target) || !current.getAsBoolean()) return CANCELLED;
+        if (source==null || source.context()==null || (text==null ? file==null : text.isBlank())) return FAILED;
+        BooleanSupplier valid=()->available(c,target) && current.getAsBoolean() && source.equals(store.message(c.id(),source.id()));
         String token=vault.open(ClawBotApi.key(c)+":"+source.id()+":context",source.context());
         // iLink requires separate sends for text and a generated attachment. Keep each receipt.
-        var item=json.createObjectNode().put("type",1);
-        item.putObject("text_item").put("text",text);
-        var first=submit(c,account,operation.toString(),token,item,text,valid);
-        if (file==null || !"ACCEPTED".equals(first.state())) return first;
+        DeliveryReceipt first=null;
+        if (text!=null) {
+            var item=json.createObjectNode().put("type",1);
+            item.putObject("text_item").put("text",text);
+            first=submit(c,account,operation.toString(),token,item,text,valid);
+            if (file==null || !"ACCEPTED".equals(first.state())) return first;
+        }
         DeliveryReceipt second;
         try {
             var part=media.prepare(c,account,file,valid);
-            second=part==null ? CANCELLED : submit(c,account,operation+"-file",token,part,"[附件] "+file.name(),valid);
+            second=part==null ? CANCELLED : submit(c,account,first==null?operation.toString():operation+"-file",token,part,"[附件] "+file.name(),valid);
         } catch (ClawBotApi.Failure | IllegalArgumentException failure) { second=FAILED; }
-        if ("ACCEPTED".equals(second.state())) return second;
+        if (first==null || "ACCEPTED".equals(second.state())) return second;
         return new DeliveryReceipt("UNKNOWN",null,first.serverId(),"文字已发送，附件"+switch(second.state()) {
             case "FAILED" -> "发送失败";
             case "CANCELLED" -> "已取消";
@@ -136,9 +143,10 @@ record ClawBotDelivery(ChannelMapper channels,ChannelInbox inbox,ClawBotStore st
             var result=api.call(c,a,"sendmessage",body);
             if (ClawBotApi.error(result)!=0) return FAILED;
             String id=result.path("message_id").asString("");
+            var part=ClawBotMedia.part(item);
             if (!id.matches("[1-9][0-9]{0,19}") || !client.equals(result.path("client_id").asString(client))
                     || !a.peer().equals(result.path("to_user_id").asString(a.peer()))
-                    || store.sent(c.id(),client,id,display)!=1) return DeliveryReceipt.UNKNOWN;
+                    || store.sent(c.id(),client,id,display,part==null?null:archive.seal(c,id,"",java.util.List.of(part)))!=1) return DeliveryReceipt.UNKNOWN;
             return new DeliveryReceipt("ACCEPTED",client,id,null);
         } catch (ClawBotApi.Failure failure) {
             return failure.code>=400 && failure.code<500 ? FAILED : DeliveryReceipt.UNKNOWN;

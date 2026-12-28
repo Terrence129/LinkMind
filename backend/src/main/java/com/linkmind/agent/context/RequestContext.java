@@ -30,7 +30,7 @@ public record RequestContext(ConversationHistory history, StepContext contexts, 
                              ConversationContext context, MediaMapper media, ModelClient model) {
     public record Materials(List<Input> base, List<Entry> entries) {}
 
-    public Materials assemble(Turn turn, Step step, String purpose) {
+    public Materials assemble(Turn turn, Step step, String purpose, MediaReader.Current current) {
         var base = new ArrayList<Input>();
         if ("RETRY".equals(purpose)) {
             base.add(new Input("system", "Output truncated. Continue concisely from verified results."));
@@ -96,7 +96,7 @@ public record RequestContext(ConversationHistory history, StepContext contexts, 
                 }
                 var input = new Input(message.role(), content).withImages(images);
                 if (!attached && "user".equals(message.role()) && message.turnId().equals(turn.turnId())) {
-                    for (var source : context.sources()) input = source.attach(step, input);
+                    for (var source : context.sources()) input = source.attach(step, input, current);
                     attached = true;
                 }
                 entries.add(new Entry(message, input, provenance));

@@ -25,7 +25,7 @@ import java.util.function.BooleanSupplier;
 @Component
 class ClawBotMedia {
     private static final String CDN="https://novac2c.cdn.weixin.qq.com/c2c/";
-    private static final int MAX=25*1024*1024;
+    static final int MAX=25*1024*1024;
     private static final HexFormat HEX=HexFormat.of();
     private final SecureRandom random=new SecureRandom();
     private final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
@@ -54,7 +54,36 @@ class ClawBotMedia {
         return cipher.doFinal(data);
     }
 
-    byte[] image(JsonNode item) {
+    record Part(String kind,String name,JsonNode data,String transcript) {
+        com.linkmind.channel.ChannelEndpoint.Attachment display() {
+            return com.linkmind.channel.ChannelEndpoint.Attachment.of(kind,name);
+        }
+    }
+    record Bundle(String caption, java.util.List<Part> parts) {}
+
+    static Part part(JsonNode item) {
+        String key=switch (item.path("type").asInt(0)) {
+            case 2 -> "image_item";
+            case 3 -> "voice_item";
+            case 4 -> "file_item";
+            case 5 -> "video_item";
+            default -> "";
+        };
+        var source=item.path(key);
+        if (!(source instanceof ObjectNode object) || !source.path("media").isObject()) return null;
+        String name=source.path("file_name").asString("");
+        String kind=switch(key) {
+            case "image_item" -> "image";
+            case "voice_item" -> "audio";
+            case "video_item" -> "video";
+            default -> com.linkmind.media.MediaFormat.kind(name,"");
+        };
+        var data=object.deepCopy().retain("media","aeskey");
+        String transcript="voice_item".equals(key) ? source.path("text").asString("") : "";
+        return new Part(kind,name,data,transcript);
+    }
+
+    byte[] bytes(JsonNode item) {
         var media=item.path("media");
         var uri=url(media.path("full_url").asString(""),"download",media.path("encrypt_query_param").asString(""));
         byte[] bytes=download(uri);
@@ -87,10 +116,11 @@ class ClawBotMedia {
         random.nextBytes(key);
         random.nextBytes(id);
         String hex=HEX.formatHex(key),filekey=HEX.formatHex(id);
-        boolean image="png".equals(file.kind());
+        boolean image="png".equals(file.kind()) || "jpeg".equals(file.kind());
+        boolean video="mp4".equals(file.kind());
         try {
             byte[] bytes=crypt(Cipher.ENCRYPT_MODE,key,raw);
-            var data=json.createObjectNode().put("filekey",filekey).put("media_type",image?1:3)
+            var data=json.createObjectNode().put("filekey",filekey).put("media_type",image?1:video?2:3)
                     .put("to_user_id",a.peer()).put("rawsize",raw.length).put("filesize",bytes.length)
                     .put("rawfilemd5",HEX.formatHex(MessageDigest.getInstance("MD5").digest(raw)))
                     .put("no_need_thumb",true).put("aeskey",hex);
@@ -102,8 +132,9 @@ class ClawBotMedia {
             if (full.isBlank()) target=URI.create(target+"&filekey="+filekey);
             if (!current.getAsBoolean()) return null;
             String param=upload(target,bytes);
-            var item=json.createObjectNode().put("type",image?2:4);
+            var item=json.createObjectNode().put("type",image?2:video?5:4);
             var content=image?item.putObject("image_item").put("mid_size",bytes.length)
+                    :video?item.putObject("video_item").put("video_size",bytes.length)
                     :item.putObject("file_item").put("file_name",file.name()).put("len",Integer.toString(raw.length));
             content.putObject("media").put("encrypt_query_param",param).put("encrypt_type",1)
                     .put("aes_key",Base64.getEncoder().encodeToString(hex.getBytes(StandardCharsets.US_ASCII)));

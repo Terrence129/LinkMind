@@ -28,6 +28,7 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
     private final DouyinSession session;
     private final DouyinDelivery delivery;
     private final ConversationSchema schema;
+    private final com.linkmind.media.MediaWorker worker;
     private final AtomicBoolean polling=new AtomicBoolean();
     private record Cache(UUID connection,Instant refreshAfter,String status,Directory directory,Map<String,String> contacts) {}
     private static final Directory NO_DIRECTORY = new Directory(new Face("", null), Map.of(), null);
@@ -36,7 +37,8 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
     private volatile String state="OFF";
 
     DouyinChannel(ChannelMapper mapper, ChannelInbox inbox, ChannelReplies replies, DouyinProcess child,
-                  DouyinSession session, DouyinDelivery delivery, ConversationSchema schema) {
+                  DouyinSession session, DouyinDelivery delivery, ConversationSchema schema, com.linkmind.media.MediaWorker worker) {
+        this.worker=worker;
         this.mapper=mapper;
         this.inbox=inbox;
         this.replies=replies;
@@ -55,7 +57,7 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
     public String label() { return "抖音"; }
     @Override public String accountIdType() { return "UID"; }
     @Override public boolean listsGroupMembers() { return true; }
-    public ManualText manualText() { return delivery; }
+    public ManualDelivery manualDelivery() { return delivery; }
     public Reader reader() { return this; }
     public boolean supports(ChannelMapper.Permissions grants, ChannelMapper.Access access) {
         if (grants==null || grants.archiveRead()) return false;
@@ -285,11 +287,20 @@ class DouyinChannel implements ChannelEndpoint, ChannelEndpoint.Reader {
         String id=m.path("id").asString("");
         String text=m.path("text").asString("");
         if (id.isBlank() || ChannelInbox.linkCode(text.strip())) return null;
+        var file=DouyinMessage.attachment(m);
         return new Message(id,id,m.path("displayName").asString(""),m.path("avatar").asString(null),
                 m.path("outgoing").asBoolean(false)?"outgoing":"incoming",
-                m.path("createdAt").asString(""),text,null,false,
-                m.has("share") || m.path("incomplete").asBoolean(false) || text.isBlank() ? Set.of() : Set.of("copy"),
-                null,DouyinMessage.share(m));
+                m.path("createdAt").asString(""),file!=null?"":text,null,false,
+                file!=null || m.has("share") || m.path("incomplete").asBoolean(false) || text.isBlank() ? Set.of() : Set.of("copy"),
+                file!=null?m.path("mediaRevision").asString(null):null,DouyinMessage.share(m),file!=null?List.of(file):List.of());
+    }
+
+    public Content attachment(Connection c,ChannelMapper.Thread thread,String message,String revision,int index,boolean preview) {
+        if (index!=0 || !session.matches(c)) throw ChannelInbox.missing();
+        var content=child.media(c,thread.threadId(),message,revision);
+        if (preview) content=new Content(content.file(),worker.playable(content.bytes()));
+        if (!session.matches(c)) throw ChannelInbox.missing();
+        return content;
     }
 
     // Only SDK portrait URLs from the browser or an authorized directory lookup. Never follow redirects.

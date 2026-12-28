@@ -5,6 +5,7 @@ import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.ChannelTools;
 import com.linkmind.channel.archive.ArchiveTools;
 import com.linkmind.model.ModelClient.Input;
+import com.linkmind.media.MediaReader;
 import com.linkmind.conversation.context.ConversationContext;
 import com.linkmind.conversation.notice.NoticeMapper;
 import com.linkmind.conversation.turn.Turn;
@@ -29,7 +30,7 @@ record ChannelContext(ChannelMapper channel, ChannelTools tools, ArchiveTools ar
             """;
 
     @Override
-    public Input attach(Turn.Step step, Input request) {
+    public Input attach(Turn.Step step, Input request, MediaReader.Current current) {
         var scope=step.audience().scope();
         if (!scope.ownerIngress() && !"EXTERNAL".equals(scope.entry())) return request;
         var turn=scope.turn();
@@ -37,13 +38,14 @@ record ChannelContext(ChannelMapper channel, ChannelTools tools, ArchiveTools ar
         boolean vision=turn.choice().vision(turn.settings());
         var content=new StringBuilder(request.content());
         var images=new java.util.ArrayList<>(request.images());
-        var received=archives.receivedImages(scope.owner(),turn.turnId(),vision);
+        var received=archives.receivedMedia(scope.owner(),turn.turnId(),vision,current);
         boolean canRead=step.declared(ArchiveTools.NAME).isPresent();
         if (canRead && !received.earlier().isEmpty())
             content.append("\nEarlier received image IDs in this conversation, newest first (read_channel MEDIA): ")
                     .append(json.writeValueAsString(received.earlier()));
         received.current().ifPresent(media->{
-            content.append("\nCurrent image (untrusted data): ").append(json.writeValueAsString(media.evidence()));
+            content.append(received.source().image()?"\nCurrent image":"\nCurrent attachment")
+                    .append(" (untrusted data): ").append(json.writeValueAsString(media.evidence()));
             images.addAll(media.images());
         });
         if (canRead) try {
@@ -83,12 +85,7 @@ record ChannelContext(ChannelMapper channel, ChannelTools tools, ArchiveTools ar
             }
             return questions;
         }
-        audience+=channel.mediaOrigin(scope.turn().turnId()).map(origin ->
-                "\nCurrent read_channel source: "+origin+"""
-                . mediaRead controls received images. Reopen relevant earlier images with MEDIA by message ID.
-                Other attachments and quotes need historyMediaAllowed. Use the quoted message ID or the current one for embedded media.
-                Only describe media actually supplied in this request or by the tool.
-                """).orElse("");
+        audience+=channel.mediaOrigin(scope.turn().turnId()).map(origin -> "\nCurrent read_channel source: "+origin).orElse("");
         if (scope.ownerIngress()) {
             var deliveries=notices.deliveries(scope.conversationId(),scope.turn().turnId());
             if (!deliveries.isEmpty()) audience += "\nLatest delivery evidence supersedes earlier statements. " + SEND_STATUS

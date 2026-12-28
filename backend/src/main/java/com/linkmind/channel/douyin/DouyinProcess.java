@@ -199,6 +199,16 @@ final class DouyinProcess {
                 "display",display,"thread",thread,"before",java.util.Objects.toString(cursor,""),"anchor",java.util.Objects.toString(anchor,"")));
     }
 
+    com.linkmind.channel.ChannelEndpoint.Content media(Connection c,String thread,String message,String revision) {
+        if (!authorised(c.ownerId()) || !accepts(c.accountId())) throw new IllegalArgumentException();
+        var data=call(Map.of("op","media","thread",thread,"message",message,"mediaRevision",revision,
+                "account",c.accountId(),"identity",c.ownUsername()));
+        var file=DouyinMessage.attachment(data);
+        if (!thread.equals(data.path("thread").asString("")) || !message.equals(data.path("id").asString(""))
+                || file==null || !accepts(c.accountId())) throw new IllegalArgumentException();
+        return new com.linkmind.channel.ChannelEndpoint.Content(file,java.util.Base64.getDecoder().decode(data.path("data").asString()));
+    }
+
     synchronized JsonNode call(Object request) { return call(request,()->false); }
 
     synchronized JsonNode call(Object request,java.util.function.BooleanSupplier current) {

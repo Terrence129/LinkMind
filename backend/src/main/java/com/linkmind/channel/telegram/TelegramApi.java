@@ -76,11 +76,21 @@ class TelegramApi {
         } catch (IOException unavailable) { throw new Failure(0,5); }
     }
 
-    // One native message carries both the generated artifact and its caption. No partial sends.
+    static String field(MediaMapper.Artifact file) {
+        return switch (file.kind()) {
+            case "png","jpeg" -> file.payload().length<=10*1024*1024?"photo":"document";
+            case "mp4" -> "video";
+            case "mp3","m4a" -> "audio";
+            default -> "document";
+        };
+    }
+
+    // One native message carries both the attachment and its caption.
     JsonNode upload(Connection c,ObjectNode body,MediaMapper.Artifact artifact) {
-        boolean photo="png".equals(artifact.kind());
-        return multipart(c,body,photo?"sendPhoto":"sendDocument",photo?"photo":"document",artifact.name(),
-                photo?"image/png":"application/octet-stream",artifact.payload());
+        var field=field(artifact);
+        var method="send"+Character.toUpperCase(field.charAt(0))+field.substring(1);
+        String mime=com.linkmind.media.MediaFormat.detect(artifact.payload(),artifact.name(),"");
+        return multipart(c,body,method,field,artifact.name(),mime,artifact.payload());
     }
 
     JsonNode voice(Connection c,ObjectNode body,byte[] audio) {
@@ -103,7 +113,7 @@ class TelegramApi {
         }
         fields.append("--").append(boundary).append("\r\nContent-Disposition: form-data; name=\"")
                 .append(fieldName).append("\"; filename=\"")
-                .append(name.replaceAll("[^a-zA-Z0-9_.-]","_")).append("\"\r\nContent-Type: ")
+                .append(name.replaceAll("[^\\p{L}\\p{N} _.-]","_")).append("\"\r\nContent-Type: ")
                 .append(mime).append("\r\n\r\n");
         var payload=HttpRequest.BodyPublishers.concat(HttpRequest.BodyPublishers.ofString(fields.toString()),
                 HttpRequest.BodyPublishers.ofByteArray(data),HttpRequest.BodyPublishers.ofString("\r\n--"+boundary+"--\r\n"));

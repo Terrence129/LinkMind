@@ -12,10 +12,13 @@ public interface ChannelEndpoint {
     String label();
     default String accountIdType() { return "ID"; }
     Reader reader();
-    default ManualText manualText() { return null; }
+    default ManualDelivery manualDelivery() { return null; }
 
-    interface ManualText {
+    interface ManualDelivery {
         int limit();
+        int fileLimit(ChannelMapper.Connection c);
+        DeliveryReceipt sendFile(ChannelMapper.Connection c,UUID operation,String thread,com.linkmind.media.MediaMapper.Artifact file,
+                                 java.util.function.BooleanSupplier current);
         String block();
         boolean available(ChannelMapper.Connection c,String thread);
         DeliveryReceipt sendText(ChannelMapper.Connection c,UUID operation,String thread,String text,
@@ -43,6 +46,8 @@ public interface ChannelEndpoint {
         default Page history(ChannelMapper.Connection account, ChannelMapper.Thread thread, String cursor, String anchor) {
             return messages(account,thread,cursor,anchor);
         }
+        default Content attachment(ChannelMapper.Connection account, ChannelMapper.Thread thread, String message,
+                                   String revision, int index, boolean preview) { throw ChannelInbox.missing(); }
         Picture avatar(ChannelMapper.Connection account, String subject);
         Picture sticker(ChannelMapper.Connection account, ChannelMapper.Thread thread, String message);
     }
@@ -61,8 +66,38 @@ public interface ChannelEndpoint {
     record Preview(String text, String createdAt, String title, List<Face> members) {}
     record Quote(String serverId, String sender, String direction, String text) {}
     record Share(String id, String title, String author) {}
+    // Public display metadata only. File handles, credentials and download URLs stay in the adapter.
+    record Attachment(String type,String name) {
+        public static boolean validName(String name) {
+            return name!=null && !name.isBlank() && name.length()<=240 && !name.equals(".") && !name.equals("..")
+                    && name.chars().noneMatch(ch->Character.isISOControl(ch) || Character.getType(ch)==Character.FORMAT
+                            || ch=='/' || ch=='\\' || ch=='"');
+        }
+        public static Attachment of(String kind,String name) {
+            String type=switch (kind) {
+                case "image","jpeg","jpg","png","gif","webp" -> "image";
+                case "video","mov","mp4","webm" -> "video";
+                case "audio","ogg","mp3","wav","m4a","silk" -> "audio";
+                case "pdf" -> "pdf";
+                case "md","txt","csv" -> "text";
+                default -> "file";
+            };
+            if (!validName(name)) name=switch (type) {
+                case "image" -> "聊天图片";
+                case "video" -> "视频";
+                case "audio" -> "音频";
+                default -> "附件";
+            };
+            return new Attachment(type,name);
+        }
+    }
+    record Content(Attachment file,byte[] bytes) {}
     record Message(String id, String serverId, String sender, String avatar, String direction, String createdAt, String text,
-                   Quote quote, boolean sticker, Set<String> actions, String revision, Share share) {
+                   Quote quote, boolean sticker, Set<String> actions, String revision, Share share, List<Attachment> media) {
+        public Message(String id, String serverId, String sender, String avatar, String direction, String createdAt, String text,
+                       Quote quote, boolean sticker, Set<String> actions, String revision, Share share) {
+            this(id,serverId,sender,avatar,direction,createdAt,text,quote,sticker,actions,revision,share,List.of());
+        }
         public Message(String id, String serverId, String sender, String avatar, String direction, String createdAt, String text,
                        Quote quote, boolean sticker, Set<String> actions, String revision) {
             this(id,serverId,sender,avatar,direction,createdAt,text,quote,sticker,actions,revision,null);

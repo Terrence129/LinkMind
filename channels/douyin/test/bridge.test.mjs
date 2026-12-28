@@ -4,9 +4,22 @@ import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {EventEmitter} from 'node:events'
-import {content,receipt} from '../src/content.mjs'
+import {content,directMedia,receipt} from '../src/content.mjs'
 import {Journal} from '../dist/journal.mjs'
 import {Bridge} from '../src/bridge.mjs'
+
+test('only typed original media is exposed, never an opaque key or a link in chat',()=>{
+  const url='https://test.douyinvod.com/clip.mp4'
+  for(const [type,body,kind] of [[17,{resource_url:{url_list:[url]}},'audio'],[6,{name:'notes.txt',uri:url},'file'],[30,{video:{url_list:[url]}},'video']]) {
+    const summary=content(type,JSON.stringify(body))
+    assert.equal(summary.media,kind)
+    assert.equal(directMedia(type,body),url)
+    assert.ok(!JSON.stringify(summary).includes(url))
+  }
+  assert.equal(content(30,'{"video":{"tkey":"private"}}').incomplete,true)
+  assert.equal(directMedia(6,{skey:'private',uri:url}),null)
+  assert.equal(directMedia(7,{text:url}),null)
+})
 import {Profiles,label} from '../src/profiles.mjs'
 import {createClient} from '../dist/sdk/lib/index.js'
 import {MessageEvent} from '../dist/sdk/lib/sdk/events/message.js'
@@ -261,10 +274,12 @@ test('original chat gets one binary image or file even after a duplicate',async 
     delivered.push([thread,message])
     return {statusCode:0,clientMessageId:'a',requestClientId:'a',echoedClientId:'a',serverMessageId:'987'}
   }})
+  const denied={...who,op:'send',thread:'70001',revision:4,operation:'stale',artifact:{kind:'jpeg',name:'x.jpg',payload:'AQI='}}
+  assert.equal((await bridge.handle(denied,async()=>false)).state,'FAILED')
   for (const kind of ['png','docx']) {
     const request={...who,op:'send',thread:'70001',revision:4,operation:kind,artifact:{kind,name:'sample.'+kind,payload:'AQI='}}
-    await bridge.handle(request)
-    await bridge.handle(request)
+    await bridge.handle(request,async()=>true)
+    await bridge.handle(request,async()=>true)
   }
   assert.deepEqual(delivered,[['70001',{type:'image',data:Buffer.from([1,2])}],
     ['70001',{type:'file-upload',name:'sample.docx',data:Buffer.from([1,2])}]])

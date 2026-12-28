@@ -22,8 +22,13 @@ import java.util.UUID;
 
 @Service
 record DouyinDelivery(DouyinAccounts accounts, OwnerContact contact, ChannelMapper mapper, ChannelInbox inbox, NoticeMapper notices,
-                      NoticeService instructions, DouyinProcess child, ObjectMapper json, com.linkmind.media.MediaMapper media) implements com.linkmind.channel.ChannelEndpoint.ManualText {
+                      NoticeService instructions, DouyinProcess child, ObjectMapper json, com.linkmind.media.MediaMapper media) implements com.linkmind.channel.ChannelEndpoint.ManualDelivery {
     public int limit() { return 16000; }
+    public int fileLimit(Connection c) { return Boolean.TRUE.equals(accounts.background(c.id())) ? 0 : 6_000_000; }
+    public DeliveryReceipt sendFile(Connection c,UUID operation,String thread,com.linkmind.media.MediaMapper.Artifact file,
+                                    java.util.function.BooleanSupplier current) {
+        return submit(c,operation,thread,"",file,current,null);
+    }
     public String block() { return child.sendBlock(); }
     public boolean available(Connection c,String thread) { return verify(c,thread,null); }
     public DeliveryReceipt sendText(Connection c,UUID operation,String thread,String text,java.util.function.BooleanSupplier current) {

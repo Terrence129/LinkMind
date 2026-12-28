@@ -13,7 +13,7 @@ import java.util.function.Supplier;
 
 record WechatMessage(String thread, String kind, String title, String id, String sender,
                      String text, String quote, OffsetDateTime occurredAt, Trigger trigger, String serverId,
-                     boolean verifiedSender, String referenceServerId, boolean mentionsOthers, boolean spoken, boolean image,
+                     boolean verifiedSender, String referenceServerId, boolean mentionsOthers, boolean spoken, boolean image, boolean attachment,
                      String senderName,Map<String,String> mentionedMembers) implements ChannelInbox.Incoming {
     static boolean liveIncoming(JsonNode event) {
         return incoming(event,"live");
@@ -81,7 +81,7 @@ record WechatMessage(String thread, String kind, String title, String id, String
         String title = field(thread, "displayName");
         if (!valid(title, 160)) title = "group".equals(kind) ? "微信群聊" : "微信好友";
         return new WechatMessage(threadId, kind, title, messageId, sender, body, visibleQuote, occurredAt(message),
-                trigger, field(message,"serverId"), false, reference, others, type==34,type==3,WechatArchive.name(message,"senderName"),Map.of());
+                trigger, field(message,"serverId"), false, reference, others, type==34,type==3,media!=null && type!=3 && type!=34,WechatArchive.name(message,"senderName"),Map.of());
     }
 
     static String mediaKind(JsonNode row) {
@@ -122,7 +122,7 @@ record WechatMessage(String thread, String kind, String title, String id, String
 
     WechatMessage withVerifiedSender(String name) {
         return new WechatMessage(thread,kind,title,id,sender,text,quote,occurredAt,trigger,serverId,true,
-                referenceServerId,mentionsOthers,spoken,image,name,mentionedMembers);
+                referenceServerId,mentionsOthers,spoken,image,attachment,name,mentionedMembers);
     }
 
     // The native mention list supplies identity. A typed @, a private remark
@@ -138,13 +138,13 @@ record WechatMessage(String thread, String kind, String title, String id, String
             }
         }
         return new WechatMessage(thread,kind,title,id,sender,text,quote,occurredAt,trigger,serverId,verifiedSender,
-                referenceServerId,mentionsOthers,spoken,image,names.getOrDefault(sender,senderName),Map.copyOf(members));
+                referenceServerId,mentionsOthers,spoken,image,attachment,names.getOrDefault(sender,senderName),Map.copyOf(members));
     }
 
     WechatMessage transcript(String value) {
         if (!spoken || !valid(value,20000)) throw new IllegalArgumentException();
         return new WechatMessage(thread,kind,title,id,sender,value,quote,occurredAt,trigger,serverId,
-                verifiedSender,referenceServerId,mentionsOthers,true,false,senderName,mentionedMembers);
+                verifiedSender,referenceServerId,mentionsOthers,true,false,false,senderName,mentionedMembers);
     }
 
     static OffsetDateTime occurredAt(JsonNode message) {

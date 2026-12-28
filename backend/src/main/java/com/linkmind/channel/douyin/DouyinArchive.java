@@ -13,7 +13,7 @@ import java.time.Instant;
 
 /** Ordinary context stays local. Only an authorized owner lookup can request a platform page. */
 @Component
-record DouyinArchive(DouyinProcess child, ObjectMapper json, com.linkmind.media.MediaReader reader) implements ChannelArchive {
+record DouyinArchive(DouyinProcess child, ObjectMapper json, com.linkmind.media.MediaReader reader,com.linkmind.channel.ChannelMapper channels) implements ChannelArchive {
     public String application() { return "douyin"; }
 
     @Override public com.linkmind.channel.ChannelEndpoint.Picture portrait(Connection c,Query q) {
@@ -60,8 +60,10 @@ record DouyinArchive(DouyinProcess child, ObjectMapper json, com.linkmind.media.
                 if (!q.message().equals(anchor.path("id").asString("")) || !q.thread().equals(anchor.path("thread").asString(""))
                         || (q.receivedSender()!=null && (!q.receivedSender().equals(anchor.path("sender").asString(""))
                             || anchor.path("outgoing").asBoolean(true)))
-                        || !"image".equals(anchor.path("media").asString("")) || q.offset()!=0) throw new IllegalArgumentException();
-                yield json.createObjectNode().put("threadId",q.thread()).put("id",q.message()).put("kind","image");
+                        || DouyinMessage.attachment(anchor)==null || (q.imageOnly() && !"image".equals(anchor.path("media").asString(""))))
+                    throw new IllegalArgumentException();
+                yield json.createObjectNode().put("threadId",q.thread()).put("id",q.message())
+                        .put("kind",DouyinMessage.attachment(anchor).type()).put("fingerprint",anchor.path("mediaRevision").asString(""));
             }
             case MESSAGE -> {
                 var data=read(c,q,null,platform);
@@ -75,19 +77,21 @@ record DouyinArchive(DouyinProcess child, ObjectMapper json, com.linkmind.media.
     }
 
     public java.util.List<String> inspect(Connection c,Query q,ObjectNode result,boolean vision) {
-        if (!vision) {
+        if (!vision && "image".equals(result.path("kind").asString(""))) {
             result.put("visual","MODEL_DOES_NOT_SUPPORT_IMAGES");
             return java.util.List.of();
         }
-        if (!child.authorised(c.ownerId()) || !child.accepts(c.accountId())) throw new IllegalArgumentException();
-        var data=child.call(java.util.Map.of("op","media","thread",q.thread(),"message",q.message(),
-                "account",c.accountId(),"identity",c.ownUsername()));
-        String kind=data.path("kind").asString("");
-        if (!q.thread().equals(data.path("thread").asString("")) || !q.message().equals(data.path("id").asString(""))
-                || !com.linkmind.media.MediaReader.IMAGES.contains(kind)) throw new IllegalArgumentException();
-        var image=reader.read(c.ownerId(),kind,java.util.Base64.getDecoder().decode(data.path("data").asString()),0,true,false);
-        result.set("contentEvidence",image.evidence());
-        return image.images();
+        var revision=result.path("fingerprint").asString();
+        var content=child.media(c,q.thread(),q.message(),revision);
+        var file=content.file();
+        if (!file.type().equals(result.path("kind").asString(""))) throw new IllegalArgumentException();
+        String kind=com.linkmind.media.MediaFormat.kind(content.bytes(),file.name(),file.type()+"/");
+        if (q.imageOnly() && !com.linkmind.media.MediaReader.IMAGES.contains(kind)) throw new IllegalArgumentException();
+        var material=reader.read(c.ownerId(),kind,content.bytes(),q.offset(),vision,true,()->
+                channels.permissions(c.ownerId(),c.id()).filter(p->p.mediaRead() && p.version()==c.version()).isPresent()
+                        && revision.equals(read(c,q,null,false).path("anchor").path("mediaRevision").asString(null)));
+        result.set("contentEvidence",material.evidence());
+        return material.images();
     }
 
     private JsonNode read(Connection c,Query q,String cursor,boolean platform) {
@@ -133,7 +137,8 @@ record DouyinArchive(DouyinProcess child, ObjectMapper json, com.linkmind.media.
                 .put("id",row.path("id").asString()).put("senderId",row.path("sender").asString())
                 .put("direction",row.path("outgoing").asBoolean()?"outgoing":"incoming")
                 .put("createdAt",row.path("createdAt").asString()).put("body",text.substring(offset,end));
-        if ("image".equals(row.path("media").asString(""))) item.put("media",true);
+        var file=DouyinMessage.attachment(row);
+        if (file!=null) item.put("media",true).set("attachments",json.valueToTree(java.util.List.of(file)));
         if (row.hasNonNull("senderName")) item.put("senderName",row.get("senderName").asString());
         if (end<text.length()) item.put("truncated",true).put("nextOffset",end);
         return item;

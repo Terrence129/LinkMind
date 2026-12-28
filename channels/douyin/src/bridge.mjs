@@ -1,5 +1,5 @@
 import {ContactDirectory,eligible,restoreFriend} from './directory.mjs'
-import {accountId, envelope, receipt, threadId} from './content.mjs'
+import {accountId, directMedia, envelope, receipt, threadId} from './content.mjs'
 import {WebSender} from './web.mjs'
 import {Profiles,label} from './profiles.mjs'
 
@@ -417,13 +417,14 @@ export class Bridge {
       case 'media': {
         const c=this.contact(r.thread)
         const row=c?.getCachedHistory(500).find(x=>x.msgId===r.message)
-        if (!row || !eligible(c) || !envelope(this.account,c,row)?.media) throw Error('Missing media')
+        const descriptor=row && eligible(c) && envelope(this.account,c,row)
+        if (!descriptor?.media || descriptor.mediaRevision!==r.mediaRevision) throw Error('Missing or changed media')
         const {parseMessageContent}=await import('./sdk/lib/services/im/content.js')
         const {pickImageUrl,decryptImage,sniffImageFormat}=await import('./sdk/lib/services/im/media.js')
-        const {image}=parseMessageContent(row.content,row.msgType)
-        const url=new URL(pickImageUrl(image))
+        const image=descriptor.media==='image'?parseMessageContent(row.content,row.msgType).image:null
+        const url=new URL(image?pickImageUrl(image):directMedia(row.msgType,JSON.parse(row.content)))
         if (url.protocol!=='https:' || url.port || url.username || url.password ||
-            !['.douyinpic.com','.byteimg.com'].some(domain=>url.hostname.endsWith(domain))) throw Error('Unsupported host')
+            !['.douyinpic.com','.byteimg.com','.douyinvod.com'].some(domain=>url.hostname.endsWith(domain))) throw Error('Unsupported host')
         const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(8000)})
         if (!response.ok) throw Error('Media unavailable')
         const chunks=[]
@@ -433,12 +434,12 @@ export class Bridge {
           chunks.push(part)
         }
         const raw=Buffer.concat(chunks)
-        const bytes=image.skey ? decryptImage(raw,image.skey) : raw
-        const kind=sniffImageFormat(bytes)
-        if (!['jpeg','png','gif','webp'].includes(kind) || !this.ready() || this.contact(r.thread)!==c ||
-            !c.getCachedHistory(500).some(x=>x.msgId===row.msgId && x.content===row.content && !x.deleted))
-          throw Error('Unavailable image')
-        return {id:r.message,thread:r.thread,kind,data:bytes.toString('base64')}
+        const bytes=image?.skey ? decryptImage(raw,image.skey) : raw
+        if (!bytes.length || (image && !['jpeg','png','gif','webp'].includes(sniffImageFormat(bytes))) ||
+            !this.ready() || this.contact(r.thread)!==c ||
+            !c.getCachedHistory(500).some(x=>x.msgId===row.msgId && x.senderUid===row.senderUid && x.content===row.content && !x.deleted))
+          throw Error('Unavailable media')
+        return {id:r.message,thread:r.thread,media:descriptor.media,name:descriptor.name,data:bytes.toString('base64')}
       }
       case 'members': {
         const group = this.contact(r.thread)
@@ -509,7 +510,7 @@ export class Bridge {
         if (!r.operation || (!r.text && !r.artifact) || !this.revision || this.revision!==r.revision || (!this.web && this.restricted))
           throw Error('Inactive')
         const file=r.artifact
-        const message=!file ? r.text : file.kind==='png'
+        const message=!file ? r.text : ['png','jpeg'].includes(file.kind)
           ? {type:'image',data:Buffer.from(file.payload,'base64')}
           : {type:'file-upload',name:file.name,data:Buffer.from(file.payload,'base64')}
         return this.journal.submit(r.operation, r.thread, file ? JSON.stringify(file) : r.text, async () => {
@@ -524,6 +525,8 @@ export class Bridge {
                 client=>this.journal.pending(r.operation,r.thread,client),
                 before=>this.journal.submitting(r.operation,r.thread,before),accountId(c.conversationShortId))
           }
+          if (file && (!authorize || !await authorize() || this.revision!==r.revision || !this.ready()))
+            return {state:'FAILED',send:r.operation}
           let response
           try { response = await c.sendMsg(message) } catch (error) { response = error.response }
           const result = receipt(response)

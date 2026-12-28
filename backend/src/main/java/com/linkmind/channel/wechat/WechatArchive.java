@@ -1,6 +1,9 @@
 package com.linkmind.channel.wechat;
 
 import com.linkmind.media.MediaReader;
+import com.linkmind.media.MediaFormat;
+import com.linkmind.channel.ChannelEndpoint.Attachment;
+import com.linkmind.channel.ChannelEndpoint.Content;
 import com.linkmind.channel.ChannelInbox;
 import com.linkmind.channel.ChannelEndpoint;
 import com.linkmind.channel.ChannelEndpoint.Incoming;
@@ -313,7 +316,44 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         var actions = hidden ? Set.<String>of() : actions(row);
         return new Message(field(row, "id"), field(row, "serverId"), names.getOrDefault(sender, senderName(row)), sender,
                 field(row, "direction"), field(row, "createdAt"), displayText(row, "body"), quote,
-                !hidden && row.path("type").asInt(0) == 47, actions, actions.isEmpty() ? null : fingerprint(row));
+                !hidden && row.path("type").asInt(0) == 47, actions, actions.isEmpty() ? null : fingerprint(row),null,
+                actions.contains("attachment")?List.of(attachment(row)):List.of());
+    }
+
+    private static String assetKind(JsonNode row) {
+        return switch(row.path("type").asInt(0)) {
+            case 3 -> "image";
+            case 43 -> "video";
+            case 49 -> row.path("appMessageType").asInt(0)==6?"file":"";
+            default -> "";
+        };
+    }
+
+    private static Attachment attachment(JsonNode row) {
+        var file=row.path("file");
+        String kind=assetKind(row);
+        String name=file.path("name").asString(field(file,"filename"));
+        if (name.isBlank() && "file".equals(kind)) name=field(row,"body");
+        return Attachment.of("file".equals(kind)?MediaFormat.kind(name,field(file,"contentType")):kind,name);
+    }
+
+    public Content attachment(ChannelMapper.Connection c,ChannelMapper.Thread thread,String message,String revision,int index,boolean preview) {
+        verify(c);
+        String account=c.accountId();
+        var row=original(account,thread.threadId(),message);
+        if (index!=0 || !actions(row).contains("attachment") || !fingerprint(row).equals(revision)) throw ChannelInbox.missing();
+        String kind=assetKind(row);
+        for (var asset:client.read(account,"/messages/"+segment(message)+"/media").path("items")) {
+            if (!account.equals(field(asset,"accountId")) || !message.equals(field(asset,"messageId"))
+                    || !kind.equals(field(asset,"kind")) || !"available".equals(field(asset,"state"))
+                    || !WechatMessage.valid(field(asset,"id"),8192)) continue;
+            byte[] bytes=client.attachment(account,asset);
+            if (preview) bytes=reader.worker().playable(bytes);
+            verify(c);
+            if (!revision.equals(fingerprint(original(account,thread.threadId(),message)))) break;
+            return new Content(Attachment.of(kind,field(asset,"filename")),bytes);
+        }
+        throw ChannelInbox.missing();
     }
 
     private static ChannelEndpoint.Quote quote(JsonNode quoted, Map<String, String> names) {
@@ -335,7 +375,7 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         if (!usable(row) || !Set.of("incoming", "outgoing").contains(field(row, "direction"))) return actions;
         if (type==34) actions.add("voice");
         if (type==3) actions.add("preview");
-        if (type==3 || type==49 && app==6) actions.add("attachment");
+        if (!assetKind(row).isEmpty()) actions.add("attachment");
         boolean text = type == 1 && !field(row, "body").isBlank();
         boolean link = type == 49 && app == 5;
         boolean common = text || link || type == 3 || type == 43 || type == 48;
@@ -599,24 +639,21 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         for (var item:result.path("assets")) {
             if (!"available".equals(field(item,"state")) || field(item,"id").isBlank()) continue;
             String mime=field(item,"contentType");
-            if (mime.startsWith("text/")) continue;
-            String name=field(item,"filename");
-            String kind=switch (mime) {
-                case "image/png","image/webp","image/jpeg","image/gif","video/mp4","video/webm","application/pdf" ->
-                        mime.substring(mime.indexOf('/')+1);
-                case "audio/mpeg" -> "mp3";
-                case "audio/wav" -> "wav";
-                default -> name.substring(name.lastIndexOf('.')+1).toLowerCase(java.util.Locale.ROOT);
-            };
-            if (!(q.receivedSender()==null ? MediaReader.TYPES : MediaReader.IMAGES).contains(kind)) continue;
-            if (!vision && (MediaReader.IMAGES.contains(kind) || Set.of("mp4","mov","webm").contains(kind))) {
+            if (mime.startsWith("text/") && item.has("text")) {
+                result.putObject("contentEvidence").put("text",field(item,"text")).put("offset",q.offset());
+                return List.of();
+            }
+            String kind=MediaFormat.kind(field(item,"filename"),mime);
+            if (!(q.imageOnly() ? MediaReader.IMAGES : MediaReader.TYPES).contains(kind)) continue;
+            if (!vision && MediaReader.IMAGES.contains(kind)) {
                 result.put("visual","MODEL_DOES_NOT_SUPPORT_IMAGES");
                 return List.of();
             }
             if (!audio.readable(c)) throw new IllegalArgumentException();
             String account=c.accountId();
             var bytes=client.attachment(account,item);
-            var material=reader.read(c.ownerId(),kind,bytes,q.offset(),vision,false);
+            var material=reader.read(c.ownerId(),kind,bytes,q.offset(),vision,true,()->
+                    audio.readable(c) && field(result,"fingerprint").equals(fingerprint(original(account,q.thread(),q.message()))));
             verify(c);
             if (!audio.readable(c) || !field(result,"fingerprint").equals(fingerprint(original(account,q.thread(),q.message()))))
                 throw new IllegalArgumentException();
@@ -636,7 +673,8 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
         var out=message(row,true);
         if (out.path("unavailable").asBoolean(false)) return out;
         if (q.kind()==Kind.MEDIA) {
-            if (q.receivedSender()!=null && (row.path("type").asInt(0)!=3 || !"incoming".equals(field(row,"direction"))
+            if (q.receivedSender()!=null && (assetKind(row).isEmpty() || q.imageOnly() && !"image".equals(assetKind(row))
+                    || !"incoming".equals(field(row,"direction"))
                     || !q.receivedSender().equals(field(row,"senderId")))) throw new IllegalArgumentException();
             var media=client.read(account,path+"/media");
             var assets=out.putArray("assets");
@@ -644,7 +682,8 @@ final class WechatArchive implements ChannelArchive, ChannelEndpoint.Reader {
             for (var asset:media.path("items")) {
                 if (!account.equals(field(asset,"accountId")) || !q.message().equals(field(asset,"messageId")))
                     throw new IllegalArgumentException();
-                if (q.receivedSender()!=null && !field(asset,"contentType").startsWith("image/")) continue;
+                if (q.receivedSender()!=null && (!assetKind(row).equals(field(asset,"kind"))
+                        || q.imageOnly() && !field(asset,"contentType").startsWith("image/"))) continue;
                 var preview=fields(asset,"id","filename","kind","contentType","state","byteLength","actualVariant","reason","sha256");
                 if (field(asset,"contentType").startsWith("text/") && "available".equals(field(asset,"state"))
                         && !field(asset,"id").isBlank()) {

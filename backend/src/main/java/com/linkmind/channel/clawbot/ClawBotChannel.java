@@ -29,11 +29,14 @@ record ClawBotChannel(ChannelMapper channels,ChannelInbox inbox,ChannelReplies r
     public String label() { return "微信 ClawBot"; }
     public String accountIdType() { return "iLink Bot ID"; }
     public Reader reader() { return archive; }
-    public ManualText manualText() { return delivery; }
+    public ManualDelivery manualDelivery() { return delivery; }
     public String pollStatus(UUID id) { return store.status(id); }
     public String refresh(String owner) { return configuredFor(owner) ? "READY" : "UNCONFIGURED"; }
     public boolean supports(ChannelMapper.Permissions grants,ChannelMapper.Access resource) {
-        return grants!=null && resource==null && !grants.archiveRead() && !grants.recordMemory() && !grants.receiveReplies();
+        return grants!=null && !grants.archiveRead() && !grants.recordMemory() && !grants.receiveReplies()
+                && (resource==null || !resource.observeAll() && !Boolean.TRUE.equals(resource.explore())
+                    && !Boolean.TRUE.equals(resource.observeMemory()) && !Boolean.TRUE.equals(resource.ownerRequests())
+                    && !Boolean.TRUE.equals(resource.naturalReplies()));
     }
     public void deliver(Connection c) { delivery.run(c); }
     public boolean currentQuestion(Connection c,ChannelMapper.Inbound e) { return delivery.source(c,e)!=null; }
@@ -91,17 +94,17 @@ record ClawBotChannel(ChannelMapper channels,ChannelInbox inbox,ChannelReplies r
         var items=msg.path("item_list");
         if (!items.isArray() || items.isEmpty()) return;
         var text=new java.util.StringJoiner("\n");
-        JsonNode image=null;
+        var parts=new java.util.ArrayList<ClawBotMedia.Part>();
+        var caption=new java.util.StringJoiner("\n");
         boolean media=channels.permissions(c.ownerId(),c.id()).orElseThrow().mediaRead();
         for (var item:items) {
+            var attachment=media && parts.size()<6 ? ClawBotMedia.part(item) : null;
+            if (attachment!=null) parts.add(attachment);
             String part=switch(item.path("type").asInt()) {
                 case 1 -> item.path("text_item").path("text").asString("");
-                case 2 -> {
-                    if (media && image==null && item.path("image_item").isObject()) image=item.get("image_item");
-                    yield "[图片]";
-                }
+                case 2 -> "[图片]";
                 case 3 -> {
-                    String transcript=media ? item.path("voice_item").path("text").asString("") : "";
+                    String transcript=attachment!=null ? attachment.transcript() : media ? item.path("voice_item").path("text").asString("") : "";
                     yield transcript.isBlank() ? "[语音，未取得转写]" : transcript;
                 }
                 case 4 -> "[文件]";
@@ -110,7 +113,10 @@ record ClawBotChannel(ChannelMapper channels,ChannelInbox inbox,ChannelReplies r
             };
             if (ChannelInbox.linkCode(part.strip()) && (items.size()!=1 || item.path("type").asInt()!=1
                     || item.hasNonNull("ref_msg"))) return;
-            if (!part.isBlank()) text.add(part);
+            if (!part.isBlank()) {
+                text.add(part);
+                if (attachment==null || !attachment.transcript().isBlank()) caption.add(part);
+            }
         }
         String body=text.toString();
         if (body.isBlank() || body.length()>16000 || body.indexOf(0)>=0) return;
@@ -122,12 +128,13 @@ record ClawBotChannel(ChannelMapper channels,ChannelInbox inbox,ChannelReplies r
             String context=msg.path("context_token").asString("");
             if (store.add(c.id(),new ClawBotStore.Row(0,id,at,body,false,
                     context.isBlank()?null:vault.seal(key+":context",context),
-                    image==null?null:vault.seal(key+":image",image.toString())))!=1) return;
+                    archive.seal(c,id,caption.toString(),parts)))!=1) return;
         }
-        inbox.receiveRecorded(c,c.cursor(),c.cursor()+1,new Incoming(peer,id,body,at,image!=null),null,at);
+        boolean images=!parts.isEmpty() && parts.stream().allMatch(p->"image".equals(p.kind()));
+        inbox.receiveRecorded(c,c.cursor(),c.cursor()+1,new Incoming(peer,id,body,at,images,!images && !parts.isEmpty()),null,at);
     }
 
-    private record Incoming(String sender,String id,String text,OffsetDateTime occurredAt,boolean image)
+    private record Incoming(String sender,String id,String text,OffsetDateTime occurredAt,boolean image,boolean attachment)
             implements ChannelInbox.Incoming {
         public String thread() { return sender; }
         public String kind() { return "direct"; }

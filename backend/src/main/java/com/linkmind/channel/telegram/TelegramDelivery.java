@@ -21,10 +21,14 @@ import java.util.function.BooleanSupplier;
 @Service
 record TelegramDelivery(ChannelMapper channels,ChannelInbox inbox,OwnerContact contact,TelegramStore store,
                         TelegramApi api,NoticeMapper notices,NoticeService instructions,ObjectMapper json,
-                        MediaMapper media,TelegramMedia materials,ChannelVoice voice) implements ChannelEndpoint.ManualText {
+                        MediaMapper media,TelegramMedia materials,ChannelVoice voice) implements ChannelEndpoint.ManualDelivery {
     private static final DeliveryReceipt FAILED=new DeliveryReceipt("FAILED",null,null,null);
 
     public int limit() { return 4096; }
+    public int fileLimit(Connection c) { return 20*1024*1024; }
+    public DeliveryReceipt sendFile(Connection c,UUID operation,String thread,MediaMapper.Artifact file,BooleanSupplier current) {
+        return send(c,thread,payload(thread,"",null,null),file,current);
+    }
     public String block() { return null; }
     public boolean available(Connection c,String thread) {
         return channels.connection(c.ownerId(),c.id()).filter(row->row.enabled() && row.version()==c.version()
@@ -238,12 +242,12 @@ record TelegramDelivery(ChannelMapper channels,ChannelInbox inbox,OwnerContact c
 
     private DeliveryReceipt send(Connection c,String thread,ObjectNode body,MediaMapper.Artifact file,BooleanSupplier current) {
         String text=body.path("text").asString();
-        if (text.isBlank() || text.length()>(file==null?limit():1024)) return FAILED;
+        if ((file==null && text.isBlank()) || text.length()>(file==null?limit():1024)) return FAILED;
         if (!available(c,thread) || !current.getAsBoolean()) return new DeliveryReceipt("CANCELLED",null,null,null);
         try {
             var result=file==null ? api.call(c,"sendMessage",body) : api.upload(c,body,file);
             if (!matches(c,thread,result)
-                    || (file!=null && !result.has("photo") && !result.has("document"))
+                    || (file!=null && (!result.has(TelegramApi.field(file)) || TelegramMessage.attachment(result)==null))
                     || !text.equals(result.path(file==null?"text":"caption").asString(""))) return DeliveryReceipt.UNKNOWN;
             save(c,thread,body,result,text,null,null);
             return new DeliveryReceipt("ACCEPTED",null,result.path("message_id").asString(),mentionEvidence(result,text,file!=null));
@@ -265,6 +269,13 @@ record TelegramDelivery(ChannelMapper channels,ChannelInbox inbox,OwnerContact c
         long parent=body.path("reply_parameters").path("message_id").asLong(0);
         var source=parent>0 ? store.message(c.id(),thread,parent) : null;
         var quote=source==null ? null : new ChannelEndpoint.Quote(Long.toString(parent),source.name(),"incoming",source.text());
-        store.add(c.id(),new TelegramStore.Row(thread,id,c.accountId(),c.ownUsername(),text,date,true,kind,file,materials.context(quote,java.util.Map.of())));
+        var attachment=TelegramMessage.attachment(result);
+        if (attachment!=null) {
+            kind=attachment.kind();
+            file=attachment.id();
+        }
+        String context=materials.context(quote,java.util.Map.of(),attachment==null?null:attachment.name(),text);
+        if (text.isBlank() && attachment!=null) text="[附件] "+attachment.name();
+        store.add(c.id(),new TelegramStore.Row(thread,id,c.accountId(),c.ownUsername(),text,date,true,kind,file,context));
     }
 }

@@ -10,7 +10,7 @@ export function recordRequest(clientId) {
 }
 
 const digestOf = value => createHash('sha256').update(value).digest('hex')
-const fingerprint = m => digestOf(JSON.stringify([m.sender,m.text,m.share,...(m.reference===undefined ? [] : [m.reference])]))
+const fingerprint = m => digestOf(JSON.stringify([m.sender,m.text,m.share,...(m.reference===undefined ? [] : [m.reference]),...(m.mediaRevision ? [m.mediaRevision] : [])]))
 
 export class Journal {
   constructor(path) {

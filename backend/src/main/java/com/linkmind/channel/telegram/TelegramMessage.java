@@ -13,15 +13,16 @@ import java.util.Map;
 
 record TelegramMessage(String thread,String kind,String title,String id,String sender,String senderName,
                        String text,OffsetDateTime occurredAt,Trigger trigger,String referenceServerId,
-                       Quote reply,boolean mentionsOthers,Map<String,Long> targets,String media,String file,boolean spoken) implements ChannelInbox.Incoming {
+                       Quote reply,boolean mentionsOthers,Map<String,Long> targets,String media,String file,boolean spoken,String filename,String caption) implements ChannelInbox.Incoming {
     public boolean image() { return file!=null && media!=null && com.linkmind.media.MediaReader.IMAGES.contains(media); }
+    public boolean attachment() { return file!=null && !spoken && !image(); }
     public boolean verifiedSender() { return true; }
     public String quote() { return reply==null ? null : reply.text(); }
     public String serverId() { return id; }
 
     TelegramMessage transcript(String body) {
         return new TelegramMessage(thread,kind,title,id,sender,senderName,body,occurredAt,trigger,referenceServerId,
-                reply,mentionsOthers,targets,media,file,spoken);
+                reply,mentionsOthers,targets,media,file,spoken,filename,caption);
     }
 
     static String thread(JsonNode m) {
@@ -42,27 +43,11 @@ record TelegramMessage(String thread,String kind,String title,String id,String s
         long message=m.path("message_id").asLong(0);
         long date=m.path("date").asLong(0);
         String text=m.path("text").asString(m.path("caption").asString(""));
-        String media=null,file=null;
-        boolean spoken=false;
-        var photos=m.path("photo");
-        if (photos.isArray() && !photos.isEmpty()) {
-            media="jpeg";
-            file=photos.get(photos.size()-1).path("file_id").asString(null);
-        } else if (m.has("document")) {
-            var doc=m.path("document");
-            String name=doc.path("file_name").asString("");
-            String ext=name.substring(name.lastIndexOf('.')+1).toLowerCase(java.util.Locale.ROOT);
-            if (com.linkmind.media.MediaReader.TYPES.contains(ext)) {
-                file=doc.path("file_id").asString(null);
-                media=ext;
-            }
-        } else if (m.has("voice")) {
-            var voice=m.path("voice");
-            media="ogg";
-            file=voice.path("file_id").asString(null);
-            int seconds=voice.path("duration").asInt(-1);
-            spoken=seconds>=0 && seconds<30 && text.isBlank();
-        }
+        var attachment=attachment(m);
+        String media=attachment==null?null:attachment.kind();
+        String file=attachment==null?null:attachment.id();
+        int seconds=m.path("voice").path("duration").asInt(-1);
+        boolean spoken=file!=null && seconds>=0 && seconds<30 && text.isBlank();
         String caption=text;
         if (file!=null && ChannelInbox.linkCode(caption.strip())) return null;
         if (file!=null && !spoken) text="[附件 "+media+" · 消息 "+message+"] "+text;
@@ -135,7 +120,28 @@ record TelegramMessage(String thread,String kind,String title,String id,String s
             if (ref!=null) trigger=Trigger.FOLLOW_UP;
         }
         return new TelegramMessage(thread,group?"group":"direct",title,Long.toString(message),sender,name,text,
-                Instant.ofEpochSecond(date).atOffset(ZoneOffset.UTC),trigger,ref,quote,others,Map.copyOf(targets),media,file,spoken);
+                Instant.ofEpochSecond(date).atOffset(ZoneOffset.UTC),trigger,ref,quote,others,Map.copyOf(targets),media,file,spoken,attachment==null?null:attachment.name(),file==null?null:caption);
+    }
+
+    record File(String id,String kind,String name) {}
+    static File attachment(JsonNode m) {
+        for (String key:java.util.List.of("photo","voice","audio","video","video_note","animation","document")) {
+            var part=m.path(key);
+            if (part.isArray() && !part.isEmpty()) part=part.get(part.size()-1);
+            String id=part.path("file_id").asString("");
+            if (id.isBlank() || id.length()>4096 || id.indexOf(0)>=0) continue;
+            String name=part.path("file_name").asString("");
+            String format=com.linkmind.media.MediaFormat.kind(name,part.path("mime_type").asString(""));
+            String kind=switch (key) {
+                case "photo" -> "jpeg";
+                case "voice" -> "ogg";
+                case "video","video_note","animation" -> "gif".equals(format)?"gif":"mp4";
+                case "audio" -> java.util.Set.of("m4a","ogg","wav","webm").contains(format)?format:"mp3";
+                default -> com.linkmind.media.MediaReader.TYPES.contains(format)?format:"file";
+            };
+            return new File(id,kind,com.linkmind.channel.ChannelEndpoint.Attachment.of(kind,name).name());
+        }
+        return null;
     }
 
     private static String name(JsonNode from,String fallback) {

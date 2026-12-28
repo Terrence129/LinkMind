@@ -810,7 +810,7 @@ def run(backend, fixture, web, restart):
         grants = req("/api/channel")["permissions"]
         before = len(req("/control/records", side=True))
         directory = req("/api/channel/inbox")
-        assert [a["id"] for a in directory["apps"]] == ["wechat", "douyin"]
+        assert {a["id"] for a in directory["apps"]} == {"wechat","clawbot","douyin","telegram"}
         assert {row["id"] for row in directory["threads"]} == set(known_threads.values())
         room = next(row for row in directory["threads"] if row["id"] == target)
         assert room["agentUnread"] == 1 and "unread" not in room["preview"], room
@@ -913,6 +913,7 @@ def run(backend, fixture, web, restart):
             row=next(m for m in now["messages"] if m["id"]==protected)
             assert not row["actions"]
         file=next(m for m in now["messages"] if m["id"]=="old-1")
+        assert file["media"]==[dict(type="text",name="minutes.txt")]
         download=manual+"/attachment?"+urlencode(dict(message="old-1",revision=file["revision"]))
         with opener.open(origin+download,timeout=5) as response:
             assert "attachment" in response.headers["Content-Disposition"]
@@ -921,7 +922,8 @@ def run(backend, fixture, web, restart):
         reject(download+"&preview=true",404)
         picture=next(m for m in now["messages"] if m["id"]=="pic-1")
         assert picture["text"]=="[图片]" and "preview" in picture["actions"]
-        preview=manual+"/attachment?"+urlencode(dict(message="pic-1",revision=picture["revision"],preview="true"))
+        assert picture["media"][0]["type"]=="image"
+        preview="/api/channel/threads/"+target+"/attachment?"+urlencode(dict(message="pic-1",revision=picture["revision"],preview="true"))
         with opener.open(origin+preview,timeout=5) as response:
             assert response.headers.get_content_type()=="image/png" and response.read().startswith(b"\x89PNG")
         reject(preview.replace(target,other),404)

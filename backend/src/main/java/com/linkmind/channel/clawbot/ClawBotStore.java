@@ -33,7 +33,7 @@ interface ClawBotStore {
     @Delete("DELETE FROM clawbot_account WHERE connection_id=#{id}")
     void remove(UUID id);
 
-    @Update("UPDATE clawbot_message SET context_cipher=NULL,image_cipher=NULL WHERE connection_id=#{id} AND NOT outgoing")
+    @Update("UPDATE clawbot_message SET context_cipher=NULL,media_cipher=NULL WHERE connection_id=#{id}")
     void forget(UUID id);
 
     @Select("SELECT status FROM clawbot_account WHERE connection_id=#{id}")
@@ -62,32 +62,32 @@ interface ClawBotStore {
         """)
     void release(UUID id,UUID lease,String status,int delay);
 
-    record Row(long seq,String id,OffsetDateTime sent,String text,boolean outgoing,String context,String image) {}
+    record Row(long seq,String id,OffsetDateTime sent,String text,boolean outgoing,String context,String media) {}
     @Insert("""
-        INSERT INTO clawbot_message(connection_id,message_id,sent_at,body,outgoing,context_cipher,image_cipher)
-        VALUES(#{connection},#{row.id},#{row.sent},#{row.text},#{row.outgoing},#{row.context},#{row.image})
+        INSERT INTO clawbot_message(connection_id,message_id,sent_at,body,outgoing,context_cipher,media_cipher)
+        VALUES(#{connection},#{row.id},#{row.sent},#{row.text},#{row.outgoing},#{row.context},#{row.media})
         ON CONFLICT DO NOTHING
         """)
     int add(UUID connection,Row row);
 
     @Insert("""
-        INSERT INTO clawbot_message(connection_id,message_id,sent_at,body,outgoing,client_id)
-        VALUES (#{id},#{message},clock_timestamp(),#{text},true,#{client})
+        INSERT INTO clawbot_message(connection_id,message_id,sent_at,body,outgoing,client_id,media_cipher)
+        VALUES (#{id},#{message},clock_timestamp(),#{text},true,#{client},#{media})
         ON CONFLICT DO NOTHING
         """)
-    int sent(UUID id,String client,String message,String text);
+    int sent(UUID id,String client,String message,String text,String media);
 
     @Select("SELECT message_id FROM clawbot_message WHERE connection_id=#{id} AND client_id=#{client} AND outgoing")
     String receipt(UUID id,String client);
 
     @Update("""
-        UPDATE clawbot_message SET context_cipher=NULL,image_cipher=NULL,body='[消息已撤回]'
+        UPDATE clawbot_message SET context_cipher=NULL,media_cipher=NULL,body='[消息已撤回]'
         WHERE connection_id=#{id} AND message_id=#{message} AND NOT outgoing
-          AND (context_cipher IS NOT NULL OR image_cipher IS NOT NULL OR body<>'[消息已撤回]')
+          AND (context_cipher IS NOT NULL OR media_cipher IS NOT NULL OR body<>'[消息已撤回]')
         """)
     int recall(UUID id,String message);
 
-    String MESSAGE="SELECT seq,message_id,sent_at,body,outgoing,context_cipher,image_cipher FROM clawbot_message WHERE connection_id=#{id}";
+    String MESSAGE="SELECT seq,message_id,sent_at,body,outgoing,context_cipher,media_cipher FROM clawbot_message WHERE connection_id=#{id}";
     @Select(MESSAGE+" AND message_id=#{message}")
     Row message(UUID id,String message);
 

@@ -1,7 +1,18 @@
-// Only a typed text body or the four allowlisted fields below cross the process boundary.
+import {createHash} from 'node:crypto'
+
+// Only display metadata crosses the process boundary. URLs and transport keys stay in the bridge.
 const clean = (s, limit) => typeof s === 'string' && !s.includes('\0') && s.length <= limit ? s : ''
 export const accountId = s => typeof s === 'string' && /^[1-9][0-9]{0,39}$/.test(s) ? s : ''
 export const threadId = s => typeof s === 'string' && /^[0-9:_-]{1,128}$/.test(s) ? s : ''
+
+// Only typed, directly playable attachments. Do not treat a shared post, object ID or a
+// protected video key as a direct download. The caller still enforces the CDN allowlist.
+export function directMedia(type, body) {
+  const asset=type===17 ? body?.resource_url : type===30 ? body?.video : type===6 ? body : null
+  if (!asset || asset.skey || asset.tkey) return null
+  const urls=Array.isArray(asset.url_list) ? asset.url_list : []
+  return [...urls,asset.uri].find(value=>typeof value==='string' && value.startsWith('https://')) ?? null
+}
 
 export function content(type, raw) {
   if (typeof raw !== 'string' || raw.length > 1024 * 1024) return null
@@ -21,6 +32,12 @@ export function content(type, raw) {
       share: {id, title, author}}
   }
   if (type===27 && (body?.resource_url || body?.origin_url_list)) return {text:'[图片]',media:'image'}
+  if ([6,17,30].includes(type)) {
+    const media=type===17?'audio':type===30?'video':'file'
+    const name=type===6?clean(body?.name,240):''
+    const text=type===17?'[语音]':type===30?'[视频]':('[文件] '+name).trim()
+    return directMedia(type,body) ? {media,text,name} : {text:text+' · 原件不可用',incomplete:true}
+  }
   if (type !== 7) return null
   const text = clean(body?.text, 16000)
   return text.trim() ? {text} : null
@@ -37,6 +54,7 @@ export function envelope(a, contact, item) {
   const time = Number(item.createTime)
   if (!Number.isSafeInteger(time) || time <= 0 || time > 1e14) return null
   const fields = content(item.msgType, item.content)
+  if (fields?.media) fields.mediaRevision = createHash('sha256').update(sender).update('\0').update(item.content).digest('hex')
   return {thread, kind: group ? 'group' : 'direct', id, sender, outgoing,
     createdAt: new Date(time < 1e11 ? time * 1000 : time).toISOString(),
     ...(item.referenceInfo ? {reference:item.referenceInfo.refMessageStatus===0

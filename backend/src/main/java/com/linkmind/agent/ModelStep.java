@@ -39,7 +39,7 @@ record ModelStep(InputGuard guard, StepContext contexts, ModelRequests requestsL
     }
 
     private Attempt decision(Turn turn, Step step, String purpose, int decision, ExecutionBudget budget) {
-        var materials = requests.assemble(turn, step, purpose);
+        var materials = requests.assemble(turn, step, purpose, budget.attachments);
         var base = materials.base();
         var entries = materials.entries();
         // Apply the final-step tool policy to the prompt only. Keep the actual decision number in the journal.

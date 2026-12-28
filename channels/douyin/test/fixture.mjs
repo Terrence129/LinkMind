@@ -4,6 +4,15 @@ import {appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync} fro
 import {randomUUID} from 'node:crypto'
 
 globalThis.fetch=async url=>{
+  if (String(url)==='https://test.byteimg.com/meeting.txt') return new Response('sample meeting minutes')
+  if (String(url)==='https://test.douyinvod.com/voice.wav') {
+    const wav=Buffer.alloc(32044)
+    wav.write('RIFF'); wav.writeUInt32LE(32036,4); wav.write('WAVEfmt ',8)
+    wav.writeUInt32LE(16,16); wav.writeUInt16LE(1,20); wav.writeUInt16LE(1,22)
+    wav.writeUInt32LE(16000,24); wav.writeUInt32LE(32000,28); wav.writeUInt16LE(2,32)
+    wav.writeUInt16LE(16,34); wav.write('data',36); wav.writeUInt32LE(32000,40)
+    return new Response(wav)
+  }
   if (String(url)!=='https://test.douyinpic.com/pixel.png') throw Error('Unexpected network request')
   return new Response(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aZkAAAAASUVORK5CYII=','base64'))
 }

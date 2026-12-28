@@ -73,7 +73,10 @@ class ClawBotTest {
         var image=new Artifact("photo.png","png",raw);
         var item=media.prepare(null,account,image,active::get);
         assertEquals(2,item.path("type").asInt());
-        assertArrayEquals(raw,media.image(item.path("image_item")));
+        assertArrayEquals(raw,media.bytes(item.path("image_item")));
+        var video=media.prepare(null,account,new Artifact("movie.mp4","mp4",raw),active::get);
+        assertEquals("video",ClawBotMedia.part(video).display().type());
+        assertArrayEquals(raw,media.bytes(ClawBotMedia.part(video).data()));
         var file=media.prepare(null,account,new Artifact("notes.pdf","pdf",raw),active::get);
         assertEquals("notes.pdf",file.path("file_item").path("file_name").asString());
         assertEquals(4,file.path("type").asInt());

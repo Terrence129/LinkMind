@@ -4,10 +4,12 @@ import com.linkmind.agent.tool.AgentTool;
 import com.linkmind.conversation.turn.Turn;
 import com.linkmind.model.ModelClient.Result;
 import com.linkmind.model.ModelFailure;
+import com.linkmind.media.MediaReader;
 import java.math.BigDecimal;
 import java.util.concurrent.TimeUnit;
 
 public final class ExecutionBudget {
+    final MediaReader.Current attachments = new MediaReader.Current();
     final RunFeedback feedback = new RunFeedback();
     private final Turn turn;
     final long deadline;

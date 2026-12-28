@@ -23,6 +23,8 @@ public class ChannelControl {
         this.schema=schema;
     }
 
+    public record Handoff(String action,long revision) {}
+    public record Panel(Status status,java.util.List<UUID> unresolved,String label,int textLimit,int fileLimit,String sendBlock) {}
     public record Status(Control control,java.util.List<PendingSend> uncertain,java.util.List<Control> history) {}
 
     @Scheduled(fixedDelay=10000)

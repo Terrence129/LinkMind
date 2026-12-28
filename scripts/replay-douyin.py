@@ -503,6 +503,22 @@ def exercise(root, port, replay):
         wait(lambda:cursor()>before,'image recall not processed')
         assert not picture(ask(213,'回看已撤回的图片','211'))
         assert db(f"SELECT state FROM {schema}.conversation_tool_call t JOIN {schema}.channel_event e ON t.turn_id=e.turn_id WHERE e.message_id='213'")=='SKIPPED'
+        channel_rows=req(dm+'/messages')['messages']
+        row=next(m for m in channel_rows if m['id']=='201')
+        assert row['media'][0]['type']=='image' and 'test.douyinpic.com' not in str(row)
+        attachment=dm+'/attachment?message=201&preview=true&revision='+row['revision']
+        with browser.open(origin+'/api/'+attachment) as response:
+            assert response.headers.get_content_type()=='image/png' and response.read().startswith(b'\x89PNG')
+        reject(attachment.replace(ids['direct'],ids['group']),None,404)
+        reject(attachment.replace(row['revision'],'stale'),None,404)
+        plan('[语音]','已收到音频')
+        push(214,dict(resource_url=dict(url_list=['https://test.douyinvod.com/voice.wav'])),type=17)
+        assert 'NOT_TRANSCRIBED' in str(answer(214)['messages'])
+        plan('[文件]','已读文档')
+        push(215,dict(name='meeting.txt',uri='https://test.byteimg.com/meeting.txt'),type=6)
+        assert 'sample meeting minutes' in str(answer(215)['messages'])
+        assert 'sample meeting minutes' not in str(ask(216,'尝试读取上一条文档','215')['messages'][-1])
+        assert db(f"SELECT state FROM {schema}.conversation_tool_call t JOIN {schema}.channel_event e ON t.turn_id=e.turn_id WHERE e.message_id='216'")=='SKIPPED'
         media(False,210)
         plan('[图片]','没有媒体权限')
         push(207,image,type=27)

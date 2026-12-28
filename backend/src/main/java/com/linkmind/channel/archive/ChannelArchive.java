@@ -6,6 +6,7 @@ import tools.jackson.databind.JsonNode;
 /** Read through a configured adapter. No delivery, subscription, read-state or memory side effects. */
 public interface ChannelArchive {
     String application();
+    default boolean multipleAttachments() { return false; }
     JsonNode fetch(Connection connection, Query query);
     /** Owner lookup or explicitly enabled observation. Ordinary conversation context always uses fetch(). */
     default JsonNode fetchForOwner(Connection connection, Query query) { return fetch(connection,query); }
@@ -24,10 +25,10 @@ public interface ChannelArchive {
         public boolean social() { return this==PROFILE || this==POSTS || this==POST_IMAGE; }
     }
     record Query(Kind kind, String thread, String search, String cursor, String message, int offset, String author,
-                 java.time.Instant from, java.time.Instant until,boolean privateAudience,String receivedSender) {
+                 java.time.Instant from, java.time.Instant until,boolean privateAudience,String receivedSender,boolean imageOnly,Integer attachment) {
         public Query(Kind kind,String thread,String search,String cursor,String message,int offset,String author,
                      java.time.Instant from,java.time.Instant until,boolean privateAudience) {
-            this(kind,thread,search,cursor,message,offset,author,from,until,privateAudience,null);
+            this(kind,thread,search,cursor,message,offset,author,from,until,privateAudience,null,false,null);
         }
     }
 }

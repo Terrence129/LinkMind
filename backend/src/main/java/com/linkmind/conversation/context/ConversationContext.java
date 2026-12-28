@@ -10,6 +10,7 @@ import com.linkmind.memory.MemoryService;
 import com.linkmind.memory.PersonalContext;
 import com.linkmind.model.ModelClient.Definition;
 import com.linkmind.model.ModelClient.Input;
+import com.linkmind.media.MediaReader;
 import com.linkmind.model.ModelDisclosure;
 import com.linkmind.conversation.session.Session.Message;
 import java.net.URI;
@@ -27,8 +28,8 @@ import java.util.UUID;
 public record ConversationContext(List<Source> sources, MemoryService memory, MemoryOperations operations, ObjectMapper json) {
     public interface Source {
         String instructions(AgentTool.Scope scope, Optional<Assignment> worker);
-        /** Resolve transient evidence outside the conversation lock, for the current request only. */
-        default Input attach(Step step, Input request) { return request; }
+        /** Resolve and authorize transient evidence outside the conversation lock. */
+        default Input attach(Step step, Input request, MediaReader.Current current) { return request; }
     }
 
     /** A provider may supply a local result instead of streaming unverified model output. */

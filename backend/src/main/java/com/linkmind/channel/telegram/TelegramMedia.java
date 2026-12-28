@@ -15,8 +15,13 @@ record TelegramMedia(TelegramApi api,TelegramStore store,ChannelAudio audio,Chan
                      MediaReader reader,ObjectMapper json,RecentDiscussion recent) {
 
     String context(ChannelEndpoint.Quote reply,Map<String,Long> targets) {
-        if (reply==null && targets.isEmpty()) return null;
+        return context(reply,targets,null,null);
+    }
+
+    String context(ChannelEndpoint.Quote reply,Map<String,Long> targets,String filename,String caption) {
+        if (reply==null && targets.isEmpty() && filename==null) return null;
         var data=json.createObjectNode();
+        if (filename!=null) data.put("filename",filename).put("caption",caption);
         if (reply!=null) data.set("reply",json.valueToTree(reply));
         if (!targets.isEmpty()) data.set("targets",json.valueToTree(targets));
         return data.toString();
@@ -24,7 +29,7 @@ record TelegramMedia(TelegramApi api,TelegramStore store,ChannelAudio audio,Chan
 
     TelegramStore.Row row(Connection c,TelegramMessage m) {
         String context=m.spoken() || audio.waiting(c.id(),m.thread())
-                ? json.writeValueAsString(m) : context(m.reply(),m.targets());
+                ? json.writeValueAsString(m) : context(m.reply(),m.targets(),m.filename(),m.caption());
         return new TelegramStore.Row(m.thread(),Long.parseLong(m.id()),m.sender(),m.senderName(),m.text(),
                 m.occurredAt(),false,m.media(),m.file(),context);
     }
@@ -45,7 +50,7 @@ record TelegramMedia(TelegramApi api,TelegramStore store,ChannelAudio audio,Chan
                     if (!reader.voices().enabled(c.ownerId())) continue;
                     var bytes=api.download(c,row.file(),8*1024*1024);
                     if (!inbox.mayRead(c,a)) continue;
-                    var result=reader.read(c.ownerId(),row.media(),bytes,0,false,true);
+                    var result=reader.read(c.ownerId(),row.media(),bytes,0,false,true,()->inbox.mayRead(c,a) && row.equals(store.message(c.id(),a.thread(),row.id())));
                     String transcript=result.evidence().path("transcript").asString("").strip();
                     if (transcript.isBlank() || transcript.length()>16000) {
                         state="UNAVAILABLE";

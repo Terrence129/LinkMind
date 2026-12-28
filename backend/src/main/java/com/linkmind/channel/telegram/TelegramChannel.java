@@ -28,7 +28,7 @@ record TelegramChannel(ChannelMapper channels,ChannelInbox inbox,ChannelReplies 
     public String application() { return "telegram"; }
     public String label() { return "Telegram"; }
     public String accountIdType() { return "Telegram ID"; }
-    public ManualText manualText() { return delivery; }
+    public ManualDelivery manualDelivery() { return delivery; }
     public Reader reader() { return archive; }
     public String pollStatus(UUID id) { return store.status(id); }
     public String refresh(String owner) { return configuredFor(owner) ? "PARTIAL" : "UNCONFIGURED"; }

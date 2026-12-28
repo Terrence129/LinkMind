@@ -47,6 +47,7 @@ class TelegramDatabaseTest {
         volatile boolean wrongTopic;
 
         @Override byte[] download(ChannelMapper.Connection c,String file,int limit) {
+            if ("fixture-doc".equals(file)) return "Telegram file contents".getBytes(java.nio.charset.StandardCharsets.UTF_8);
             assertEquals("fixture-photo",file);
             return Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aZkAAAAASUVORK5CYII=");
         }
@@ -320,6 +321,18 @@ class TelegramDatabaseTest {
                 assertTrue(current.toString().contains("本轮照片"));
                 assertTrue(current.path(1).at("/image_url/url").asString("").startsWith("data:image/jpeg;base64,"));
                 assertFalse(input.toString().contains("fixture-photo"));
+                var document=bot.incoming(116,71,"");
+                var doc=(ObjectNode)document.path("message");
+                doc.remove("text");
+                doc.putObject("document").put("file_id","fixture-doc").put("file_name","notes.txt").put("mime_type","text/plain");
+                bot.updates.add(document);
+                await(()->channels.message("replay-a",id,"71","116").filter(e->"ACCEPTED".equals(e.sendState())).isPresent());
+                var latest=requests.getLast().path("messages").toString();
+                assertTrue(latest.contains("Telegram file contents"));
+                assertFalse(latest.contains("fixture-doc") || latest.contains("data:image/"));
+                var list=request("channel/threads/"+thread+"/messages",null).path("messages").toString();
+                assertTrue(list.contains("notes.txt"));
+                assertFalse(list.contains("fixture-doc"));
             }
 
             var control="channel/telegram/threads/"+thread+"/actions";

@@ -4,8 +4,9 @@ import com.linkmind.channel.ChannelEndpoint.*;
 import com.linkmind.channel.ChannelMapper;
 import com.linkmind.channel.ChannelMapper.Connection;
 import com.linkmind.channel.archive.ChannelArchive;
-import com.linkmind.channel.archive.HistoryWindow;
+import com.linkmind.channel.archive.BotHistory;
 import com.linkmind.media.MediaReader;
+import com.linkmind.media.MediaFormat;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -15,7 +16,7 @@ import java.util.*;
 import java.util.function.Function;
 
 @Component
-record TelegramArchive(TelegramStore store,ObjectMapper json,TelegramApi api,MediaReader reader) implements Reader,ChannelArchive {
+record TelegramArchive(TelegramStore store,ObjectMapper json,TelegramApi api,MediaReader reader,ChannelMapper channels) implements Reader,ChannelArchive {
     public String application() { return "telegram"; }
 
     public Function<String,String> contactIds(Connection c) {
@@ -57,7 +58,11 @@ record TelegramArchive(TelegramStore store,ObjectMapper json,TelegramApi api,Med
 
     private MediaReader.Result read(Connection c,TelegramStore.Row row,int offset,boolean vision) {
         var data=api.download(c,row.file(),20*1024*1024);
-        var material=reader.read(c.ownerId(),row.media(),data,offset,vision,true);
+        String kind=MediaFormat.kind(data,"attachment."+row.media(),attachment(row).type()+"/");
+        if (MediaReader.IMAGES.contains(row.media()) && !MediaReader.IMAGES.contains(kind)) throw new IllegalArgumentException();
+        var material=reader.read(c.ownerId(),kind,data,offset,vision,true,()->
+                channels.permissions(c.ownerId(),c.id()).filter(p->p.mediaRead() && p.version()==c.version()).isPresent()
+                        && row.equals(store.message(c.id(),row.thread(),row.id())));
         if (!row.equals(store.message(c.id(),row.thread(),row.id()))) throw new IllegalArgumentException();
         return material;
     }
@@ -82,11 +87,32 @@ record TelegramArchive(TelegramStore store,ObjectMapper json,TelegramApi api,Med
     }
     public Picture sticker(Connection c,ChannelMapper.Thread thread,String id) { return null; }
 
+    private Attachment attachment(TelegramStore.Row row) {
+        String name=row.context()==null ? null : json.readTree(row.context()).path("filename").asString(null);
+        return Attachment.of(row.media(),name);
+    }
+
+    private String revision(TelegramStore.Row row) {
+        return com.linkmind.Sha256.hex(row.thread()+"\n"+row.id()+"\n"+row.file());
+    }
+
+    public Content attachment(Connection c,ChannelMapper.Thread thread,String message,String revision,int index,boolean preview) {
+        var row=store.message(c.id(),thread.threadId(),Long.parseLong(message));
+        if (index!=0 || row==null || row.file()==null || !revision(row).equals(revision)) throw new IllegalArgumentException();
+        var bytes=api.download(c,row.file(),20*1024*1024);
+        if (preview) bytes=reader.worker().playable(bytes);
+        if (!row.equals(store.message(c.id(),thread.threadId(),row.id()))) throw new IllegalArgumentException();
+        return new Content(attachment(row),bytes);
+    }
+
     private Message display(TelegramStore.Row r) {
         if (r==null) return null;
         String id=Long.toString(r.id());
-        return new Message(id,id,r.name(),r.outgoing()?null:r.sender(),r.outgoing()?"outgoing":"incoming",r.sent().toString(),r.text(),
-                quote(r),false,Set.of("copy"),null);
+        boolean attached=r.file()!=null && r.media()!=null;
+        String text=attached && r.context()!=null ? json.readTree(r.context()).path("caption").asString(r.text()) : r.text();
+        return new Message(id,id,r.name(),r.outgoing()?null:r.sender(),r.outgoing()?"outgoing":"incoming",r.sent().toString(),text,
+                quote(r),false,text.isBlank()?Set.of():Set.of("copy"),attached?revision(r):null,null,
+                attached?List.of(attachment(r)):List.of());
     }
 
     private List<TelegramStore.Row> page(Connection c,String thread,String cursor) {
@@ -107,46 +133,19 @@ record TelegramArchive(TelegramStore store,ObjectMapper json,TelegramApi api,Med
         if (q.kind()==Kind.MEDIA) {
             var row=store.message(c.id(),q.thread(),Long.parseLong(q.message()));
             if (row==null || row.file()==null || row.media()==null || (q.receivedSender()!=null &&
-                    (row.outgoing() || !q.receivedSender().equals(row.sender()) || !MediaReader.IMAGES.contains(row.media()))))
+                    (row.outgoing() || !q.receivedSender().equals(row.sender()) || q.imageOnly() && !MediaReader.IMAGES.contains(row.media()))))
                 throw new IllegalArgumentException();
             return json.createObjectNode().put("threadId",q.thread()).put("id",q.message()).put("kind",row.media());
         }
-        if (q.kind()==Kind.MESSAGE) {
-            var row=store.message(c.id(),q.thread(),Long.parseLong(q.message()));
-            if (row==null || !matches(row,q)) throw new IllegalArgumentException();
-            return render(row,q.offset(),4000).put("partial",true);
-        }
-        if (q.kind()!=Kind.MESSAGES) throw new IllegalArgumentException();
-        return HistoryWindow.read(json,q,(cursor,limit)->{
-            var rows=page(c,q.thread(),cursor);
-            var result=json.createObjectNode().put("partial",true).put("scanned",Math.min(rows.size(),50))
-                    .put("coverage","Telegram Bot local messages only").put("nextCursor",next(rows))
-                    .put("asOfEventCursor",c.cursor());
-            var items=result.putArray("items");
-            rows.stream().limit(50).filter(r->matches(r,q)).forEach(r->items.add(render(r,0,400)));
-            return result;
-        });
+        return BotHistory.read(json,c,q,id->history(store.message(c.id(),q.thread(),Long.parseLong(id))),
+                cursor->page(c,q.thread(),cursor).stream().map(this::history).toList());
     }
 
-    private boolean matches(TelegramStore.Row r,Query q) {
-        var time=r.sent().toInstant();
-        return (q.author()==null || q.author().equals(r.sender())) && (q.search()==null || r.text().contains(q.search()))
-                && (q.from()==null || !time.isBefore(q.from())) && (q.until()==null || time.isBefore(q.until()));
-    }
-
-    private ObjectNode render(TelegramStore.Row row,int start,int size) {
-        String text=row.text();
-        if (start<0 || start>=text.length() || Character.isLowSurrogate(text.charAt(start))) throw new IllegalArgumentException();
-        int end=Math.min(text.length(),start+size);
-        if (end<text.length() && Character.isLowSurrogate(text.charAt(end))) end--;
-        var item=json.createObjectNode().put("threadId",row.thread()).put("id",Long.toString(row.id()))
-                .put("senderId",row.sender()).put("senderName",row.name()).put("createdAt",row.sent().toInstant().toString())
-                .put("direction",row.outgoing()?"outgoing":"incoming").put("body",text.substring(start,end));
-        item.put("serverId",Long.toString(row.id()));
-        var quote=quote(row);
-        if (quote!=null && !quote.serverId().isBlank()) item.put("quotedServerId",quote.serverId());
-        if (row.file()!=null) item.put("media",true);
-        if (end<text.length()) item.put("truncated",true).put("nextOffset",end);
-        return item;
+    private BotHistory history(TelegramStore.Row row) {
+        if (row==null) return null;
+        var parent=quote(row);
+        String id=Long.toString(row.id());
+        return new BotHistory(id,id,row.sender(),row.name(),row.text(),row.sent(),row.outgoing(),
+                parent==null?null:parent.serverId(),row.file()==null?List.of():List.of(attachment(row)));
     }
 }
